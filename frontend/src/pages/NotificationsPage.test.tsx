@@ -390,6 +390,15 @@ describe('the Action Center (E453): its name, its aliases and the Agent sessions
     await userEvent.click(screen.getByRole('tab', { name: 'Agent sessions' }));
     expect(location).toBe('/action-center?tab=sessions');
   });
+
+  test('card 89796bca: "All I can see" (whose=all) belongs to the tab, and leaving the tab drops it', async () => {
+    renderAt('/action-center?tab=sessions&whose=all');
+    expect(screen.getByRole('tab', { name: 'Agent sessions' })).toHaveAttribute('aria-selected', 'true');
+    await userEvent.click(screen.getByRole('tab', { name: 'Timeline' }));
+    expect(location).toBe('/action-center?tab=timeline');
+    await userEvent.click(screen.getByRole('tab', { name: 'Agent sessions' }));
+    expect(location).toBe('/action-center?tab=sessions');
+  });
 });
 
 describe('the seen mark (E455): per item and all at once, kept on the list until resolved', () => {

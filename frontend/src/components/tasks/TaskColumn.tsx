@@ -29,6 +29,7 @@ interface TaskColumnProps {
   onLoadMore?: () => void;
   /** Tasks whose card should play the live-update pulse (A4). */
   pulsedTaskIds?: Set<string>;
+  highlightedTaskIds?: Set<string>;
   onDragStart: (task: Task) => void;
   onDragEnd: () => void;
   onDrop: () => void;
@@ -69,6 +70,7 @@ export const TaskColumn: React.FC<TaskColumnProps> = ({
   loadingMore = false,
   onLoadMore,
   pulsedTaskIds,
+  highlightedTaskIds,
   onDragStart,
   onDragEnd,
   onDrop,
@@ -239,7 +241,11 @@ export const TaskColumn: React.FC<TaskColumnProps> = ({
             <>
               {topSpacerPx > 0 && <div className="task-column-virtual-spacer" style={{ height: topSpacerPx }} aria-hidden="true" />}
               {renderedTasks.map(task => (
-                <div key={task.id} className={`task-card-wrapper ${pulsedTaskIds?.has(task.id) ? 'task-card-wrapper--pulse' : ''}`}>
+                <div
+                  key={task.id}
+                  data-task-id={task.id}
+                  className={`task-card-wrapper ${pulsedTaskIds?.has(task.id) ? 'task-card-wrapper--pulse' : ''} ${highlightedTaskIds?.has(task.id) ? 'task-card-wrapper--highlighted' : ''}`}
+                >
                   <TaskCard
                     task={task}
                     onDragStart={() => onDragStart(task)}

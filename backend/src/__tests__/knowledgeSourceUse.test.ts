@@ -83,7 +83,7 @@ describe('the basis census', () => {
   });
 
   it('names exactly the reasons of the view, in its order', () => {
-    expect(USABLE_BASIS_ORDER).toEqual(['root', 'administrator', 'grant', 'selector', 'compartment']);
+    expect(USABLE_BASIS_ORDER).toEqual(['root', 'administrator', 'grant', 'selector', 'project', 'compartment']);
     expect([...new Set(Object.values(USABLE_BASIS_OF))].sort()).toEqual(['administrator', 'grant', 'root', 'selector']);
   });
 
@@ -116,9 +116,10 @@ describe('the reasons', () => {
     await knowledgeSourceUseService.usableBecause(caller, [SOURCE_A], queryable);
     expect(spy.mock.calls[0][2]).toEqual([SOURCE_A]);
     expect((queryable.query.mock.calls[0] as unknown[])[1]).toEqual([[SOURCE_A], ACCOUNT, caller.groupIds]);
+    expect((queryable.query.mock.calls[1] as unknown[])[1]).toEqual([[SOURCE_A]]);
     const none = await knowledgeSourceUseService.usableBecause(caller, [], queryable);
     expect(none.size).toBe(0);
-    expect(queryable.query).toHaveBeenCalledTimes(1);
+    expect(queryable.query).toHaveBeenCalledTimes(2);
   });
 
   it('names a compartment row only on a Project the caller reads, and keeps the Group mark', async () => {
@@ -143,5 +144,19 @@ describe('the reasons', () => {
     const answer = await knowledgeSourceUseService.usableBecause({ ...caller, accountId: null }, [SOURCE_A], queryable);
     expect(answer.get(SOURCE_A)).toEqual([{ basis: 'selector' }]);
     expect(queryable.query).not.toHaveBeenCalled();
+  });
+
+  it('names Project-derived reasons in order before compartment rows when project coverage holds', async () => {
+    const kpa = await import('../services/KnowledgeProjectAccess');
+    jest.spyOn(authorizationRepository, 'selectorCoverageBases').mockResolvedValue(new Map([[SOURCE_A, ['grant']]]));
+    jest.spyOn(kpa, 'projectCoveredSourcesWithProjects').mockResolvedValue(
+      new Map([[SOURCE_A, [{ id: PROJECT_READ, name: 'Launch plan', status: 'active' }]]]),
+    );
+    const queryable = { query: jest.fn(async () => ({ rows: [] })) };
+    const answer = await knowledgeSourceUseService.usableBecause(caller, [SOURCE_A], queryable);
+    expect(answer.get(SOURCE_A)).toEqual([
+      { basis: 'grant' },
+      { basis: 'project', projectId: PROJECT_READ, projectName: 'Launch plan' },
+    ]);
   });
 });

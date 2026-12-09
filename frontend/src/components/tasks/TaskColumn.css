@@ -297,8 +297,8 @@
 }
 
 .task-column-restore-action:hover {
-  border-color: var(--status-info);
-  background: var(--status-info-soft);
+  border-color: var(--border-accent);
+  background: var(--accent-soft);
   color: var(--text-primary);
 }
 
@@ -542,4 +542,11 @@
   .task-card-wrapper--pulse:is(.task-card-wrapper) {
     animation: none;
   }
+}
+
+.task-card-wrapper--highlighted:is(.task-card-wrapper) {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
 }

@@ -7,12 +7,44 @@ import { objectRoleService } from '../services/ObjectRoleService';
 import { GrantError } from '../services/GrantService';
 import { taskLifecycleAccess } from '../services/TaskLifecycleAccess';
 import { auditChainFor } from '../utils/auditChain';
+import { randomUUID } from 'node:crypto';
 import { idempotent, resumedAnswer } from '../middleware/idempotency';
+import { runWithBulkBatch } from '../utils/bulkBatchContext';
 import { auditService } from '../services/AuditService';
 import { logCaughtFailure, logCaughtWarning } from '../utils/secretSafeLog';
-import { RequestFaultError, NotFoundFault, ForbiddenFault, ConflictFault, InvalidRequestFault, ProjectTargetNotFoundFault } from '../utils/httpErrors';
+import { RequestFaultError, NotFoundFault, ForbiddenFault, ConflictFault, InvalidRequestFault, ProjectTargetNotFoundFault, ParentTargetNotFoundFault } from '../utils/httpErrors';
+import { executionDriftService } from '../services/ExecutionDriftService';
+import { taskRoleProfileService, type DefaultRoleProfileUnitWarning } from '../services/TaskRoleProfileService';
+import { rolePermissionService, type WarrantCallerContext } from '../services/RolePermissionService';
+import {
+  taskContentConsentService,
+  SERVER_WRITTEN_CONSENT_KEYS,
+  CONSENT_ROLES,
+  ConsentFingerprintsRequiredError,
+  ContentChangedSinceViewError,
+  TaskTextLockedWhileClaimedError,
+  SEALED_FIELD_KEYS,
+  type ConsentCaller,
+  type ConsentRole,
+  type SealedFieldKey,
+} from '../services/TaskContentConsentService';
+import {
+  canReadConnectorServiceIfEnforced,
+  connectorSelectabilityService,
+  isPlatformAdminSession,
+  resolvePrincipalRoot,
+  serviceIdForPrincipal,
+  type NamingRole,
+} from '../services/ConnectorSelectabilityService';
+import { connectorSelectabilitySettingsService } from '../services/ConnectorSelectabilitySettingsService';
+import { stepUpService, stepUpRequiredError, StepUpError } from '../services/StepUpService';
+import { serviceRegistry } from '../services/ServiceRegistry';
+import { isLoginSessionKind } from '../utils/administratorSession';
 // tasks.ts - API endpoints for task management
 import { Router, Request, Response } from 'express';
+import { pollReadCache } from '../middleware/pollCache';
+import { invokerAssertionService, sendInvokerAssertionError } from '../services/InvokerAssertionService';
+import { knowledgeAssertionIssuer } from '../services/KnowledgeChannelContext';
 import { taskManagerDB as taskManager, SubtaskStatus, DependencyValidationError, TaskNotFoundError, TaskNotArchivedError, archiveWarningForStatus, ArchiveDisposition, dependencyBlocks, CLAIM_REFUSAL_REASONS } from '../services/TaskManagerDB';
 import { taskAnalyzer } from '../services/taskAnalyzer';
 import {
@@ -38,15 +70,28 @@ import { telemetryReadScopeFor } from '../services/TelemetryReadScope';
 import { taskSessionEvidenceService } from '../services/TaskSessionEvidenceService';
 import { pool } from '../db/connection';
 import { verifierStanding, VerificationModeError } from '../services/VerificationModes';
+import { TELEMETRY_REASONING_EFFORTS } from '../types/TelemetryEnvelope';
+import { administratorSessionOf } from '../utils/administratorSession';
+import { resolveActorRole } from '../utils/taskAutomationRole';
+
 import { feedEventService } from '../services/FeedEventService';
 import { isValidTaskId, rejectInvalidTaskIdParam, isValidSubtaskId, SUBTASK_ID_ERROR, taskIdParam } from '../utils/taskIds';
-import { pathUuidParam } from '../middleware/validate';
+import { pathUuidParam, UUID_RE } from '../middleware/validate';
 import { createHash } from 'crypto';
 import { resolveTaskLifecycleRole, type TaskAutomationRole } from '../utils/taskAutomationRole';
 import { resolveCreateAutoStart, dodWarningForStatusChange } from '../utils/taskLifecycle';
 import { isStringTooLongError, sendStringTooLongError, sendApiError } from '../utils/apiErrors';
 import { isPhaseBindingViolation, PhaseLookupError } from '../services/PhaseService';
-import { normalizeTaskDueAtWrite, normalizeTaskNotesWrite, sendTaskFieldRefusal, type DueAtResolution } from '../utils/taskWriteFields';
+import {
+  TASK_NOTE_MAX_LENGTH,
+  formatAttributedTaskNoteEntry,
+  normalizeTaskDueAtWrite,
+  normalizeTaskFeedbackWrite,
+  normalizeTaskNotesWrite,
+  normalizeTaskParentIdWrite,
+  sendTaskFieldRefusal,
+  type DueAtResolution,
+} from '../utils/taskWriteFields';
 import { publicTaskBody, SERVER_WRITTEN_TASK_COLUMN_KEYS } from '../utils/taskColumnContract';
 import { taskSuccessCriteriaService } from '../services/TaskSuccessCriteriaService';
 import { createPgDueAtResolver } from '../utils/dueAtResolver';
@@ -55,11 +100,19 @@ import {
   ROLE_GRANT_EXPIRY_UNLIMITED, type RoleGrantExpiryRequest,
 } from '../utils/roleGrantExpiry';
 import { buildBoardOwnershipFilters } from '../utils/boardFilters';
+import {
+  sendVerifierProfileMismatch, verifierChangeActorOf,
+  type DefaultVerifierProfileWarning, type VerifierProfileFollowRequest,
+} from '../services/VerifierProfileConnector';
 import { verifierUsability, verifierUsabilityOf, verifierNotUsableWarning, type VerifierWarning, type VerifierUsability, type DefaultVerifierWarning } from '../services/VerifierUsability';
-import type { CreateTaskReceipt } from '../services/TaskManagerDB';
+import type { CreateTaskReceipt, TaskExecutionWriteReceipt } from '../services/TaskManagerDB';
+import type { CreationTransaction } from '../db/creationTransaction';
+import type { ExecutionOptionWarning } from '../utils/executionOptionsPolicy';
+import { readExecutionChoicesEnforced } from '../utils/executionOptionsPolicy';
 import { requiredScopeFor, scopesSatisfy } from '../utils/scopeMap';
 import {
   isLegacyExecutionProfile,
+  recordExecutionProfilePresence,
   validateConnectorProfile,
   ProfileValidationError,
 } from '../utils/executionProfile';
@@ -67,12 +120,15 @@ import type { AuthRequest } from '../middleware/auth';
 import type { TaskActor } from '../services/TaskHistoryService';
 import { taskNotificationService, type TaskNotificationKind } from '../services/TaskNotificationService';
 import { canonicalRuntimeSignalService } from '../services/CanonicalRuntimeSignalService';
-import { actorFromRequest, authorizedListScope, authorizedProjectTarget, displayActDecision, filterAuthorizedResources } from '../middleware/sharedAuthorization';
+import { actorFromRequest, authorizedListScope, authorizedParentTaskTarget, authorizedProjectTarget, displayActDecision, filterAuthorizedResources } from '../middleware/sharedAuthorization';
+// Card 1528ae7b (V-78 B1): every whole-Task answer passes through this serialiser.
+import { narrowReportAnswer, narrowTaskAnswer, narrowTaskAnswers, narrowTaskColumns, readableTaskIds } from '../middleware/taskAnswer';
 import type { DisplayActDecision } from '../middleware/sharedAuthorization';
 import { filterReadablePhases } from './phases';
 import { authorizationService } from '../services/AuthorizationService';
 import { authorizationRepository } from '../services/AuthorizationRepository';
 import { AssignmentAccessError, accessVehicleService } from '../services/AccessVehicleService';
+import { credentialLifecycleService } from '../services/CredentialLifecycleService';
 import { principalService } from '../services/PrincipalService';
 import {
   taskElementService,
@@ -83,12 +139,16 @@ import {
   compileTaskOperatingContract,
 } from '../services/TaskElementService';
 import { auditActorFromRequest } from '../utils/auditActor';
+import { crossRoleProfileEdit, crossRoleProfileCreate } from '../utils/roleProfileEditGuard';
+import { isGuidanceStreamBody } from '../utils/taskRoleActShapes';
+import { currentIngressTransport } from '../utils/auditTransportContext';
 import { agentLifecycleService } from '../services/AgentLifecycleService';
 import { taskAccessService } from '../services/TaskAccessService';
 import { lifecyclePolicyDenialEnvelope } from '../services/LifecyclePolicyService';
 import { compileTaskReportContext, parseReportContextRequest, readTaskProgressReport, ReportContextRequestError } from '../services/TaskReportContext';
 import { taskReportLinkService, reviewBusyCode } from '../services/TaskReportLinkService';
 import { TaskReportLinkRouteRequiredError } from '../utils/taskReportLinks';
+import { sendShepherdAcknowledgeError } from '../services/ShepherdAcknowledgeService';
 import { gatewayClearanceRefusedBody } from '../services/gateway/GatewaySecurity';
 
 // Card 7d38a6e0. A Task deadline reaches this API either as an ISO-8601
@@ -179,7 +239,7 @@ router.put('/:id/account-owner/steward', async (req: Request, res: Response): Pr
       expectedAccountOwnerPrincipalId: body.expectedAccountOwnerPrincipalId,
       expectedUpdatedAt: body.expectedUpdatedAt, reason: body.reason };
     res.json({ success: true, ownership: await taskAccountOwnershipService.changeAsGroupOwner(req.params.id, change, requestActor(req), {
-      authMethod: authReq.authMethod, principalId: authReq.principal?.id ?? null,
+      authMethod: authReq.authMethod ?? 'unknown', principalId: authReq.principal?.id ?? null,
       chainLength: authReq.delegationLinks?.length ?? 0, scopes: authReq.scopes ?? null,
     }, typeof body.stepUpToken === 'string' ? body.stepUpToken : '') });
   } catch (error) {
@@ -239,12 +299,12 @@ const WARRANT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 // refusing `verifierPrincipalId` too.
 // Section 6.8 (E462 S4b): `verificationNone` is create-only too; an existing
 // Task sets or clears it on PATCH /tasks/:id/roles.
-const CREATE_ONLY_TASK_ROLE_FIELDS: ReadonlySet<string> = new Set(['verifierPrincipalId', 'verificationNone']);
+const CREATE_ONLY_TASK_ROLE_FIELDS: ReadonlySet<string> = new Set(['verifierPrincipalId', 'verificationNone', 'shepherdPrincipalId', 'accountOwnerPrincipalId', 'intendedAssigneePrincipalId', 'maxRunRetries']);
 function rejectCallerWrittenTaskRoles(req: Request, res: Response, options: { create?: boolean } = {}): boolean {
   const supplied = Object.keys((req.body ?? {}) as Record<string, unknown>)
     .filter((field) => !(options.create && CREATE_ONLY_TASK_ROLE_FIELDS.has(field)))
     .find((field) => SERVER_WRITTEN_TASK_ROLE_FIELDS.has(field) || SERVER_WRITTEN_TASK_EXECUTION_FIELDS.has(field)
-      || SERVER_WRITTEN_TASK_COLUMN_KEYS.has(field));
+      || SERVER_WRITTEN_TASK_COLUMN_KEYS.has(field) || SERVER_WRITTEN_CONSENT_KEYS.has(field));
   if (!supplied) return false;
   sendApiError(
     res,
@@ -303,6 +363,53 @@ function getRequestAutomationRole(req: Request): TaskAutomationRole {
 }
 
 /** Request actor for history/timeline attribution (spec b48bb799 §2.5). */
+function sendContentConsentFault(res: Response, err: unknown): boolean {
+  if (err instanceof ContentChangedSinceViewError) {
+    res.status(err.status).json({
+      success: false,
+      error: 'Conflict',
+      code: err.code,
+      message: err.message,
+      changedFields: err.changedFields,
+      currentFields: err.currentFields,
+      currentDigest: err.currentDigest,
+      details: {
+        changedFields: err.changedFields,
+        currentFields: err.currentFields,
+        currentDigest: err.currentDigest,
+      },
+    });
+    return true;
+  }
+  if (err instanceof ConsentFingerprintsRequiredError) {
+    sendApiError(res, err.status, err.code, err.message);
+    return true;
+  }
+  if (err instanceof TaskTextLockedWhileClaimedError) {
+    res.status(err.status).json(requestFaultBody(err));
+    return true;
+  }
+  return false;
+}
+
+export function consentCallerOf(req: Request): ConsentCaller {
+  const authReq = req as AuthRequest;
+  return {
+    principalId: authReq.principal?.id ?? null,
+    handle: authReq.userId ?? null,
+    authMethod: authReq.authMethod ?? 'unknown',
+    principalRole: authReq.principal?.role ?? null,
+    sessionRole: authReq.sessionRole ?? null,
+    principalKind: authReq.principal?.kind ?? null,
+    principalStatus: authReq.principal?.status ?? null,
+    parentPrincipalId: authReq.principal?.parentPrincipalId ?? null,
+    legacyIdentity: authReq.principal?.legacyIdentity === true,
+    scopes: authReq.scopes ?? null,
+    delegationLinks: authReq.delegationLinks ?? null,
+    authorization: actorFromRequest(authReq),
+  };
+}
+
 export function requestActor(req: Request): TaskActor {
   const authReq = req as AuthRequest;
   return {
@@ -316,7 +423,20 @@ export function requestActor(req: Request): TaskActor {
     // at the TaskManagerDB choke point can cap every materialization ⊆ the
     // assigner's own effective authority (ruling 7440b579 R3).
     authorization: actorFromRequest(authReq),
+    isAutomationConnector: authReq.isAutomationConnector === true,
+    acknowledgeShepherd: authReq.acknowledgeShepherd === true,
+    consentCaller: consentCallerOf(req),
   };
+}
+
+async function ensureCallerAutomationMark(req: AuthRequest): Promise<boolean> {
+  if (req.isAutomationConnector !== undefined) return req.isAutomationConnector;
+  if (req.principal?.kind === 'service' && !req.principal.legacyIdentity && req.principal.id) {
+    req.isAutomationConnector = await serviceRegistry.isPrincipalAutomationMarked(req.principal.id, pool);
+  } else {
+    req.isAutomationConnector = false;
+  }
+  return req.isAutomationConnector;
 }
 
 /**
@@ -343,9 +463,10 @@ export async function taskDependencyAccess(req: AuthRequest, taskId: string): Pr
  * Card f3322b25 (E767, design section 2.7): the `reportLinkAccess` display
  * hint must equal what the door then does. The door's routes first pass the
  * shared middleware stages (scope ceiling, the AZ-A10 11c verifier-Agent act
- * cap, holds, the point stage), so the hint asks the same stages for both
- * door routes before the handler's own standing; a request those stages
- * refuse is shown no control.
+ * cap, the point stage; Connector holds are intentionally not read on GET per
+ * displayActDecision's contract and are still enforced at write time with 423
+ * USAGE_HOLD), so the hint asks the same stages for both door routes before
+ * the handler's own standing; a request those stages refuse is shown no control.
  */
 async function reportLinkAccessHint(req: AuthRequest, taskId: string): Promise<{ link: boolean; unlink: Record<string, boolean> }> {
   const base = `/tasks/${encodeURIComponent(taskId)}/report-links`;
@@ -358,6 +479,41 @@ async function reportLinkAccessHint(req: AuthRequest, taskId: string): Promise<{
     link: linkStage.allowed && access.link,
     unlink: Object.fromEntries(Object.entries(access.unlink).map(([reportId, allowed]) => [reportId, unlinkStage.allowed && allowed])),
   };
+}
+
+/**
+ * Card b3d8b1d5 (RELAYHAL-13): may THIS caller change the Task's Shepherd,
+ * or set its Verifier, on PATCH /tasks/{id}/roles? The dashboard read this
+ * from a client-side guess (creator, assignee, operator role) that admitted
+ * people the door refuses. The hint asks the door's own checks, in its order:
+ * the shared stages through displayActDecision (scope ceiling, the point
+ * stage's `shepherd` action, the Shepherd-only Verifier rule), then the
+ * handler's standing checks: an Automation Connector never changes either
+ * role, and a Shepherd change (or a Verifier clear) also needs Account Owner,
+ * Project Owner or administrator standing (hasTaskOwnerOrAdminStanding).
+ * `shepherd` therefore also answers whether the Verifier may be CLEARED.
+ * Not a grant: the write repeats every check, plus the checks on the named
+ * Principal (active, not an Agent or Group, Connector selectability) and, over
+ * MCP, the Project/Phase default Verifier rule. Any failure denies.
+ */
+const ROLE_EDIT_SHEPHERD_DESCRIPTION = 'Changing Task Shepherd or clearing Verifier';
+export async function taskRoleEditAccess(req: AuthRequest, taskId: string): Promise<{ shepherd: DisplayActDecision; verifier: DisplayActDecision }> {
+  const deny = (reason: string): DisplayActDecision => ({ allowed: false, reason });
+  const path = `/tasks/${encodeURIComponent(taskId)}/roles`;
+  try {
+    const [shepherdStage, verifierStage, automation] = await Promise.all([
+      displayActDecision(req, 'PATCH', path, { shepherdPrincipalId: DEPENDENCY_ACCESS_PROBE_ID }),
+      displayActDecision(req, 'PATCH', path, { verifierPrincipalId: DEPENDENCY_ACCESS_PROBE_ID }),
+      ensureCallerAutomationMark(req),
+    ]);
+    if (automation) return { shepherd: deny('OWNER_OR_ADMIN_REQUIRED'), verifier: deny('OWNER_OR_ADMIN_REQUIRED') };
+    const shepherd = !shepherdStage.allowed ? shepherdStage
+      : await hasTaskOwnerOrAdminStanding(req, taskId, ROLE_EDIT_SHEPHERD_DESCRIPTION) ? shepherdStage
+        : deny('OWNER_OR_ADMIN_REQUIRED');
+    return { shepherd, verifier: verifierStage };
+  } catch {
+    return { shepherd: deny('AUTHORIZATION_UNAVAILABLE'), verifier: deny('AUTHORIZATION_UNAVAILABLE') };
+  }
 }
 
 function taskElementActor(req: Request) {
@@ -376,6 +532,7 @@ function taskElementActor(req: Request) {
     // recomputes its access, and R3/R8 cap that at the LINKER's own
     // authority. Without this the recompute ran uncapped.
     authorization: actorFromRequest(authReq),
+    acknowledgeShepherd: authReq.acknowledgeShepherd === true,
   };
 }
 
@@ -391,6 +548,7 @@ function sendReviewEvidenceBusy(res: Response, error: unknown): boolean {
 }
 
 function sendTaskElementError(res: Response, error: unknown): void {
+  if (typeof sendShepherdAcknowledgeError === 'function' && sendShepherdAcknowledgeError(res, error)) return;
   if (sendReviewEvidenceBusy(res, error)) return;
   if (error && typeof error === 'object' && 'code' in error && error.code === 'PZ001') {
     sendApiError(res, 409, 'FLAT_REVIEW_EVIDENCE_BUSY', 'A flat Task review is using this Report; retry the Task element write');
@@ -439,6 +597,18 @@ function markLegacySubtaskIndexRoute(res: Response): void {
   res.setHeader('Warning', '299 RelayHall "Positional Subtask addressing is deprecated; use the stable-id route"');
 }
 
+const SUBTASK_VERDICT_PARENT_STATUSES = new Set(['review', 'in-progress']);
+
+function optionalSubtaskSkipNote(body: unknown): string | undefined {
+  if (!body || typeof body !== 'object') return undefined;
+  const record = body as Record<string, unknown>;
+  const raw = typeof record.note === 'string'
+    ? record.note
+    : (typeof record.reason === 'string' ? record.reason : undefined);
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 async function rejectNonReviewerAction(req: Request, res: Response, action: string): Promise<boolean> {
   const actor = actorFromRequest(req as AuthRequest);
   const task = await taskManager.getTask(req.params.id);
@@ -448,12 +618,67 @@ async function rejectNonReviewerAction(req: Request, res: Response, action: stri
   // Task is never judged by the legacy unassigned arm (VM-N4).
   const assignedVerifier = Boolean(task && await verifierStanding(pool, { id: task.id, verifier_principal_id: task.verifierPrincipalId ?? null }, actor.principalId));
   const legacyUnassignedVerifier = !task?.verifierPrincipalId && task?.verificationNone !== true && (role === 'qa' || role === 'reviewer');
+  // E1113 Cond 4: any actor (human or non-human) who moved the Task into 'review' for the current round is blocked from judging it.
+  const currentRoundMover = task && actor.principalId ? await pool.query(
+    `SELECT 1 FROM tasks t_cur WHERE t_cur.id = $1::uuid AND t_cur.status = 'review' AND (
+       EXISTS (
+         SELECT 1 FROM (
+           SELECT e.author_principal_id FROM task_stream_entries e
+            WHERE e.task_id = t_cur.id AND e.event_type = 'task.transitioned'
+              AND e.provenance = 'system' AND e.server_written = TRUE AND e.metadata->>'to' = 'review'
+            ORDER BY e.stream_offset DESC LIMIT 1
+         ) mv WHERE mv.author_principal_id = $2::uuid
+       ) OR EXISTS (
+         SELECT 1 FROM (
+           SELECT fe.actor_principal_id FROM feed_events fe
+            WHERE fe.object_type = 'task' AND fe.object_id = t_cur.id
+              AND fe.name IN ('task.created', 'task.updated') AND fe.payload->>'status' = 'review'
+            ORDER BY fe.cursor DESC LIMIT 1
+         ) fev WHERE fev.actor_principal_id = $2::uuid
+       )
+     ) LIMIT 1`,
+    [task.id, actor.principalId],
+  ) : { rows: [] };
+  // E1469 (D-73): when judging a slice subtask (including on an in-progress epic),
+  // also block the actor who submitted that subtask into review for the current round.
+  const idxParam = req.params.index !== undefined ? parseInt(req.params.index, 10) : NaN;
+  const targetSubtaskId = typeof req.params.subtaskId === 'string' && isValidSubtaskId(req.params.subtaskId)
+    ? req.params.subtaskId
+    : (Number.isInteger(idxParam) && idxParam >= 0 && task?.subtasks?.[idxParam]?.id ? String(task.subtasks[idxParam].id) : undefined);
+  const subtaskRoundMover = task && actor.principalId && targetSubtaskId ? await pool.query(
+    `SELECT 1 FROM (
+       SELECT fe.actor_principal_id
+         FROM feed_events fe
+        WHERE fe.object_type = 'task' AND fe.object_id = $1::uuid
+          AND fe.name = 'subtask.review_requested' AND fe.payload->>'subtaskId' = $3
+        ORDER BY fe.cursor DESC LIMIT 1
+     ) srm WHERE srm.actor_principal_id = $2::uuid`,
+    [task.id, actor.principalId, targetSubtaskId],
+  ) : { rows: [] };
+  const isMover = currentRoundMover.rows.length > 0 || subtaskRoundMover.rows.length > 0;
   // A generic admin/Grant verify allowance does not make its holder an
   // independent Verifier. Keep identity separation as well as the predicate.
-  if (task && actor.principalId && task.ownerPrincipalId !== actor.principalId
+  if (task && actor.principalId && task.ownerPrincipalId !== actor.principalId && !isMover
     && (assignedVerifier || legacyUnassignedVerifier)
     && (await authorizationRepository.authorizePoint(actor, 'task', task.id, 'verify')).allowed) return false;
   res.status(403).json({ success: false, error: `Only an independent Verifier identity can ${action}.` });
+  return true;
+}
+
+async function rejectNonSkipActor(req: Request, res: Response): Promise<boolean> {
+  const role = getRequestAutomationRole(req);
+  if (role !== 'agent') return false;
+  const actor = actorFromRequest(req as AuthRequest);
+  const task = await taskManager.getTask(req.params.id);
+  const assignedVerifier = Boolean(task && await verifierStanding(pool, { id: task.id, verifier_principal_id: task.verifierPrincipalId ?? null }, actor.principalId));
+  if (task && actor.principalId && task.ownerPrincipalId !== actor.principalId && assignedVerifier
+    && (await authorizationRepository.authorizePoint(actor, 'task', task.id, 'verify')).allowed) {
+    return false;
+  }
+  res.status(403).json({
+    success: false,
+    error: 'Implementation agents cannot skip subtasks. Hand off to an independent Verifier worker or orchestrator.',
+  });
   return true;
 }
 
@@ -537,6 +762,205 @@ export function sendPhaseBindingRefusal(res: Response, e: unknown): boolean {
  * scopes; a missing set fails closed. "Assignment authority over S" gains storage with the RH-P2.3
  * grants schema and widens this check through the RH-P2.5 predicate.
  */
+function redactConcealedRoleProfileWarrants<T extends { roleProfiles?: Record<string, any>; rolePermissions?: Record<string, any> }>(
+  task: T,
+): T {
+  const rp = task.roleProfiles;
+  const perms = task.rolePermissions;
+  if (!rp || typeof rp !== 'object') return task;
+  let changed = false;
+  const nextRp: Record<string, any> = { ...rp };
+  for (const r of ['implementer', 'shepherd', 'verifier'] as const) {
+    const entry = nextRp[r];
+    if (entry && typeof entry === 'object' && entry.warrantId) {
+      const visible = Boolean(perms?.[r]?.warrant?.id);
+      if (!visible) {
+        nextRp[r] = { ...entry, warrantId: null };
+        changed = true;
+      }
+    }
+  }
+  return changed ? { ...task, roleProfiles: nextRp } : task;
+}
+
+async function hasTaskOwnerOrAdminStanding(req: AuthRequest, taskId: string, description: string): Promise<boolean> {
+  const actor = requestActor(req);
+  const isAccCtrl = await (async () => {
+    const c = await pool.connect();
+    try { return await taskAccountControl(c, taskId, actor); }
+    finally { c.release(); }
+  })();
+  const isRootOrAdmin = Boolean(req.scopes?.includes('root')) || administratorSessionOf({
+    authMethod: req.authMethod,
+    handle: req.userId,
+    principalRole: req.principal?.role ?? null,
+    sessionRole: req.sessionRole ?? null,
+  }, resolveActorRole, {
+    description,
+    requiresSession: 'OWNER_OR_ADMIN_REQUIRED',
+    requiresAdministrator: 'OWNER_OR_ADMIN_REQUIRED',
+  }).ok;
+  if (isAccCtrl || isRootOrAdmin) return true;
+  if (req.principal?.id) {
+    const proj = await pool.query(
+      `SELECT p.id::text AS project_id, p.owner_principal_id::text AS project_owner_id
+         FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = $1`,
+      [taskId],
+    );
+    const projectId = proj.rows[0]?.project_id ? String(proj.rows[0].project_id) : null;
+    if (proj.rows[0]?.project_owner_id && String(proj.rows[0].project_owner_id) === req.principal.id) {
+      return true;
+    }
+    if (projectId) {
+      const c = await pool.connect();
+      try {
+        return await objectRoleService.hasDelegatedAdminInTx(c, {
+          principalId: req.principal.id,
+          authMethod: req.authMethod,
+          sessionId: req.sessionId ?? null,
+          sessionRole: req.sessionRole ?? null,
+          scopes: req.scopes ?? null,
+          handle: req.userId ?? req.principal.handle ?? 'unknown',
+        }, 'project', projectId);
+      } finally {
+        c.release();
+      }
+    }
+  }
+  return false;
+}
+
+function warrantCallerFromRequest(req: AuthRequest): WarrantCallerContext {
+  return {
+    principalId: req.principal?.id ?? null,
+    principalKind: req.principal?.kind ?? null,
+    legacyIdentity: Boolean(req.principal?.legacyIdentity),
+    authMethod: req.authMethod ?? null,
+    isRoot: Boolean(req.scopes?.includes('root')),
+  };
+}
+
+async function attachTaskSelectability<T extends { id?: string; ownerPrincipalId?: string | null; accountOwnerPrincipalId?: string | null; roleProfiles?: Record<string, any> }>(
+  req: AuthRequest,
+  task: T | null | undefined,
+): Promise<T | null | undefined> {
+  if (!task || !task.id) return task;
+  const actor = req.authorizationActor ?? actorFromRequest(req);
+  const callerRoot = actor.principalId ? await resolvePrincipalRoot(pool, actor.principalId) : null;
+  const effOwnerId = task.accountOwnerPrincipalId ?? task.ownerPrincipalId ?? null;
+  const isOwner = Boolean(callerRoot && effOwnerId && callerRoot.rootId === String(effOwnerId).toLowerCase());
+  const isAdmin = isPlatformAdminSession({
+    actor,
+    authMethod: req.authMethod,
+    scopes: req.scopes,
+    sessionRole: req.sessionRole,
+  });
+  const consentCaller = consentCallerOf(req);
+  const warrantCaller = warrantCallerFromRequest(req);
+  const [sel, textLock, contentHold, effectiveRoles, rolePermissions, drift] = await Promise.all([
+    connectorSelectabilityService.readTaskRoleNamings(pool, task.id, actor, isOwner || isAdmin),
+    taskContentConsentService.readTaskTextLockForViewer(pool, task.id, consentCaller),
+    taskContentConsentService.readTaskContentHoldForViewer(pool, task.id, consentCaller),
+    taskRoleProfileService.computeTaskEffectiveRoles(task.id, pool),
+    rolePermissionService.resolveForTask(pool, task.id, warrantCaller),
+    // Card e8abb985 OL-2 (design §4.2): per role, concealed per reader (C2).
+    executionDriftService.readTaskNeedsAdjustment(pool, task.id, actor),
+  ]);
+  return redactConcealedRoleProfileWarrants({
+    ...task,
+    roleNamings: sel.roleNamings,
+    rolePermissions,
+    pendingApprovals: sel.pendingApprovals,
+    invalidRoles: sel.invalidRoles,
+    selectionInvalid: sel.invalidRoles.length > 0,
+    ...(sel.wouldBeRefusedHints.length > 0 ? { wouldBeRefusedHints: sel.wouldBeRefusedHints } : {}),
+    textLock,
+    contentHold,
+    effectiveRoles,
+    executionNeedsAdjustment: drift.executionNeedsAdjustment,
+    ...(Object.keys(drift.roles).length > 0 ? { needsAdjustment: drift.roles } : {}),
+  });
+}
+
+function sealedFieldsForUpdates(updates: Record<string, unknown>): SealedFieldKey[] {
+  const fields: SealedFieldKey[] = [];
+  if (updates.title !== undefined) fields.push('title');
+  if (updates.description !== undefined) fields.push('description');
+  if (updates.notes !== undefined || updates.feedback !== undefined || updates.archiveReason !== undefined) fields.push('notes');
+  if (updates.subtasks !== undefined) fields.push('subtasks');
+  if (updates.definitionOfDone !== undefined) fields.push('definitionOfDone');
+  if (updates.constraints !== undefined) fields.push('constraints');
+  if (updates.links !== undefined) fields.push('links');
+  if (updates.tags !== undefined) fields.push('tags');
+  const rp = updates.roleProfiles && typeof updates.roleProfiles === 'object' && !Array.isArray(updates.roleProfiles)
+    ? (updates.roleProfiles as Record<string, any>)
+    : null;
+  if (updates.personalityId !== undefined || (rp?.implementer && rp.implementer.personalityId !== undefined && rp.implementer.personalityId !== null)) {
+    fields.push('personality');
+  }
+  if (updates.project !== undefined) fields.push('projectId');
+  if (updates.phaseId !== undefined) fields.push('phaseId');
+  return fields;
+}
+
+function requestFaultDetails(err: RequestFaultError): Record<string, unknown> | undefined {
+  if (!('details' in err)) return undefined;
+  const details = (err as RequestFaultError & { details?: unknown }).details;
+  return details && typeof details === 'object' ? (details as Record<string, unknown>) : undefined;
+}
+
+function requestFaultBody(err: RequestFaultError): Record<string, unknown> {
+  const details = requestFaultDetails(err);
+  return {
+    success: false,
+    code: err.code,
+    error: err.message,
+    ...(details !== undefined ? { details } : {}),
+  };
+}
+
+async function fileTaskConnectorProposal(
+  req: AuthRequest,
+  input: {
+    targetId: string;
+    role: NamingRole;
+    serviceId: string;
+    beforeServiceId?: string | null;
+    profileTarget?: boolean;
+    profile?: Record<string, unknown> | null;
+    requestingCredentialId: string | null;
+  },
+): Promise<string> {
+  if (!req.principal?.id) {
+    throw new RequestFaultError(403, 'PRINCIPAL_REQUIRED', 'Proposing an on_approval Connector requires an authenticated principal');
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const approvalId = await connectorSelectabilityService.fileSelectionProposalInTx(client, {
+      targetType: 'task',
+      targetId: input.targetId,
+      role: input.role,
+      serviceId: input.serviceId,
+      beforeServiceId: input.beforeServiceId ?? null,
+      profileTarget: input.profileTarget,
+      profile: input.profile ?? null,
+      requesterPrincipalId: req.principal.id,
+      requestingCredentialId: input.requestingCredentialId,
+      authMethod: req.authMethod ?? null,
+      sessionId: req.sessionId ?? null,
+      actor: auditActorFromRequest(req),
+    });
+    await client.query('COMMIT');
+    return approvalId;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
 export async function resolveExecutionProfileWrite(payload: any, req: Request): Promise<any> {
   if (payload.executionMode !== undefined) {
     throw new ProfileValidationError(
@@ -546,6 +970,7 @@ export async function resolveExecutionProfileWrite(payload: any, req: Request): 
       'executionMode',
     );
   }
+  mapImplementerRoleProfile(payload);
   // RH-P3.AZ-S7 (ruling 7440b579 R2(a)): the Warrant a caller chooses as
   // the assignment's access vehicle. Warrants are the DEFAULT vehicle;
   // omitting it takes the R2(b) auto-grant fallback, never zero access.
@@ -619,7 +1044,28 @@ export async function resolveExecutionProfileWrite(payload: any, req: Request): 
       'executionProfile',
     );
   }
-  const profile = await validateConnectorProfile(input);
+  const profile = await validateConnectorProfile(
+    input,
+    (req as AuthRequest).authorizationActor ?? actorFromRequest(req as AuthRequest),
+    await readExecutionChoicesEnforced(pool),
+  );
+  recordExecutionProfilePresence(profile, input);
+  const callerIsAgent = (req as AuthRequest).delegationLinks?.[0]?.kind === 'agent';
+  const callerIsMarkedConnector = await ensureCallerAutomationMark(req as AuthRequest);
+  const setsUnitOrInputs = Boolean(profile.unitRef || (profile.unitInputs && Object.keys(profile.unitInputs).length > 0));
+  const selEnforcedForInputs = setsUnitOrInputs ? await connectorSelectabilitySettingsService.isEnforced(pool) : false;
+  if (callerIsAgent || callerIsMarkedConnector || selEnforcedForInputs) {
+    const invokeActor = (req as AuthRequest).authorizationActor ?? actorFromRequest(req as AuthRequest);
+    const allowedInvoke = await authorizationRepository.authorizedIds(invokeActor, 'service', [profile.serviceId], 'invoke');
+    if (!allowedInvoke.has(profile.serviceId)) {
+      throw new ProfileValidationError(
+        403,
+        'SERVICE_INVOKE_REQUIRED',
+        `Using connector '${profile.serviceId}' requires invoke authority on that Connector (§5.6)`,
+        'executionProfile.serviceId',
+      );
+    }
+  }
   payload.executionProfile = profile;
   payload.executionServiceId = profile.serviceId;
   payload.executionDescriptorVersion = profile.descriptorVersion;
@@ -629,6 +1075,162 @@ export async function resolveExecutionProfileWrite(payload: any, req: Request): 
     carryAssigningActExpiry(payload, await normalizeRoleGrantExpiresAtWrite(roleGrantExpiresAt, dueAtResolver));
   }
   return payload;
+}
+
+const TASK_PROFILE_ROLE_KEYS: ReadonlySet<string> = new Set(['implementer', 'shepherd', 'verifier']);
+
+/**
+ * Card 2686b928 round 2 (B1), TRM v1.4 section 3.1: "writing role implementer
+ * projects service_id and descriptor_version onto the Task's execution
+ * assignment". That projection is an execution ASSIGNMENT, so it takes the one
+ * checked assignment path: an implementer profile naming a Connector becomes
+ * the executionProfile of this same write, and resolveExecutionProfileWrite
+ * plus the Task writer's access swap apply the services:invoke gate, the
+ * descriptor pin, the live-chain checks and the access links exactly as they
+ * do for executionProfile. REST, MCP and the CLI all reach it here.
+ *
+ * An implementer profile with no serviceId is profile-only: it never clears
+ * the assignment (executionProfile: null is the one unassign). Naming the
+ * Connector in both places in one write is refused rather than guessed.
+ * The map itself must be an object keyed by the three roles; any other key is
+ * refused by name instead of being ignored with a success answer.
+ */
+export function mapImplementerRoleProfile(payload: any): void {
+  if (payload.roleProfiles === undefined) return;
+  const map = payload.roleProfiles;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) {
+    throw new ProfileValidationError(422, 'INVALID_ROLE_PROFILE',
+      'roleProfiles must be an object keyed by implementer, shepherd or verifier', 'roleProfiles');
+  }
+  for (const key of Object.keys(map)) {
+    if (!TASK_PROFILE_ROLE_KEYS.has(key)) {
+      throw new ProfileValidationError(400, 'UNKNOWN_FIELD',
+        `Unknown role '${key}' in roleProfiles; the roles are implementer, shepherd and verifier`, `roleProfiles.${key}`);
+    }
+  }
+  const implementer = map.implementer;
+  if (!implementer || typeof implementer !== 'object' || Array.isArray(implementer)) return;
+  if (implementer.warrantId !== undefined) {
+    if (implementer.warrantId === null) {
+      if (payload.executionWarrantId !== undefined && payload.executionWarrantId !== null) {
+        throw new ProfileValidationError(422, 'ROLE_PROFILE_ASSIGNMENT_CONFLICT',
+          'name the implementer Warrant once: in roleProfiles.implementer.warrantId or in executionWarrantId, not both',
+          'roleProfiles.implementer.warrantId');
+      }
+      if (payload.executionWarrantId === undefined) payload.executionWarrantId = null;
+    } else if (implementer.serviceId !== undefined && implementer.serviceId !== null && implementer.serviceId !== '') {
+      if (payload.executionWarrantId !== undefined && String(payload.executionWarrantId ?? '').toLowerCase() !== String(implementer.warrantId).toLowerCase()) {
+        throw new ProfileValidationError(422, 'ROLE_PROFILE_ASSIGNMENT_CONFLICT',
+          'name the implementer Warrant once: in roleProfiles.implementer.warrantId or in executionWarrantId, not both',
+          'roleProfiles.implementer.warrantId');
+      }
+      payload.executionWarrantId = implementer.warrantId;
+    } else if (payload.executionWarrantId !== undefined && payload.executionWarrantId !== null
+      && String(payload.executionWarrantId).toLowerCase() !== String(implementer.warrantId).toLowerCase()) {
+      // Card ad038133 round 2 (B2): two different implementer Warrants in one
+      // write are refused, never stored side by side.
+      throw new ProfileValidationError(422, 'ROLE_PROFILE_ASSIGNMENT_CONFLICT',
+        'name the implementer Warrant once: in roleProfiles.implementer.warrantId or in executionWarrantId, not both',
+        'roleProfiles.implementer.warrantId');
+    }
+  }
+  const serviceId = implementer.serviceId;
+  if (serviceId === undefined || serviceId === null || serviceId === '') return;
+  if (payload.executionProfile !== undefined) {
+    throw new ProfileValidationError(422, 'ROLE_PROFILE_ASSIGNMENT_CONFLICT',
+      'name the implementer Connector once: in roleProfiles.implementer.serviceId or in executionProfile, not both',
+      'roleProfiles.implementer.serviceId');
+  }
+  payload.executionProfile = {
+    serviceId,
+    ...(implementer.descriptorVersion !== undefined && implementer.descriptorVersion !== null ? { descriptorVersion: implementer.descriptorVersion } : {}),
+    ...(implementer.unitRef !== undefined && implementer.unitRef !== null && implementer.unitRef !== '' ? { unitRef: implementer.unitRef } : {}),
+    ...(implementer.unitInputs !== undefined && implementer.unitInputs !== null ? { unitInputs: implementer.unitInputs } : {}),
+    options: implementer.options ?? {},
+    ...(implementer.parameters !== undefined && implementer.parameters !== null ? { parameters: implementer.parameters } : {}),
+  };
+}
+
+/**
+ * Card 754c6f9f (E1190 S5; owner ruling E1212 item 4; follow-up da785162):
+ * POST /tasks and PATCH /tasks/:id by a role-bound Agent may set or edit only
+ * its own role's execution profile, and a shepherd Agent only the implementer's
+ * model and effort (see utils/roleProfileEditGuard). 403 ROLE_PROFILE_OTHER_ROLE
+ * naming the field, with a denied audit row; nothing is written. REST, the
+ * in-process MCP ingress and the CLI all reach this handler.
+ */
+async function connectorRoleOnTask(taskId: string, principalId: string): Promise<'implementer' | 'shepherd' | 'verifier' | null> {
+  const pid = principalId.toLowerCase();
+  const res = await pool.query(
+    `SELECT t.shepherd_principal_id::text AS shepherd_id,
+            t.verifier_principal_id::text AS verifier_id,
+            t.owner_principal_id::text AS claimant_id,
+            s_exec.principal_id::text AS exec_principal_id,
+            s_trp.principal_id::text AS trp_principal_id
+       FROM tasks t
+       LEFT JOIN services s_exec ON s_exec.id = t.execution_service_id AND s_exec.kind IN ('connector', 'gateway')
+       LEFT JOIN task_role_profiles trp ON trp.task_id = t.id AND trp.role = 'implementer'
+       LEFT JOIN services s_trp ON s_trp.id = trp.service_id AND s_trp.kind IN ('connector', 'gateway')
+      WHERE t.id = $1::uuid`,
+    [taskId],
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  if (row.verifier_id && String(row.verifier_id).toLowerCase() === pid) return 'verifier';
+  if (row.shepherd_id && String(row.shepherd_id).toLowerCase() === pid) return 'shepherd';
+  if (
+    (row.exec_principal_id && String(row.exec_principal_id).toLowerCase() === pid)
+    || (row.trp_principal_id && String(row.trp_principal_id).toLowerCase() === pid)
+    || (row.claimant_id && String(row.claimant_id).toLowerCase() === pid)
+  ) {
+    return 'implementer';
+  }
+  return null;
+}
+
+export async function refuseCrossRoleProfileEdit(
+  req: Request,
+  options?: { create?: boolean },
+): Promise<void> {
+  const authReq = req as AuthRequest;
+  const acting = authReq.delegationLinks?.[0];
+  const isCreate = Boolean(options?.create);
+  let subjectLink = acting;
+  let subjectLabel: 'Agent' | 'Automation Connector' = 'Agent';
+  if (acting?.kind !== 'agent') {
+    const marked = await ensureCallerAutomationMark(authReq);
+    if (!marked || !authReq.principal?.id) return;
+    if (!crossRoleProfileCreate({ kind: 'agent', boundTaskId: null, boundTaskRole: null }, req.body)) {
+      return;
+    }
+    subjectLabel = 'Automation Connector';
+    const taskId = String(req.params.id ?? '');
+    const boundRole = isCreate ? null : await connectorRoleOnTask(taskId, authReq.principal.id);
+    subjectLink = {
+      kind: 'agent',
+      boundTaskId: isCreate ? null : taskId,
+      boundTaskRole: boundRole,
+    } as typeof acting;
+  }
+  const refusal = isCreate
+    ? crossRoleProfileCreate(subjectLink, req.body)
+    : crossRoleProfileEdit(subjectLink, String(req.params.id ?? ''), req.body);
+  if (!refusal) return;
+  await auditService.record({
+    action: 'task.role_profile.edit', actor: auditActorFromRequest(authReq), outcome: 'denied',
+    resourceType: 'task', resourceId: isCreate ? null : String(req.params.id ?? ''),
+    metadata: { refusal: 'ROLE_PROFILE_OTHER_ROLE', field: refusal.field, profileRole: refusal.profileRole, agentRole: refusal.agentRole, ...(subjectLabel === 'Automation Connector' ? { automationConnector: true } : {}) },
+  }).catch(() => undefined);
+  throw new ProfileValidationError(
+    403,
+    'ROLE_PROFILE_OTHER_ROLE',
+    refusal.agentRole
+      ? `a ${refusal.agentRole} ${subjectLabel} may not ${isCreate ? 'set' : 'edit'} the ${refusal.profileRole} execution profile (${refusal.field})`
+      : (isCreate
+        ? `an ${subjectLabel} without a bound role may not set a Task execution profile (${refusal.field})`
+        : `an ${subjectLabel} without a role on this Task may not edit its ${refusal.profileRole} execution profile (${refusal.field})`),
+    refusal.field,
+  );
 }
 
 /**
@@ -714,20 +1316,6 @@ async function roleGrantExpiryReceipt(
   };
 }
 
-async function getConfiguredDefaultModel(configPrimary: string): Promise<string> {
-  try {
-    const result = await pool.query(
-      "SELECT value FROM user_preferences WHERE key = 'preferred_default_model'"
-    );
-    if (result.rows.length > 0 && result.rows[0].value) {
-      return result.rows[0].value;
-    }
-  } catch {
-    // Table might not exist yet, that's fine.
-  }
-  return configPrimary;
-}
-
 /**
  * GET /tasks/:id/assignment-access — RH-P3.AZ-S7 (ruling 7440b579 R5): the
  * "task -> its vehicle" half of the two-way linkage. Renders WHAT carries
@@ -753,7 +1341,8 @@ router.get('/:id/assignment-access', async (req: Request, res: Response): Promis
     }
     const row = await pool.query(
       `SELECT t.execution_service_id, t.execution_warrant_id, s.slug AS service_slug, s.name AS service_name,
-              w.name AS warrant_name, w.status AS warrant_status, w.expires_at AS warrant_expires_at
+              w.name AS warrant_name, w.status AS warrant_status, w.expires_at AS warrant_expires_at,
+              w.holder_principal_id AS warrant_holder_principal_id
          FROM tasks t
          LEFT JOIN services s ON s.id = t.execution_service_id
          LEFT JOIN warrants w ON w.id = t.execution_warrant_id
@@ -761,6 +1350,20 @@ router.get('/:id/assignment-access', async (req: Request, res: Response): Promis
       [task.id],
     );
     const record = row.rows[0] ?? {};
+    const caller = warrantCallerFromRequest(req as AuthRequest);
+    const warrantVisibility = new Map<string, Promise<boolean>>();
+    const canSeeWarrant = (holderPrincipalId: string | null): Promise<boolean> => {
+      if (!holderPrincipalId) return Promise.resolve(false);
+      let pending = warrantVisibility.get(holderPrincipalId);
+      if (!pending) {
+        pending = credentialLifecycleService.warrantVisibleToCaller(caller, holderPrincipalId);
+        warrantVisibility.set(holderPrincipalId, pending);
+      }
+      return pending;
+    };
+    const showWarrant = record.execution_warrant_id
+      ? await canSeeWarrant(record.warrant_holder_principal_id ? String(record.warrant_holder_principal_id) : null)
+      : false;
     res.json({
       success: true,
       assignment: {
@@ -773,17 +1376,42 @@ router.get('/:id/assignment-access', async (req: Request, res: Response): Promis
         carriedBy: record.execution_service_id
           ? (record.execution_warrant_id ? 'warrant' : 'grant')
           : null,
-        warrantId: record.execution_warrant_id ?? null,
-        warrantName: record.warrant_name ?? null,
-        warrantStatus: record.warrant_status ?? null,
-        warrantExpiresAt: record.warrant_expires_at ? new Date(record.warrant_expires_at).toISOString() : null,
+        warrantId: showWarrant ? (record.execution_warrant_id ?? null) : null,
+        warrantName: showWarrant ? (record.warrant_name ?? null) : null,
+        warrantStatus: showWarrant ? (record.warrant_status ?? null) : null,
+        warrantExpiresAt: showWarrant && record.warrant_expires_at ? new Date(record.warrant_expires_at).toISOString() : null,
       },
-      links: await accessVehicleService.linksForTask(task.id),
+      links: await accessVehicleService.linksForTask(task.id, canSeeWarrant),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] assignment-access read failed:', err);
     res.status(503).json({ success: false, code: 'ASSIGNMENT_ACCESS_UNAVAILABLE', error: 'The assignment access could not be read', errorId });
+  }
+});
+
+/**
+ * GET /tasks/:id/role-warrants — RB3 (§8.3): role-specific eligible active
+ * Warrants per role (`implementer`, `shepherd`, `verifier`), enforcing strict
+ * holder + scope-ceiling filters and §18 row 17 / v2.2 §R.5 concealment.
+ */
+router.get('/:id/role-warrants', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const task = await taskManager.getTask(req.params.id);
+    if (!task) {
+      sendApiError(res, 404, 'TASK_NOT_FOUND', 'Task not found');
+      return;
+    }
+    const warrants = await rolePermissionService.listEligibleRoleWarrants(
+      pool,
+      task.id,
+      warrantCallerFromRequest(req as AuthRequest),
+    );
+    res.json({ success: true, taskId: task.id, warrants });
+  } catch (err) {
+    const errorId = logCaughtFailure('[Tasks API] role-warrants read failed:', err);
+    res.status(503).json({ success: false, code: 'ROLE_WARRANTS_UNAVAILABLE', error: 'Role warrants could not be read', errorId });
   }
 });
 
@@ -830,7 +1458,29 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
       }
     }
     if (req.query.parentId !== undefined) {
-      filters.parentId = req.query.parentId === 'null' ? null : req.query.parentId as string;
+      // Card 55646349 (V-92 C2): the SHAPE is checked first, for every caller
+      // alike: `null`, or one full Task UUID (either case). Anything else -
+      // empty, braced, padded, a prefix, a repeated parameter - answers one
+      // 400 INVALID_PARENT_ID, never a role-dependent 500 or list.
+      const rawParentId = req.query.parentId;
+      if (typeof rawParentId !== 'string' || (rawParentId !== 'null' && !UUID_RE.test(rawParentId))) {
+        sendApiError(res, 400, 'INVALID_PARENT_ID', 'parentId must be a full Task UUID or "null"', undefined, { field: 'parentId' });
+        return;
+      }
+      filters.parentId = rawParentId === 'null' ? null : rawParentId.toLowerCase();
+    }
+    // Card 55646349 (F2): `?parentId=<id>` answers about the PARENT too - its
+    // child list is a membership record of that Task. A parent this caller may
+    // not read answers exactly as a parent that does not exist: no children
+    // (the bytes a nonexistent id already produced). The decision is the one
+    // every Task answer's relations get (`readableTaskIds`: the shared Task
+    // point predicate, and the row must still exist - V-92 C1).
+    if (typeof filters.parentId === 'string') {
+      const parentReadable = await readableTaskIds(req as AuthRequest, [filters.parentId]);
+      if (!parentReadable.has(filters.parentId)) {
+        res.json({ success: true, tasks: await narrowTaskAnswers(req as AuthRequest, []) });
+        return;
+      }
     }
     // Phase membership (RH-P2.4). 'null' selects the unphased backlog — the
     // spelling parentId already uses, so callers learn one convention. The
@@ -839,8 +1489,12 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
       filters.phaseIds = [req.query.phaseId === 'null' ? null : String(req.query.phaseId)];
     }
 
-    // Assignee filters (Phase 1, spec b48bb799 §3.3)
+    // Assignee & role filters (Phase 1 + Q14 A)
     if (req.query.owner) filters.ownerHandle = String(req.query.owner);
+    if (req.query.assignee) filters.assigneeHandle = String(req.query.assignee);
+    if (req.query.assigneePrincipalId) filters.assigneePrincipalId = String(req.query.assigneePrincipalId);
+    if (req.query.shepherdPrincipalId) filters.shepherdPrincipalId = String(req.query.shepherdPrincipalId);
+    if (req.query.verifierPrincipalId) filters.verifierPrincipalId = String(req.query.verifierPrincipalId);
     if (String(req.query.unassigned) === 'true') filters.unassigned = true;
     // Card 41e24358: cards without a usable Verifier (the morning census is
     // this filter over To-Do and Review).
@@ -856,7 +1510,17 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
       filters.minePrincipalId = callerPrincipal.id;
     }
 
-    const queriedTasks = await taskManager.queryTasks(filters);
+    // Admitted BEFORE the window (card fc7ebe9f): the read predicate is in
+    // the query, so `limit`, `offset` and the relevance order are taken over
+    // rows this caller may read. A page cut first and narrowed afterwards
+    // came back short or empty when hidden Tasks matched `q` and ranked
+    // first, which told the caller they exist. The row-form narrowing below
+    // makes the same decision again and is kept as a second, defensive
+    // check; it can only ever remove a row the query form admitted.
+    const queriedTasks = await taskManager.queryReadableTasks(
+      filters,
+      authorizedListScope(req as AuthRequest, 'task', 'read'),
+    );
     const tasks = await filterAuthorizedResources(
       req as AuthRequest,
       'read',
@@ -923,8 +1587,28 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
       }
     }
     
-    res.json({ success: true, tasks: tasksWithDeps });
+    const rolePermsByTask = await rolePermissionService.resolveForTasks(
+      pool,
+      tasksWithDeps.map((t: any) => t.id),
+      warrantCallerFromRequest(req as AuthRequest),
+    );
+    for (let i = 0; i < tasksWithDeps.length; i += 1) {
+      tasksWithDeps[i].rolePermissions = rolePermsByTask.get(String(tasksWithDeps[i].id).toLowerCase()) ?? {};
+      tasksWithDeps[i] = redactConcealedRoleProfileWarrants(tasksWithDeps[i]);
+    }
+
+    // Card e8abb985 OL-2c (design §4.4, C2): the list flag says only that a
+    // role's drift holds automatic runs, the point read's Task-level boolean;
+    // no role, class or descriptor detail. Over admitted rows only.
+    const driftFlags = await executionDriftService.executionNeedsAdjustmentForTasks(
+      pool,
+      tasksWithDeps.map((t: any) => String(t.id)),
+    );
+    for (const t of tasksWithDeps) t.executionNeedsAdjustment = driftFlags.has(String(t.id).toLowerCase());
+
+    res.json({ success: true, tasks: await narrowTaskAnswers(req as AuthRequest, tasksWithDeps) });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if ((err as { code?: string })?.code === 'OWNER_FILTER_UNAVAILABLE') {
       res.status(503).json({ success: false, error: 'Task Assignee filters are unavailable until the identity substrate is migrated' });
@@ -990,6 +1674,7 @@ router.get('/filter-options', async (req: Request, res: Response): Promise<void>
     };
     res.json({ success: true, ...options });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Error loading filter options:', err);
     res.status(500).json({ success: false, error: 'Task filter options could not be read', code: 'FILTER_OPTIONS_FAILED', errorId });
@@ -1029,9 +1714,10 @@ router.get('/board', async (req: Request, res: Response): Promise<void> => {
     // churn — the actual drift source — still forces the same reconcile,
     // so the cursor buys nothing the reconcile does not already provide.
     const perColumn = Number.isFinite(perColumnRaw) && perColumnRaw > 0 ? Math.min(perColumnRaw, 100) : 50;
-    const includeArchived = req.query.includeArchived === undefined
-      ? statuses.includes('archived')
+    const includeArchivedParam = req.query.includeArchived === undefined
+      ? undefined
       : String(req.query.includeArchived) === 'true';
+    const includeArchived = includeArchivedParam ?? false;
 
     const offsets: Record<string, number> = {};
     for (const status of statuses) {
@@ -1076,7 +1762,7 @@ router.get('/board', async (req: Request, res: Response): Promise<void> => {
         phaseIds: parseList(req.query.phaseIds).map((value) => (value === 'null' ? null : value)),
         priorities: parseList(req.query.priorities),
         tags: parseList(req.query.tags),
-        includeArchived,
+        includeArchived: includeArchivedParam,
         ...ownershipFilters,
       },
       perColumn,
@@ -1084,12 +1770,26 @@ router.get('/board', async (req: Request, res: Response): Promise<void> => {
       authorizedListScope(req as AuthRequest, 'task', 'read'),
     );
 
+    // Card ccd3939c: every item EMBEDS other Tasks (dependsOn, blockingTasks,
+    // dependentTasks, parentId). They pass the one Task answer serialiser, so
+    // an item never names a Task this caller cannot read; `blocked` is left
+    // as it is. taskAnswerCensus covers this answer (a map of Tasks).
+    // Card e8abb985 OL-2c: the board badge (design §4.4), the same flag as
+    // the list's, over the items this caller may already read.
+    const boardItems = Object.values(board.columns as Record<string, { items: any[] }>).flatMap((column) => column.items);
+    const boardDrift = await executionDriftService.executionNeedsAdjustmentForTasks(
+      pool,
+      boardItems.map((item: any) => String(item.id)),
+    );
+    for (const item of boardItems) item.executionNeedsAdjustment = boardDrift.has(String(item.id).toLowerCase());
+
     res.json({
       success: true,
-      columns: board.columns,
+      columns: await narrowTaskColumns(req as AuthRequest, board.columns),
       meta: { statuses, perColumn, includeArchived },
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if ((err as { code?: string })?.code === 'OWNER_FILTER_UNAVAILABLE') {
       res.status(503).json({ success: false, error: 'Task Assignee filters are unavailable until the identity substrate is migrated' });
@@ -1110,7 +1810,7 @@ router.get('/board', async (req: Request, res: Response): Promise<void> => {
  */
 // Bounded coarse activity for visible board rows or one open detail. This
 // collection must precede /:id and use the shared batched read predicate.
-router.get('/activity', async (req: Request, res: Response): Promise<void> => {
+router.get('/activity', pollReadCache('task-activity'), async (req: Request, res: Response): Promise<void> => {
   const raw = req.query.ids;
   if (typeof raw !== 'string' || Object.keys(req.query).some(key => key !== 'ids')) {
     res.status(400).json({ success: false, code: 'INVALID_ACTIVITY_IDS', error: 'ids must be a comma-separated list of up to 100 Task UUIDs' });
@@ -1129,6 +1829,7 @@ router.get('/activity', async (req: Request, res: Response): Promise<void> => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, observedAt: new Date().toISOString(), staleAfterMs: TELEMETRY_STALE_MS, activity });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Task activity read failed:', err);
     res.status(503).json({ success: false, code: 'TASK_ACTIVITY_UNAVAILABLE', error: 'Task activity could not be read', errorId });
@@ -1142,7 +1843,7 @@ router.get('/activity', async (req: Request, res: Response): Promise<void> => {
 // Who wrote is named only to a viewer who could read that row on the Sessions
 // page: the telemetry read ceiling, then the row's Account (root reads all).
 // This collection must precede /:id.
-router.get('/agent-writes', async (req: Request, res: Response): Promise<void> => {
+router.get('/agent-writes', pollReadCache('task-agent-writes'), async (req: Request, res: Response): Promise<void> => {
   const raw = req.query.ids;
   if (typeof raw !== 'string' || Object.keys(req.query).some(key => key !== 'ids')) {
     res.status(400).json({ success: false, code: 'INVALID_ACTIVITY_IDS', error: 'ids must be a comma-separated list of up to 100 Task UUIDs' });
@@ -1166,6 +1867,7 @@ router.get('/agent-writes', async (req: Request, res: Response): Promise<void> =
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, observedAt: observedAt.toISOString(), staleAfterMs: TELEMETRY_STALE_MS, writes });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Task agent-writes read failed:', err);
     res.status(503).json({ success: false, code: 'TASK_AGENT_WRITES_UNAVAILABLE', error: 'Task agent writes could not be read', errorId });
@@ -1179,7 +1881,7 @@ router.get('/agent-writes', async (req: Request, res: Response): Promise<void> =
 // telemetry narrowing, applied to every link whether or not services:read is
 // held, so another Account's sessions on a shared Task are omitted entirely.
 // At most 100 ids, no-store, a fixed 503. This collection must precede /:id.
-router.get('/session-activity', async (req: Request, res: Response): Promise<void> => {
+router.get('/session-activity', pollReadCache('task-session-activity'), async (req: Request, res: Response): Promise<void> => {
   const raw = req.query.ids;
   if (typeof raw !== 'string' || Object.keys(req.query).some(key => key !== 'ids')) {
     res.status(400).json({ success: false, code: 'INVALID_ACTIVITY_IDS', error: 'ids must be a comma-separated list of up to 100 Task UUIDs' });
@@ -1201,6 +1903,7 @@ router.get('/session-activity', async (req: Request, res: Response): Promise<voi
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, observedAt: observedAt.toISOString(), staleAfterMs: TELEMETRY_STALE_MS, activity });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Task session activity read failed:', err);
     res.status(503).json({ success: false, code: 'TASK_SESSION_ACTIVITY_UNAVAILABLE', error: 'Task session activity could not be read', errorId });
@@ -1258,6 +1961,7 @@ router.get('/ids', async (req: Request, res: Response): Promise<void> => {
     );
     res.json({ success: true, ids: authorizedIds, total: authorizedIds.length });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     // Safety floor (review f98d127b B1): an unexpected exception is logged
     // secret-safe and serialized as a FIXED envelope — a driver/adapter
@@ -1347,6 +2051,7 @@ router.get('/aggregates', async (req: Request, res: Response): Promise<void> => 
     }
     res.json(payload);
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Error reading task aggregates:', err);
     res.status(500).json({ success: false, error: 'The Task aggregates could not be read', code: 'AGGREGATES_FAILED', errorId });
@@ -1599,6 +2304,7 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
       ...(updatedSince ? { deltaOf: updatedSince.toISOString() } : {}),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Error reading task graph:', err);
     res.status(500).json({ success: false, error: 'The Task graph could not be read', code: 'GRAPH_FAILED', errorId });
@@ -1622,11 +2328,12 @@ router.get('/current', async (req: Request, res: Response): Promise<void> => {
     const task = visible[0] ?? null;
     res.json({
       success: true,
-      task,
+      task: await narrowTaskAnswer(req as AuthRequest, task),
       taskId: task?.id ?? null,
       hasCurrentTask: Boolean(task),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Error loading current task:', err);
     res.status(500).json({ success: false, error: 'The current task could not be read', code: 'CURRENT_TASK_READ_FAILED', errorId });
@@ -1658,12 +2365,18 @@ router.post('/orchestration/:id/claim', async (req: Request, res: Response): Pro
       // has one by the time it reaches here; the service treats a missing
       // one as "no identity to compare", never as an exemption.
       claimantPrincipalId: (req as AuthRequest).principal?.id ?? null,
+      actor: requestActor(req),
     });
     res.status(claim.acquired ? 201 : 200).json({ success: true, ...claim });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof OrchestrationConflictError) {
       res.status(err.code === 'TASK_NOT_FOUND' ? 404 : 409).json({ success: false, code: err.code, error: err.message });
+      return;
+    }
+    if (err instanceof RequestFaultError) {
+      res.status(err.status).json(requestFaultBody(err));
       return;
     }
     const errorId = logCaughtFailure('[Tasks API] Error claiming orchestration task:', err);
@@ -1678,6 +2391,7 @@ router.post('/orchestration/:id/lease/:leaseId/heartbeat', async (req: Request, 
       req.params.leaseId,
       req.body?.sessionKey,
       req.body?.ttlSeconds,
+      (req as AuthRequest).authorizationActor ?? actorFromRequest(req as AuthRequest),
     );
     // AZ-29 (RH-P3.AZ-S5, design §8.4): the EXPLICIT lease renewal is the
     // one act that extends a bound Agent's credential expiry (re-up to
@@ -1692,9 +2406,14 @@ router.post('/orchestration/:id/lease/:leaseId/heartbeat', async (req: Request, 
     }
     res.json({ success: true, lease, ...(credentialExtension ? { credentialExtension } : {}) });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof OrchestrationConflictError) {
       res.status(409).json({ success: false, code: err.code, error: err.message });
+      return;
+    }
+    if (err instanceof RequestFaultError) {
+      res.status(err.status).json(requestFaultBody(err));
       return;
     }
     const errorId = logCaughtFailure('[Tasks API] Error heartbeating the lease:', err);
@@ -1713,6 +2432,7 @@ router.post('/orchestration/:id/lease/:leaseId/release', async (req: Request, re
     );
     res.json({ success: true, lease });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof OrchestrationConflictError) {
       res.status(409).json({ success: false, code: err.code, error: err.message });
@@ -1738,8 +2458,9 @@ router.post('/reviewer/:id/run', async (req: Request, res: Response): Promise<vo
     });
     res.json({ success: true, dryRun: req.body?.dryRun === true, outcome });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
-    if (err instanceof NotFoundFault || err instanceof ConflictFault) {
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
       return;
     }
@@ -1752,6 +2473,37 @@ router.post('/reviewer/:id/run', async (req: Request, res: Response): Promise<vo
  * POST /tasks/reviewer/:id/reject
  * Record a structured independent rejection and bounded retry/escalation.
  */
+router.post('/reviewer/:id/escalate', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (await rejectNonReviewerAction(req, res, 'escalate tasks')) return;
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    if (!reason) {
+      res.status(400).json({ success: false, error: 'Escalation reason is required' });
+      return;
+    }
+    const task = await taskReviewerService.escalateTask(req.params.id, reason, {
+      feedActor: requestActor(req),
+    });
+    await auditService.record({
+      action: 'task.review.escalate',
+      actor: auditActorFromRequest(req as AuthRequest),
+      resourceType: 'task',
+      resourceId: req.params.id,
+      metadata: { reason, previousStatus: 'review', status: 'stuck' },
+    }).catch(() => undefined);
+    res.json({ success: true, task: await narrowTaskAnswer(req as AuthRequest, task), decision: 'escalate' });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ConflictFault) {
+      res.status(err.status).json({ success: false, code: err.code, error: err.message });
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Error escalating task:', err);
+    res.status(500).json({ success: false, code: 'VERIFIER_ESCALATE_FAILED', error: 'The Task could not be escalated', errorId });
+  }
+});
+
 router.post('/reviewer/:id/reject', async (req: Request, res: Response): Promise<void> => {
   try {
     if (await rejectNonReviewerAction(req, res, 'reject tasks')) return;
@@ -1767,8 +2519,9 @@ router.post('/reviewer/:id/reject', async (req: Request, res: Response): Promise
     });
     res.json({ success: true, outcome });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
-    if (err instanceof NotFoundFault || err instanceof ConflictFault) {
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
       return;
     }
@@ -1816,6 +2569,7 @@ router.post('/:id/notifications/deliver', async (req: Request, res: Response): P
       ...result,
     });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     const errorId = logCaughtFailure('[Tasks API] Durable notification delivery failed:', error);
     res.status(500).json({ success: false, error: 'Durable notification delivery failed', code: 'NOTIFICATION_DELIVERY_FAILED', errorId });
@@ -1844,10 +2598,11 @@ router.get('/next', async (req: Request, res: Response): Promise<void> => {
     );
     res.json({
       success: true,
-      task: visibleQueue[0] || null,
+      task: await narrowTaskAnswer(req as AuthRequest, visibleQueue[0] || null),
       queueLength: visibleQueue.length,
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Error getting next task:', err);
     res.status(500).json({
@@ -1871,12 +2626,126 @@ router.get('/operating-contract', (_req: Request, res: Response): void => {
   });
 });
 
+router.get('/:id/content-consent', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const result = await taskContentConsentService.getReadableContentConsentRecords(
+      consentCallerOf(req),
+      req.params.id,
+    );
+    if (!result) {
+      sendApiError(res, 404, 'TASK_CONTENT_CONSENT_NOT_FOUND', 'Task content consent record not found');
+      return;
+    }
+    res.json({ success: true, ...result });
+  } catch (err) {
+    const errorId = logCaughtFailure('[Tasks API] Error reading task content consent:', err);
+    sendApiError(res, 500, 'CONTENT_CONSENT_READ_FAILED', 'Could not read task content consent record', undefined, { errorId });
+  }
+});
+
+router.post('/:id/content-consent/discard', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const allowed = new Set(['role', 'field']);
+    const unknown = Object.keys(body).find((k) => !allowed.has(k));
+    if (unknown) {
+      const code = SERVER_WRITTEN_CONSENT_KEYS.has(unknown) ? 'SERVER_WRITTEN_FIELD' : 'UNKNOWN_FIELD';
+      sendApiError(res, 400, code, `Unsupported field '${unknown}'`, undefined, { field: unknown });
+      return;
+    }
+    let role: ConsentRole | undefined;
+    if (body.role !== undefined && body.role !== null) {
+      if (typeof body.role !== 'string' || !CONSENT_ROLES.includes(body.role as ConsentRole)) {
+        sendApiError(res, 422, 'INVALID_CONSENT_ROLE', 'role must be implementer, shepherd, or verifier', undefined, { field: 'role' });
+        return;
+      }
+      role = body.role as ConsentRole;
+    }
+    let field: SealedFieldKey | undefined;
+    if (body.field !== undefined && body.field !== null) {
+      if (typeof body.field !== 'string' || !SEALED_FIELD_KEYS.includes(body.field as SealedFieldKey)) {
+        sendApiError(res, 422, 'INVALID_SEALED_FIELD', 'Unknown sealed field name', undefined, { field: 'field' });
+        return;
+      }
+      field = body.field as SealedFieldKey;
+    }
+    const result = await taskContentConsentService.discardOldKeptText(
+      consentCallerOf(req),
+      req.params.id,
+      { role, field },
+      auditActorFromRequest(req as AuthRequest),
+    );
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (err instanceof RequestFaultError) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Error discarding kept consent text:', err);
+    sendApiError(res, 500, 'CONTENT_CONSENT_DISCARD_FAILED', 'Could not discard kept consent text', undefined, { errorId });
+  }
+});
+
+router.post('/:id/content-confirm', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const allowed = new Set(['consentDigests', 'role', 'fields']);
+    const unknown = Object.keys(body).find((k) => !allowed.has(k));
+    if (unknown) {
+      const code = SERVER_WRITTEN_CONSENT_KEYS.has(unknown) ? 'SERVER_WRITTEN_FIELD' : 'UNKNOWN_FIELD';
+      sendApiError(res, 400, code, `Unsupported field '${unknown}'`, undefined, { field: unknown });
+      return;
+    }
+    let role: ConsentRole | undefined;
+    if (body.role !== undefined && body.role !== null) {
+      if (typeof body.role !== 'string' || !CONSENT_ROLES.includes(body.role as ConsentRole)) {
+        sendApiError(res, 422, 'INVALID_CONSENT_ROLE', 'role must be implementer, shepherd, or verifier', undefined, { field: 'role' });
+        return;
+      }
+      role = body.role as ConsentRole;
+    }
+    let fields: SealedFieldKey[] | undefined;
+    if (body.fields !== undefined && body.fields !== null) {
+      if (!Array.isArray(body.fields) || body.fields.length === 0) {
+        sendApiError(res, 422, 'INVALID_SEALED_FIELD', 'fields must be a non-empty array of sealed field names', undefined, { field: 'fields' });
+        return;
+      }
+      for (const f of body.fields) {
+        if (typeof f !== 'string' || !SEALED_FIELD_KEYS.includes(f as SealedFieldKey)) {
+          sendApiError(res, 422, 'INVALID_SEALED_FIELD', 'Unknown sealed field name', undefined, { field: 'fields' });
+          return;
+        }
+      }
+      fields = body.fields as SealedFieldKey[];
+    }
+    const result = await taskContentConsentService.confirmContentChanges(
+      consentCallerOf(req),
+      req.params.id,
+      { consentDigests: body.consentDigests, role, fields },
+      auditActorFromRequest(req as AuthRequest),
+    );
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (sendContentConsentFault(res, err)) return;
+    if (err instanceof RequestFaultError) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Error confirming content consent:', err);
+    sendApiError(res, 500, 'CONTENT_CONSENT_CONFIRM_FAILED', 'Could not confirm task content consent', undefined, { errorId });
+  }
+});
+
 router.get('/:id/stream', async (req: Request, res: Response): Promise<void> => {
   try {
     if (rejectInvalidTaskIdParam(req.params.id, res)) return;
     const entries = await taskElementService.listStream(req.params.id, taskElementActor(req));
     res.json({ success: true, taskId: req.params.id, entries });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     sendTaskElementError(res, error);
   }
@@ -1887,7 +2756,7 @@ router.get('/:id/stream', async (req: Request, res: Response): Promise<void> => 
 // true), with totals over every session considered. The Task is read-gated
 // (an unreadable Task is the same 404 as a missing one) and every link is
 // narrowed to the viewer's telemetry scope, exactly as session-activity.
-router.get('/:id/sessions', async (req: Request, res: Response): Promise<void> => {
+router.get('/:id/sessions', pollReadCache('task-sessions'), async (req: Request, res: Response): Promise<void> => {
   if (rejectInvalidTaskIdParam(req.params.id, res)) return;
   const allowedKeys = new Set(['includeFinished', 'limit', 'offset']);
   const query = req.query as Record<string, unknown>;
@@ -1924,6 +2793,7 @@ router.get('/:id/sessions', async (req: Request, res: Response): Promise<void> =
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, observedAt: observedAt.toISOString(), staleAfterMs: TELEMETRY_STALE_MS, ...list });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Task sessions read failed:', err);
     res.status(503).json({ success: false, code: 'TASK_SESSION_ACTIVITY_UNAVAILABLE', error: 'Task sessions could not be read', errorId });
@@ -1933,9 +2803,12 @@ router.get('/:id/sessions', async (req: Request, res: Response): Promise<void> =
 router.get('/:id/references', async (req: Request, res: Response): Promise<void> => {
   try {
     if (rejectInvalidTaskIdParam(req.params.id, res)) return;
-    const references = await taskElementService.listReferences(req.params.id);
+    // Card 1528ae7b: a report Reference is listed only when the caller may read its Report.
+    const references = await taskElementService.listReferences(
+      req.params.id, (req as AuthRequest).principal ? taskElementActor(req) : null, req as AuthRequest);
     res.json({ success: true, taskId: req.params.id, references });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     sendTaskElementError(res, error);
   }
@@ -1976,6 +2849,7 @@ router.get('/:id/timeline', async (req: Request, res: Response): Promise<void> =
     try {
       streamRows = await taskElementService.listStream(task.id, taskElementActor(req));
     } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
       streamSourceErrorId = logCaughtFailure('[Tasks API] timeline stream source failed:', err);
       streamRows = err instanceof Error ? err : new Error('stream source failed');
@@ -1985,6 +2859,7 @@ router.get('/:id/timeline', async (req: Request, res: Response): Promise<void> =
     try {
       historyRows = await unifiedTaskTimeline.listHistoryNotInStream(task.id);
     } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
       historySourceErrorId = logCaughtFailure('[Tasks API] timeline history source failed:', err);
       historyRows = err instanceof Error ? err : new Error('history source failed');
@@ -2010,6 +2885,7 @@ router.get('/:id/timeline', async (req: Request, res: Response): Promise<void> =
       } : {}),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Error getting task timeline:', err);
     res.status(500).json({
@@ -2061,7 +2937,15 @@ router.get('/:id', async (req: Request, res: Response): Promise<void> => {
       ownerControl,
       ...task,
       successCriteriaAccess: { allowed: await taskSuccessCriteriaService.access(task.id, requestActor(req)) },
-      lifecycleAccess: await taskLifecycleAccess(actorFromRequest(req as AuthRequest), task, blocked),
+      lifecycleAccess: await taskLifecycleAccess(actorFromRequest(req as AuthRequest), {
+        ...task,
+        projectArchived: task.project
+          ? Boolean((await pool.query(
+            `SELECT 1 FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = $1 AND p.status = 'archived'`,
+            [task.id],
+          )).rows[0])
+          : false,
+      }, blocked),
       reportMaintenanceAccess: (req as AuthRequest).principal
         ? await taskElementService.taskReportMaintenanceAccess(task.id, taskElementActor(req))
         : {allowed:false,reason:'TASK_REPORT_AUTHORITY_REVOKED'},
@@ -2080,6 +2964,10 @@ router.get('/:id', async (req: Request, res: Response): Promise<void> => {
       reportLinkAccess: (req as AuthRequest).principal
         ? await reportLinkAccessHint(req as AuthRequest, task.id)
         : { link: false, unlink: {} },
+      // Card b3d8b1d5 (RELAYHAL-13): may THIS caller change the Shepherd or
+      // set the Verifier? Display hint only, asked of the roles door's own
+      // checks; the write repeats every one.
+      roleEditAccess: await taskRoleEditAccess(req as AuthRequest, task.id),
       // Card 50b5e9c4 slice 3: the Task carries its bounded Report context —
       // the five newest authorized Report summaries, separate pinned
       // evidence, the authorized total and the cursor for the rest. Never
@@ -2093,7 +2981,7 @@ router.get('/:id', async (req: Request, res: Response): Promise<void> => {
       dependentTasks: dependentTasks.map(t => ({ id: t.id, title: t.title })),
     };
     
-    res.json({ success: true, task: taskWithDeps });
+    res.json({ success: true, task: await narrowTaskAnswer(req as AuthRequest, await attachTaskSelectability(req as AuthRequest, taskWithDeps)) });
   } catch (err) {
     // Card e5240c73: the bounded Task-lock wait expired; nothing was changed.
     // The answer is built from constants, never from the caught value.
@@ -2103,6 +2991,7 @@ router.get('/:id', async (req: Request, res: Response): Promise<void> => {
         { lockTimeoutMs: TASK_READ_LOCK_TIMEOUT_MS });
       return;
     }
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Error getting task:', err);
     res.status(500).json({ 
@@ -2118,9 +3007,12 @@ router.get('/:id', async (req: Request, res: Response): Promise<void> => {
  * POST /tasks
  * Create a new task
  */
-router.post('/', idempotent('task.create'), async (req: Request, res: Response): Promise<void> => {
+router.post('/', idempotent('task.create'), async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     if (rejectCallerWrittenTaskRoles(req, res, { create: true })) return;
+    // Card da785162 (E1190 S5 follow-up): a role-bound Agent creating a new Task
+    // may set only its own role's execution profile; refused before any write.
+    await refuseCrossRoleProfileEdit(req, { create: true });
     const { 
       title, description, status, priority, project, tags, 
       // Phase 4 fields. Card c3880767: the server-written columns this list
@@ -2132,8 +3024,10 @@ router.post('/', idempotent('task.create'), async (req: Request, res: Response):
       // AI execution/Verifier fields
       model, executionMode, executionProfile,
       definitionOfDone, constraints,
-      // Thinking level
+      // Thinking / Effort level (Q4 A) & run retry budget (Q5 A)
       thinking,
+      effort,
+      maxRunRetries,
       // Personality
       personalityId,
       // Phase membership (RH-P2.4)
@@ -2148,6 +3042,13 @@ router.post('/', idempotent('task.create'), async (req: Request, res: Response):
       verifierPrincipalId,
       // Section 6.8 (E462 S4b): no verification; finish completes the Task.
       verificationNone,
+      // TRM v1.4 creation-only roles & per-role profiles
+      shepherdPrincipalId,
+      accountOwnerPrincipalId,
+      intendedAssigneePrincipalId,
+      roleProfiles,
+      // CC-2: optional naming consent digests on creation
+      consentDigests,
       // Legacy fields
       parentId, notes
     } = req.body;
@@ -2161,10 +3062,15 @@ router.post('/', idempotent('task.create'), async (req: Request, res: Response):
       return;
     }
 
-    // Validate thinking level if provided
-    const validThinkingLevels = ['low', 'medium', 'high'];
-    if (thinking && !validThinkingLevels.includes(thinking)) {
-      res.status(400).json({ success: false, error: `Invalid thinking level: "${thinking}". Must be one of: ${validThinkingLevels.join(', ')}` });
+    // Validate effort/thinking level (Q4 A: full 7-value list)
+    const validThinkingLevels: readonly string[] = TELEMETRY_REASONING_EFFORTS;
+    const chosenThinking = thinking ?? effort;
+    if (chosenThinking && !validThinkingLevels.includes(chosenThinking)) {
+      res.status(400).json({ success: false, error: `Invalid thinking level: "${chosenThinking}". Must be one of: ${validThinkingLevels.join(', ')}` });
+      return;
+    }
+    if (maxRunRetries !== undefined && (!Number.isInteger(maxRunRetries) || maxRunRetries < 0 || maxRunRetries > 20)) {
+      sendApiError(res, 422, 'INVALID_MAX_RUN_RETRIES', 'maxRunRetries must be an integer between 0 and 20', undefined, { field: 'maxRunRetries' });
       return;
     }
 
@@ -2201,7 +3107,8 @@ router.post('/', idempotent('task.create'), async (req: Request, res: Response):
       definitionOfDone,
       constraints,
       // Thinking level
-      thinking,
+      thinking: chosenThinking,
+      ...(maxRunRetries !== undefined ? { maxRunRetries } : {}),
       // Personality
       personalityId,
       // Phase membership (RH-P2.4). ABSENT stays absent (card b13e5ac9): the
@@ -2211,23 +3118,168 @@ router.post('/', idempotent('task.create'), async (req: Request, res: Response):
       phaseId: phaseId === undefined ? undefined : normalizePhaseIdWrite(phaseId),
       // Card 7d38a6e0: normalized by the same function the update route calls.
       dueAt: normalizedDueAt.value,
-      // Legacy fields
-      parentId,
+      // Legacy REST parent link (card 1aeae416, V-92): validated identically
+      // to PATCH /tasks/:id; non-null UUID checked in the write transaction.
+      parentId: normalizeTaskParentIdWrite(parentId),
       // Card 9c3a1aa4: `notes` was destructured, forwarded, and then dropped on
       // the floor by an INSERT that never named the column. It is now the same
       // field the update route accepts, normalized by the same function.
       notes: normalizeTaskNotesWrite(notes),
-      // Card 41e24358: validated inside the create's transaction, after the
-      // target Project is decided (TaskManagerDB.resolveCreateVerifier).
       ...(verifierPrincipalId !== undefined ? { verifierPrincipalId } : {}),
-      // Section 6.8: decided inside the create's transaction (TaskManagerDB.createTask).
       ...(verificationNone === true ? { verificationNone: true } : {}),
+      ...(shepherdPrincipalId !== undefined ? { shepherdPrincipalId } : {}),
+      ...(accountOwnerPrincipalId !== undefined ? { accountOwnerPrincipalId } : {}),
+      ...(intendedAssigneePrincipalId !== undefined ? { intendedAssigneePrincipalId } : {}),
+      ...(roleProfiles !== undefined ? { roleProfiles } : {}),
+      ...(consentDigests !== undefined ? { consentDigests } : {}),
+      creatorSource: currentIngressTransport() === 'mcp' ? 'mcp' : 'rest',
     }, req);
 
     // Card 9c177e6a: the TARGET Project decision travels INTO the create as a
     // required parameter, so it is made on the create's own transaction and
     // before its INSERT. The route is the only place that can build it,
     // because only the route holds the request the actor comes from.
+    const authReq = req as AuthRequest;
+    const reqAuthActor = authReq.authorizationActor ?? actorFromRequest(authReq);
+    const reqAuditActor = auditActorFromRequest(authReq);
+    const pendingToQueue: Array<{
+      role: NamingRole;
+      serviceId: string;
+      profileTarget?: boolean;
+      profile?: Record<string, unknown> | null;
+    }> = [];
+    const internalCreateFlags: { suppressInheritedShepherd?: true; suppressInheritedVerifier?: true } = {};
+    const createCallerIsAgent = authReq.delegationLinks?.[0]?.kind === 'agent';
+    const createCallerIsMarked = await ensureCallerAutomationMark(authReq);
+    const evalCreateRole = async (
+      role: NamingRole,
+      serviceId: string,
+      source: 'role_field' | 'role_profile',
+      profile?: Record<string, unknown> | null,
+      forceProfileTarget?: boolean,
+    ): Promise<'allow' | 'on_approval'> => {
+      const hasUnitOrInputs = Boolean(
+        profile && (
+          (typeof profile.unitRef === 'string' && profile.unitRef.length > 0)
+          || (profile.unitInputs && typeof profile.unitInputs === 'object' && Object.keys(profile.unitInputs as object).length > 0)
+        ),
+      );
+      const ev = await connectorSelectabilityService.evaluateNaming(pool, {
+        targetType: 'task',
+        targetId: null,
+        role,
+        serviceId,
+        actor: reqAuthActor,
+        authMethod: authReq.authMethod,
+        scopes: authReq.scopes ?? null,
+        sessionRole: authReq.sessionRole ?? null,
+        auditActor: reqAuditActor,
+        profileTarget: Boolean(forceProfileTarget) || source === 'role_profile',
+        skipWouldRefuseAudit: true,
+        hasUnitOrInputs,
+        callerIsAutomation: createCallerIsAgent || createCallerIsMarked,
+      });
+      if (!ev.isConnector) return 'allow';
+      if (ev.outcome === 'conceal_nonexistent') {
+        if (source === 'role_field') {
+          if (role === 'shepherd') {
+            throw new RequestFaultError(422, 'INVALID_TASK_ROLE', 'shepherdPrincipalId must name an active person Account or Service/Connector principal');
+          }
+          if (role === 'verifier') {
+            throw new RequestFaultError(422, 'VERIFIER_NOT_ALLOWED',
+              'verifierPrincipalId is accepted only when it equals the Project default Verifier or the default of a non-archived Phase of the same Project, and that principal can judge the card (not a default of this Project)');
+          }
+        }
+        const field = role === 'implementer' ? 'executionProfile.serviceId' : `roleProfiles.${role}.serviceId`;
+        throw new ProfileValidationError(422, 'PROFILE_SERVICE_NOT_FOUND', 'executionProfile.serviceId names no registered Service', field);
+      }
+      if (ev.outcome === 'needs_approval') {
+        const useProfileTarget = Boolean(forceProfileTarget) || (source === 'role_profile' && role !== 'implementer');
+        pendingToQueue.push({
+          role,
+          serviceId: ev.service.id,
+          ...(useProfileTarget ? { profileTarget: true } : {}),
+          ...(profile ? { profile } : {}),
+        });
+        return 'on_approval';
+      }
+      return 'allow';
+    };
+    if (createPayload.executionServiceId) {
+      const ep = createPayload.executionProfile as Record<string, any> | undefined;
+      const implProfileSpec = ep
+        ? {
+            descriptorVersion: ep.descriptorVersion ?? null,
+            unitRef: ep.unitRef ?? null,
+            unitInputs: ep.unitInputs ?? {},
+            options: ep.options ?? {},
+            parameters: ep.parameters ?? null,
+          }
+        : null;
+      const implHasUnitOrInputs = Boolean(ep?.unitRef || (ep?.unitInputs && Object.keys(ep.unitInputs).length > 0));
+      if ((await evalCreateRole('implementer', String(createPayload.executionServiceId), 'role_profile', implProfileSpec, implHasUnitOrInputs)) === 'on_approval') {
+        createPayload.executionProfile = undefined;
+        createPayload.executionServiceId = undefined;
+        createPayload.executionDescriptorVersion = undefined;
+        createPayload.executionWarrantId = undefined;
+        if (createPayload.roleProfiles && typeof createPayload.roleProfiles === 'object' && createPayload.roleProfiles.implementer) {
+          createPayload.roleProfiles = {
+            ...createPayload.roleProfiles,
+            // Card ad038133 round 2 (B2/B4): the Warrant goes with the assignment that waits for approval.
+            implementer: { ...createPayload.roleProfiles.implementer, serviceId: null, descriptorVersion: null, unitRef: null, unitInputs: {}, options: {}, parameters: null, warrantId: null },
+          };
+        }
+      }
+    }
+    if (typeof createPayload.shepherdPrincipalId === 'string') {
+      const sSvcId = await serviceIdForPrincipal(pool, createPayload.shepherdPrincipalId);
+      if (sSvcId) {
+        if (!(await canReadConnectorServiceIfEnforced(pool, reqAuthActor, sSvcId))) {
+          throw new RequestFaultError(422, 'INVALID_TASK_ROLE', 'shepherdPrincipalId must name an active person Account or Service/Connector principal');
+        }
+        if ((await evalCreateRole('shepherd', sSvcId, 'role_field')) === 'on_approval') {
+          delete createPayload.shepherdPrincipalId;
+          internalCreateFlags.suppressInheritedShepherd = true;
+        }
+      }
+    }
+    if (typeof createPayload.verifierPrincipalId === 'string') {
+      const vSvcId = await serviceIdForPrincipal(pool, createPayload.verifierPrincipalId);
+      if (vSvcId) {
+        if (!(await canReadConnectorServiceIfEnforced(pool, reqAuthActor, vSvcId))) {
+          throw new RequestFaultError(422, 'VERIFIER_NOT_ALLOWED',
+            'verifierPrincipalId is accepted only when it equals the Project default Verifier or the default of a non-archived Phase of the same Project, and that principal can judge the card (not a default of this Project)');
+        }
+        if ((await evalCreateRole('verifier', vSvcId, 'role_field')) === 'on_approval') {
+          delete createPayload.verifierPrincipalId;
+          internalCreateFlags.suppressInheritedVerifier = true;
+        }
+      }
+    }
+    if (createPayload.roleProfiles && typeof createPayload.roleProfiles === 'object') {
+      for (const r of ['shepherd', 'verifier'] as const) {
+        const rp = createPayload.roleProfiles[r];
+        if (rp?.serviceId && !pendingToQueue.some((p) => p.role === r)) {
+          const rpSpec = {
+            descriptorVersion: rp.descriptorVersion ?? null,
+            unitRef: rp.unitRef ?? null,
+            unitInputs: rp.unitInputs ?? {},
+            options: rp.options ?? {},
+            parameters: rp.parameters ?? null,
+            model: rp.model ?? null,
+            effort: rp.effort ?? null,
+            personalityId: rp.personalityId ?? null,
+          };
+          if ((await evalCreateRole(r, String(rp.serviceId), 'role_profile', rpSpec)) === 'on_approval') {
+            createPayload.roleProfiles = {
+              ...createPayload.roleProfiles,
+              [r]: { ...rp, serviceId: null, descriptorVersion: null, unitRef: null, unitInputs: {}, options: {}, parameters: null },
+            };
+          }
+        }
+      }
+    }
+
     const receipt: CreateTaskReceipt = { warnings: [] };
     const task = await taskManager.createTask(
       createPayload as any,
@@ -2235,10 +3287,24 @@ router.post('/', idempotent('task.create'), async (req: Request, res: Response):
       authorizedProjectTarget(req as AuthRequest),
       undefined,
       receipt,
+      Object.keys(internalCreateFlags).length > 0 ? internalCreateFlags : undefined,
+      authorizedParentTaskTarget(req as AuthRequest),
     );
+    const createdPendingApprovals: Array<{ role: NamingRole; approvalId: string }> = [];
+    for (const p of pendingToQueue) {
+      const approvalId = await fileTaskConnectorProposal(authReq, {
+        targetId: task.id,
+        role: p.role,
+        serviceId: p.serviceId,
+        profileTarget: p.profileTarget,
+        profile: p.profile ?? null,
+        requestingCredentialId: req.credentialId ?? null,
+      });
+      createdPendingApprovals.push({ role: p.role, approvalId });
+    }
     // Card 41e24358: an inherited default that could not be set, and a card
     // created directly in Review without a usable Verifier, are WARNINGS.
-    const createWarnings: Array<VerifierWarning | DefaultVerifierWarning> = [
+    const createWarnings: Array<VerifierWarning | DefaultVerifierWarning | DefaultVerifierProfileWarning | DefaultRoleProfileUnitWarning | ExecutionOptionWarning> = [
       ...receipt.warnings,
       ...(task.status === 'review' ? await reviewVerifierWarnings(req, task.id) : []),
     ];
@@ -2253,12 +3319,16 @@ router.post('/', idempotent('task.create'), async (req: Request, res: Response):
 
     res.status(201).json({
       success: true,
-      task: taskWithDeps,
+      task: await narrowTaskAnswer(req as AuthRequest, await attachTaskSelectability(req as AuthRequest, taskWithDeps)),
+      ...(createdPendingApprovals.length > 0 ? { pendingApprovals: createdPendingApprovals } : {}),
       ...(normalizedDueAt.resolution ? { dueAtResolution: normalizedDueAt.resolution } : {}),
       ...(await roleGrantExpiryReceipt(task.id, Boolean(createPayload.executionServiceId), assigningActExpiry(createPayload))),
       ...(createWarnings.length > 0 ? { warnings: createWarnings } : {}),
+      ...(receipt.cleared && receipt.cleared.length > 0 ? { cleared: receipt.cleared } : {}),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendContentConsentFault(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (sendTaskReportLinkRouteRequired(res, err)) return;
     if (sendLifecyclePolicyError(res, err)) return;
@@ -2266,6 +3336,7 @@ router.post('/', idempotent('task.create'), async (req: Request, res: Response):
       sendApiError(res, err.status, err.code, err.message);
       return;
     }
+    if (sendVerifierProfileMismatch(res, err)) return;
     if (err instanceof ProfileValidationError) {
       // Fixed-text diagnostics only — the profile pipeline's messages are
       // board-authored and the raw object never reaches the log sink.
@@ -2288,7 +3359,7 @@ router.post('/', idempotent('task.create'), async (req: Request, res: Response):
     // not read, both learn the same 404 PROJECT_NOT_FOUND. Without this branch
     // the fall-through below would answer 500 for one of them and the
     // difference in status alone would restore the disclosure.
-    if (err instanceof ProjectTargetNotFoundFault) {
+    if (err instanceof ProjectTargetNotFoundFault || err instanceof ParentTargetNotFoundFault) {
       sendApiError(res, err.status, err.code, err.message);
       return;
     }
@@ -2301,7 +3372,7 @@ router.post('/', idempotent('task.create'), async (req: Request, res: Response):
     // Trusted service preconditions are actionable request outcomes, not
     // server failures. Foreign errors still take the fixed, redacted 500.
     if (err instanceof RequestFaultError) {
-      sendApiError(res, err.status, err.code, err.message);
+      sendApiError(res, err.status, err.code, err.message, undefined, requestFaultDetails(err));
       return;
     }
     const errorId = logCaughtFailure('[Tasks API] Error creating task:', err);
@@ -2309,12 +3380,23 @@ router.post('/', idempotent('task.create'), async (req: Request, res: Response):
   }
 });
 
+/**
+ * Card 3402be18 (owner rulings E1254, E1255): the roles route's follow request.
+ * Who is acting is read from the same acting link the S5 guard reads
+ * (refuseCrossRoleProfileEdit): an Agent is refused as before; everyone else
+ * (a person, an Account credential, a Connector with no Agent) is a person.
+ */
+function verifierProfileFollowOf(req: Request): VerifierProfileFollowRequest {
+  return { actor: verifierChangeActorOf((req as AuthRequest).delegationLinks?.[0]) };
+}
+
 /** One audited Verifier criteria writer; generic POST/PATCH refuse its keys. */
 router.patch('/:id/success-criteria', async (req: Request, res: Response): Promise<void> => {
   try {
     await taskSuccessCriteriaService.change(req.params.id, req.body, requestActor(req));
     res.json({ success: true, taskId: req.params.id });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
     if (error instanceof ResourceContractError) { sendApiError(res, error.status, error.code, error.message); return; }
     const errorId = logCaughtFailure('[Tasks API] success criteria change unavailable', error);
     sendApiError(res, 503, 'SUCCESS_CRITERIA_CHANGE_UNAVAILABLE', 'Success criteria could not be changed', undefined, { errorId });
@@ -2325,12 +3407,87 @@ router.patch('/:id/success-criteria', async (req: Request, res: Response): Promi
  * surface. Generic PATCH rejects these fields. The shared predicate admits
  * only the Task's Shepherd or an administrator-class actor before this
  * handler runs. */
-router.patch('/:id/roles', async (req: Request, res: Response): Promise<void> => {
+// POST /tasks/:id/namings/:role/revoke — admin revokes an admin-basis Connector naming (§3(c))
+router.post('/:id/namings/:role/revoke', async (req: Request, res: Response): Promise<void> => {
+  if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+  const authReq = req as AuthRequest;
+  if (!isLoginSessionKind(authReq.authMethod)) {
+    sendApiError(res, 403, 'SESSION_ONLY', 'Revoking an admin Connector naming requires a signed-in login session');
+    return;
+  }
+  if (!authReq.principal?.id) {
+    sendApiError(res, 403, 'PRINCIPAL_REQUIRED', 'This act requires a resolved principal identity');
+    return;
+  }
+  const role = String(req.params.role ?? '') as NamingRole;
+  if (!['implementer', 'shepherd', 'verifier'].includes(role)) {
+    sendApiError(res, 422, 'INVALID_TASK_ROLE', 'role must be implementer, shepherd, or verifier');
+    return;
+  }
+  const actor = authReq.authorizationActor ?? actorFromRequest(authReq);
+  if (!isPlatformAdminSession({ actor, authMethod: authReq.authMethod, scopes: authReq.scopes, sessionRole: authReq.sessionRole })) {
+    sendApiError(res, 403, 'ADMIN_REQUIRED', 'Revoking an admin Connector naming requires administrator authority');
+    return;
+  }
+  const stepUpToken = typeof req.body?.stepUpToken === 'string' ? req.body.stepUpToken : '';
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (!stepUpToken) {
+      throw stepUpRequiredError(
+        authReq.principal.id,
+        'task.connector_selection.revoke',
+        req.params.id.toLowerCase(),
+        'Revoking an admin Connector naming requires a single-use step-up token bound to (task.connector_selection.revoke, taskId)',
+      );
+    }
+    await stepUpService.consume(client, {
+      token: stepUpToken,
+      principalId: authReq.principal.id,
+      action: 'task.connector_selection.revoke',
+      targetId: req.params.id.toLowerCase(),
+      authMethod: authReq.authMethod ?? undefined,
+    });
+    const revoked = await connectorSelectabilityService.revokeAdminNaming(client, {
+      targetType: 'task',
+      targetId: req.params.id,
+      role,
+      actor: auditActorFromRequest(authReq),
+    });
+    if (!revoked) {
+      await client.query('ROLLBACK');
+      sendApiError(res, 404, 'ADMIN_NAMING_NOT_FOUND', 'No admin-basis Connector naming exists for this role');
+      return;
+    }
+    await client.query('COMMIT');
+    res.json({ success: true });
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (e instanceof StepUpError) {
+      res.status(e.status).json({ success: false, code: e.code, error: e.message, ...(e.challenge ? { stepUp: e.challenge } : {}) });
+      return;
+    }
+    if (e instanceof RequestFaultError) {
+      sendApiError(res, e.status, e.code, e.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] admin naming revoke failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to revoke admin naming', undefined, { errorId });
+  } finally {
+    client.release();
+  }
+});
+
+router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void> => {
   const body = (req.body ?? {}) as Record<string, unknown>;
-  const allowed = ['shepherdPrincipalId', 'verifierPrincipalId', 'roleGrantExpiresAt', 'verificationNone'];
+  const allowed = ['shepherdPrincipalId', 'verifierPrincipalId', 'shepherdWarrantId', 'verifierWarrantId', 'roleGrantExpiresAt', 'verificationNone', 'consentDigests'];
   const unknown = Object.keys(body).find((field) => !allowed.includes(field));
   if (unknown) {
-    sendApiError(res, 400, 'UNKNOWN_FIELD', `Unknown field '${unknown}'`, undefined, { field: unknown });
+    const code = SERVER_WRITTEN_CONSENT_KEYS.has(unknown) ? 'SERVER_WRITTEN_FIELD' : 'UNKNOWN_FIELD';
+    const msg = code === 'SERVER_WRITTEN_FIELD'
+      ? `Field '${unknown}' is server-written and cannot be supplied by a caller`
+      : `Unknown field '${unknown}'`;
+    sendApiError(res, 400, code, msg, undefined, { field: unknown });
     return;
   }
   // Section 6.8 (E462 S4b): `verificationNone` is its own act on this route.
@@ -2347,9 +3504,15 @@ router.patch('/:id/roles', async (req: Request, res: Response): Promise<void> =>
       return;
     }
     try {
-      await taskManager.setTaskVerificationNone(req.params.id, body.verificationNone, requestActor(req));
-      res.json({ success: true, task: await taskManager.getTask(req.params.id) });
+      const verifierProfileFollow = verifierProfileFollowOf(req);
+      await taskManager.setTaskVerificationNone(req.params.id, body.verificationNone, requestActor(req), verifierProfileFollow);
+      res.json({
+        success: true, task: await narrowTaskAnswer(req as AuthRequest, await taskManager.getTask(req.params.id)),
+        ...(verifierProfileFollow.result ? { warnings: [verifierProfileFollow.result] } : {}),
+      });
     } catch (error) {
+      // E1190 S3 (K2): the verificationNone refusal names details.field 'verificationNone'.
+      if (sendVerifierProfileMismatch(res, error)) return;
       if (error instanceof RequestFaultError) {
         if (error instanceof VerificationModeError && error.status === 403) {
           await auditService.record({
@@ -2376,10 +3539,10 @@ router.patch('/:id/roles', async (req: Request, res: Response): Promise<void> =>
     return;
   }
   if (
-    body.shepherdPrincipalId !== undefined &&
+    body.shepherdPrincipalId !== undefined && body.shepherdPrincipalId !== null &&
     (typeof body.shepherdPrincipalId !== 'string' || !PRINCIPAL_UUID.test(body.shepherdPrincipalId))
   ) {
-    sendApiError(res, 422, 'INVALID_TASK_ROLE', 'shepherdPrincipalId must be a Principal UUID', undefined, { field: 'shepherdPrincipalId' });
+    sendApiError(res, 422, 'INVALID_TASK_ROLE', 'shepherdPrincipalId must be a Principal UUID or null', undefined, { field: 'shepherdPrincipalId' });
     return;
   }
   if (
@@ -2389,7 +3552,71 @@ router.patch('/:id/roles', async (req: Request, res: Response): Promise<void> =>
     sendApiError(res, 422, 'INVALID_TASK_ROLE', 'verifierPrincipalId must be a Principal UUID or null', undefined, { field: 'verifierPrincipalId' });
     return;
   }
+  for (const [wField, wVal] of [
+    ['shepherdWarrantId', body.shepherdWarrantId],
+    ['verifierWarrantId', body.verifierWarrantId],
+  ] as const) {
+    if (wVal !== undefined && wVal !== null && (typeof wVal !== 'string' || !WARRANT_UUID.test(wVal))) {
+      sendApiError(res, 422, 'INVALID_WARRANT_ID', `${wField} must be a Warrant UUID or null`, undefined, { field: wField });
+      return;
+    }
+  }
   try {
+    // Execution Options v3.8 §5.3 (deploy-immediate): never admit an Agent in verifierPrincipalId across any plane.
+    if (typeof body.verifierPrincipalId === 'string') {
+      const verifierPrincipal = await principalService.getPrincipalById(body.verifierPrincipalId);
+      if (verifierPrincipal?.kind === 'agent') {
+        await auditService.record({
+          action: 'task.role_assign', actor: auditActorFromRequest(req as AuthRequest), outcome: 'denied',
+          resourceType: 'task', resourceId: req.params.id,
+          metadata: { refusal: 'AGENT_ROLE_NOT_ALLOWED', agentPrincipalId: verifierPrincipal.id },
+        }).catch(() => undefined);
+        sendApiError(res, 422, 'AGENT_ROLE_NOT_ALLOWED',
+          'An Agent cannot be named in a Task role; roles name a Person or a Connector');
+        return;
+      }
+    }
+    if ((await ensureCallerAutomationMark(req as AuthRequest)) && (body.shepherdPrincipalId !== undefined || body.verifierPrincipalId !== undefined)) {
+      await auditService.record({
+        action: 'task.role_assign',
+        actor: auditActorFromRequest(req as AuthRequest),
+        outcome: 'denied',
+        resourceType: 'task',
+        resourceId: req.params.id,
+        metadata: { refusal: 'OWNER_OR_ADMIN_REQUIRED', automationConnector: true },
+      }).catch(() => undefined);
+      sendApiError(res, 403, 'OWNER_OR_ADMIN_REQUIRED',
+        'An Automation Connector cannot change a Task Shepherd or Verifier directly (§2 / §5.5)');
+      return;
+    }
+    // Q3 B & E1113 Cond 5: over MCP a Verifier still only equals a Project or non-archived Phase default.
+    if (currentIngressTransport() === 'mcp' && typeof body.verifierPrincipalId === 'string') {
+      const targetVerifier = body.verifierPrincipalId.toLowerCase();
+      const allowedDefault = await pool.query(
+        `SELECT 1 FROM tasks t JOIN projects p ON p.id = t.project_id
+          WHERE t.id = $1 AND p.default_verifier_principal_id = $2
+         UNION ALL
+         SELECT 1 FROM tasks t JOIN phases ph ON ph.project_id = t.project_id
+          WHERE t.id = $1 AND ph.status <> 'archived' AND ph.default_verifier_principal_id = $2
+         LIMIT 1`,
+        [req.params.id, targetVerifier],
+      );
+      if (allowedDefault.rows.length === 0) {
+        sendApiError(res, 422, 'VERIFIER_NOT_ALLOWED',
+          'Over MCP, verifierPrincipalId may only be set to the Project or a non-archived Phase default Verifier');
+        return;
+      }
+    }
+    const requiresOwnerOrAdmin = body.shepherdPrincipalId !== undefined
+      || body.shepherdWarrantId !== undefined
+      || body.verifierPrincipalId === null;
+    if (requiresOwnerOrAdmin) {
+      if (!(await hasTaskOwnerOrAdminStanding(req as AuthRequest, req.params.id, ROLE_EDIT_SHEPHERD_DESCRIPTION))) {
+        sendApiError(res, 403, 'OWNER_OR_ADMIN_REQUIRED',
+          'Reassigning shepherdPrincipalId, picking shepherdWarrantId, or clearing verifierPrincipalId requires Account Owner, Project Owner, or Administrator authority');
+        return;
+      }
+    }
     const roleGrantExpiry = body.roleGrantExpiresAt === undefined ? undefined
       : await normalizeRoleGrantExpiresAtWrite(body.roleGrantExpiresAt, dueAtResolver);
     const roleIds = [body.shepherdPrincipalId, body.verifierPrincipalId]
@@ -2413,6 +3640,67 @@ router.patch('/:id/roles', async (req: Request, res: Response): Promise<void> =>
       sendApiError(res, 422, 'TASK_ROLE_PRINCIPAL_UNAVAILABLE', 'Every assigned Task role must resolve to an active Principal');
       return;
     }
+    const rolesReqActor = (req as AuthRequest).authorizationActor ?? actorFromRequest(req as AuthRequest);
+    const rolesAuditActor = auditActorFromRequest(req as AuthRequest);
+    const pendingRoles: Array<{ role: NamingRole; serviceId: string; beforeServiceId: string | null }> = [];
+    for (const checkRole of [
+      { role: 'shepherd' as const, principalId: body.shepherdPrincipalId },
+      { role: 'verifier' as const, principalId: body.verifierPrincipalId },
+    ]) {
+      if (typeof checkRole.principalId !== 'string') continue;
+      const svcId = await serviceIdForPrincipal(pool, checkRole.principalId);
+      if (!svcId) continue;
+      if (!(await canReadConnectorServiceIfEnforced(pool, rolesReqActor, svcId))) {
+        sendApiError(res, 422, 'TASK_ROLE_PRINCIPAL_UNAVAILABLE', 'Every assigned Task role must resolve to an active Principal');
+        return;
+      }
+      const ev = await connectorSelectabilityService.evaluateNaming(pool, {
+        targetType: 'task',
+        targetId: req.params.id,
+        role: checkRole.role,
+        serviceId: svcId,
+        actor: rolesReqActor,
+        authMethod: (req as AuthRequest).authMethod,
+        scopes: (req as AuthRequest).scopes ?? null,
+        sessionRole: (req as AuthRequest).sessionRole ?? null,
+        auditActor: rolesAuditActor,
+        skipWouldRefuseAudit: true,
+      });
+      if (ev.isConnector) {
+        if (ev.outcome === 'conceal_nonexistent') {
+          sendApiError(res, 422, 'TASK_ROLE_PRINCIPAL_UNAVAILABLE', 'Every assigned Task role must resolve to an active Principal');
+          return;
+        }
+        if (ev.outcome === 'needs_approval') {
+          pendingRoles.push({ role: checkRole.role, serviceId: ev.service.id, beforeServiceId: ev.beforeServiceId });
+        }
+      }
+    }
+    if (pendingRoles.length > 0) {
+      const first = pendingRoles[0];
+      const approvalId = await fileTaskConnectorProposal(req as AuthRequest, {
+        targetId: req.params.id,
+        role: first.role,
+        serviceId: first.serviceId,
+        beforeServiceId: first.beforeServiceId,
+        requestingCredentialId: req.credentialId ?? null,
+      });
+      res.status(202).json({ success: true, pendingApproval: { role: first.role, approvalId } });
+      return;
+    }
+    // TRM Shepherd execution delta v2 section 3.1: a new Connector Shepherd
+    // must agree with the Task's `shepherd` role profile Connector.
+    if (typeof body.shepherdPrincipalId === 'string') {
+      try {
+        await taskRoleProfileService.assertShepherdProfileConnectorMatch(pool, req.params.id, body.shepherdPrincipalId);
+      } catch (mismatch) {
+        if (mismatch instanceof RequestFaultError) {
+          sendApiError(res, mismatch.status, mismatch.code, mismatch.message);
+          return;
+        }
+        throw mismatch;
+      }
+    }
     // §8.2/T36 (AZ-S3, review 731415a7 B3): a role mutation that would
     // record a CROSS-BOUND Agent role refuses BEFORE the write — an Agent
     // bound to Task A is never Shepherd/Verifier of Task B. The refusal is
@@ -2435,6 +3723,21 @@ router.patch('/:id/roles', async (req: Request, res: Response): Promise<void> =>
         'An Agent identity is task-bounded (design 4d961e37 §8.2/T36): it can hold roles only on its bound Task');
       return;
     }
+    // §5.3 (active from deploy): refuse any NEW naming of an Agent in a role across all planes.
+    const agentRole = principals.find((principal) => principal && principal.kind === 'agent');
+    if (agentRole) {
+      await auditService.record({
+        action: 'task.role_assign', actor: auditActorFromRequest(req as AuthRequest), outcome: 'denied',
+        resourceType: 'task', resourceId: req.params.id,
+        metadata: {
+          refusal: 'AGENT_ROLE_NOT_ALLOWED',
+          agentPrincipalId: agentRole.id,
+        },
+      }).catch(() => undefined);
+      sendApiError(res, 422, 'AGENT_ROLE_NOT_ALLOWED',
+        'An Agent cannot be named in a Task role; roles name a Person or a Connector');
+      return;
+    }
 
     const shepherd = body.shepherdPrincipalId
       ? principals[roleIds.indexOf(body.shepherdPrincipalId as string)]
@@ -2450,11 +3753,21 @@ router.patch('/:id/roles', async (req: Request, res: Response): Promise<void> =>
       return;
     }
 
+    // Card 3402be18 (E1255): a person's Verifier change lets a stored
+    // Connector verifier profile follow; an Agent is refused as before.
+    const verifierProfileFollow = verifierProfileFollowOf(req);
+    const roleWriteReceipt: TaskExecutionWriteReceipt = { warnings: [], cleared: [] };
     const outcome = await taskManager.assignTaskRoles(req.params.id, {
-      shepherdPrincipalId: body.shepherdPrincipalId as string | undefined,
+      shepherdPrincipalId: body.shepherdPrincipalId as string | null | undefined,
       verifierPrincipalId: body.verifierPrincipalId as string | null | undefined,
+      shepherdWarrantId: body.shepherdWarrantId as string | null | undefined,
+      verifierWarrantId: body.verifierWarrantId as string | null | undefined,
+      warrantCaller: warrantCallerFromRequest(req as AuthRequest),
       roleGrantExpiry,
-    }, auditActorFromRequest(req as AuthRequest), undefined, actorFromRequest(req as AuthRequest));
+      consentDigests: body.consentDigests,
+    }, auditActorFromRequest(req as AuthRequest), undefined, actorFromRequest(req as AuthRequest),
+    undefined, undefined, undefined, verifierProfileFollow, requiresOwnerOrAdmin ? undefined : requestActor(req),
+    undefined, roleWriteReceipt);
     if (outcome === 'not_found') {
       sendApiError(res, 404, 'TASK_NOT_FOUND', 'Task not found');
       return;
@@ -2468,8 +3781,21 @@ router.patch('/:id/roles', async (req: Request, res: Response): Promise<void> =>
       return;
     }
     const task = await taskManager.getTask(req.params.id);
-    res.json({ success: true, task });
+    const roleWarnings = [
+      ...(verifierProfileFollow.result ? [verifierProfileFollow.result] : []),
+      ...roleWriteReceipt.warnings,
+    ];
+    res.json({
+      success: true,
+      task: await narrowTaskAnswer(req as AuthRequest, await attachTaskSelectability(req as AuthRequest, task)),
+      ...(roleWarnings.length > 0 ? { warnings: roleWarnings } : {}),
+      ...(roleWriteReceipt.cleared.length > 0 ? { cleared: roleWriteReceipt.cleared } : {}),
+    });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
+    if (sendContentConsentFault(res, error)) return;
+    // E1190 S3 (delta v2 B2): 422 with details.field, never 503.
+    if (sendVerifierProfileMismatch(res, error)) return;
     if (error instanceof RequestFaultError) {
       sendApiError(res, error.status, error.code, error.message);
       return;
@@ -2482,9 +3808,76 @@ router.patch('/:id/roles', async (req: Request, res: Response): Promise<void> =>
  * PATCH /tasks/:id
  * Update an existing task
  */
-router.patch('/:id', idempotent('task.patch'), async (req: Request, res: Response): Promise<void> => {
+/**
+ * Card e8abb985 slice OL-4 (design v0.2 section 6.1, Amendment 1 A4): ONE item
+ * of a bulk remap, written through the same Task writer a single
+ * `PATCH /tasks/:id` of the role's execution settings uses: the payload goes
+ * through `resolveExecutionProfileWrite` (the implementer's executionProfile,
+ * the services:invoke gate, the descriptor pin), the Connector naming check of
+ * this route (a naming that needs approval is not filed from a bulk act: the
+ * item is refused with CONNECTOR_NEEDS_APPROVAL and nothing is written), then
+ * `updateTask` inside the CALLER's transaction - so keep-or-clear, `cleared[]`,
+ * the timeline entry and the owner notice happen exactly as for one edit.
+ * The caller (ConnectorDriftRemapService) has already decided the point
+ * authority (Task write) the route's guard chain decides for a PATCH.
+ */
+export async function applyTaskRoleRemapWrite(
+  req: AuthRequest,
+  taskId: string,
+  body: Record<string, unknown>,
+  transaction: CreationTransaction,
+  receipt: TaskExecutionWriteReceipt,
+): Promise<void> {
+  const updates = await resolveExecutionProfileWrite(publicTaskBody(body), req);
+  const authActor = req.authorizationActor ?? actorFromRequest(req);
+  const checks: Array<{ role: NamingRole; serviceId: string; profileTarget: boolean; hasUnitOrInputs: boolean }> = [];
+  if (typeof (updates as any).executionServiceId === 'string') {
+    const ep = (updates as any).executionProfile as Record<string, any> | undefined;
+    const has = Boolean(ep?.unitRef || (ep?.unitInputs && Object.keys(ep.unitInputs).length > 0));
+    checks.push({ role: 'implementer', serviceId: String((updates as any).executionServiceId), profileTarget: has, hasUnitOrInputs: has });
+  }
+  const rps = (updates as any).roleProfiles;
+  for (const r of ['shepherd', 'verifier'] as const) {
+    const rp = rps && typeof rps === 'object' ? rps[r] : undefined;
+    if (!rp || typeof rp !== 'object' || !rp.serviceId) continue;
+    const has = Boolean(rp.unitRef) || Boolean(rp.unitInputs && typeof rp.unitInputs === 'object' && Object.keys(rp.unitInputs).length > 0);
+    checks.push({ role: r, serviceId: String(rp.serviceId), profileTarget: true, hasUnitOrInputs: has });
+  }
+  for (const c of checks) {
+    const ev = await connectorSelectabilityService.evaluateNaming(transaction.client, {
+      targetType: 'task',
+      targetId: taskId,
+      role: c.role,
+      serviceId: c.serviceId,
+      actor: authActor,
+      authMethod: req.authMethod,
+      scopes: req.scopes ?? null,
+      sessionRole: req.sessionRole ?? null,
+      auditActor: auditActorFromRequest(req),
+      profileTarget: c.profileTarget,
+      skipWouldRefuseAudit: true,
+      hasUnitOrInputs: c.hasUnitOrInputs,
+      callerIsAutomation: false,
+    });
+    if (ev.isConnector && ev.outcome === 'conceal_nonexistent') {
+      throw new ProfileValidationError(422, 'PROFILE_SERVICE_NOT_FOUND', 'executionProfile.serviceId names no registered Service', `roleProfiles.${c.role}.serviceId`);
+    }
+    if (ev.isConnector && ev.outcome === 'needs_approval') {
+      throw new RequestFaultError(409, 'CONNECTOR_NEEDS_APPROVAL', 'Naming this Connector for the role needs an approval; edit the role singly to file it');
+    }
+  }
+  await taskManager.updateTask(
+    taskId, updates, transaction.actor, undefined, transaction, body,
+    undefined, undefined, undefined, undefined, undefined, receipt,
+  );
+}
+
+router.patch('/:id', idempotent('task.patch'), async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     if (rejectCallerWrittenTaskRoles(req, res)) return;
+    // Card 754c6f9f (E1190 S5, E1212): a role-bound Agent edits only its own
+    // role's execution profile; refused here, before any write.
+    await refuseCrossRoleProfileEdit(req);
     // Card c3880767: the write sees the caller's PUBLIC keys only. They are
     // picked BEFORE the pipeline, because the pipeline attaches the assigning
     // act's date to its payload under a Symbol key. Server-written keys were
@@ -2492,11 +3885,56 @@ router.patch('/:id', idempotent('task.patch'), async (req: Request, res: Respons
     const updates = await resolveExecutionProfileWrite(publicTaskBody(req.body), req);
     // Card 69943b61: a Warrant is dropped only by a caller holding services:invoke.
     await refuseWarrantDropWithoutInvoke(updates, req);
+    // RB3 (§8.3): picking a role Warrant enforces who may set that role on the Task.
+    const patchRp = (updates as any).roleProfiles;
+    if (patchRp && typeof patchRp === 'object' && !Array.isArray(patchRp)) {
+      if (patchRp.implementer && typeof patchRp.implementer === 'object'
+        && patchRp.implementer.warrantId !== undefined && patchRp.implementer.warrantId !== null
+        && (updates as any).executionProfile === undefined) {
+        if (!scopesSatisfy((req as AuthRequest).scopes, 'services:invoke')) {
+          throw new ProfileValidationError(
+            403,
+            'PROFILE_INVOKE_REQUIRED',
+            'picking an implementer Warrant requires services:invoke (or root)',
+            'roleProfiles.implementer.warrantId',
+          );
+        }
+      }
+      if (patchRp.shepherd && typeof patchRp.shepherd === 'object' && patchRp.shepherd.warrantId !== undefined) {
+        if (!(await hasTaskOwnerOrAdminStanding(req as AuthRequest, req.params.id, 'Picking Shepherd Warrant'))) {
+          sendApiError(res, 403, 'OWNER_OR_ADMIN_REQUIRED',
+            'Picking or clearing roleProfiles.shepherd.warrantId requires Account Owner, Project Owner, or Administrator authority');
+          return;
+        }
+      }
+      if (patchRp.verifier && typeof patchRp.verifier === 'object' && patchRp.verifier.warrantId !== undefined) {
+        if ((req as AuthRequest).principal?.kind === 'agent') {
+          sendApiError(res, 403, 'AGENT_NOT_ALLOWED',
+            'An Agent cannot pick or clear roleProfiles.verifier.warrantId (§8.3)');
+          return;
+        }
+      }
+    }
     if (updates.phaseId !== undefined) updates.phaseId = normalizePhaseIdWrite(updates.phaseId);
     // The same function the create route calls, so the two surfaces cannot
     // drift about what `notes` means. `in` rather than `!== undefined`: an
     // explicit `notes: undefined` is absence, and both are left absent.
     if ('notes' in updates) updates.notes = normalizeTaskNotesWrite(updates.notes);
+    if ('feedback' in updates) {
+      if ('notes' in updates) {
+        sendApiError(res, 400, 'FEEDBACK_CONFLICTS_WITH_NOTES', 'Send either notes or feedback, not both');
+        return;
+      }
+      (updates as any).feedback = normalizeTaskFeedbackWrite(
+        (updates as any).feedback,
+        updates.status !== undefined,
+      );
+      if ((updates as any).feedback === undefined) {
+        sendApiError(res, 400, 'INVALID_TASK_FEEDBACK', 'feedback must be a non-empty string of at most 20000 characters', undefined, { field: 'feedback' });
+        return;
+      }
+    }
+    if ('parentId' in updates) updates.parentId = normalizeTaskParentIdWrite(updates.parentId);
     let dueAtResolution: DueAtResolution | undefined;
     if ('dueAt' in updates) {
       const normalized = await normalizeTaskDueAtWrite(updates.dueAt, dueAtResolver);
@@ -2504,8 +3942,8 @@ router.patch('/:id', idempotent('task.patch'), async (req: Request, res: Respons
       dueAtResolution = normalized.resolution;
     }
 
-    // Validate thinking level if provided
-    const validThinkingLevels = ['low', 'medium', 'high'];
+    // Validate thinking/effort level if provided (Q4 A)
+    const validThinkingLevels: readonly string[] = TELEMETRY_REASONING_EFFORTS;
     if (updates.thinking && !validThinkingLevels.includes(updates.thinking)) {
       res.status(400).json({ success: false, error: `Invalid thinking level: "${updates.thinking}". Must be one of: ${validThinkingLevels.join(', ')}` });
       return;
@@ -2529,6 +3967,131 @@ router.patch('/:id', idempotent('task.patch'), async (req: Request, res: Respons
       }
     }
 
+    const patchAuthReq = req as AuthRequest;
+    const patchCallerIsAgent = patchAuthReq.delegationLinks?.[0]?.kind === 'agent';
+    const patchCallerIsMarked = await ensureCallerAutomationMark(patchAuthReq);
+    const patchAuthActor = patchAuthReq.authorizationActor ?? actorFromRequest(patchAuthReq);
+    const patchAuditActor = auditActorFromRequest(patchAuthReq);
+    const patchChecks: Array<{
+      role: NamingRole;
+      serviceId: string;
+      profileTarget: boolean;
+      hasUnitOrInputs: boolean;
+      profile?: Record<string, unknown> | null;
+    }> = [];
+    if (typeof (updates as any).executionServiceId === 'string') {
+      const ep = (updates as any).executionProfile as Record<string, any> | undefined;
+      const implHasUnitOrInputs = Boolean(ep?.unitRef || (ep?.unitInputs && Object.keys(ep.unitInputs).length > 0));
+      patchChecks.push({
+        role: 'implementer',
+        serviceId: String((updates as any).executionServiceId),
+        profileTarget: implHasUnitOrInputs,
+        hasUnitOrInputs: implHasUnitOrInputs,
+        ...(ep ? {
+          profile: {
+            descriptorVersion: ep.descriptorVersion ?? null,
+            unitRef: ep.unitRef ?? null,
+            unitInputs: ep.unitInputs ?? {},
+            options: ep.options ?? {},
+            parameters: ep.parameters ?? null,
+          },
+        } : {}),
+      });
+    }
+    if ((updates as any).roleProfiles && typeof (updates as any).roleProfiles === 'object') {
+      for (const r of ['shepherd', 'verifier'] as const) {
+        const rp = (updates as any).roleProfiles[r];
+        if (!rp || typeof rp !== 'object') continue;
+        const rpHasUnitOrInputs = (rp.unitRef !== undefined && rp.unitRef !== null && rp.unitRef !== '')
+          || (rp.unitInputs !== undefined && rp.unitInputs !== null && typeof rp.unitInputs === 'object' && Object.keys(rp.unitInputs).length > 0);
+        let checkSvcId = rp.serviceId ? String(rp.serviceId) : null;
+        if (!checkSvcId && rpHasUnitOrInputs) {
+          const curSvcRes = await pool.query(
+            `SELECT COALESCE(trp.service_id, s_role.id)::text AS sid
+               FROM tasks t
+               LEFT JOIN task_role_profiles trp ON trp.task_id = t.id AND trp.role = $2
+               LEFT JOIN services s_role ON s_role.principal_id = ${r === 'shepherd' ? 't.shepherd_principal_id' : 't.verifier_principal_id'}
+                                        AND s_role.kind IN ('connector', 'gateway')
+              WHERE t.id = $1::uuid`,
+            [req.params.id, r],
+          );
+          checkSvcId = curSvcRes.rows[0]?.sid ? String(curSvcRes.rows[0].sid) : null;
+        }
+        if (checkSvcId) {
+          patchChecks.push({
+            role: r,
+            serviceId: checkSvcId,
+            profileTarget: true,
+            hasUnitOrInputs: rpHasUnitOrInputs,
+            profile: {
+              ...(rp.descriptorVersion !== undefined ? { descriptorVersion: rp.descriptorVersion } : {}),
+              ...(rp.unitRef !== undefined ? { unitRef: rp.unitRef } : {}),
+              ...(rp.unitInputs !== undefined ? { unitInputs: rp.unitInputs } : {}),
+              ...(rp.options !== undefined ? { options: rp.options } : {}),
+              ...(rp.parameters !== undefined ? { parameters: rp.parameters } : {}),
+              ...(rp.model !== undefined ? { model: rp.model } : {}),
+              ...(rp.effort !== undefined ? { effort: rp.effort } : {}),
+              ...(rp.personalityId !== undefined ? { personalityId: rp.personalityId } : {}),
+            },
+          });
+        }
+      }
+    }
+    const patchPending: Array<{
+      role: NamingRole;
+      serviceId: string;
+      beforeServiceId: string | null;
+      profileTarget: boolean;
+      profile?: Record<string, unknown> | null;
+    }> = [];
+    for (const c of patchChecks) {
+      const ev = await connectorSelectabilityService.evaluateNaming(pool, {
+        targetType: 'task',
+        targetId: req.params.id,
+        role: c.role,
+        serviceId: c.serviceId,
+        actor: patchAuthActor,
+        authMethod: patchAuthReq.authMethod,
+        scopes: patchAuthReq.scopes ?? null,
+        sessionRole: patchAuthReq.sessionRole ?? null,
+        auditActor: patchAuditActor,
+        profileTarget: c.profileTarget,
+        skipWouldRefuseAudit: true,
+        hasUnitOrInputs: c.hasUnitOrInputs,
+        callerIsAutomation: patchCallerIsAgent || patchCallerIsMarked,
+      });
+      if (ev.isConnector) {
+        if (ev.outcome === 'conceal_nonexistent') {
+          const field = c.profileTarget ? `roleProfiles.${c.role}.serviceId` : 'executionProfile.serviceId';
+          throw new ProfileValidationError(422, 'PROFILE_SERVICE_NOT_FOUND', 'executionProfile.serviceId names no registered Service', field);
+        }
+        if (ev.outcome === 'needs_approval') {
+          patchPending.push({
+            role: c.role,
+            serviceId: ev.service.id,
+            beforeServiceId: ev.beforeServiceId,
+            profileTarget: c.profileTarget,
+            profile: c.profile ?? null,
+          });
+        }
+      }
+    }
+    if (patchPending.length > 0) {
+      const first = patchPending[0];
+      const approvalId = await fileTaskConnectorProposal(patchAuthReq, {
+        targetId: req.params.id,
+        role: first.role,
+        serviceId: first.serviceId,
+        beforeServiceId: first.beforeServiceId,
+        profileTarget: first.profileTarget,
+        profile: first.profile ?? null,
+        requestingCredentialId: req.credentialId ?? null,
+      });
+      res.status(202).json({ success: true, pendingApproval: { role: first.role, approvalId } });
+      return;
+    }
+
+    const updateWriteReceipt: TaskExecutionWriteReceipt = { warnings: [], cleared: [] };
     const task = await taskManager.updateTask(
       req.params.id,
       updates,
@@ -2542,6 +4105,12 @@ router.patch('/:id', idempotent('task.patch'), async (req: Request, res: Respons
       // Shape evidence only: DB checks the original payload together with
       // actual updates and the locked source state before choosing authority.
       req.body,
+      undefined,
+      undefined,
+      undefined,
+      authorizedParentTaskTarget(req as AuthRequest),
+      undefined,
+      updateWriteReceipt,
     );
 
     // Unified archive policy (task 7d2a60a6): PATCH status->archived carries
@@ -2568,25 +4137,34 @@ router.patch('/:id', idempotent('task.patch'), async (req: Request, res: Respons
     // carries VERIFIER_NOT_USABLE. Never a refusal: the move has committed.
     const verifierWarnings = updates.status === 'review' && priorStatus !== 'review'
       ? await reviewVerifierWarnings(req, task.id) : [];
+    const sealedTouched = sealedFieldsForUpdates(updates as Record<string, unknown>);
+    const consentWarnings = sealedTouched.length > 0
+      ? await taskContentConsentService.warningsForSealedEdit(pool, { taskId: task.id, fields: sealedTouched })
+      : [];
+    const allWarnings = [...verifierWarnings, ...consentWarnings, ...updateWriteReceipt.warnings];
 
     // dodWarning (ideas->todo) and archiveWarning (->archived) are mutually
     // exclusive transitions, but join defensively if both ever appear. The
     // Verifier warning is folded into the same string (check F1), because the
     // MCP move and the CLI print only `warning`.
-    const warning = [dodWarning, archiveWarning, ...verifierWarnings.map((entry) => entry.message)]
+    const warning = [dodWarning, archiveWarning, ...allWarnings.map((entry) => entry.message)]
       .filter(Boolean).join('; ') || undefined;
     res.json({
       success: true,
-      task: taskWithDeps,
+      task: await narrowTaskAnswer(req as AuthRequest, await attachTaskSelectability(req as AuthRequest, taskWithDeps)),
       ...(warning ? { warning } : {}),
-      ...(verifierWarnings.length > 0 ? { warnings: verifierWarnings } : {}),
+      ...(allWarnings.length > 0 ? { warnings: allWarnings } : {}),
+      ...(updateWriteReceipt.cleared.length > 0 ? { cleared: updateWriteReceipt.cleared } : {}),
       ...(dueAtResolution ? { dueAtResolution } : {}),
       ...(await roleGrantExpiryReceipt(task.id, Boolean(updates.executionServiceId), assigningActExpiry(updates))),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendContentConsentFault(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (sendTaskReportLinkRouteRequired(res, err)) return;
     if (sendLifecyclePolicyError(res, err)) return;
+    if (sendVerifierProfileMismatch(res, err)) return;
     if (err instanceof ProfileValidationError) {
       // Fixed-text diagnostics only — the profile pipeline's messages are
       // board-authored and the raw object never reaches the log sink.
@@ -2610,7 +4188,7 @@ router.patch('/:id', idempotent('task.patch'), async (req: Request, res: Respons
       return;
     }
     if (err instanceof RequestFaultError) {
-      res.status(err.status).json({ success: false, code: err.code, error: err.message });
+      res.status(err.status).json(requestFaultBody(err));
       return;
     }
     const errorId = logCaughtFailure('[Tasks API] Error updating task:', err);
@@ -2667,6 +4245,7 @@ router.patch('/:id/access', async (req: Request, res: Response): Promise<void> =
     });
     res.json({ success: true, task: { id: policy.taskId, restrictedAccess: policy.restrictedAccess } });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof RequestFaultError) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -2689,10 +4268,11 @@ router.delete('/:id', async (req: Request, res: Response) => {
     await taskManager.deleteTask(req.params.id, requestActor(req));
     res.json({ success: true });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (sendTaskReportLinkRouteRequired(res, err)) return;
     if (sendLifecyclePolicyError(res, err)) return;
-    if (err instanceof NotFoundFault) {
+    if (err instanceof NotFoundFault || err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
     } else {
       const errorId = logCaughtFailure('[Tasks API] Error deleting task:', err);
@@ -2723,22 +4303,13 @@ router.post('/:id/notes', idempotent('task.note.append'), async (req: Request, r
       res.status(400).json({ success: false, error: 'text is required' });
       return;
     }
-    if (text.length > 20000) {
-      res.status(400).json({ success: false, error: 'text must be 20000 characters or fewer' });
+    if (text.length > TASK_NOTE_MAX_LENGTH) {
+      res.status(400).json({ success: false, error: `text must be ${TASK_NOTE_MAX_LENGTH} characters or fewer` });
       return;
     }
 
     const actor = requestActor(req);
-    const stamp = new Date().toISOString();
-    // Indent the body so caller text cannot forge a line that reads like a
-    // server-written attribution header. Without this, a note containing
-    // "\n\n[<timestamp>] someone_else:" is byte-identical to a genuine entry,
-    // which defeats the point of attributing notes at all.
-    // Split on CR, LF and CRLF: a lone \r still starts a new rendered line in
-    // terminals and in CSS segment-break handling, so splitting on \n alone
-    // would leave an unindented line that imitates the header.
-    const indented = text.split(/\r\n|\r|\n/).map((line: string) => `  ${line}`).join('\n');
-    const entry = `\n\n[${stamp}] ${actor.handle}:\n${indented}`;
+    const entry = formatAttributedTaskNoteEntry(text, actor.handle);
 
     // COALESCE so the first note on a task with NULL notes still lands.
     // RH-P3.C1 (round 3 review): the note append is a Task write every feed
@@ -2748,6 +4319,16 @@ router.post('/:id/notes', idempotent('task.note.append'), async (req: Request, r
     let updated;
     try {
       await client.query('BEGIN');
+      await client.query(`SELECT id FROM tasks WHERE id = $1 FOR UPDATE`, [req.params.id]);
+      await taskContentConsentService.assertTaskTextUnlockedForEditWithin(client, {
+        taskId: req.params.id,
+        caller: consentCallerOf(req),
+        fields: ['notes'],
+      });
+      let beforeConsentSnapshot = null;
+      if (actor.principalId) {
+        beforeConsentSnapshot = await taskContentConsentService.readSealedTaskSnapshot(client, req.params.id);
+      }
       updated = await client.query(
         `UPDATE tasks SET notes = COALESCE(notes, '') || $2, updated_at = NOW()
           WHERE id = $1
@@ -2759,6 +4340,14 @@ router.post('/:id/notes', idempotent('task.note.append'), async (req: Request, r
         res.status(404).json({ success: false, error: 'Task not found' });
         return;
       }
+      if (beforeConsentSnapshot) {
+        await taskContentConsentService.confirmEditedFieldsByChainWithin(client, {
+          taskId: req.params.id,
+          fields: ['notes'],
+          beforeSnapshot: beforeConsentSnapshot,
+          actorPrincipalId: actor.principalId ?? null,
+        });
+      }
       await feedEventService.emit(client, {
         name: 'task.updated',
         objectType: 'task',
@@ -2767,7 +4356,7 @@ router.post('/:id/notes', idempotent('task.note.append'), async (req: Request, r
         actorHandle: actor.handle ?? null,
         projectId: updated.rows[0].project_id ?? null,
         ownerPrincipalId: updated.rows[0].owner_principal_id ?? null,
-        payload: {},
+        payload: { fields: ['notes'] },
       });
       await client.query('COMMIT');
     } catch (txnError) {
@@ -2787,8 +4376,19 @@ router.post('/:id/notes', idempotent('task.note.append'), async (req: Request, r
       actor.handle, actor.principalId
     );
 
-    res.json({ success: true, taskId: updated.rows[0].id, appended: entry.trim() });
+    const noteWarnings = await taskContentConsentService.warningsForSealedEdit(pool, {
+      taskId: updated.rows[0].id,
+      fields: ['notes'],
+    });
+    res.json({
+      success: true,
+      taskId: updated.rows[0].id,
+      appended: entry.trim(),
+      ...(noteWarnings.length > 0 ? { warning: noteWarnings.map((w) => w.message).join('; '), warnings: noteWarnings } : {}),
+    });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendContentConsentFault(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (isStringTooLongError(err)) {
       sendStringTooLongError(res, 'task note', err);
@@ -2843,6 +4443,37 @@ function carriedBulkArchive(stored: string | undefined): Map<string, 'ARCHIVED' 
   return out;
 }
 
+function carriedBatchId(stored: string | undefined): string | null {
+  if (stored === undefined) return null;
+  try {
+    const answer = JSON.parse(stored) as { batchId?: unknown };
+    return typeof answer.batchId === 'string' && isValidTaskId(answer.batchId) ? answer.batchId : null;
+  } catch {
+    return null;
+  }
+}
+
+function carriedBulkUnarchive(
+  stored: string | undefined,
+): Map<string, { code: string; restoredTo?: string; derivedFrom?: 'history' | 'fallback' }> {
+  const out = new Map<string, { code: string; restoredTo?: string; derivedFrom?: 'history' | 'fallback' }>();
+  if (stored === undefined) return out;
+  try {
+    const answer = JSON.parse(stored) as { results?: unknown };
+    if (!Array.isArray(answer.results)) return out;
+    for (const row of answer.results as Array<{ id?: unknown; restored?: unknown; code?: unknown; restoredTo?: unknown; derivedFrom?: unknown }>) {
+      if (row && typeof row.id === 'string' && row.restored === true) {
+        out.set(row.id, {
+          code: typeof row.code === 'string' ? row.code : 'UNARCHIVED',
+          ...(typeof row.restoredTo === 'string' ? { restoredTo: row.restoredTo } : {}),
+          ...(row.derivedFrom === 'history' || row.derivedFrom === 'fallback' ? { derivedFrom: row.derivedFrom } : {}),
+        });
+      }
+    }
+  } catch { /* Unreadable stored answer carries nothing. */ }
+  return out;
+}
+
 router.post('/bulk-archive', idempotent('task.bulk.archive'), async (req: Request, res: Response): Promise<void> => {
   try {
     const body = req.body || {};
@@ -2879,11 +4510,16 @@ router.post('/bulk-archive', idempotent('task.bulk.archive'), async (req: Reques
     const carried = carriedBulkArchive(resumed);
     const writable = (taskIds as string[]).filter(id => writableIds.has(id));
     const before = await taskManager.bulkArchiveSnapshot(writable);
+    const batchId = carriedBatchId(resumed) ?? randomUUID();
     const startedAt = new Date();
-    const outcome = await taskManager.bulkArchiveCompleted(
-      writable.filter(id => !carried.has(id)),
-      { reason },
-      requestActor(req)
+    const outcome = await runWithBulkBatch(
+      batchId,
+      () => taskManager.bulkArchiveCompleted(
+        writable.filter(id => !carried.has(id)),
+        { reason },
+        requestActor(req)
+      ),
+      ['task.archived'],
     );
     const byId = new Map(outcome.results.map(result => [result.id, result]));
     const results: Array<{ id: string; archived: boolean; code: string; error?: string; carried?: boolean }> =
@@ -2906,10 +4542,11 @@ router.post('/bulk-archive', idempotent('task.bulk.archive'), async (req: Reques
       readBack = { checked: 0, clean: false, drift: [], unavailable: true, errorId };
     }
     res.json({
-      success: true, results, archivedCount, failedCount: results.length - archivedCount, readBack,
+      success: true, batchId, results, archivedCount, failedCount: results.length - archivedCount, readBack,
       ...(resumed !== undefined ? { retry: { resumed: true, carried: results.filter(r => r.carried).length } } : {}),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     // Safety floor (review f98d127b B1): fixed envelope, never the exception.
     const errorId = logCaughtFailure('[Tasks API] Error bulk-archiving tasks:', err);
@@ -2923,12 +4560,105 @@ router.post('/bulk-archive', idempotent('task.bulk.archive'), async (req: Reques
  * fallback Completed. 409 when the Task is not archived.
  * Response: { success, task, restoredTo, derivedFrom: 'history' | 'fallback' }.
  */
+/**
+ * POST /tasks/bulk-unarchive — restore up to BULK_ARCHIVE_CAP archived Tasks
+ * in one grouped Timeline batch (5.4 / E1489). Human-only restore rules apply
+ * per Task; unauthorized or missing Tasks report NOT_FOUND for concealment.
+ */
+router.post('/bulk-unarchive', idempotent('task.bulk.unarchive'), async (req: Request, res: Response): Promise<void> => {
+  try {
+    const body = req.body || {};
+    const taskIds = body.taskIds;
+    if (!Array.isArray(taskIds) || taskIds.length === 0) {
+      res.status(400).json({ success: false, error: 'taskIds must be a non-empty array of Task ids' });
+      return;
+    }
+    if (taskIds.length > BULK_ARCHIVE_CAP) {
+      res.status(400).json({
+        success: false,
+        error: `taskIds exceeds the server cap of ${BULK_ARCHIVE_CAP}; batch the request`,
+        code: 'BULK_CAP_EXCEEDED',
+        cap: BULK_ARCHIVE_CAP,
+      });
+      return;
+    }
+    const invalid = taskIds.filter((id: unknown) => typeof id !== 'string' || !isValidTaskId(id as string));
+    if (invalid.length > 0) {
+      res.status(400).json({ success: false, error: `taskIds must be full Task UUIDs (${invalid.length} invalid)` });
+      return;
+    }
+    const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason : undefined;
+    const writableIds = new Set(await filterAuthorizedResources(
+      req as AuthRequest,
+      'write',
+      taskIds as string[],
+      (id: string) => ({ type: 'task', id }),
+    ));
+    const resumed = resumedAnswer(req);
+    const carried = carriedBulkUnarchive(resumed);
+    const batchId = carriedBatchId(resumed) ?? randomUUID();
+    const writable = (taskIds as string[]).filter(id => writableIds.has(id));
+    const before = await taskManager.bulkArchiveSnapshot(writable);
+    const startedAt = new Date();
+    const outcome = await runWithBulkBatch(
+      batchId,
+      () => taskManager.bulkUnarchiveTasks(
+        writable.filter(id => !carried.has(id)),
+        { reason },
+        requestActor(req),
+      ),
+      ['task.unarchived'],
+    );
+    const byId = new Map(outcome.results.map(result => [result.id, result]));
+    const results: Array<{
+      id: string;
+      restored: boolean;
+      restoredTo?: string;
+      derivedFrom?: 'history' | 'fallback';
+      code: string;
+      error?: string;
+      carried?: boolean;
+    }> = (taskIds as string[]).map(id => {
+      const notFound = { id, restored: false, code: 'NOT_FOUND', error: 'Task not found' };
+      if (!writableIds.has(id)) return notFound;
+      const fresh = byId.get(id);
+      if (fresh) return fresh;
+      const prior = carried.get(id);
+      return prior ? { id, restored: true, ...prior, carried: true } : notFound;
+    });
+    const restoredCount = results.filter(r => r.restored).length;
+    let readBack: Record<string, unknown>;
+    try {
+      readBack = { ...(await taskManager.bulkUnarchiveReadBack(results, before, startedAt)) };
+    } catch (readBackError) {
+      const errorId = logCaughtFailure('[Tasks API] bulk unarchive read-back failed:', readBackError);
+      readBack = { checked: 0, clean: false, drift: [], unavailable: true, errorId };
+    }
+    res.json({
+      success: true,
+      batchId,
+      results,
+      restoredCount,
+      failedCount: results.length - restoredCount,
+      readBack,
+      ...(resumed !== undefined ? { retry: { resumed: true, carried: results.filter(r => r.carried).length } } : {}),
+    });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    const errorId = logCaughtFailure('[Tasks API] Error bulk-unarchiving tasks:', err);
+    res.status(500).json({ success: false, error: 'The bulk unarchive could not be executed', code: 'BULK_UNARCHIVE_FAILED', errorId });
+  }
+});
+
 router.post('/:id/unarchive', async (req: Request, res: Response): Promise<void> => {
   try {
     if (rejectInvalidTaskIdParam(req.params.id, res)) return;
     const result = await taskManager.unarchiveTask(req.params.id, requestActor(req));
-    res.json(result);
+    const { task: answeredTask, ...answer } = result;
+    res.json({ ...answer, task: await narrowTaskAnswer(req as AuthRequest, answeredTask) });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (sendTaskReportLinkRouteRequired(res, err)) return;
     if (sendLifecyclePolicyError(res, err)) return;
@@ -2958,9 +4688,40 @@ router.post('/:id/stream', idempotent('task.stream.append'), async (req: Request
       sendApiError(res, 403, 'OUTPOST_AUTHORITY_REQUIRED', 'Reported entries require Service write authority');
       return;
     }
-    const result = await taskElementService.append(req.params.id, req.body || {}, taskElementActor(req));
-    res.status(req.body?.dryRun ? 200 : 201).json({ success: true, ...result });
+    const body = (req.body || {}) as Record<string, unknown>;
+    // Card 0e8d333e (V-74a): one guidance shape, shared with the route-stage
+    // role-scope rule: every marker present says guidance, and at least one does.
+    const isGuidance = isGuidanceStreamBody(body);
+    const authReq = req as AuthRequest;
+    if (!isGuidance && !scopesSatisfy(authReq.scopes, 'tasks:write')) {
+      sendApiError(res, 403, 'SCOPE_CEILING', 'Writing non-guidance stream entries requires tasks:write');
+      return;
+    }
+    const result = await taskElementService.append(req.params.id, {
+      ...(body as any),
+      ...(isGuidance && !body.eventType ? { eventType: 'guidance' } : {}),
+    }, taskElementActor(req));
+    if (isGuidance && !body.dryRun) {
+      const metaRow = (await pool.query('SELECT project_id, owner_principal_id FROM tasks WHERE id = $1', [req.params.id])).rows[0];
+      if (metaRow) {
+        const client = await pool.connect();
+        try {
+          await feedEventService.emit(client, {
+            name: 'task.guidance',
+            objectType: 'task',
+            objectId: req.params.id,
+            actorPrincipalId: authReq.principal?.id ?? null,
+            actorHandle: authReq.principal?.handle ?? authReq.userId ?? null,
+            projectId: metaRow.project_id ?? null,
+            ownerPrincipalId: metaRow.owner_principal_id ?? null,
+            payload: { entryId: result.entry?.id ?? null },
+          });
+        } finally { client.release(); }
+      }
+    }
+    res.status(body.dryRun ? 200 : 201).json({ success: true, ...result });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     sendTaskElementError(res, error);
   }
@@ -3032,7 +4793,8 @@ router.get('/:id/reports/:reportId', async (req: Request, res: Response): Promis
         'No progress Report of this Task with that id is readable to you; read other Reports with GET /reports/{id}');
       return;
     }
-    res.json({ success: true, taskId: req.params.id, report });
+    // Card 1528ae7b (V-78 B2): the Report's task_ids name only Tasks this caller may read.
+    res.json({ success: true, taskId: req.params.id, report: await narrowReportAnswer(req as AuthRequest, report) });
   } catch (error) { sendTaskElementError(res, error); }
 });
 
@@ -3040,7 +4802,8 @@ router.get('/:id/report-operations/:key', async (req: Request, res: Response): P
   try {
     if (rejectInvalidTaskIdParam(req.params.id,res)) return;
     if (!/^[a-f0-9]{64}$/.test(String(req.query.requestHash||''))) {sendApiError(res,400,'INVALID_OPERATION_HASH','Provide the exact logical request hash');return;}
-    res.json(await taskElementService.readTaskReportOperation(req.params.id,req.params.key,taskElementActor(req),String(req.query.requestHash)));
+    const replay = await taskElementService.readTaskReportOperation(req.params.id,req.params.key,taskElementActor(req),String(req.query.requestHash));
+    res.json({ success: replay.success, taskId: replay.taskId, report: await narrowReportAnswer(req as AuthRequest, replay.report), operation: replay.operation });
   } catch(error) { if (sendReviewEvidenceBusy(res,error)) return; sendTaskElementError(res,error); }
 });
 
@@ -3050,8 +4813,147 @@ router.post('/:id/reports', idempotent('task.report.save'), async (req: Request,
     const key=req.get('Idempotency-Key');
     if (!key) { sendApiError(res,400,'IDEMPOTENCY_KEY_REQUIRED','Task Report saves require a logical operation key'); return; }
     const result = await taskElementService.saveTaskReport(req.params.id, req.body, taskElementActor(req),key);
-    res.status(req.body?.reportId ? 200 : 201).json(result);
+    res.status(req.body?.reportId ? 200 : 201).json({
+      success: result.success, taskId: result.taskId,
+      report: await narrowReportAnswer(req as AuthRequest, result.report), operation: result.operation,
+    });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
+    if (sendReviewEvidenceBusy(res, error)) return;
+    sendTaskElementError(res, error);
+  }
+});
+
+router.post('/:id/arm', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const task = await taskManager.updateTask(req.params.id, { autoStart: true }, requestActor(req));
+    res.json({ success: true, task: await narrowTaskAnswer(req as AuthRequest, task) });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError) { res.status(err.status).json(requestFaultBody(err)); return; }
+    const errorId = logCaughtFailure('[Tasks API] Error arming task:', err);
+    res.status(500).json({ success: false, code: 'TASK_ARM_FAILED', error: 'The task could not be armed', errorId });
+  }
+});
+
+router.post('/:id/park', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const task = await taskManager.updateTask(req.params.id, { autoStart: false }, requestActor(req));
+    res.json({ success: true, task: await narrowTaskAnswer(req as AuthRequest, task) });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError) { res.status(err.status).json(requestFaultBody(err)); return; }
+    const errorId = logCaughtFailure('[Tasks API] Error parking task:', err);
+    res.status(500).json({ success: false, code: 'TASK_PARK_FAILED', error: 'The task could not be parked', errorId });
+  }
+});
+
+router.post('/:id/rearm', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const task = await taskManager.rearmTask(req.params.id, requestActor(req));
+    res.json({ success: true, task: await narrowTaskAnswer(req as AuthRequest, task) });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError) { res.status(err.status).json(requestFaultBody(err)); return; }
+    const errorId = logCaughtFailure('[Tasks API] Error rearming task:', err);
+    res.status(500).json({ success: false, code: 'TASK_REARM_FAILED', error: 'The task could not be re-armed', errorId });
+  }
+});
+
+/**
+ * POST /tasks/:id/invoker-assertion — Runner identity A-3 pull statement.
+ * Caller: execution Connector principal or Agent in its subtree (`tasks:read`).
+ */
+router.post('/:id/invoker-assertion', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const authReq = req as AuthRequest;
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const rawBody = req.body ?? {};
+    if (typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      sendApiError(res, 400, 'INVALID_REQUEST', 'Request body must be a JSON object');
+      return;
+    }
+    const allowedKeys = new Set(['runId', 'ttlSeconds']);
+    if (Object.keys(rawBody).some((k) => !allowedKeys.has(k))) {
+      sendApiError(res, 400, 'INVALID_REQUEST', 'Unknown field in invoker assertion request');
+      return;
+    }
+    let runId: string | undefined;
+    if ((rawBody as any).runId !== undefined && (rawBody as any).runId !== null) {
+      if (typeof (rawBody as any).runId !== 'string' || !(rawBody as any).runId.trim() || (rawBody as any).runId.trim().length > 128) {
+        sendApiError(res, 400, 'INVALID_REQUEST', 'runId must be a non-empty string up to 128 characters', undefined, { field: 'runId' });
+        return;
+      }
+      runId = (rawBody as any).runId.trim();
+    }
+    let ttlSeconds: number | undefined;
+    if ((rawBody as any).ttlSeconds !== undefined && (rawBody as any).ttlSeconds !== null) {
+      if (typeof (rawBody as any).ttlSeconds !== 'number' || !Number.isInteger((rawBody as any).ttlSeconds)) {
+        sendApiError(res, 400, 'INVALID_INVOKER_TTL', 'ttlSeconds must be an integer between 1 and 300', undefined, { field: 'ttlSeconds' });
+        return;
+      }
+      ttlSeconds = (rawBody as any).ttlSeconds;
+    }
+    const headerReqId = typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'] : undefined;
+    const out = await invokerAssertionService.pullInvokerAssertion({
+      taskId: req.params.id,
+      callerPrincipalId: authReq.principal?.id ?? '',
+      issuer: knowledgeAssertionIssuer(authReq),
+      requestId: headerReqId,
+      runId,
+      ttlSeconds,
+      auditActor: auditActorFromRequest(authReq),
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    res.json({ success: true, ...out });
+  } catch (err) {
+    if (sendInvokerAssertionError(res, err)) return;
+    const errorId = logCaughtFailure('[Tasks API] Error issuing invoker assertion:', err);
+    res.status(500).json({ success: false, code: 'INVOKER_ASSERTION_FAILED', error: 'The invoker assertion could not be issued', errorId });
+  }
+});
+
+router.post('/:id/guide', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : (typeof req.body?.message === 'string' ? req.body.message.trim() : '');
+    if (!content) {
+      sendApiError(res, 400, 'INVALID_STREAM_CONTENT', 'content must be a non-empty string', undefined, { field: 'content' });
+      return;
+    }
+    const result = await taskElementService.append(req.params.id, {
+      content,
+      provenance: 'authored',
+      eventType: 'guidance',
+      metadata: { kind: 'guidance' },
+    }, taskElementActor(req));
+    const authReq = req as AuthRequest;
+    const metaRow = (await pool.query('SELECT project_id, owner_principal_id FROM tasks WHERE id = $1', [req.params.id])).rows[0];
+    if (metaRow) {
+      const client = await pool.connect();
+      try {
+        await feedEventService.emit(client, {
+          name: 'task.guidance',
+          objectType: 'task',
+          objectId: req.params.id,
+          actorPrincipalId: authReq.principal?.id ?? null,
+          actorHandle: authReq.principal?.handle ?? authReq.userId ?? null,
+          projectId: metaRow.project_id ?? null,
+          ownerPrincipalId: metaRow.owner_principal_id ?? null,
+          payload: { entryId: result.entry?.id ?? null },
+        });
+      } finally { client.release(); }
+    }
+    res.status(201).json({ success: true, ...result });
+  } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     sendTaskElementError(res, error);
   }
@@ -3069,6 +4971,7 @@ router.post('/:id/finish', async (req: Request, res: Response): Promise<void> =>
       ? { ...result, warning: verifierWarnings.map((entry) => entry.message).join('; '), warnings: verifierWarnings }
       : result);
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     sendTaskElementError(res, error);
   }
@@ -3077,9 +4980,10 @@ router.post('/:id/finish', async (req: Request, res: Response): Promise<void> =>
 router.post('/:id/references', idempotent('task.reference.create'), async (req: Request, res: Response): Promise<void> => {
   try {
     if (rejectInvalidTaskIdParam(req.params.id, res)) return;
-    const reference = await taskElementService.createReference(req.params.id, req.body || {}, taskElementActor(req));
+    const reference = await taskElementService.createReference(req.params.id, req.body || {}, taskElementActor(req), undefined, req as AuthRequest);
     res.status(req.body?.dryRun ? 200 : 201).json({ success: true, reference });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     sendTaskElementError(res, error);
   }
@@ -3146,6 +5050,7 @@ router.post('/:id/stream/:entryId/redact', async (req: Request, res: Response): 
     );
     res.json({ success: true, entry });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     sendTaskElementError(res, error);
   }
@@ -3158,8 +5063,10 @@ router.post('/:id/archive', async (req: Request, res: Response): Promise<void> =
       ? body.reason
       : (typeof body.archiveReason === 'string' ? body.archiveReason : undefined);
     const result = await taskManager.archiveTask(req.params.id, { reason }, requestActor(req));
-    res.json(result);
+    const { task: answeredTask, ...answer } = result;
+    res.json({ ...answer, task: await narrowTaskAnswer(req as AuthRequest, answeredTask) });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (sendTaskReportLinkRouteRequired(res, err)) return;
     if (sendLifecyclePolicyError(res, err)) return;
@@ -3217,16 +5124,46 @@ async function handleCompiledBrief(req: Request, res: Response): Promise<void> {
     res.status(404).json({ success: false, error: 'Task not found' });
     return;
   }
+  const briefGate = await taskContentConsentService.resolveBriefContentGate(consentCallerOf(req), task.id);
+  const briefEffectiveRoles = await taskRoleProfileService.computeTaskEffectiveRoles(task.id, pool);
+  // Card e8abb985 OL-2 (design §4.2): the Brief carries the same block, per reader (C2).
+  const briefDrift = await executionDriftService.readTaskNeedsAdjustment(pool, task.id, actorFromRequest(req as AuthRequest));
+  const briefDriftFields = {
+    executionNeedsAdjustment: briefDrift.executionNeedsAdjustment,
+    ...(Object.keys(briefDrift.roles).length > 0 ? { needsAdjustment: briefDrift.roles } : {}),
+  };
+  if (briefGate.hold) {
+    // §4.1 & §4.2: a Brief returns effective values only and never fills in defaults.
+    const model = req.body?.model ?? briefEffectiveRoles.implementer.model ?? null;
+    const thinking = req.body?.thinking ?? briefEffectiveRoles.implementer.effort ?? null;
+    res.json({
+      success: true,
+      brief: briefGate.briefNotice,
+      model,
+      thinking,
+      taskId: task.id,
+      format,
+      effectiveRoles: briefEffectiveRoles,
+      ...briefDriftFields,
+      tokenEstimate: Math.ceil(briefGate.briefNotice.length / 4),
+    });
+    return;
+  }
   let brief: string;
   try {
     // The compiler evaluates the CALLING principal's grants for referenced
     // Reports (strategy 2.3): the compile is a disclosure act by the caller.
+    if (briefDrift.executionNeedsAdjustment || Object.keys(briefDrift.roles).length > 0) {
+      (task as any).executionNeedsAdjustmentBlock = briefDriftFields;
+    }
     brief = await generateTaskPromptWithSkills(task, {
       actor: actorFromRequest(req as AuthRequest),
       inlineReports,
       tokenBudget,
+      knowledgeRequest: req as AuthRequest,
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     // Review 6fa91e28 F1: when Charter existence cannot be established the
     // Brief fails closed — a success response without the authority index
@@ -3286,9 +5223,9 @@ async function handleCompiledBrief(req: Request, res: Response): Promise<void> {
   if (format === 'agentsmd') {
     brief = renderAgentsMdShape(brief, task);
   }
-  const configuredDefaultModel = await getConfiguredDefaultModel('openai-codex/gpt-5.4');
-  const model = req.body?.model || task.model || configuredDefaultModel;
-  const thinking = req.body?.thinking || 'low';
+  // §4.1 & §4.2: a Brief returns effective values only and never fills in defaults.
+  const model = req.body?.model ?? briefEffectiveRoles.implementer.model ?? null;
+  const thinking = req.body?.thinking ?? briefEffectiveRoles.implementer.effort ?? null;
   res.json({
     success: true,
     brief,
@@ -3296,6 +5233,8 @@ async function handleCompiledBrief(req: Request, res: Response): Promise<void> {
     thinking,
     taskId: task.id,
     format,
+    effectiveRoles: briefEffectiveRoles,
+    ...briefDriftFields,
     tokenEstimate: Math.ceil(brief.length / 4),
   });
 }
@@ -3363,6 +5302,10 @@ router.post('/:id/claim', async (req: Request, res: Response): Promise<void> => 
       sendApiError(res, 409, 'TASK_NOT_ARMED', 'This Task is parked. Arm it explicitly before claiming it.', undefined, refusal);
       return;
     }
+    if (outcome === 'project_archived') {
+      sendApiError(res, 409, 'PROJECT_ARCHIVED', 'Project is archived; restore it before claiming this Task.', undefined, refusal);
+      return;
+    }
     if (outcome === 'dependency_blocked') {
       sendApiError(res, 409, 'TASK_DEPENDENCY_BLOCKED', 'This Task cannot be claimed until every dependency is semantically completed.', undefined, refusal);
       return;
@@ -3372,9 +5315,14 @@ router.post('/:id/claim', async (req: Request, res: Response): Promise<void> => 
       return;
     }
     const task = await taskManager.getTask(req.params.id);
-    res.json({ success: true, task, claim: { outcome } });
+    res.json({ success: true, task: await narrowTaskAnswer(req as AuthRequest, task), claim: { outcome } });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError) {
+      res.status(err.status).json(requestFaultBody(err));
+      return;
+    }
     const errorId = logCaughtFailure('[Tasks API] Error claiming task:', err);
     res.status(500).json({ success: false, error: 'The task could not be claimed', code: 'TASK_CLAIM_FAILED', errorId });
   }
@@ -3466,10 +5414,13 @@ router.post('/:id/recover', async (req: Request, res: Response): Promise<void> =
     }
     const task = await taskManager.getTask(req.params.id);
     res.json({
-      success: true, recovery: outcome, task,
+      success: true, recovery: outcome, task: await narrowTaskAnswer(req as AuthRequest, task),
       ...(await roleGrantExpiryReceipt(req.params.id, true, assigningActExpiry(resolved))),
+      ...(outcome.warnings?.length ? { warnings: outcome.warnings } : {}),
+      ...(outcome.cleared?.length ? { cleared: outcome.cleared } : {}),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof ProfileValidationError) {
       const errorId = logCaughtFailure('[Tasks API] meltdown-recovery reassignment refused', err);
@@ -3514,6 +5465,7 @@ router.post('/:id/release', async (req: Request, res: Response): Promise<void> =
       callerPrincipal.id,
       force,
       auditActorFromRequest(req as AuthRequest),
+      requestActor(req),
     );
     if (outcome === 'not_found') {
       res.status(404).json({ success: false, error: 'Task not found' });
@@ -3528,8 +5480,9 @@ router.post('/:id/release', async (req: Request, res: Response): Promise<void> =
       return;
     }
     const task = await taskManager.getTask(req.params.id);
-    res.json({ success: true, task });
+    res.json({ success: true, task: await narrowTaskAnswer(req as AuthRequest, task) });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Error releasing task:', err);
     res.status(500).json({ success: false, error: 'The task could not be released', code: 'TASK_RELEASE_FAILED', errorId });
@@ -3564,6 +5517,7 @@ router.get('/:id/session-status', async (req: Request, res: Response): Promise<v
     try {
       canonicalRuntimeSignals = await canonicalRuntimeSignalService.listTaskSignals(task.id);
     } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
       canonicalRuntimeError = 'canonical runtime lookup failed';
       logCaughtWarning('[Tasks API] Canonical runtime lookup failed', error);
@@ -3579,6 +5533,7 @@ router.get('/:id/session-status', async (req: Request, res: Response): Promise<v
     try {
       telemetryLiveness = await telemetryService.livenessForTask(task.id);
     } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
       logCaughtWarning('[Tasks API] Telemetry liveness lookup failed', error);
     }
@@ -3609,6 +5564,7 @@ router.get('/:id/session-status', async (req: Request, res: Response): Promise<v
       },
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Error getting session status:', err);
     res.status(500).json({
@@ -3638,6 +5594,7 @@ router.post('/:id/breakdown', async (req: Request, res: Response): Promise<void>
       method: result.method
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -3662,6 +5619,7 @@ router.post('/auto-archive', async (_req: Request, res: Response): Promise<void>
     const count = await taskManager.autoArchiveOldTasks();
     res.json({ success: true, archivedCount: count });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Error auto-archiving:', err);
     res.status(500).json({ 
@@ -3720,6 +5678,7 @@ router.get('/:id/dependencies', async (req: Request, res: Response): Promise<voi
       })),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof NotFoundFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -3782,6 +5741,7 @@ router.post('/:id/dependencies', async (req: Request, res: Response): Promise<vo
       })),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof DependencyValidationError) {
       res.status(400).json({ success: false, error: err.message, code: err.code, offendingIds: err.offendingIds });
@@ -3808,6 +5768,7 @@ router.delete('/:id/dependencies/:depTaskId', async (req: Request, res: Response
 
     res.json({ success: true, taskId: id, removed: depTaskId });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof NotFoundFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -3866,14 +5827,18 @@ router.post('/:id/subtasks', idempotent('task.subtask.create'), async (req: Requ
       getRequestAutomationRole(req),
       requestActor(req),
     );
+    const consentWarnings = await taskContentConsentService.warningsForSealedEdit(pool, { taskId: id, fields: ['subtasks'] });
     res.status(201).json({
       success: true,
-      task: created.task,
+      task: await narrowTaskAnswer(req as AuthRequest, created.task),
       subtaskId: created.subtaskId,
       position: created.position,
       subtask: created.task.subtasks.find((subtask) => subtask.id === created.subtaskId) ?? null,
+      ...(consentWarnings.length > 0 ? { warning: consentWarnings.map((w) => w.message).join('; '), warnings: consentWarnings } : {}),
     });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
+    if (sendContentConsentFault(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     if (error instanceof NotFoundFault || error instanceof ForbiddenFault || error instanceof ConflictFault || error instanceof InvalidRequestFault) {
       res.status(error.status).json({ success: false, code: error.code, error: error.message });
@@ -3905,8 +5870,16 @@ router.post('/:id/subtasks/reorder', idempotent('task.subtask.reorder'), async (
       return;
     }
     const task = await taskManager.reorderSubtasks(id, order as string[], requestActor(req));
-    res.json({ success: true, task, order: task.subtasks.map((subtask) => subtask.id) });
+    const consentWarnings = await taskContentConsentService.warningsForSealedEdit(pool, { taskId: id, fields: ['subtasks'] });
+    res.json({
+      success: true,
+      task: await narrowTaskAnswer(req as AuthRequest, task),
+      order: task.subtasks.map((subtask) => subtask.id),
+      ...(consentWarnings.length > 0 ? { warning: consentWarnings.map((w) => w.message).join('; '), warnings: consentWarnings } : {}),
+    });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
+    if (sendContentConsentFault(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     if (error instanceof NotFoundFault || error instanceof ForbiddenFault || error instanceof ConflictFault || error instanceof InvalidRequestFault) {
       res.status(error.status).json({ success: false, code: error.code, error: error.message });
@@ -3931,8 +5904,16 @@ router.patch('/:id/subtasks/by-id/:subtaskId/text', idempotent('task.subtask.tex
     const text = subtaskTextOf(req.body?.text, res);
     if (text === null) return;
     const task = await taskManager.updateSubtaskText(id, subtaskId, text, requestActor(req));
-    res.json({ success: true, task, subtaskId });
+    const consentWarnings = await taskContentConsentService.warningsForSealedEdit(pool, { taskId: id, fields: ['subtasks'] });
+    res.json({
+      success: true,
+      task: await narrowTaskAnswer(req as AuthRequest, task),
+      subtaskId,
+      ...(consentWarnings.length > 0 ? { warning: consentWarnings.map((w) => w.message).join('; '), warnings: consentWarnings } : {}),
+    });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
+    if (sendContentConsentFault(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     if (error instanceof NotFoundFault || error instanceof ForbiddenFault || error instanceof ConflictFault || error instanceof InvalidRequestFault) {
       res.status(error.status).json({ success: false, code: error.code, error: error.message });
@@ -3975,12 +5956,13 @@ router.patch('/:id/subtasks/by-id/:subtaskId/status', async (req: Request, res: 
     );
     res.json({
       success: true,
-      task,
+      task: await narrowTaskAnswer(req as AuthRequest, task),
       subtaskId,
       subtaskSummary: await (taskManager as any).getSubtaskSummaryAsync(id),
       hasBlocked: await (taskManager as any).hasBlockedSubtasks(id),
     });
   } catch (error) {
+    if (sendShepherdAcknowledgeError(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     if (error instanceof NotFoundFault || error instanceof ForbiddenFault || error instanceof ConflictFault) {
       res.status(error.status).json({ success: false, code: error.code, error: error.message });
@@ -4006,11 +5988,45 @@ function invalidSubtaskIdParam(subtaskId: string, res: Response): boolean {
  *  a concurrent reorder can never redirect the verb to a different Subtask.
  *  Optional body { reviewNote?, blockedReason? } (strings) is written in that
  *  same transaction; a malformed value is refused before any write. */
+router.post('/:id/subtasks/by-id/:subtaskId/escalate', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (await rejectNonReviewerAction(req, res, 'escalate subtasks')) return;
+    const { id, subtaskId } = req.params;
+    if (invalidSubtaskIdParam(subtaskId, res)) return;
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    if (!reason) {
+      res.status(400).json({ success: false, error: 'Escalation reason is required' });
+      return;
+    }
+    const parent = await taskManager.getTask(id);
+    if (!parent) { res.status(404).json({ success: false, error: 'Task not found' }); return; }
+    if (parent.status !== 'review') {
+      res.status(409).json({ success: false, code: 'SUBTASK_REVIEW_REQUIRES_TASK_REVIEW', error: 'Subtask verdicts wait until the parent Task enters review' });
+      return;
+    }
+    await taskManager.updateSubtaskStatusById(id, subtaskId, 'stuck', 'reviewer', reason, reason, requestActor(req));
+    const task = await taskReviewerService.escalateTask(id, reason, { feedActor: requestActor(req) });
+    res.json({ success: true, task: await narrowTaskAnswer(req as AuthRequest, task), subtaskId, subtaskSummary: await (taskManager as any).getSubtaskSummaryAsync(id) });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError) { res.status(err.status).json({ success: false, code: err.code, error: err.message }); return; }
+    const errorId = logCaughtFailure('[Tasks API] Error escalating subtask:', err);
+    res.status(500).json({ success: false, code: 'SUBTASK_ESCALATE_FAILED', error: 'The subtask could not be escalated', errorId });
+  }
+});
+
 router.post('/:id/subtasks/by-id/:subtaskId/approve', async (req: Request, res: Response): Promise<void> => {
   try {
     if (await rejectNonReviewerAction(req, res, 'approve subtasks')) return;
     const { id, subtaskId } = req.params;
     if (invalidSubtaskIdParam(subtaskId, res)) return;
+    const parentCheck = await taskManager.getTask(id);
+    if (!parentCheck) { res.status(404).json({ success: false, error: 'Task not found' }); return; }
+    if (!SUBTASK_VERDICT_PARENT_STATUSES.has(parentCheck.status)) {
+      res.status(409).json({ success: false, code: 'SUBTASK_REVIEW_REQUIRES_TASK_REVIEW', error: 'Subtask verdicts require the parent Task to be in progress or in review' });
+      return;
+    }
     const { reviewNote, blockedReason } = req.body || {};
     for (const [field, value] of [['reviewNote', reviewNote], ['blockedReason', blockedReason]] as const) {
       if (value !== undefined && typeof value !== 'string') {
@@ -4025,12 +6041,13 @@ router.post('/:id/subtasks/by-id/:subtaskId/approve', async (req: Request, res: 
         undefined, false, requestActor(req));
     res.json({
       success: true,
-      task,
+      task: await narrowTaskAnswer(req as AuthRequest, task),
       subtaskId,
       subtaskSummary: await (taskManager as any).getSubtaskSummaryAsync(id),
       allCompleted: await (taskManager as any).allSubtasksCompletedAsync(id),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof NotFoundFault || err instanceof ForbiddenFault || err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -4044,9 +6061,15 @@ router.post('/:id/subtasks/by-id/:subtaskId/approve', async (req: Request, res: 
 /** POST /tasks/:id/subtasks/by-id/:subtaskId/reject — stable-id alias. */
 router.post('/:id/subtasks/by-id/:subtaskId/reject', async (req: Request, res: Response): Promise<void> => {
   try {
-    if (rejectImplementationAgentOrchestratorAction(req, res, 'reject subtasks')) return;
+    if (await rejectNonReviewerAction(req, res, 'reject subtasks')) return;
     const { id, subtaskId } = req.params;
     if (invalidSubtaskIdParam(subtaskId, res)) return;
+    const parentCheck = await taskManager.getTask(id);
+    if (!parentCheck) { res.status(404).json({ success: false, error: 'Task not found' }); return; }
+    if (!SUBTASK_VERDICT_PARENT_STATUSES.has(parentCheck.status)) {
+      res.status(409).json({ success: false, code: 'SUBTASK_REVIEW_REQUIRES_TASK_REVIEW', error: 'Subtask verdicts require the parent Task to be in progress or in review' });
+      return;
+    }
     const { note } = req.body || {};
     const task = await taskManager.updateSubtaskStatusById(
       id, subtaskId, 'empty', 'orchestrator', note ? `REJECTED: ${note}` : undefined,
@@ -4054,11 +6077,12 @@ router.post('/:id/subtasks/by-id/:subtaskId/reject', async (req: Request, res: R
     );
     res.json({
       success: true,
-      task,
+      task: await narrowTaskAnswer(req as AuthRequest, task),
       subtaskId,
       subtaskSummary: await (taskManager as any).getSubtaskSummaryAsync(id),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof NotFoundFault || err instanceof ForbiddenFault || err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -4072,19 +6096,21 @@ router.post('/:id/subtasks/by-id/:subtaskId/reject', async (req: Request, res: R
 /** POST /tasks/:id/subtasks/by-id/:subtaskId/skip — stable-id alias. */
 router.post('/:id/subtasks/by-id/:subtaskId/skip', async (req: Request, res: Response): Promise<void> => {
   try {
-    if (rejectImplementationAgentOrchestratorAction(req, res, 'skip subtasks')) return;
+    if (await rejectNonSkipActor(req, res)) return;
     const { id, subtaskId } = req.params;
     if (invalidSubtaskIdParam(subtaskId, res)) return;
+    const skipNote = optionalSubtaskSkipNote(req.body);
     const task = await taskManager.updateSubtaskStatusById(id, subtaskId, 'skipped', 'orchestrator',
-      undefined, undefined, undefined, false, requestActor(req));
+      skipNote, undefined, undefined, false, requestActor(req));
     res.json({
       success: true,
-      task,
+      task: await narrowTaskAnswer(req as AuthRequest, task),
       subtaskId,
       subtaskSummary: await (taskManager as any).getSubtaskSummaryAsync(id),
       allCompleted: await (taskManager as any).allSubtasksCompletedAsync(id),
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof NotFoundFault || err instanceof ForbiddenFault || err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -4123,8 +6149,9 @@ router.put('/:id/subtasks/by-id/:subtaskId', async (req: Request, res: Response)
       blockingTasks: (await taskManager.getBlockingTasks(task.id)).map(t => ({ id: t.id, title: t.title })),
       dependentTasks: (await taskManager.getDependentTasks(task.id)).map(t => ({ id: t.id, title: t.title })),
     };
-    res.json({ success: true, task: taskWithDeps, subtaskId });
+    res.json({ success: true, task: await narrowTaskAnswer(req as AuthRequest, taskWithDeps), subtaskId });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof NotFoundFault || err instanceof ForbiddenFault || err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -4182,11 +6209,12 @@ router.patch('/:id/subtasks/:index/status', async (req: Request, res: Response):
     
     res.json({ 
       success: true, 
-      task,
+      task: await narrowTaskAnswer(req as AuthRequest, task),
       subtaskSummary,
       hasBlocked
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof NotFoundFault || err instanceof ForbiddenFault || err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -4243,8 +6271,9 @@ router.put('/:id/subtasks/:index', async (req: Request, res: Response): Promise<
       dependentTasks: (await taskManager.getDependentTasks(task.id)).map(t => ({ id: t.id, title: t.title })),
     };
     
-    res.json({ success: true, task: taskWithDeps });
+    res.json({ success: true, task: await narrowTaskAnswer(req as AuthRequest, taskWithDeps) });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof NotFoundFault || err instanceof ForbiddenFault || err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -4271,6 +6300,13 @@ router.post('/:id/subtasks/:index/approve', async (req: Request, res: Response):
       return;
     }
 
+    const parentCheck = await taskManager.getTask(id);
+    if (!parentCheck) { res.status(404).json({ success: false, error: 'Task not found' }); return; }
+    if (!SUBTASK_VERDICT_PARENT_STATUSES.has(parentCheck.status)) {
+      res.status(409).json({ success: false, code: 'SUBTASK_REVIEW_REQUIRES_TASK_REVIEW', error: 'Subtask verdicts require the parent Task to be in progress or in review' });
+      return;
+    }
+
     const task = await taskManager.approveSubtask(id, index, requestActor(req));
     
     // Get subtask summary (always use async version for DB)
@@ -4279,11 +6315,12 @@ router.post('/:id/subtasks/:index/approve', async (req: Request, res: Response):
     
     res.json({ 
       success: true, 
-      task,
+      task: await narrowTaskAnswer(req as AuthRequest, task),
       subtaskSummary,
       allCompleted
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof NotFoundFault || err instanceof ForbiddenFault || err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -4301,13 +6338,20 @@ router.post('/:id/subtasks/:index/approve', async (req: Request, res: Response):
 router.post('/:id/subtasks/:index/reject', async (req: Request, res: Response): Promise<void> => {
   try {
     markLegacySubtaskIndexRoute(res);
-    if (rejectImplementationAgentOrchestratorAction(req, res, 'reject subtasks')) return;
+    if (await rejectNonReviewerAction(req, res, 'reject subtasks')) return;
     const { id } = req.params;
     const index = parseInt(req.params.index, 10);
     const { note } = req.body;
 
     if (isNaN(index) || index < 0) {
       res.status(400).json({ success: false, error: 'Invalid subtask index' });
+      return;
+    }
+
+    const parentCheck = await taskManager.getTask(id);
+    if (!parentCheck) { res.status(404).json({ success: false, error: 'Task not found' }); return; }
+    if (!SUBTASK_VERDICT_PARENT_STATUSES.has(parentCheck.status)) {
+      res.status(409).json({ success: false, code: 'SUBTASK_REVIEW_REQUIRES_TASK_REVIEW', error: 'Subtask verdicts require the parent Task to be in progress or in review' });
       return;
     }
 
@@ -4318,10 +6362,11 @@ router.post('/:id/subtasks/:index/reject', async (req: Request, res: Response): 
     
     res.json({ 
       success: true, 
-      task,
+      task: await narrowTaskAnswer(req as AuthRequest, task),
       subtaskSummary
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof NotFoundFault || err instanceof ForbiddenFault || err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -4339,7 +6384,7 @@ router.post('/:id/subtasks/:index/reject', async (req: Request, res: Response): 
 router.post('/:id/subtasks/:index/skip', async (req: Request, res: Response): Promise<void> => {
   try {
     markLegacySubtaskIndexRoute(res);
-    if (rejectImplementationAgentOrchestratorAction(req, res, 'skip subtasks')) return;
+    if (await rejectNonSkipActor(req, res)) return;
     const { id } = req.params;
     const index = parseInt(req.params.index, 10);
 
@@ -4348,18 +6393,20 @@ router.post('/:id/subtasks/:index/skip', async (req: Request, res: Response): Pr
       return;
     }
 
-    const task = await taskManager.skipSubtask(id, index, requestActor(req));
+    const skipNote = optionalSubtaskSkipNote(req.body);
+    const task = await taskManager.skipSubtask(id, index, requestActor(req), requestActor(req), skipNote);
     
     const subtaskSummary = await (taskManager as any).getSubtaskSummaryAsync(id);
     const allCompleted = await (taskManager as any).allSubtasksCompletedAsync(id);
     
     res.json({ 
       success: true, 
-      task,
+      task: await narrowTaskAnswer(req as AuthRequest, task),
       subtaskSummary,
       allCompleted
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     if (err instanceof NotFoundFault || err instanceof ForbiddenFault || err instanceof ConflictFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -4398,6 +6445,7 @@ router.get('/:id/subtasks/summary', async (req: Request, res: Response): Promise
       hasBlocked
     });
   } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
     if (sendReviewEvidenceBusy(res, err)) return;
     const errorId = logCaughtFailure('[Tasks API] Error getting subtask summary:', err);
     res.status(500).json({ 

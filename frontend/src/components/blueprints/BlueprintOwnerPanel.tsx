@@ -4,9 +4,11 @@ import type { BlueprintDetail } from '../../types/blueprint';
 import { authenticatedFetch } from '../../utils/auth';
 import { sendWithStepUpRetry } from '../../utils/stepUpChallenge';
 import { useStepUpRetry } from '../access/useStepUpRetry';
-import { useMyPrincipal } from '../../hooks/usePrincipals';
+import { useMyPrincipal, usePrincipals } from '../../hooks/usePrincipals';
+import { isRawPrincipalUuid } from './blueprintUseModel';
 import { Button } from '../Button';
-import { Select } from '../ui/Select';
+import { IdentityPicker } from '../principals/IdentityPicker';
+import { PrincipalName } from '../principals/principalDirectory';
 import './BlueprintOwnerPanel.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -24,6 +26,22 @@ interface OwnerCandidate {
 
 export const BlueprintOwnerPanel: React.FC<BlueprintOwnerPanelProps> = ({ blueprint, onChanged }) => {
   const { me, scopes } = useMyPrincipal();
+  const canTransfer = useMemo(() => {
+    const isAdmin = Array.isArray(scopes) && (scopes.includes('root') || scopes.includes('blueprints:admin'));
+    const isHumanOwner = Boolean(me?.id && blueprint.ownerPrincipalId && me.id.toLowerCase() === blueprint.ownerPrincipalId.toLowerCase());
+    return isAdmin || isHumanOwner;
+  }, [scopes, me?.id, blueprint.ownerPrincipalId]);
+  const { principals } = usePrincipals({
+    enabled: Boolean(
+      canTransfer
+      && blueprint.ownerPrincipalId
+      && (!blueprint.ownerDisplayName || isRawPrincipalUuid(blueprint.ownerDisplayName)),
+    ),
+  });
+  const directory = useMemo(
+    () => new Map(principals.map((p) => [p.id, { ...p, displayName: p.displayName ?? null }])),
+    [principals],
+  );
   const { askForToken, retryDialog } = useStepUpRetry(
     'Confirm your identity once more to transfer accountable Blueprint ownership.',
   );
@@ -34,12 +52,6 @@ export const BlueprintOwnerPanel: React.FC<BlueprintOwnerPanelProps> = ({ bluepr
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
-
-  const canTransfer = useMemo(() => {
-    const isAdmin = Array.isArray(scopes) && (scopes.includes('root') || scopes.includes('blueprints:admin'));
-    const isHumanOwner = Boolean(me?.id && blueprint.ownerPrincipalId && me.id.toLowerCase() === blueprint.ownerPrincipalId.toLowerCase());
-    return isAdmin || isHumanOwner;
-  }, [scopes, me?.id, blueprint.ownerPrincipalId]);
 
   useEffect(() => {
     if (!canTransfer || !formOpen) return;
@@ -76,12 +88,23 @@ export const BlueprintOwnerPanel: React.FC<BlueprintOwnerPanelProps> = ({ bluepr
 
   const ownerDisplay = useMemo(() => {
     if (!blueprint.ownerPrincipalId) return 'Unassigned (Global admin governed)';
-    if (blueprint.ownerDisplayName) {
-      return blueprint.ownerKind === 'group' ? `${blueprint.ownerDisplayName} (Group)` : blueprint.ownerDisplayName;
+    if (blueprint.ownerDisplayName && !isRawPrincipalUuid(blueprint.ownerDisplayName)) {
+      const trimmed = blueprint.ownerDisplayName.trim();
+      if (trimmed) {
+        return blueprint.ownerKind === 'group' ? `${trimmed} (Group)` : trimmed;
+      }
     }
     const found = candidates.find((c) => c.id.toLowerCase() === blueprint.ownerPrincipalId?.toLowerCase());
-    return found ? found.label : blueprint.ownerPrincipalId;
-  }, [blueprint.ownerPrincipalId, blueprint.ownerDisplayName, blueprint.ownerKind, candidates]);
+    if (found && !isRawPrincipalUuid(found.label)) {
+      return found.kind === 'group' ? `${found.label} (Group)` : found.label;
+    }
+    const dirEntry = directory.get(blueprint.ownerPrincipalId);
+    const dirLabel = (dirEntry?.displayName || dirEntry?.handle || '').trim();
+    if (!dirLabel || isRawPrincipalUuid(dirLabel)) {
+      return 'Owner undisclosed';
+    }
+    return <PrincipalName id={blueprint.ownerPrincipalId} directory={directory} />;
+  }, [blueprint.ownerPrincipalId, blueprint.ownerDisplayName, blueprint.ownerKind, candidates, directory]);
 
   const transferOwner = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -150,19 +173,20 @@ export const BlueprintOwnerPanel: React.FC<BlueprintOwnerPanelProps> = ({ bluepr
         <form className="blueprint-owner-panel-form" onSubmit={transferOwner}>
           <div className="blueprint-owner-panel-field">
             <label htmlFor="blueprint-owner-select">New accountable owner</label>
-            <Select
+            <IdentityPicker
               id="blueprint-owner-select"
               value={nextOwnerId}
               disabled={saving || loadingCandidates}
-              onChange={(e) => setNextOwnerId(e.target.value)}
-            >
-              <option value="">{loadingCandidates ? 'Loading owners...' : 'Select owner...'}</option>
-              {candidates.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.label} ({c.kind})
-                </option>
-              ))}
-            </Select>
+              onChange={setNextOwnerId}
+              searchPlaceholder="Search people or groups…"
+              placeholder={loadingCandidates ? 'Loading owners...' : 'Select owner...'}
+              leadingOptions={[{ value: '', label: loadingCandidates ? 'Loading owners...' : 'Select owner...' }]}
+              candidates={candidates.map((c) => ({
+                id: c.id, kind: c.kind === 'group' ? 'group' : 'human', handle: c.label, displayName: c.label, status: 'active', parentPrincipalId: null,
+                ownerKind: c.kind,
+              }))}
+              labelFor={(c) => `${c.handle} (${c.ownerKind})`}
+            />
           </div>
           <div className="blueprint-owner-panel-field">
             <label htmlFor="blueprint-owner-reason">Reason</label>

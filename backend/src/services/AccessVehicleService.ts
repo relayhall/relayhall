@@ -41,7 +41,12 @@ import { RequestFaultError } from '../utils/httpErrors';
 import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
 import { auditService, type AuditActor } from './AuditService';
-import { feedEventService, type FeedObjectType } from './FeedEventService';
+import { feedEventService, type FeedEventInput, type FeedObjectType } from './FeedEventService';
+
+async function emitOrDeferFeed(client: VehicleClient, event: FeedEventInput, deferFeedEvents?: FeedEventInput[]): Promise<void> {
+  if (deferFeedEvents) { deferFeedEvents.push(event); return; }
+  await feedEventService.emit(client, event);
+}
 import { delegationService, type DelegationChain } from './DelegationService';
 import { accessProfileService, type ProfileRule } from './AccessProfileService';
 import { authorizationRepository } from './AuthorizationRepository';
@@ -363,6 +368,7 @@ export class AccessVehicleService {
        * created here starts with it; a shared row is recomputed by the
        * caller once every link of the act is in place. */
       expiresAt: string | null;
+      deferFeedEvents?: FeedEventInput[];
     },
   ): Promise<VehicleTarget> {
     // Warrants live by their own expiry; assignment and role links carry a date.
@@ -413,7 +419,7 @@ export class AccessVehicleService {
       // wildcard has no single object to emit for) — the exact rule
       // GrantService.create applies.
       if (input.resourceId && FEED_OBJECT_TYPES.has(input.resourceType)) {
-        await feedEventService.emit(client, {
+        await emitOrDeferFeed(client, {
           name: `${input.resourceType}.acl_changed`,
           objectType: input.resourceType as FeedObjectType,
           objectId: input.resourceId,
@@ -421,7 +427,7 @@ export class AccessVehicleService {
           actorHandle: input.actor.handle ?? null,
           ownerPrincipalId: input.granteeId,
           payload: {},
-        });
+        }, input.deferFeedEvents);
       }
     }
 
@@ -598,6 +604,7 @@ export class AccessVehicleService {
     grantId: string,
     actor: AuditActor,
     context: { taskId: string; reason: string },
+    deferFeedEvents?: FeedEventInput[],
   ): Promise<boolean> {
     const state = await client.query(
       `SELECT g.provenance,
@@ -635,7 +642,7 @@ export class AccessVehicleService {
     if (updated.resource_id && FEED_OBJECT_TYPES.has(String(updated.resource_type))) {
       // A changed expiry changes who can read the object and when, so it is
       // an ACL change like any other (RH-P3.C1); content-free by constraint.
-      await feedEventService.emit(client, {
+      await emitOrDeferFeed(client, {
         name: `${updated.resource_type}.acl_changed`,
         objectType: String(updated.resource_type) as FeedObjectType,
         objectId: String(updated.resource_id),
@@ -643,7 +650,7 @@ export class AccessVehicleService {
         actorHandle: actor.handle ?? null,
         ownerPrincipalId: String(updated.grantee_id),
         payload: {},
-      });
+      }, deferFeedEvents);
     }
     return true;
   }
@@ -999,6 +1006,7 @@ export class AccessVehicleService {
     actor: AuditActor; assigner: AuthorizationActor;
     roleGrantExpiry?: RoleGrantExpiryRequest;
     credentialExpiresAt?: string;
+    deferFeedEvents?: FeedEventInput[];
   }): Promise<VehicleTarget[]> {
     const task = (await client.query(
       `SELECT phase_id, status FROM tasks WHERE id = $1 FOR UPDATE`, [input.taskId],
@@ -1059,11 +1067,12 @@ export class AccessVehicleService {
           granteeId: input.principalId, resourceType: reference.resourceType,
           resourceId: reference.resourceId, verb, vehicleKind: 'role',
           role: input.role, warrantId: null, actor: input.actor, expiresAt: expiry ?? null,
+          deferFeedEvents: input.deferFeedEvents,
         }));
     }
     for (const target of targets) {
       await this.recomputeRowExpiry(client, target.targetId, input.actor,
-        { taskId: input.taskId, reason: 'AZ-A10 role assignment' });
+        { taskId: input.taskId, reason: 'AZ-A10 role assignment' }, input.deferFeedEvents);
     }
     return targets;
   }
@@ -1071,7 +1080,7 @@ export class AccessVehicleService {
   /** Remove only one role's links. Shared rows survive through other roles or
    * tasks and keep the maximum date of their remaining links. */
   async detachRole(client: VehicleClient, taskId: string, role: TaskGrantRole,
-    actor: AuditActor, reason: string, holderId?: string): Promise<void> {
+    actor: AuditActor, reason: string, holderId?: string, deferFeedEvents?: FeedEventInput[]): Promise<void> {
     await this.lockTaskReferenceTargets(client, taskId);
     const links = await client.query(
       `DELETE FROM access_vehicle_links WHERE task_id = $1 AND vehicle_kind = 'role' AND role = $2
@@ -1087,9 +1096,9 @@ export class AccessVehicleService {
       );
       if (remaining.rows.length) {
         if (link.target_kind === 'grant') await this.recomputeRowExpiry(
-          client, String(link.target_id), actor, { taskId, reason });
+          client, String(link.target_id), actor, { taskId, reason }, deferFeedEvents);
       } else {
-        await this.dropTarget(client, link, actor, reason);
+        await this.dropTarget(client, link, actor, reason, deferFeedEvents);
       }
     }
   }
@@ -1146,7 +1155,7 @@ export class AccessVehicleService {
   }
 
   async redateRole(client: VehicleClient, taskId: string, role: TaskGrantRole,
-    holderId: string, requested: RoleGrantExpiryRequest, actor: AuditActor): Promise<void> {
+    holderId: string, requested: RoleGrantExpiryRequest, actor: AuditActor, deferFeedEvents?: FeedEventInput[]): Promise<void> {
     const holder = (await client.query('SELECT kind FROM principals WHERE id = $1', [holderId])).rows[0];
     if (holder?.kind === 'agent') {
       throw err(422, 'ROLE_AGENT_EXPIRY_FOLLOWS_CREDENTIAL',
@@ -1162,7 +1171,7 @@ export class AccessVehicleService {
       [taskId, role, expiry.applied, holderId],
     );
     for (const row of changed.rows) await this.recomputeRowExpiry(client, String(row.target_id), actor,
-      { taskId, reason: 'AZ-A10 role assigning act changed its date' });
+      { taskId, reason: 'AZ-A10 role assigning act changed its date' }, deferFeedEvents);
   }
 
   // ── the public act ──────────────────────────────────────────────────
@@ -1338,6 +1347,7 @@ export class AccessVehicleService {
     link: { target_kind: string; target_id: string; landed_on_principal_id: string },
     actor: AuditActor,
     reason: string,
+    deferFeedEvents?: FeedEventInput[],
   ): Promise<number> {
     if (link.target_kind === 'grant') {
       // The provenance guard is the second half of the D4 promise: even if
@@ -1358,7 +1368,7 @@ export class AccessVehicleService {
         },
       }, client as PoolClient);
       if (row.resource_id && FEED_OBJECT_TYPES.has(String(row.resource_type))) {
-        await feedEventService.emit(client, {
+        await emitOrDeferFeed(client, {
           name: `${row.resource_type}.acl_changed`,
           objectType: String(row.resource_type) as FeedObjectType,
           objectId: String(row.resource_id),
@@ -1368,7 +1378,7 @@ export class AccessVehicleService {
           // so the content-free event still reaches them (C1 round 2, F3).
           ownerPrincipalId: String(row.grantee_id),
           payload: {},
-        });
+        }, deferFeedEvents);
       }
       return 1;
     }
@@ -1689,6 +1699,34 @@ export class AccessVehicleService {
    * DEATH", so every link this warrant holds is reaped here — terminal
    * tasks included, since their assignment is no longer carrying anything.
    */
+  /** Mirror task unassignment onto the worker role profile row and clear its naming record. */
+  private async clearImplementerProfileOnUnassign(
+    client: VehicleClient,
+    taskId: string,
+    actorPrincipalId: string | null,
+  ): Promise<void> {
+    await client.query(
+      `UPDATE task_role_profiles
+          SET service_id = NULL,
+              descriptor_version = NULL,
+              unit_ref = NULL,
+              unit_inputs = '{}'::jsonb,
+              options = '{}'::jsonb,
+              parameters = '{}'::jsonb,
+              -- card ad038133 round 2 (B4): the Warrant goes with the assignment it carried.
+              warrant_id = NULL,
+              set_by_principal_id = COALESCE($2::uuid, set_by_principal_id),
+              revision = gen_random_uuid(),
+              updated_at = NOW()
+        WHERE task_id = $1 AND role = 'implementer'`,
+      [taskId, actorPrincipalId],
+    );
+    await client.query(
+      `DELETE FROM task_role_namings WHERE target_type = 'task' AND target_id = $1::uuid AND role = 'implementer'`,
+      [taskId],
+    );
+  }
+
   async releaseWarrant(
     client: VehicleClient,
     warrantId: string,
@@ -1722,6 +1760,7 @@ export class AccessVehicleService {
           WHERE id = $1`,
         [taskId],
       );
+      await this.clearImplementerProfileOnUnassign(client, taskId, actor.principalId ?? null);
       await auditService.record({
         action: 'task.execution_unassign', actor, resourceType: 'task', resourceId: taskId,
         metadata: { automatic: true, reason, warrantId },
@@ -1743,6 +1782,7 @@ export class AccessVehicleService {
       else {
         await client.query(`UPDATE tasks SET execution_service_id=NULL, execution_profile=NULL,
           execution_descriptor_version=NULL, execution_warrant_id=NULL WHERE id=$1`, [taskId]);
+        await this.clearImplementerProfileOnUnassign(client, taskId, actor.principalId ?? null);
         if (!unassigned.includes(taskId)) {
           await auditService.record({action: 'task.execution_unassign', actor, resourceType: 'task', resourceId: taskId,
             metadata: {automatic:true, reason, warrantId}}, client as PoolClient);
@@ -1755,9 +1795,13 @@ export class AccessVehicleService {
   }
 
   /** The two-way linkage the R5 UI renders: what carries THIS task. */
-  async linksForTask(taskId: string): Promise<Array<Record<string, unknown>>> {
+  async linksForTask(
+    taskId: string,
+    canSeeWarrant?: (holderPrincipalId: string | null) => Promise<boolean>,
+  ): Promise<Array<Record<string, unknown>>> {
     const result = await pool.query(
       `SELECT l.id, l.vehicle_kind, l.warrant_id, w.name AS warrant_name, w.status AS warrant_status,
+              w.holder_principal_id AS warrant_holder_principal_id,
               l.target_kind, l.target_id, l.created_by_vehicle,
               l.assignee_principal_id, l.landed_on_principal_id,
               lp.handle AS landed_on_handle,
@@ -1781,12 +1825,16 @@ export class AccessVehicleService {
     // carries the assignment's access; `createdByAssignment` says whether
     // the assignment created this row — which is exactly what decides
     // whether it may ever remove it (owner default D4).
-    return result.rows.map((row) => ({
+    return Promise.all(result.rows.map(async (row) => {
+      const showWarrant = !canSeeWarrant || !row.warrant_id
+        ? true
+        : await canSeeWarrant(row.warrant_holder_principal_id ? String(row.warrant_holder_principal_id) : null);
+      return {
       id: String(row.id),
       carriedBy: row.vehicle_kind === 'warrant' ? 'warrant' : row.vehicle_kind === 'role' ? 'role' : 'grant',
-      warrantId: row.warrant_id ? String(row.warrant_id) : null,
-      warrantName: row.warrant_name ?? null,
-      warrantStatus: row.warrant_status ?? null,
+      warrantId: showWarrant && row.warrant_id ? String(row.warrant_id) : null,
+      warrantName: showWarrant ? (row.warrant_name ?? null) : null,
+      warrantStatus: showWarrant ? (row.warrant_status ?? null) : null,
       targetKind: row.target_kind,
       targetId: String(row.target_id),
       createdByAssignment: Boolean(row.created_by_vehicle),
@@ -1807,6 +1855,7 @@ export class AccessVehicleService {
       expired: row.row_expired === true,
       profileId: row.profile_id ? String(row.profile_id) : null,
       profileName: row.profile_name ?? null,
+    };
     }));
   }
 

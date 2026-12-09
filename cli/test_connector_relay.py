@@ -302,6 +302,126 @@ def test_the_relay_keeps_counts_and_codes_only(relay, board, tmp_path):
     assert [p.name for p in tmp_path.iterdir() if p.is_file()] == ["relay-state.json"]  # no spool
 
 
+# ── the board's partial success (card 8da753a7) ─────────────────────────────────
+
+def _varint(value):
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        out.append(byte | (0x80 if value else 0))
+        if not value:
+            return bytes(out)
+
+
+def protobuf_partial(rejected, message):
+    """An ExportLogsServiceResponse as the board encodes it (otlpSuccessBody): field 1 { 1: count, 2: message }."""
+    text = message.encode()
+    inner = (b"\x08" + _varint(rejected) if rejected else b"") + (b"\x12" + _varint(len(text)) + text if text else b"")
+    return b"\x0a" + _varint(len(inner)) + inner
+
+
+def test_a_protobuf_partial_success_is_counted_by_the_boards_codes(relay, board, tmp_path):
+    board.otlp_answers.append((200, protobuf_partial(7, "5 OTLP_PRODUCT_NOT_DECLARED; 2 OTLP_CHANNEL_NOT_TRANSLATED"),
+                               relay_module.PROTOBUF))
+    post(relay.port, LOGS, b"\x0a\x00", content_type="application/x-protobuf")
+    relay.forward_once()
+    assert relay.counts["forwarded"] == 1 and relay.counts["dropped"] == {}
+    assert relay.counts["rejectedRecords"] == 7
+    assert relay.counts["rejectedBy"] == {"OTLP_PRODUCT_NOT_DECLARED": 5, "OTLP_CHANNEL_NOT_TRANSLATED": 2}
+    state = json.loads((tmp_path / "relay-state.json").read_text())
+    assert state["rejectedRecords"] == 7 and state["rejectedBy"] == relay.counts["rejectedBy"]
+    line = relay_module.state_line(tmp_path)
+    assert "7 record(s) the board did not keep (OTLP_PRODUCT_NOT_DECLARED 5, OTLP_CHANNEL_NOT_TRANSLATED 2)" in line
+
+
+def test_a_json_partial_success_is_counted_by_the_boards_codes(relay, board):
+    board.otlp_answers.append((200, json.dumps({"partialSuccess": {
+        "rejectedLogRecords": "3", "errorMessage": "3 OTLP_PRODUCT_NOT_DECLARED"}}).encode(), relay_module.JSON_TYPE))
+    post(relay.port, LOGS, json.dumps(export(3)).encode())
+    relay.forward_once()
+    assert relay.counts["rejectedRecords"] == 3
+    assert relay.counts["rejectedBy"] == {"OTLP_PRODUCT_NOT_DECLARED": 3}
+
+
+def test_a_full_success_counts_no_rejection_for_either_encoding(relay, board):
+    post(relay.port, LOGS, b"\x0a\x00", content_type="application/x-protobuf")
+    post(relay.port, LOGS, json.dumps(export()).encode())
+    relay.forward_once()
+    relay.forward_once()
+    assert relay.counts["forwarded"] == 2
+    assert (relay.counts["rejectedRecords"], relay.counts["rejectedBy"]) == (0, {})
+
+
+def test_a_refusal_message_without_codes_is_counted_unnamed_so_the_counts_add_up(relay, board):
+    board.otlp_answers.append((200, protobuf_partial(4, "1 OTLP_NO_TRANSLATION; three were bad"), relay_module.PROTOBUF))
+    post(relay.port, LOGS, b"\x0a\x00", content_type="application/x-protobuf")
+    relay.forward_once()
+    assert relay.counts["rejectedBy"] == {"OTLP_NO_TRANSLATION": 1, "UNNAMED": 3}
+    assert sum(relay.counts["rejectedBy"].values()) == relay.counts["rejectedRecords"] == 4
+
+
+HTML = b"<!DOCTYPE html><html><body>proxy page</body></html>"
+
+
+@pytest.mark.parametrize("content_type", ["text/html", relay_module.JSON_TYPE])
+def test_an_unreadable_json_success_body_counts_the_batch_unconfirmed(relay, board, content_type):
+    board.otlp_answers.append((200, HTML, content_type))
+    post(relay.port, LOGS, json.dumps(export(3)).encode())
+    relay.forward_once()
+    assert relay.counts["forwarded"] == 1 and relay.counts["dropped"] == {}
+    assert relay.counts["rejectedRecords"] == 3
+    assert relay.counts["rejectedBy"] == {"UNPARSEABLE_SUCCESS_BODY": 3}
+
+
+@pytest.mark.parametrize("body", [b'"ok"', b"[1]"])
+def test_a_json_success_that_is_not_an_object_counts_the_batch_unconfirmed(relay, board, body):
+    board.otlp_answers.append((200, body, relay_module.JSON_TYPE))
+    post(relay.port, LOGS, json.dumps(export(2)).encode())
+    relay.forward_once()
+    assert relay.counts["rejectedBy"] == {"UNPARSEABLE_SUCCESS_BODY": 2}
+
+
+@pytest.mark.parametrize("content_type", ["text/html", relay_module.PROTOBUF])
+def test_an_unreadable_protobuf_success_body_counts_each_export_unconfirmed(relay, board, content_type):
+    board.otlp_answers.append((200, HTML, content_type))
+    post(relay.port, LOGS, b"\x0a\x00", content_type="application/x-protobuf")
+    relay.forward_once()
+    assert relay.counts["forwarded"] == 1
+    assert (relay.counts["rejectedRecords"], relay.counts["rejectedBy"]) == (1, {"UNPARSEABLE_SUCCESS_BODY": 1})
+
+
+def test_an_empty_success_body_stays_a_full_success(relay, board):
+    board.otlp_answers.append((200, b"", relay_module.PROTOBUF))
+    board.otlp_answers.append((200, b"", relay_module.JSON_TYPE))
+    post(relay.port, LOGS, b"\x0a\x00", content_type="application/x-protobuf")
+    post(relay.port, LOGS, json.dumps(export(2)).encode())
+    relay.forward_once()
+    relay.forward_once()
+    assert (relay.counts["forwarded"], relay.counts["rejectedRecords"], relay.counts["rejectedBy"]) == (2, 0, {})
+
+
+@pytest.mark.parametrize("body", [b"", b"\x0a", b"\x0a\x05\x08", b"\xff\xff\xff", b"\x0b\x00"])
+def test_a_malformed_protobuf_answer_is_no_partial_success(body):
+    assert relay_module.protobuf_partial_success(body) is None
+
+
+def test_the_protobuf_reader_matches_the_boards_encoding():
+    assert relay_module.protobuf_partial_success(protobuf_partial(300, "300 OTLP_PRODUCT_NOT_DECLARED")) == {
+        "partialSuccess": {"rejectedLogRecords": "300", "errorMessage": "300 OTLP_PRODUCT_NOT_DECLARED"}}
+    assert relay_module.protobuf_partial_success(protobuf_partial(0, "")) == {
+        "partialSuccess": {"rejectedLogRecords": "0", "errorMessage": ""}}
+
+
+def test_the_rejected_codes_stay_bounded(relay, board):
+    many = "; ".join(f"1 CODE_{i:03d}" for i in range(40))
+    board.otlp_answers.append((200, protobuf_partial(40, many), relay_module.PROTOBUF))
+    post(relay.port, LOGS, b"\x0a\x00", content_type="application/x-protobuf")
+    relay.forward_once()
+    assert len(relay.counts["rejectedBy"]) <= relay_module.REJECTED_BY_MAX_CODES + 1
+    assert sum(relay.counts["rejectedBy"].values()) == 40
+
+
 def test_the_forwarder_sends_at_most_one_request_per_interval(board, tmp_path):
     relay = make_relay(board, tmp_path, interval=0.3)
     relay._wait = lambda seconds: relay.stopping.wait(seconds)

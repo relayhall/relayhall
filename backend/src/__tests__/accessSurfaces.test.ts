@@ -146,6 +146,51 @@ describe('route families are derived from the routers, not from a hand list', ()
     expect(familyRequirement({ method: 'GET', path: '/access-profiles/what-if' })).toBe(ROOT_SCOPE);
   });
 
+  it('resolves every registered protected family cleanly without parameter-sample collisions (7a6666d8 / 365cc772)', async () => {
+    const families = enumerateProtectedRouteFamilies();
+    const { RULES, requiredScopeFor } = require('../utils/scopeMap');
+    const { FAMILY_PARAM_SAMPLE, familySamplePath } = require('../utils/routeFamilies');
+    for (const rule of RULES) {
+      expect(rule.pattern.source.startsWith('^')).toBe(true);
+      expect(rule.pattern.source).not.toContain(FAMILY_PARAM_SAMPLE);
+    }
+    for (const family of families) {
+      expect(family.requirement).toBe(requiredScopeFor(family.method, familySamplePath(family.path)));
+    }
+    for (const literal of [
+      ['GET', '/principals/me'],
+      ['GET', '/principals/remediation-queue'],
+      ['GET', '/access-profiles/what-if'],
+      ['GET', '/groups/directory-sync'],
+      ['POST', '/grants/bulk-revoke'],
+      ['GET', '/connector-holds/self'],
+      ['GET', '/connector-holds/enrolment'],
+      ['GET', '/object-access/shareable-targets'],
+      ['GET', '/tools/areas'],
+      ['GET', '/warrants/suggestions'],
+      ['GET', '/tasks/next'],
+      ['GET', '/tasks/current'],
+    ] as const) {
+      expect(families.some((f) => f.method === literal[0] && f.path === literal[1])).toBe(true);
+    }
+    // Authority-mutation surfaces remain refused by the arm even when DB would grant configure.
+    for (const key of AUTHORITY_MUTATION_SURFACE_KEYS) {
+      db.queries = [];
+      db.script = [() => ({ rows: [{ can_read: true, can_write: true }] })];
+      const decision = await accessSurfaceService.armDecision(
+        { principalId: ID(9), authMethod: 'session' },
+        surface({ id: ID(2), key, writeFamilies: ['POST /grants', 'POST /principals', 'POST /access-profiles'] }),
+        'write',
+      );
+      expect(decision).toEqual({
+        admitted: false,
+        level: 'none',
+        refusal: 'AUTHORITY_MUTATION_SURFACE',
+      });
+      expect(db.queries).toEqual([]);
+    }
+  });
+
   it('a family answers only its own method, and inherits path-spelling immunity', () => {
     expect(familyMatchesRequest('GET /webhooks', 'GET', '/webhooks')).toBe(true);
     expect(familyMatchesRequest('GET /webhooks', 'POST', '/webhooks')).toBe(false);
@@ -410,6 +455,7 @@ describe('authority-mutation surfaces are governable, unbundled, and outside the
     expect(RULE_FOUR_ARM_CARD).toBe('3e76cfcc');
   });
 
+  describe('EVADABLE BACKSTOP (71108f97 / 6cd12685 / E1158): static migration-109 seed-census literals — non-authoritative, executable PG16 proof is setgovSeedProjectionLive.test.ts', () => {
   /**
    * ROUND-3 REGRESSION `c179b66b`.
    *
@@ -1169,15 +1215,14 @@ describe('authority-mutation surfaces are governable, unbundled, and outside the
     expect(membershipStatements(commented).filter((entry) => entry.kind === 'membership')).toHaveLength(2);
   });
 
-  it('SEED NOTE: the EXECUTABLE proof of this claim is the live drill, not this control', () => {
-    // A1 round 4 asked for migration execution into a disposable schema. That
-    // is not available in a jest suite with a mock pool, and it already exists
-    // where it can: the live drill runs `database/init.sql` then `npm run
-    // migrate` against a real disposable PostgreSQL, then asserts
-    // `contract (database is migration 109)` — the DATABASE rows equal this
-    // migration's parsed seed — and D21 (i) asserts the runtime membership. So
-    // this control is the static BACKSTOP that catches a seed edit without a
-    // database, and the executable proof is elsewhere by design.
+  it('SEED NOTE: EVADABLE BACKSTOP only — executable PG16 proof is setgovSeedProjectionLive.test.ts', () => {
+    // Per SETGOV 6cd12685 and E1158 (Q10), this static regex/containment block
+    // is retained strictly as an EVADABLE BACKSTOP (fast-tier literal check).
+    // The authoritative proof executes the real migrations and compares live
+    // PostgreSQL 16 rows (`access_surfaces`, `access_bundle_members`,
+    // `access_profile_rules`, `access_profile_assignments`, `grants`) in
+    // `backend/src/__tests__/setgovSeedProjectionLive.test.ts` +
+    // `scripts/setgov-seed-projection-oracle.mjs` (`npm run test:setgov-seed-projection`).
     expect(MIGRATION).toContain('access_bundle_members');
     // Ruling 70af4d82 §1.1's four, transcribed once at the top of this block
     // and asserted here against the ratified spelling, so the two cannot drift.
@@ -1185,6 +1230,17 @@ describe('authority-mutation surfaces are governable, unbundled, and outside the
       'settings.appearance', 'settings.connector-owner-plane',
       'settings.model-catalogue', 'settings.webhooks',
     ]);
+  });
+
+  it('SEED KNOWN-LIMIT (71108f97): IS FALSE satisfies surfaceSelectionIsBounded (proving why PG16 is authoritative)', () => {
+    const anchor = "       AND s.key IN ('settings.appearance', 'settings.webhooks',\n"
+      + "                     'settings.model-catalogue', 'settings.connector-owner-plane')";
+    expect(MIGRATION).toContain(anchor);
+    const evaded = MIGRATION.replace(anchor, `${anchor} IS FALSE`);
+    const assign = projectionStatements(evaded).find((entry) => entry.kind === 'assign');
+    expect(assign).toBeDefined();
+    expect(surfaceSelectionIsBounded(assign!.statement, codeOf(assign!.statement))).toBe(true);
+  });
   });
 
   it('THE ARM RETURNS BEFORE IT COMPUTES A LEVEL, and refuses exactly as the route ceiling did', async () => {
@@ -1453,5 +1509,207 @@ describe('card 549cc51f: the Shared-area writers surface (migration 157, E299 th
     });
     const findings = accessSurfaceService.censusFindings([...seededPair(), row]);
     expect(findings.filter((finding) => /shared-writers/.test(finding))).toEqual([]);
+  });
+});
+
+
+describe('E1534 / SETGOV SQL-migration-backed catalogue census guard', () => {
+  function splitTopLevelSqlItems(listText: string): string[] {
+    const items: string[] = [];
+    let current = '';
+    let inString = false;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    for (let i = 0; i < listText.length; i += 1) {
+      const ch = listText[i];
+      if (inString) {
+        current += ch;
+        if (ch === "'" && listText[i + 1] === "'") {
+          current += "'";
+          i += 1;
+        } else if (ch === "'") {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === "'") { inString = true; current += ch; continue; }
+      if (ch === '(') parenDepth += 1;
+      else if (ch === ')') parenDepth -= 1;
+      else if (ch === '[') bracketDepth += 1;
+      else if (ch === ']') bracketDepth -= 1;
+      if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+        items.push(current.trim());
+        current = '';
+      } else {
+        current += ch;
+      }
+    }
+    if (current.trim()) items.push(current.trim());
+    return items;
+  }
+
+  function parseSqlStringLiteral(expr: string): string | null {
+    const trimmed = expr.trim();
+    if (/^NULL$/i.test(trimmed)) return null;
+    const match = /^'((?:''|[^'])*)'(?:::[a-z0-9_]+)?$/i.exec(trimmed);
+    if (!match) throw new Error(`Unsupported SQL string expression: ${trimmed}`);
+    return match[1].replace(/''/g, "'");
+  }
+
+  function parseSqlStringArray(expr: string): string[] {
+    const trimmed = expr.trim();
+    if (/^'\{\}'(?:::text\[\])?$/.test(trimmed)) return [];
+    const match = /^ARRAY\s*\[([\s\S]*?)\](?:::text\[\])?$/i.exec(trimmed);
+    if (!match) throw new Error(`Unsupported SQL ARRAY expression: ${trimmed}`);
+    return splitTopLevelSqlItems(match[1]).map((item) => {
+      const parsed = parseSqlStringLiteral(item);
+      if (parsed === null) throw new Error(`Unexpected NULL inside SQL array: ${trimmed}`);
+      return parsed;
+    });
+  }
+
+  function stripSqlCommentsAndDollars(sql: string): string {
+    return sql.replace(/--[^\n]*/g, '');
+  }
+
+  function loadMigratedAccessSurfaces(): AccessSurfaceRecord[] {
+    const migrationsDir = join(__dirname, '..', 'migrations');
+    const files = readdirSync(migrationsDir).filter((name) => name.endsWith('.sql')).sort();
+    const byKey = new Map<string, AccessSurfaceRecord>();
+    let seq = 100;
+
+    for (const file of files) {
+      const raw = readFileSync(join(migrationsDir, file), 'utf8');
+      const code = stripSqlCommentsAndDollars(raw);
+      if (!/\baccess_surfaces\b/i.test(code)) continue;
+
+      // 1. Parse INSERT INTO access_surfaces (key, label, governance, locked_reference, read_families, write_families, excluded_families, menu_path, origin) VALUES ...
+      const insertRe = /INSERT\s+INTO\s+access_surfaces\s*\(\s*key\s*,\s*label\s*,\s*governance\s*,\s*locked_reference\s*,\s*read_families\s*,\s*write_families\s*,\s*excluded_families\s*,\s*menu_path\s*,\s*origin\s*\)\s*VALUES\s*([\s\S]*?)(?=ON\s+CONFLICT|;)/gi;
+      let matchedAnyWrite = false;
+      for (const insertMatch of code.matchAll(insertRe)) {
+        matchedAnyWrite = true;
+        const tupleTexts = splitTopLevelSqlItems(insertMatch[1]);
+        for (const tupleText of tupleTexts) {
+          const innerMatch = /^\(([\s\S]*)\)$/.exec(tupleText.trim());
+          if (!innerMatch) throw new Error(`Malformed INSERT tuple in ${file}: ${tupleText}`);
+          const cols = splitTopLevelSqlItems(innerMatch[1]);
+          if (cols.length !== 9) throw new Error(`Expected 9 columns in ${file}, got ${cols.length}`);
+          const key = parseSqlStringLiteral(cols[0])!;
+          const label = parseSqlStringLiteral(cols[1])!;
+          const governance = parseSqlStringLiteral(cols[2])! as AccessSurfaceRecord['governance'];
+          const lockedReference = parseSqlStringLiteral(cols[3]);
+          const readFamilies = parseSqlStringArray(cols[4]);
+          const writeFamilies = parseSqlStringArray(cols[5]);
+          const excludedJson = parseSqlStringLiteral(cols[6])!;
+          const menuPath = parseSqlStringLiteral(cols[7]);
+          const origin = parseSqlStringLiteral(cols[8])! as AccessSurfaceRecord['origin'];
+          seq += 1;
+          byKey.set(key, {
+            id: `00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`,
+            key,
+            label,
+            governance,
+            lockedReference,
+            readFamilies,
+            writeFamilies,
+            excludedFamilies: JSON.parse(excludedJson),
+            menuPath,
+            origin,
+            pluginName: null,
+            retiredAt: null,
+          });
+        }
+      }
+
+      // 2. Parse additive UPDATE access_surfaces statements (142, 148, 159, 205 style).
+      const updateRe = /UPDATE\s+access_surfaces\b[\s\S]*?;/gi;
+      for (const updateMatch of code.matchAll(updateRe)) {
+        matchedAnyWrite = true;
+        const stmt = updateMatch[0];
+        const keyMatch = /\bWHERE\s+(?:s\.)?key\s*=\s*'([^']+)'/i.exec(stmt);
+        if (!keyMatch) throw new Error(`UPDATE access_surfaces without WHERE key in ${file}: ${stmt}`);
+        const target = byKey.get(keyMatch[1]);
+        if (!target) throw new Error(`UPDATE references unknown key ${keyMatch[1]} in ${file}`);
+
+        const readMatch = /\bread_families\s*=\s*(?:s\.)?read_families\s*\|\|\s*ARRAY\(\s*SELECT\s+family\s+FROM\s+unnest\((ARRAY\[[\s\S]*?\](?:::text\[\])?)\)/i.exec(stmt);
+        if (readMatch) {
+          for (const f of parseSqlStringArray(readMatch[1])) {
+            if (!target.readFamilies.includes(f)) target.readFamilies.push(f);
+          }
+        }
+        const writeMatch = /\bwrite_families\s*=\s*(?:s\.)?write_families\s*\|\|\s*ARRAY\(\s*SELECT\s+family\s+FROM\s+unnest\((ARRAY\[[\s\S]*?\](?:::text\[\])?)\)/i.exec(stmt);
+        if (writeMatch) {
+          for (const f of parseSqlStringArray(writeMatch[1])) {
+            if (!target.writeFamilies.includes(f)) target.writeFamilies.push(f);
+          }
+        }
+        const menuMatch = /\bSET\s+menu_path\s*=\s*'([^']+)'/i.exec(stmt);
+        if (menuMatch) target.menuPath = menuMatch[1];
+        const labelMatch = /\bSET\s+label\s*=\s*'([^']+)'/i.exec(stmt);
+        if (labelMatch) target.label = labelMatch[1];
+        if (!readMatch && !writeMatch && !menuMatch && !labelMatch) {
+          throw new Error(`Unrecognized UPDATE access_surfaces shape in ${file}: ${stmt}`);
+        }
+      }
+
+      // Catch unrecognized writes (outside DDL/comments/non-write table references such as 131_pristine_install_identity_cleanup).
+      const hasRawMutation = /\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:public\.)?access_surfaces\b/i.test(code);
+      if (hasRawMutation && !matchedAnyWrite) {
+        throw new Error(`Migration ${file} mutates access_surfaces in an unrecognized SQL shape`);
+      }
+    }
+
+    return Array.from(byKey.values());
+  }
+
+  it('SQL migrations + UNGOVERNED_ROOT_FAMILIES pass AccessSurfaceService.censusFindings with zero missing root routes', () => {
+    const migratedSurfaces = loadMigratedAccessSurfaces();
+    expect(migratedSurfaces.length).toBeGreaterThanOrEqual(14);
+
+    // 239_appearance_v2_enterprise.sql must NOT expand settings.appearance bundles.
+    const migration239 = readFileSync(join(__dirname, '..', 'migrations', '239_appearance_v2_enterprise.sql'), 'utf8');
+    expect(/\baccess_surfaces\b/i.test(migration239)).toBe(false);
+    const appearance = migratedSurfaces.find((s) => s.key === 'settings.appearance');
+    expect(appearance?.writeFamilies).toEqual([
+      'POST /appearance/assets/:kind',
+      'POST /appearance/reset',
+      'POST /appearance/versions/:versionNo/revert',
+      'PUT /appearance',
+    ]);
+
+    // All 5 E1534 appearance admin routes are explicitly declared in UNGOVERNED_ROOT_FAMILIES.
+    const ungovernedKeys = new Set(UNGOVERNED_ROOT_FAMILIES.map((e) => e.family));
+    for (const family of [
+      'DELETE /appearance/assets/:kind',
+      'PUT /appearance/custom-css',
+      'DELETE /appearance/custom-css',
+      'PUT /appearance/custom-js',
+      'DELETE /appearance/custom-js',
+    ]) {
+      expect(ungovernedKeys.has(family)).toBe(true);
+    }
+
+    // Live-equivalent startup census against the complete SQL-seeded catalogue must yield []
+    // (lockedMemberKeys is [] because no locked surface belongs to any access_bundle_members row).
+    const findings = accessSurfaceService.censusFindings(migratedSurfaces, []);
+    expect(findings).toEqual([]);
+
+    // Explicit set cover check across every ROOT_SCOPE family in the protected router tree.
+    const coveredBySql = new Set(migratedSurfaces.flatMap((s) => [...s.readFamilies, ...s.writeFamilies]));
+    const uncoveredRoot = enumerateProtectedRouteFamilies()
+      .filter((f) => f.requirement === ROOT_SCOPE)
+      .filter((f) => !coveredBySql.has(f.key) && !ungovernedKeys.has(f.key))
+      .map((f) => f.key);
+    expect(uncoveredRoot).toEqual([]);
+
+    // Negative control: omitting a seeded root family from SQL surfaces trips the census immediately.
+    const strippedAppearance = migratedSurfaces.map((s) => (
+      s.key === 'settings.appearance'
+        ? { ...s, writeFamilies: s.writeFamilies.filter((f) => f !== 'PUT /appearance') }
+        : s
+    ));
+    expect(accessSurfaceService.censusFindings(strippedAppearance, [])).toContain(
+      "root-gated family 'PUT /appearance' is in no Access surface and not in UNGOVERNED_ROOT_FAMILIES",
+    );
   });
 });

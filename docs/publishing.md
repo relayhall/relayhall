@@ -59,6 +59,13 @@ A production push additionally requires all of:
   commit;
 - `RELAYHALL_PUBLICATION_APPROVED_RECEIPT_SHA256` matching the reviewed,
   mode-`0600` dry-run receipt;
+- a configured deployment residue pattern set
+  (`RELAYHALL_RESIDUE_PATTERNS`, `RELAYHALL_RESIDUE_PATTERNS_FILE`, or a
+  repo-root `.residue-patterns.local.json`) passed to
+  `scripts/check-public-residue.py --require-deployment-patterns` (both
+  `--push` and `--initial-bundle` fail closed with exit code `2` without one,
+  while plain default dry-run / `--test-push` without patterns runs generic checks
+  only);
 - a short-lived `GITHUB_TOKEN` supplied through the environment.
 
 The token is moved into a temporary mode-`0600` file, removed from the process

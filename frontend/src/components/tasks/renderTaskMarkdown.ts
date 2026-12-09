@@ -1,5 +1,5 @@
 import { marked } from 'marked';
-import { sanitizeRenderedHtml } from '../../utils/renderMarkdown';
+import { wrapAndSanitizeMarkdownHtml } from '../../utils/renderMarkdown';
 import { isBrowserNavigableUrl } from './taskDetailSections';
 
 const DASHBOARD_BASE = (import.meta.env.BASE_URL || '/').replace(/\/$/, '');
@@ -20,5 +20,5 @@ export function renderTaskMarkdown(markdown: string): string {
     return `<a href="#" data-file-link="${href}"${attrs}>`;
   });
   // Load-bearing stored-XSS floor: nothing may transform the HTML after this.
-  return sanitizeRenderedHtml(rewritten);
+  return wrapAndSanitizeMarkdownHtml(rewritten);
 }

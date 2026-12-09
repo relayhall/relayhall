@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useId, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import { Copy, RefreshCw } from 'lucide-react';
+import { Copy, FileText, RefreshCw } from 'lucide-react';
 import { Button } from './Button';
 import { IconButton } from './ui/IconButton';
 import { Select } from './ui/Select';
@@ -33,19 +33,39 @@ export function ContextPreview({ children, ...element }: Props & { children: Rea
   return <PreviewDisclosure.Provider value={{ element, open, regionId, setOpen, toggle, close }}>{children}</PreviewDisclosure.Provider>;
 }
 
-function usePreviewDisclosure() {
+export function usePreviewDisclosure() {
   const disclosure = useContext(PreviewDisclosure);
   if (!disclosure) throw new Error('Context preview controls require ContextPreview.');
   return disclosure;
 }
 
-export function ContextPreviewTrigger({ size = 'compact', className }: { size?: 'compact' | 'standard'; className?: string }) {
+export function ContextPreviewTrigger({
+  size = 'compact',
+  className,
+  iconOnly = false,
+}: {
+  size?: 'compact' | 'standard';
+  className?: string;
+  iconOnly?: boolean;
+}) {
   const { open, regionId, toggle, close } = usePreviewDisclosure();
+  const label = open ? 'Hide context' : 'View context';
   return <span className="element-context-trigger" onKeyDown={event => {
     if (event.key === 'Escape' && open) { event.stopPropagation(); close(); }
   }}>
-    <Button variant="secondary" size={size} className={className} ariaExpanded={open} ariaControls={regionId} onClick={toggle}>
-      {open ? 'Hide context' : 'View context'}
+    <Button
+      variant="secondary"
+      size={size}
+      className={[className, iconOnly ? 'task-header-btn--icon-only' : ''].filter(Boolean).join(' ')}
+      icon={<FileText size={16} aria-hidden="true" />}
+      ariaExpanded={open}
+      ariaControls={regionId}
+      ariaLabel={label}
+      title={label}
+      labelTip={iconOnly}
+      onClick={toggle}
+    >
+      {label}
     </Button>
   </span>;
 }

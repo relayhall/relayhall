@@ -18,6 +18,7 @@
  */
 import express, { Router, Request, Response } from 'express';
 import type { AuthRequest } from '../middleware/auth';
+import { pollReadCache } from '../middleware/pollCache';
 import {
   telemetryService,
   TELEMETRY_FRAME_KINDS,
@@ -43,6 +44,15 @@ import { auditService } from '../services/AuditService';
 import { logCaughtFailure, logCaughtWarning } from '../utils/secretSafeLog';
 import { actorFromRequest } from '../middleware/sharedAuthorization';
 import {
+  decodeSessionCursor,
+  isTelemetrySeriesBy,
+  isTelemetrySeriesRange,
+  TELEMETRY_SERIES_BY,
+  TELEMETRY_SERIES_ESTATE_BY,
+  TELEMETRY_SERIES_RANGES,
+  TelemetryInvalidSeriesParameterError,
+  TelemetryRollupsNotReadyError,
+  TelemetrySeriesRowBoundExceededError,
   telemetryProjectionService,
   telemetrySessionKeyString,
   type TelemetrySessionKey,
@@ -55,10 +65,27 @@ import { filterAuthorizedResources } from '../middleware/sharedAuthorization';
 import { scopesSatisfy } from '../utils/scopeMap';
 import {
   describeTelemetryReadScope,
+  parseTelemetryWhose,
   telemetryReadScopeFor,
+  telemetryScopeForWhose,
   type TelemetryReadScope,
+  type TelemetryWhose,
+  type TelemetryWhoseScope,
 } from '../services/TelemetryReadScope';
 import { isTelemetryPseudonym } from '../utils/telemetryPepper';
+import {
+  parseStatsFilters,
+  resolveStatsFilters,
+  statsAudienceFor,
+  statsAudienceLabel,
+  statsRefusal,
+  STATS_ESTATE_REQUIRED,
+  type StatsFilterRequest,
+  type StatsFilters,
+  type StatsRefusal,
+  type StatsScopes,
+} from '../services/StatsAudience';
+import { pool as mainPool, telemetryReadPool } from '../db/connection';
 import { registerOtlpRoutes } from './telemetryOtlp';
 import {
   collectorHealthOf,
@@ -71,6 +98,80 @@ import { usageQuotaService } from '../services/UsageQuotaService';
 import { validateUsageQuota } from '../types/UsageQuota';
 import { activePluginAccount } from '../services/PluginAccountScope';
 import { pluginMetricsService, validateServiceMetrics } from '../services/PluginMetricsService';
+const BACKFILL_RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+const BACKFILL_MIN_TIMESTAMP_MS = Date.UTC(2020, 0, 1);
+const BACKFILL_FUTURE_SKEW_MS = 60_000;
+
+function parseIngestMode(
+  req: Request,
+): { ok: true; backfill: boolean } | { ok: false; code: string; message: string } {
+  const raw = req.query.mode;
+  if (raw === undefined || raw === '') return { ok: true, backfill: false };
+  if (raw === 'backfill') return { ok: true, backfill: true };
+  return {
+    ok: false,
+    code: 'INVALID_INGEST_MODE',
+    message: "mode must be 'backfill' when supplied",
+  };
+}
+
+function resolveBackfillObservedAt(
+  record: unknown,
+  nowMs: number = Date.now(),
+): { ok: true; observedAt: Date } | { ok: false; code: string; field: string; message: string } {
+  if (record === null || typeof record !== 'object' || Array.isArray(record)) {
+    return {
+      ok: false,
+      code: 'BACKFILL_OCCURRED_AT_REQUIRED',
+      field: 'occurred_at',
+      message: 'Historical backfill events must carry occurred_at',
+    };
+  }
+  const occurredAt = (record as { occurred_at?: unknown }).occurred_at;
+  if (typeof occurredAt !== 'string' || occurredAt.trim().length === 0) {
+    return {
+      ok: false,
+      code: 'BACKFILL_OCCURRED_AT_REQUIRED',
+      field: 'occurred_at',
+      message: 'Historical backfill events must carry occurred_at',
+    };
+  }
+  if (!BACKFILL_RFC3339_RE.test(occurredAt)) {
+    return {
+      ok: false,
+      code: 'INVALID_ENVELOPE',
+      field: 'occurred_at',
+      message: 'occurred_at must be an RFC3339 timestamp',
+    };
+  }
+  const parsedMs = Date.parse(occurredAt);
+  if (!Number.isFinite(parsedMs)) {
+    return {
+      ok: false,
+      code: 'INVALID_ENVELOPE',
+      field: 'occurred_at',
+      message: 'occurred_at must be a valid timestamp',
+    };
+  }
+  if (parsedMs > nowMs + BACKFILL_FUTURE_SKEW_MS) {
+    return {
+      ok: false,
+      code: 'BACKFILL_FUTURE_TIMESTAMP',
+      field: 'occurred_at',
+      message: 'Historical backfill occurred_at must not be in the future',
+    };
+  }
+  if (parsedMs < BACKFILL_MIN_TIMESTAMP_MS) {
+    return {
+      ok: false,
+      code: 'BACKFILL_TIMESTAMP_OUT_OF_RANGE',
+      field: 'occurred_at',
+      message: 'Historical backfill occurred_at must be on or after 2020-01-01T00:00:00Z',
+    };
+  }
+  return { ok: true, observedAt: new Date(parsedMs) };
+}
+
 const router = Router();
 
 router.post('/service-metrics', async (req: Request,res:Response) => {
@@ -88,7 +189,7 @@ router.post('/service-metrics', async (req: Request,res:Response) => {
   }catch(err){const errorId=logCaughtFailure('[Telemetry] service metrics failed',err);res.status(503).json({code:'METRICS_UNAVAILABLE',errorId});}
 });
 
-router.get('/quotas', async (req: Request, res: Response) => {
+router.get('/quotas', pollReadCache('telemetry-quotas', { groups: ['telemetry'] }), async (req: Request, res: Response) => {
   try {
     const accountId = await activePluginAccount(req as AuthRequest);
     if (!accountId) { res.status(403).json({code:'ACCOUNT_REQUIRED'}); return; }
@@ -238,6 +339,12 @@ router.post('/events', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    const mode = parseIngestMode(req);
+    if (!mode.ok) {
+      res.status(400).json({ success: false, code: mode.code, error: mode.message });
+      return;
+    }
+
     const body = req.body ?? {};
     const product = typeof body?.source?.product === 'string' ? body.source.product : null;
 
@@ -279,7 +386,20 @@ router.post('/events', async (req: Request, res: Response): Promise<void> => {
     // ---- 4. the ONE normalization entry point (candidate A) ------------
     // 1.2: the attribution gate for correlation.task_ids is built from THIS
     // request's authenticated actor and runs inside the store before policy.
+    let observedAt: Date | undefined;
+    if (mode.backfill) {
+      const clock = resolveBackfillObservedAt(body);
+      if (!clock.ok) {
+        await recordNativeHealth(derived.binding.connectorId, {
+          accepted: 0, duplicates: 0, rejectedBy: { [clock.code]: 1 },
+        });
+        res.status(400).json({ success: false, code: clock.code, field: clock.field, error: clock.message });
+        return;
+      }
+      observedAt = clock.observedAt;
+    }
     const outcome = await telemetryEnvelopeStore.store(derived.binding, body, {
+      ...(observedAt ? { observedAt } : {}),
       resolveAuthorizedTaskIds: taskAttributionAuthorityService.resolverFor(
         authReq.authorizationActor ?? actorFromRequest(authReq)),
     });
@@ -403,6 +523,12 @@ router.post(
         return;
       }
 
+      const mode = parseIngestMode(req);
+      if (!mode.ok) {
+        res.status(400).json({ success: false, code: mode.code, error: mode.message });
+        return;
+      }
+
       // ---- 2. the body must BE a batch ------------------------------------
       // `express.text()` only populates a string for the types it is mounted
       // for, so anything else arrives as an object and is refused by media
@@ -509,7 +635,18 @@ router.post(
           continue;
         }
 
+        let observedAt: Date | undefined;
+        if (mode.backfill) {
+          const clock = resolveBackfillObservedAt(record);
+          if (!clock.ok) {
+            refused += 1;
+            results.push({ index: line.index, accepted: false, code: clock.code, field: clock.field });
+            continue;
+          }
+          observedAt = clock.observedAt;
+        }
         const outcome = await telemetryEnvelopeStore.store(derived.binding, record, {
+          ...(observedAt ? { observedAt } : {}),
           resolveAuthorizedTaskIds: attribution,
         });
         if (outcome.accepted && !outcome.duplicate) await recordCollectorHealth(derived.binding.connectorId, outcome.record);
@@ -588,9 +725,12 @@ router.post(
  * references). `telemetry-contents:read`, its selector machinery and its
  * per-read audit are TW5 scope, and this card does not claim any of it exists.
  */
-router.get('/presence', async (req: Request, res: Response): Promise<void> => {
-  await serveProjection(req, res, 'presence', async (scope) => {
-    const sources = await telemetryProjectionService.presence(scope, projectionOptions(req));
+router.get('/presence', pollReadCache('telemetry-presence', { groups: ['telemetry'] }), async (req: Request, res: Response): Promise<void> => {
+  const whose = whoseOption(req, res);
+  if (!whose) return;
+  await serveProjection(req, res, 'presence', async (scope, view) => {
+    const rows = await telemetryProjectionService.presence(scope, projectionOptions(req));
+    const sources = await withOwningAccount(rows, view, (row) => row.accountId);
     // Design v3 section 3.3 item 3: each source row carries its Connector's
     // adapter health, read from session_adapter_health under the SAME
     // narrowing — never derived from the envelope groups alone. Only the
@@ -598,15 +738,26 @@ router.get('/presence', async (req: Request, res: Response): Promise<void> => {
     // and check times move on every request, a replayed batch included, and
     // the presence projection is pinned to move on nothing a replay can do.
     // The full rows are GET /telemetry/adapter-health.
-    const health = sources.length > 0 ? await telemetryAdapterHealthService.healthForConnectors(scope) : [];
+    const [health, activeBySource] = sources.length > 0
+      ? await Promise.all([
+          telemetryAdapterHealthService.healthForConnectors(scope),
+          telemetryProjectionService.activeSessionCounts(scope),
+        ])
+      : [[], new Map<string, number>()];
     const byConnector = new Map(health.map((h) => [h.connectorId, h.adapters.map((adapter) => ({
       source: adapter.source,
       status: adapter.status,
       reasonCode: adapter.reasonCode,
       lastErrorCode: adapter.lastErrorCode,
     }))]));
-    return { sources: sources.map((source) => ({ ...source, adapterHealth: byConnector.get(source.connectorId) ?? [] })) };
-  });
+    return {
+      sources: sources.map((source) => ({
+        ...source,
+        activeSessionCount: activeBySource.get(`${source.connectorId}:${source.sourceProduct}`) ?? 0,
+        adapterHealth: byConnector.get(source.connectorId) ?? [],
+      })),
+    };
+  }, whose);
 });
 
 /**
@@ -616,7 +767,7 @@ router.get('/presence', async (req: Request, res: Response): Promise<void> => {
  * Connector that has never written an envelope. `services:read`, narrowed like
  * every read on this router.
  */
-router.get('/adapter-health', async (req: Request, res: Response): Promise<void> => {
+router.get('/adapter-health', pollReadCache('telemetry-adapter-health', { groups: ['telemetry'] }), async (req: Request, res: Response): Promise<void> => {
   await serveProjection(req, res, 'adapter-health', async (scope) => ({
     observedAt: new Date().toISOString(),
     connectors: await telemetryAdapterHealthService.healthForConnectors(scope, { limit: numericQuery(req.query.limit) }),
@@ -641,7 +792,9 @@ router.get('/adapter-health', async (req: Request, res: Response): Promise<void>
  * narrowing, so the scope, the refusal and the concealment are the ones every
  * other read route has.
  */
-router.get('/sessions', async (req: Request, res: Response): Promise<void> => {
+router.get('/sessions', pollReadCache('telemetry-sessions', { groups: ['telemetry'] }), async (req: Request, res: Response): Promise<void> => {
+  const whose = whoseOption(req, res);
+  if (!whose) return;
   const options = sessionListOptions(req);
   if (!options) {
     res.status(400).json({
@@ -653,16 +806,54 @@ router.get('/sessions', async (req: Request, res: Response): Promise<void> => {
     });
     return;
   }
-  await serveProjection(req, res, 'sessions', async (scope) => {
+  if (req.query.cursor !== undefined && req.query.cursor !== '') {
+    const rawCursor = Array.isArray(req.query.cursor) ? req.query.cursor[0] : req.query.cursor;
+    const decoded = typeof rawCursor === 'string' ? decodeSessionCursor(rawCursor) : null;
+    if (!decoded) {
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_SESSION_CURSOR',
+        error: 'cursor must be a valid session pagination token.',
+      });
+      return;
+    }
+    options.cursor = decoded;
+  }
+  await serveProjection(req, res, 'sessions', async (scope, view) => {
     const page = await telemetryProjectionService.sessions(scope, options);
+    // The SAME narrowed scope reads the links, so a row's linked Tasks never
+    // come from a wider read than the row itself.
     const linked = await linkedTasksFor(req, scope, page.sessions);
+    const owners = view.whose === 'all'
+      ? await telemetryProjectionService.sessionAccounts(scope, page.sessions)
+      : null;
+    const sessions = page.sessions.map((session) => ({
+      ...session, linkedTasks: linked.get(telemetrySessionKeyString(session)) ?? [],
+    }));
     return {
       ...page,
-      sessions: page.sessions.map((session) => ({
-        ...session, linkedTasks: linked.get(telemetrySessionKeyString(session)) ?? [],
-      })),
+      sessions: await withOwningAccount(sessions, view,
+        (session) => owners?.get(telemetrySessionKeyString(session)) ?? null),
     };
-  });
+  }, whose);
+});
+
+router.get('/sessions/counts', pollReadCache('telemetry-sessions-counts', { groups: ['telemetry'] }), async (req: Request, res: Response): Promise<void> => {
+  const whose = whoseOption(req, res);
+  if (!whose) return;
+  const options = sessionListOptions(req);
+  if (!options) {
+    res.status(400).json({
+      success: false,
+      code: 'INVALID_SESSION_FILTER',
+      error:
+        'connectorId must be a UUID and sourceProduct must match the ingest product grammar '
+        + 'when either filter is given.',
+    });
+    return;
+  }
+  await serveProjection(req, res, 'sessions-counts', (scope) =>
+    telemetryProjectionService.sessionsCounts(scope, options), whose);
 });
 
 /**
@@ -685,7 +876,7 @@ router.get('/sessions', async (req: Request, res: Response): Promise<void> => {
  * surface. A WRONG-but-well-formed connector or product lands on that same
  * arm, so guessing at the other two members discloses nothing either.
  */
-router.get('/sessions/:sessionRef', async (req: Request, res: Response): Promise<void> => {
+router.get('/sessions/:sessionRef', pollReadCache('telemetry-session', { groups: ['telemetry'] }), async (req: Request, res: Response): Promise<void> => {
   const sessionRef = String(req.params.sessionRef ?? '');
   const connectorId = stringQuery(req.query.connectorId);
   const sourceProduct = stringQuery(req.query.sourceProduct);
@@ -745,9 +936,32 @@ function stringQuery(value: unknown): string | null {
   return typeof raw === 'string' && raw.length > 0 && raw.length <= 256 ? raw : null;
 }
 
-router.get('/stats', async (req: Request, res: Response): Promise<void> => {
-  await serveProjection(req, res, 'stats', (scope) =>
-    telemetryProjectionService.stats(scope, projectionOptions(req)));
+router.get('/stats', pollReadCache('telemetry-stats', { groups: ['telemetry'] }), async (req: Request, res: Response): Promise<void> => {
+  await serveStatsProjection(req, res, 'stats', null, (scopes, filters) =>
+    telemetryProjectionService.stats(scopes.statsScope, scopes.ownScope, { ...projectionOptions(req), filters }));
+});
+
+function seriesStringParam(raw: unknown): string | undefined | null {
+  if (raw === undefined || raw === '') return undefined;
+  if (typeof raw !== 'string') return null;
+  return raw;
+}
+
+router.get('/stats/series', pollReadCache('telemetry-stats-series', { groups: ['telemetry'] }), async (req: Request, res: Response): Promise<void> => {
+  const parsedRange = seriesStringParam(req.query.range);
+  const parsedBy = seriesStringParam(req.query.by);
+  const range = parsedRange === undefined ? '30d' : parsedRange;
+  const by = parsedBy === undefined ? 'harness' : parsedBy;
+  if (!isTelemetrySeriesRange(range) || !isTelemetrySeriesBy(by)) {
+    res.status(400).json({
+      success: false,
+      code: 'INVALID_SERIES_PARAMETER',
+      error: `Invalid series parameter: range must be one of ${TELEMETRY_SERIES_RANGES.join(', ')}; by must be one of ${TELEMETRY_SERIES_BY.join(', ')}`,
+    });
+    return;
+  }
+  await serveStatsProjection(req, res, 'stats-series', by, (scopes, filters) =>
+    telemetryProjectionService.series(scopes.statsScope, { range, by, filters }));
 });
 
 function numericQuery(value: unknown): number | undefined {
@@ -769,10 +983,12 @@ function sessionListOptions(req: Request): TelemetrySessionListOptions | null {
   const connectorMalformed = connectorId !== null && !isValidTaskId(connectorId);
   const productMalformed = sourceProduct !== null && !PRODUCT_RE.test(sourceProduct);
   if (connectorMalformed || productMalformed) return null;
+  const rawIncludeTotals = stringQuery(req.query.includeTotals);
   return {
     ...projectionOptions(req),
     offset: numericQuery(req.query.offset),
     includeShort: stringQuery(req.query.includeShort) === 'true',
+    includeTotals: rawIncludeTotals === 'true' ? true : rawIncludeTotals === 'false' ? false : undefined,
     connectorId,
     sourceProduct,
   };
@@ -787,6 +1003,115 @@ function projectionOptions(req: Request): { windowDays?: number; limit?: number 
 }
 
 /**
+ * `whose` (card 89796bca): `mine` by omission, or exactly `mine` / `all`.
+ * Checked by SHAPE before anything is read; anything else (another spelling,
+ * an empty value, the parameter repeated) is refused 400 INVALID_SESSION_WHOSE,
+ * a refusal about the request and never about a row. Null means "answered".
+ */
+function whoseOption(req: Request, res: Response): TelemetryWhose | null {
+  const whose = parseTelemetryWhose(req.query.whose);
+  if (whose) return whose;
+  res.status(400).json({
+    success: false,
+    code: 'INVALID_SESSION_WHOSE',
+    error: 'whose must be mine or all when given (mine is the default).',
+  });
+  return null;
+}
+
+/**
+ * The owning Account of each row, in the wide view only (`whose` all, which
+ * only root reaches): `account: { id, displayName, own }`. In `mine` every row
+ * is the caller's and the key is absent, so a non-root caller never receives
+ * another Account's name. Root may read every principal already, so the name
+ * discloses nothing new.
+ */
+async function withOwningAccount<T extends object>(
+  rows: T[], view: TelemetryWhoseScope, accountOf: (row: T) => string | null,
+): Promise<T[]> {
+  if (view.whose !== 'all' || view.scope.kind !== 'root' || rows.length === 0) return rows;
+  const ids = [...new Set(rows.map(accountOf).filter((id): id is string => typeof id === 'string'))];
+  const names = await telemetryProjectionService.accountNames(view.scope, ids);
+  return rows.map((row) => {
+    const id = accountOf(row);
+    if (!id) return { ...row, account: null };
+    return { ...row, account: { id, displayName: names.get(id) ?? null, own: id === view.ownAccountId } };
+  });
+}
+
+/** The 403 a caller with no resolvable Account receives, on every projection read. */
+function sendReadScopeRequired(res: Response): void {
+  res.status(403).json({
+    success: false,
+    code: 'TELEMETRY_READ_SCOPE_REQUIRED',
+    error:
+      'The telemetry projection is read within the caller Account subtree (design 7d5c0cdc §5.3). '
+      + 'This credential resolves to no Account, so no subtree can be narrowed to.',
+  });
+}
+
+function sendStatsRefusal(res: Response, refusal: StatsRefusal): void {
+  res.status(refusal.status).json({ success: false, code: refusal.code, error: refusal.error });
+}
+
+/**
+ * The two AGGREGATE reads (`/stats`, `/stats/series`; Stats & Analytics v2,
+ * card 529a9c61, design v0.2 sections 2 and 7). They derive BOTH scopes: the
+ * aggregate StatsReadScope from `statsAudienceFor` (estate or own) and the
+ * caller's own TelemetryReadScope, which is what `coverage[]` is read under
+ * and what `scope` in the answer still describes. The filters are
+ * shape-checked (400 INVALID_STATS_PARAMETER), estate-only dimensions are
+ * refused to the own tier (403 STATS_ESTATE_REQUIRED), and subject ids are
+ * checked against the readable set (404 STATS_SUBJECT_NOT_FOUND, one body for
+ * an unreadable id and a missing one) BEFORE anything is read.
+ */
+async function serveStatsProjection(
+  req: Request,
+  res: Response,
+  surface: string,
+  by: string | null,
+  read: (scopes: StatsScopes, filters: StatsFilters) => Promise<unknown>,
+): Promise<void> {
+  try {
+    const authReq = req as AuthRequest;
+    const scopes = await statsAudienceFor(authReq);
+    if (!scopes) { sendReadScopeRequired(res); return; }
+    const parsed = parseStatsFilters(req.query as Record<string, unknown>);
+    if (!parsed.ok) { sendStatsRefusal(res, parsed); return; }
+    if (by !== null && scopes.statsScope.kind !== 'estate'
+      && (TELEMETRY_SERIES_ESTATE_BY as readonly string[]).includes(by)) {
+      sendStatsRefusal(res, statsRefusal(403, STATS_ESTATE_REQUIRED,
+        `by=${by} is an administrator read: sign in as an administrator, or present an administrator Account's own `
+        + "credential, its Main Connector's or a Connector holding services:admin."));
+      return;
+    }
+    const resolved = await resolveStatsFilters(scopes.statsScope, parsed.value, telemetryReadPool ?? mainPool);
+    if (!resolved.ok) { sendStatsRefusal(res, resolved); return; }
+    const data = await read(scopes, resolved.value);
+    res.json({
+      success: true,
+      scope: describeTelemetryReadScope(scopes.ownScope),
+      audience: statsAudienceLabel(scopes.statsScope),
+      filters: filterEcho(parsed.value),
+      ...(data as Record<string, unknown>),
+    });
+  } catch (err) {
+    await sendProjectionFailure(res, surface, err);
+  }
+}
+
+/** The filters as the caller stated them (after shape checks), echoed in the answer. */
+function filterEcho(request: StatsFilterRequest): Record<string, unknown> {
+  return {
+    accounts: [...request.accountIds],
+    groups: [...request.groupIds],
+    connector: request.connectorId,
+    model: request.model,
+    harness: request.harness,
+  };
+}
+
+/**
  * The ONE place the four read routes derive their narrowing, refuse, and
  * report. Written once so a fifth route cannot be added with a fourth
  * spelling of the refusal — the shape that lets two answers drift apart.
@@ -795,37 +1120,83 @@ async function serveProjection(
   req: Request,
   res: Response,
   surface: string,
-  read: (scope: TelemetryReadScope) => Promise<unknown>,
+  read: (scope: TelemetryReadScope, view: TelemetryWhoseScope) => Promise<unknown>,
+  whose?: TelemetryWhose,
 ): Promise<void> {
   try {
     const authReq = req as AuthRequest;
     const actor = authReq.authorizationActor ?? actorFromRequest(authReq);
-    const scope = telemetryReadScopeFor(actor);
-    if (!scope) {
-      res.status(403).json({
-        success: false,
-        code: 'TELEMETRY_READ_SCOPE_REQUIRED',
-        error:
-          'The telemetry projection is read within the caller Account subtree (design 7d5c0cdc §5.3). '
-          + 'This credential resolves to no Account, so no subtree can be narrowed to.',
-      });
-      return;
-    }
-    const data = await read(scope);
+    const full = telemetryReadScopeFor(actor);
+    if (!full) { sendReadScopeRequired(res); return; }
+    // Card 89796bca: the three list routes pass the caller's `whose`, and the
+    // read runs under the narrowed scope (never wider than `full`). The point
+    // and adapter-health routes pass none and keep the caller's full scope.
+    const view = whose === undefined
+      ? { scope: full, whose: 'all' as const, canWiden: false, ownAccountId: null }
+      : telemetryScopeForWhose(full, actor, whose);
+    if (!view) { sendReadScopeRequired(res); return; }
+    const scope = view.scope;
+    const data = await read(scope, view);
     if (data === null) {
       res.status(404).json({ success: false, code: 'TELEMETRY_SESSION_NOT_FOUND', error: 'No such session' });
       return;
     }
-    res.json({ success: true, scope: describeTelemetryReadScope(scope), ...(data as Record<string, unknown>) });
+    res.json({
+      success: true,
+      scope: describeTelemetryReadScope(scope),
+      ...(whose === undefined ? {} : { whose: view.whose, canWiden: view.canWiden }),
+      ...(data as Record<string, unknown>),
+    });
   } catch (err) {
-    const errorId = logCaughtFailure(`[Telemetry API] ${surface} projection failed:`, err);
+    await sendProjectionFailure(res, surface, err);
+  }
+}
+
+/**
+ * The one failure mapping of every projection read, session and aggregate
+ * alike (card 529a9c61 moved it out of serveProjection unchanged, so the
+ * aggregate reads answer every refusal exactly as the session reads do). Each
+ * branch is instanceof-guarded on a telemetry error class and sends only a
+ * fixed code and sentence; anything else rides logCaughtFailure and the
+ * generic 500 envelope with its opaque errorId.
+ */
+async function sendProjectionFailure(res: Response, surface: string, err: unknown): Promise<void> {
+  if (err instanceof TelemetryInvalidSeriesParameterError) {
+    res.status(400).json({
+      success: false,
+      code: 'INVALID_SERIES_PARAMETER',
+      error: 'Invalid series parameter',
+    });
+    return;
+  }
+  if (err instanceof TelemetryRollupsNotReadyError) {
+    const state = await telemetryProjectionService.rollupState();
+    res.status(503).json({
+      success: false,
+      code: 'TELEMETRY_ROLLUPS_NOT_READY',
+      mode: state.mode,
+      backfillStatus: state.backfillStatus,
+      error: 'Telemetry series charts are unavailable until rollups are enabled and backfilled',
+    });
+    return;
+  }
+  if (err instanceof TelemetrySeriesRowBoundExceededError) {
+    const errorId = logCaughtFailure(`[Telemetry API] ${surface} row bound exceeded:`, err);
     res.status(500).json({
       success: false,
-      code: 'TELEMETRY_PROJECTION_FAILED',
-      error: 'Failed to read the telemetry projection',
+      code: 'SERIES_ROW_BOUND_EXCEEDED',
+      error: 'Telemetry series exceeded its server-side bucket row bound',
       errorId,
     });
+    return;
   }
+  const errorId = logCaughtFailure(`[Telemetry API] ${surface} projection failed:`, err);
+  res.status(500).json({
+    success: false,
+    code: 'TELEMETRY_PROJECTION_FAILED',
+    error: 'Failed to read the telemetry projection',
+    errorId,
+  });
 }
 
 /**
@@ -880,6 +1251,7 @@ async function recordCollectorHealth(connectorId: string, record: TelemetryTier0
     connectorId,
     product: record.source.product,
     code: health.code,
+    notCollected: health.notCollected === true,
     adapterVersion: record.source.adapter_version ?? TELEMETRY_ENVELOPE_SCHEMA_VERSION,
   }).catch((err) => logCaughtWarning('[Telemetry API] collector health write failed:', err));
 }

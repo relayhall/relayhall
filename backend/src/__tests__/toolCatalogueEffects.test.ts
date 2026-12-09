@@ -59,10 +59,17 @@ const POST_AS_READ = [
   'relayhall_knowledge_source_search',
   'relayhall_knowledge_note_edges',
   'relayhall_knowledge_document_status',
+  'relayhall_knowledge_document_resolve',
   'relayhall_blueprint_preview',
   'relayhall_blueprint_setup_preview',
   'relayhall_blueprint_validate',
   'relayhall_gateway_access_check',
+  // Card e8abb985 OL-4: always `?dryRun=true` (the remap preview writes nothing; c4McpSurface pins the query).
+  'relayhall_connector_drift_remap_preview',
+  // Runner identity S2 (A-3): POST /tasks/{id}/invoker-assertion issues a short-lived signed statement and writes no Task state.
+  'relayhall_task_invoker_assertion_get',
+  // CodeMap RM-5 (e0a8eec2): discovery reads external forge without persisting Task/repository state.
+  'relayhall_knowledge_forge_discover',
 ];
 
 const SELF_DECLARED_READ = /\bRead-only\b|\bWrites nothing\b/;

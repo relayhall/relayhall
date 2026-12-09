@@ -66,6 +66,23 @@ export function isTaskCompletionPatch(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || Object.getPrototypeOf(value) !== Object.prototype) return false;
   const row = value as Record<string, unknown>;
+  return row.status === 'completed'
+    && Object.keys(row).every((key) => key === 'status' || key === 'feedback')
+    && (row.feedback === undefined || typeof row.feedback === 'string');
+}
+
+/** Shape-only classification for Verifier return from review to the worker
+ *  with feedback in one atomic write (CC-5 §3.6). Mixed payloads retain
+ *  ordinary write authorization (VERIFIER_ACT_CAP for verifier Agents). */
+export function isTaskVerifierReturnPatch(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.getPrototypeOf(value) !== Object.prototype) return false;
+  const row = value as Record<string, unknown>;
   const keys = Object.keys(row);
-  return keys.length === 1 && keys[0] === 'status' && row.status === 'completed';
+  return keys.length === 2
+    && Object.prototype.hasOwnProperty.call(row, 'status')
+    && Object.prototype.hasOwnProperty.call(row, 'feedback')
+    && (row.status === 'todo' || row.status === 'in-progress')
+    && typeof row.feedback === 'string'
+    && row.feedback.trim().length > 0;
 }

@@ -6,9 +6,10 @@ import { formatDateTime } from '../../utils/dateFormat';
 import { isIntentionalAbort } from '../../utils/fetchAbort';
 import type { KnowledgeReaderItem } from './KnowledgeReader';
 import {
-  compartmentText, emptyAnswerText, failureMessage, groupMatchView, matchView, unescapeKnowledgeTitle,
+  compartmentText, emptyAnswerText, failureMessage, groupMatchView, matchView,
   type KnowledgeAnswer, type KnowledgeFailure, type KnowledgeHit, type KnowledgeSource,
 } from './knowledgeModel';
+import { cleanKnowledgeTitle, unwrapKnowledgeSentinels } from './knowledgeSentinels';
 import {
   NOTE_TYPE_OPTIONS, appendNeighbourhoodPage, collectNoteCompartments,
   directionLabel, filterByCompartment, loadNoteNeighbourhood, noteTypeBadge,
@@ -51,7 +52,7 @@ function NeighbourNodeRow({
   onOpenReader: (item: KnowledgeReaderItem) => void;
   onExploreLinks: (step: WalkStep) => void;
 }) {
-  const nodeTitle = unescapeKnowledgeTitle(node.title);
+  const nodeTitle = cleanKnowledgeTitle(node.title);
   return (
     <li className="knowledge-notes-card">
       <div className="knowledge-notes-tags">
@@ -409,7 +410,8 @@ export function KnowledgeNotes({ sources, onOpenReader, sourceLabel }: Knowledge
                       <ol className="knowledge-notes-list">
                         {hits.map((hit: KnowledgeHit, index: number) => {
                           const mv = matchView(hit, submitted.q);
-                          const hitTitle = unescapeKnowledgeTitle(hit.title);
+                          const hitTitle = cleanKnowledgeTitle(hit.title);
+                          const hitSnippet = unwrapKnowledgeSentinels(hit.snippet);
                           return (
                         <li className="knowledge-notes-card" key={`${hit.handle}-${index}`}>
                           <div className="knowledge-notes-tags">
@@ -427,7 +429,7 @@ export function KnowledgeNotes({ sources, onOpenReader, sourceLabel }: Knowledge
                               {hitTitle}
                             </button>
                           </div>
-                          <p className="knowledge-notes-snippet">{hit.snippet}</p>
+                          {hitSnippet && <p className="knowledge-notes-snippet">{hitSnippet}</p>}
                           <div className="knowledge-notes-meta">{[mv.summary, ...mv.rules].join(' · ')}</div>
                           <div className="knowledge-notes-card-foot">
                             <span>Source: {label} · Rank {index + 1}</span>
@@ -495,7 +497,7 @@ export function KnowledgeNotes({ sources, onOpenReader, sourceLabel }: Knowledge
             <ol className="knowledge-notes-trail-list">
               {walkStack.map((step, index) => {
                 const isCurrent = index === walkStack.length - 1;
-                const stepTitle = unescapeKnowledgeTitle(step.title);
+                const stepTitle = cleanKnowledgeTitle(step.title);
                 return (
                   <li
                     key={`${step.handle}-${index}`}
@@ -511,7 +513,7 @@ export function KnowledgeNotes({ sources, onOpenReader, sourceLabel }: Knowledge
               size="compact"
               onClick={stepBack}
             >
-              {`Back to ${unescapeKnowledgeTitle(walkStack[walkStack.length - 2].title)}`}
+              {`Back to ${cleanKnowledgeTitle(walkStack[walkStack.length - 2].title)}`}
             </Button>
           </nav>
         )}
@@ -559,12 +561,12 @@ export function KnowledgeNotes({ sources, onOpenReader, sourceLabel }: Knowledge
                   onClick={() =>
                     onOpenReader({
                       handle: currentNeighbourhood.start.handle,
-                      title: unescapeKnowledgeTitle(currentNeighbourhood.start.title),
+                      title: cleanKnowledgeTitle(currentNeighbourhood.start.title),
                       sourceLabel: sourceLabel(currentNeighbourhood.sourceId),
                     })
                   }
                 >
-                  {unescapeKnowledgeTitle(currentNeighbourhood.start.title)}
+                  {cleanKnowledgeTitle(currentNeighbourhood.start.title)}
                 </button>
               </div>
               <p className="knowledge-notes-meta">

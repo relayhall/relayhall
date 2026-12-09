@@ -135,6 +135,10 @@
   color: var(--text-success);
 }
 
+.project-card-stat-archived {
+  color: var(--text-tertiary);
+}
+
 .project-card-stat-agents {
   color: var(--text-accent);
 }

@@ -1,0 +1,75 @@
+.blueprint-references-panel {
+  grid-column: 1 / -1;
+  padding: var(--space-4);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.blueprint-references-panel h2 {
+  margin: 0;
+  font-size: var(--text-xl);
+}
+
+.blueprint-references-empty {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.blueprint-references-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.blueprint-references-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-app);
+  font-size: var(--text-sm);
+}
+
+.blueprint-references-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.blueprint-references-kind,
+.blueprint-references-req {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.blueprint-references-name {
+  color: var(--text-primary);
+}
+
+.blueprint-references-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.blueprint-references-sha {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-accent);
+}

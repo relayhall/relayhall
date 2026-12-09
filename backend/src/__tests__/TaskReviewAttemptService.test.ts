@@ -1,5 +1,10 @@
 import { buildCanonicalReviewSlice, hashReviewReports, TaskReviewAttemptService, VERDICT_REFERENCE_BUSY_RETRIES } from '../services/TaskReviewAttemptService';
+import { NativeReviewService } from '../services/NativeReviewService';
+import { reviewDigest } from '../utils/nativeReview';
 import { accessVehicleService, AssignmentAccessError } from '../services/AccessVehicleService';
+import { taskManagerDB } from '../services/TaskManagerDB';
+import { taskHistoryService } from '../services/TaskHistoryService';
+import { reportManager } from '../services/ReportManager';
 
 const snapshot = '2026-08-06T12:00:00.000Z';
 
@@ -249,5 +254,171 @@ describe('TaskReviewAttemptService flat Task evidence', () => {
     await expect(service.recordVerdict('attempt-flat', 'pass', [], { summary: 'stale' })).rejects.toThrow(reason);
     expect(calls.some((call) => call.sql.startsWith('UPDATE tasks'))).toBe(false);
     expect(calls.some((call) => call.sql === 'ROLLBACK')).toBe(true);
+  });
+});
+
+
+describe('buildCanonicalReviewSlice invalid subtask slices raise ConflictFault (409)', () => {
+  const baseTask = {
+    id: 'task-sub-1',
+    title: 'Task with subtasks',
+    description: '',
+    status: 'review',
+    priority: 'normal',
+    links: [],
+    autoStart: false,
+    blockedBy: [],
+    tags: [],
+    created: snapshot,
+    updated: snapshot,
+    attemptCount: 0,
+  } as any;
+
+  test.each([
+    ['no subtask in review', [{ id: 's0', text: 'Work', status: 'empty' }], 'No subtask is ready for review'],
+    ['non-done prefix before review', [{ id: 's0', text: 'Work', status: 'empty' }, { id: 's1', text: 'Verify', status: 'review', reviewNote: 'done' }], 'Review slice is not preceded by a completed/skipped prefix'],
+    ['non-contiguous review slice', [{ id: 's0', text: 'Verify 1', status: 'review', reviewNote: 'ok' }, { id: 's1', text: 'Gap', status: 'empty' }, { id: 's2', text: 'Verify 2', status: 'review', reviewNote: 'ok' }], 'Review subtasks must form one contiguous slice'],
+    ['missing immutable evidence receipt', [{ id: 's0', text: 'Verify', status: 'review' }], 'Review subtask 0 has no immutable evidence receipt'],
+  ])('throws 409 ConflictFault REVIEW_SLICE_INVALID on %s', (_label, subtasks, msg) => {
+    expect(() => buildCanonicalReviewSlice({ ...baseTask, subtasks })).toThrow(msg);
+    try {
+      buildCanonicalReviewSlice({ ...baseTask, subtasks });
+    } catch (err: any) {
+      expect(err.status).toBe(409);
+      expect(err.code).toBe('REVIEW_SLICE_INVALID');
+    }
+  });
+});
+
+// Card d1ada2af / 9b761f09: NativeReviewService.act wraps action='verdict'
+// in the same bounded ASSIGNMENT_REFERENCE_BUSY retry loop when it owns the tx.
+describe('NativeReviewService.act verdict retries a busy reference', () => {
+  const busy = () => new AssignmentAccessError(409, 'ASSIGNMENT_REFERENCE_BUSY', 'Assignment reference lifecycle busy; roll back and retry the transaction');
+  const taskId = '22222222-2222-4222-8222-222222222222';
+  const reviewId = '11111111-1111-4111-8111-111111111111';
+  const reportId = '33333333-3333-4333-8333-333333333333';
+  const leaseToken = 'a'.repeat(64);
+  const inputDigest = 'b'.repeat(64);
+  const actor = { principalId: 'verifier-1', handle: 'verifier-conn' } as any;
+  const verdictBody = {
+    leaseToken,
+    inputDigest,
+    verdict: {
+      summary: 'accepted',
+      criteria: [{ id: 'criterion-1', decision: 'pass', evidence: [reportId], rationale: 'verified' }],
+    },
+  };
+
+  afterEach(() => jest.restoreAllMocks());
+
+  function nativeHarness() {
+    const calls: string[] = [];
+    const realLeaseHash = reviewDigest(leaseToken);
+    const client = {
+      query: jest.fn(async (sql: string) => {
+        calls.push(sql);
+        if (sql.includes('SELECT * FROM task_native_reviews')) {
+          return {
+            rowCount: 1,
+            rows: [{
+              id: reviewId,
+              task_id: taskId,
+              state: 'attested',
+              lease_hash: realLeaseHash,
+              lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+              input_digest: inputDigest,
+              criteria: [{ id: 'criterion-1', text: 'Passes' }],
+              report_ids: [reportId],
+              verifier_principal_id: 'verifier-1',
+              service_id: 'service-1',
+              descriptor_version: 1,
+              verdict: null,
+            }],
+          };
+        }
+        if (sql.includes('UPDATE task_native_reviews SET state=')) {
+          const nextState = sql.includes("'uncertain'") ? 'uncertain' : 'passed';
+          return {
+            rowCount: 1,
+            rows: [{
+              id: reviewId,
+              task_id: taskId,
+              service_id: 'service-1',
+              descriptor_version: 1,
+              state: nextState,
+              input_digest: inputDigest,
+              report_ids: [reportId],
+              criteria: [{ id: 'criterion-1', text: 'Passes' }],
+              verdict: { summary: 'accepted' },
+              review_attempt_id: 'attempt-1',
+            }],
+          };
+        }
+        return { rowCount: 1, rows: [] };
+      }),
+      release: jest.fn(),
+    };
+    const pool = { connect: jest.fn(async () => client) } as any;
+    const pauses: number[] = [];
+    const service = new NativeReviewService(pool, { referenceBusyPause: async (attempt) => { pauses.push(attempt); } });
+    jest.spyOn(service as any, 'task').mockResolvedValue({ id: taskId, title: 'T', project_id: 'proj-1', verifier_principal_id: 'verifier-1' });
+    jest.spyOn(service as any, 'current').mockResolvedValue({ descriptor: {} });
+    jest.spyOn(service as any, 'evidence').mockResolvedValue({
+      inputDigest,
+      reportDigest: 'c'.repeat(64),
+      scope: { kind: 'task_final', subtaskIds: [], includesTaskCriteria: true },
+    });
+    jest.spyOn(taskManagerDB, 'getTask').mockResolvedValue({ id: taskId, status: 'review', updated: snapshot, subtasks: [] } as any);
+    jest.spyOn(TaskReviewAttemptService.prototype, 'beginAttempt').mockResolvedValue({
+      id: 'attempt-1', attemptNo: 1, idempotencyKey: 'k', reviewSlice: [], status: 'running',
+    });
+    jest.spyOn(taskHistoryService, 'recordChange').mockResolvedValue(undefined as never);
+    jest.spyOn(reportManager, 'create').mockResolvedValue({ id: 'out-report-1' } as any);
+    return { service, client, calls, pauses, sqlCount: (sql: string) => calls.filter((c) => c === sql).length };
+  }
+
+  test('rolls back and retries a busy ASSIGNMENT_REFERENCE_BUSY verdict once, then commits cleanly', async () => {
+    const { service, client, pauses, sqlCount } = nativeHarness();
+    const recordVerdict = jest.spyOn(TaskReviewAttemptService.prototype, 'recordVerdict')
+      .mockRejectedValueOnce(busy())
+      .mockResolvedValue({ status: 'completed', attemptCount: 0, applied: true });
+
+    const out = await service.act(taskId, reviewId, 'verdict', verdictBody, actor);
+    expect(out.state).toBe('passed');
+    expect(recordVerdict).toHaveBeenCalledTimes(2);
+    expect(pauses).toEqual([1]);
+    expect({ begin: sqlCount('BEGIN'), rollback: sqlCount('ROLLBACK'), commit: sqlCount('COMMIT') })
+      .toEqual({ begin: 2, rollback: 1, commit: 1 });
+    expect(client.release).toHaveBeenCalledTimes(2);
+  });
+
+  test('sustained ASSIGNMENT_REFERENCE_BUSY contention stops after VERDICT_REFERENCE_BUSY_RETRIES and rethrows 409', async () => {
+    const { service, client, pauses, sqlCount } = nativeHarness();
+    const recordVerdict = jest.spyOn(TaskReviewAttemptService.prototype, 'recordVerdict')
+      .mockRejectedValue(busy());
+
+    await expect(service.act(taskId, reviewId, 'verdict', verdictBody, actor))
+      .rejects.toMatchObject({ status: 409, code: 'ASSIGNMENT_REFERENCE_BUSY' });
+    expect(recordVerdict).toHaveBeenCalledTimes(VERDICT_REFERENCE_BUSY_RETRIES + 1);
+    expect(pauses).toEqual(Array.from({ length: VERDICT_REFERENCE_BUSY_RETRIES }, (_, i) => i + 1));
+    expect({ rollback: sqlCount('ROLLBACK'), commit: sqlCount('COMMIT') })
+      .toEqual({ rollback: VERDICT_REFERENCE_BUSY_RETRIES + 1, commit: 0 });
+    expect(client.release).toHaveBeenCalledTimes(VERDICT_REFERENCE_BUSY_RETRIES + 1);
+  });
+
+  test('other verdict errors and non-verdict actions never retry', async () => {
+    const { service, client, pauses, sqlCount } = nativeHarness();
+    jest.spyOn(TaskReviewAttemptService.prototype, 'recordVerdict')
+      .mockRejectedValueOnce(new Error('unexpected failure'));
+
+    await expect(service.act(taskId, reviewId, 'verdict', verdictBody, actor))
+      .rejects.toThrow('unexpected failure');
+    expect({ pauses, rollback: sqlCount('ROLLBACK'), release: client.release.mock.calls.length })
+      .toEqual({ pauses: [], rollback: 1, release: 1 });
+
+    // Non-verdict actions never enter retryOnReferenceBusy
+    await expect(service.act(taskId, reviewId, 'uncertain', { leaseToken }, actor))
+      .resolves.toMatchObject({ state: 'uncertain' });
+    expect(pauses).toEqual([]);
   });
 });

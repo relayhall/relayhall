@@ -94,6 +94,24 @@ def run_main(argv):
 def service_rest_fake(calls):
     def fake_resource_api(method, path, data=None, headers=None):
         calls.append((method, path, data, headers or {}))
+        if method == "GET" and "/descriptor/history" in path:
+            return 200, json.dumps({"success": True, "serviceId": SERVICE_ID, "currentVersion": 2, "withdrawnCount": 1,
+                                    "versions": [
+                                        {"version": 2, "createdAt": "now", "createdByPrincipalId": "owner", "retiredAt": None,
+                                         "current": True, "added": 0, "withdrawn": 1, "changed": 0},
+                                        {"version": 1, "createdAt": "then", "createdByPrincipalId": "owner", "retiredAt": None,
+                                         "current": False, "added": 3, "withdrawn": 0, "changed": 0},
+                                    ],
+                                    "choices": [
+                                        {"address": "model=old-model", "kind": "value", "label": "Old model", "status": "withdrawn",
+                                         "intervals": [{"fromVersion": 1, "toVersion": 1, "retiredInVersion": 2, "retiredAt": "now"}]},
+                                        {"address": "model", "kind": "setting", "label": "Model", "status": "offered",
+                                         "intervals": [{"fromVersion": 1, "toVersion": None}]},
+                                    ]})
+        if method == "GET" and "/descriptor/diff" in path:
+            return 200, json.dumps({"success": True, "serviceId": SERVICE_ID, "from": 1, "to": 2, "diff": {
+                "added": [], "changed": [],
+                "withdrawn": [{"address": "model=old-model", "kind": "value", "label": "Old model", "type": None, "convention": "model"}]}})
         if method == "GET" and "/descriptor/versions/" in path:
             return 200, json.dumps({"success": True, "descriptorVersion": sample_version()})
         if method == "GET" and path.endswith("/descriptor/versions"):
@@ -220,6 +238,54 @@ def test_service_descriptor_reads_current_and_pinned(rest):
     assert ("GET", "/services/my-runner/descriptor/versions/1", None, {}) in rest
 
 
+def test_service_options_history_lists_withdrawn_choices_by_default(rest):
+    # Card e8abb985 OL-1: the withdrawn catalog with its legacy labels.
+    out, err, code = run_main(["service", "options-history", "my-runner"])
+    assert code in (None, 0), err
+    assert rest[0][:2] == ("GET", "/services/my-runner/descriptor/history")
+    assert 'model=old-model  "Old model"  withdrawn in v2' in out
+    assert '   model  "Model"' not in out  # offered choices are not listed by default
+    rest.clear()
+    out, err, code = run_main(["service", "options-history", "my-runner", "--status", "all"])
+    assert code in (None, 0), err
+    assert rest[0][:2] == ("GET", "/services/my-runner/descriptor/history?status=all")
+    assert "offered since v1" in out
+
+
+def test_service_descriptor_diff_sends_versions_and_prints_withdrawals(rest):
+    out, err, code = run_main(["service", "descriptor-diff", "my-runner", "--from", "1", "--to", "2"])
+    assert code in (None, 0), err
+    assert rest[0][:2] == ("GET", "/services/my-runner/descriptor/diff?from=1&to=2")
+    assert '- model=old-model  "Old model"' in out
+    rest.clear()
+    out, err, code = run_main(["service", "descriptor-diff", "my-runner", "--from", "x"])
+    assert code == 2 and rest == []
+
+
+def test_service_publish_dry_run_prints_diff_and_impact(monkeypatch):
+    calls = []
+    def fake(method, path, data=None, headers=None):
+        calls.append((method, path))
+        return 201, json.dumps({"success": True, "dryRun": True, "service": sample_service(),
+                                "descriptorVersion": sample_version(version=2, contentHash="hash-2"),
+                                "previousVersion": 1,
+                                "diff": {"added": [], "changed": [], "withdrawn": [
+                                    {"address": "model=old-model", "kind": "value", "label": "Old model"}]},
+                                "impact": {"countedOver": "readable_holders", "holders": {"total": 5},
+                                           "classes": {"CHOICE_WITHDRAWN": {"taskRoles": 4, "projectDefaults": 1,
+                                                                            "phaseDefaults": 0, "total": 5},
+                                                       "UNIT_WITHDRAWN": {"total": 0}}}})
+    monkeypatch.setattr(cli, "resource_api", fake)
+    out, err, code = run_main(["service", "publish-descriptor", "my-runner", "--descriptor", "{}", "--dry-run"])
+    assert code in (None, 0), err
+    assert calls == [("PUT", "/services/my-runner/descriptor?dryRun=true")]
+    assert "Diff v1 -> v2: +0 added, -1 withdrawn" in out
+    assert 'model=old-model  "Old model"' in out
+    assert "Impact (holders you can read): 5 would need adjustment" in out
+    assert "CHOICE_WITHDRAWN: 4 Task roles, 1 Project defaults" in out
+    assert "UNIT_WITHDRAWN" not in out
+
+
 def test_service_versions_lists_metadata_with_retired_marker(rest):
     out, err, code = run_main(["service", "versions", "my-runner"])
     assert code in (None, 0), err
@@ -316,3 +382,214 @@ def test_documented_service_commands_run_verbatim(monkeypatch, tmp_path):
             f"documented command does not run verbatim: {line!r} -> exit {code}, stderr: {err.strip()}"
         )
         assert calls, f"documented command performed no REST call: {line!r}"
+
+
+def test_flagged_connector_get_unflag_and_retire(monkeypatch):
+    calls = []
+    def fake_flagged_api(method, path, data=None, headers=None):
+        calls.append((method, path, data, headers or {}))
+        if method == "GET":
+            return 200, json.dumps({"success": True, "service": sample_service(status="published", decisionWakeEnabled=True)})
+        if method == "PATCH" and "/owner-plane" in path:
+            return 200, json.dumps({"success": True, "service": sample_service(status="published", decisionWakeEnabled=bool(data.get("decisionWakeEnabled")))})
+        if method == "POST" and path.endswith("/retire"):
+            return 200, json.dumps({"success": True, "service": sample_service(status="retired", decisionWakeEnabled=False)})
+        raise AssertionError(f"Unexpected {method} {path}")
+
+    monkeypatch.setattr(cli, "resource_api", fake_flagged_api)
+    out, err, code = run_main(["service", "get", "my-runner"])
+    assert code in (None, 0), err
+    assert "[decision-wake]" in out
+    assert "Decision wake: enabled" in out
+
+    out, err, code = run_main(["service", "update-owner-plane", "my-runner", "--decision-wake-enabled", "false", "--revision", REVISION])
+    assert code in (None, 0), err
+    assert calls[-1] == ("PATCH", "/services/my-runner/owner-plane", {"decisionWakeEnabled": False}, {"If-Match": REVISION})
+    assert "[decision-wake]" not in out
+
+    out, err, code = run_main(["service", "retire", "my-runner", "--revision", REVISION])
+    assert code in (None, 0), err
+    assert calls[-1] == ("POST", "/services/my-runner/retire", {}, {"If-Match": REVISION})
+    assert "Retired: my-runner" in out
+
+
+def test_selectability_settings_read_via_resource_api(monkeypatch):
+    calls = []
+    def fake_api(method, path, data=None, headers=None):
+        calls.append((method, path, data))
+        return 200, json.dumps({
+            "success": True,
+            "connectorSelectabilityEnforced": False,
+            "updatedAt": None,
+            "updatedByPrincipalId": None,
+        })
+    monkeypatch.setattr(cli, "resource_api", fake_api)
+    out, err, code = run_main(["service", "selectability-settings"])
+    assert code in (None, 0), err
+    assert calls == [("GET", "/services/selectability/settings", None)]
+    assert "OFF (not enforced)" in out
+
+
+def test_selectability_preflight_and_enforce_use_admin_session_and_step_up(monkeypatch):
+    import relayhall_session
+    calls = []
+
+    class FakeTransport:
+        def call(self, method, path, body=None, extra_headers=None):
+            calls.append((method, path, body))
+            if method == "GET" and path == "/services/selectability/settings/preflight":
+                return 200, json.dumps({"success": True, "connectorSelectabilityEnforced": False, "counts": {"failingTaskNamingCount": 1}})
+            if method == "POST" and path == "/auth/step-up":
+                return 200, json.dumps({"success": True, "stepUpToken": "rhsu_switch_tok"})
+            if method == "PUT" and path == "/services/selectability/settings":
+                return 200, json.dumps({"success": True, "connectorSelectabilityEnforced": True})
+            raise AssertionError(f"Unexpected call {method} {path}")
+
+    monkeypatch.setattr(cli, "session_transport", lambda **kw: FakeTransport())
+    monkeypatch.setattr(relayhall_session, "require_terminal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(relayhall_session.getpass, "getpass", lambda _prompt: "admin-pass")
+
+    out, err, code = run_main(["service", "selectability-preflight", "--json"])
+    assert code in (None, 0), err
+    assert json.loads(out)["counts"]["failingTaskNamingCount"] == 1
+
+    out, err, code = run_main(["service", "enforce-selectability", "--json"])
+    assert code in (None, 0), err
+    assert json.loads(out)["connectorSelectabilityEnforced"] is True
+    assert ("POST", "/auth/step-up", {
+        "password": "admin-pass",
+        "action": "service.selectability.enforce",
+        "targetId": "connector-selectability-settings",
+    }) in calls
+    assert ("PUT", "/services/selectability/settings", {
+        "connectorSelectabilityEnforced": True,
+        "stepUpToken": "rhsu_switch_tok",
+    }) in calls
+
+
+def test_selectability_settings_preflight_flag_and_execution_choices_preflight(monkeypatch):
+    import relayhall_session
+    calls = []
+    api_calls = []
+
+    class FakeTransport:
+        def call(self, method, path, body=None, extra_headers=None):
+            calls.append((method, path, body))
+            if method == "GET" and path == "/services/selectability/settings/preflight":
+                return 200, json.dumps({
+                    "success": True,
+                    "connectorSelectabilityEnforced": False,
+                    "counts": {"failingTaskNamingCount": 2, "failingDefaultCount": 1},
+                })
+            if method == "GET" and path == "/services/execution-choices/settings/preflight":
+                return 200, json.dumps({
+                    "success": True,
+                    "executionChoicesEnforced": False,
+                    "windowDays": 30,
+                    "counts": {
+                        "wouldRefuseAuditCount": 3,
+                        "wouldRefuseByReason": {"MODEL_UNOFFERED": 3},
+                        "affectedOpenTaskCount": 1,
+                        "affectedDefaultCount": 1,
+                        "affectedBlueprintCount": 1,
+                        "totalAffectedHolders": 3,
+                    },
+                    "recentWouldRefuseSamples": [],
+                    "affectedOpenTasks": [],
+                    "affectedDefaults": [],
+                    "affectedBlueprints": [],
+                })
+            raise AssertionError(f"Unexpected call {method} {path}")
+
+    def fake_api(method, path, data=None, headers=None):
+        api_calls.append((method, path, data))
+        return 200, json.dumps({
+            "success": True,
+            "executionChoicesEnforced": False,
+            "updatedAt": None,
+            "updatedByPrincipalId": None,
+        })
+
+    monkeypatch.setattr(cli, "resource_api", fake_api)
+    monkeypatch.setattr(cli, "session_transport", lambda **kw: FakeTransport())
+    monkeypatch.setattr(relayhall_session, "require_terminal", lambda *_a, **_kw: None)
+
+    out, err, code = run_main(["service", "selectability-settings", "--preflight", "--json"])
+    assert code in (None, 0), err
+    assert json.loads(out)["counts"]["failingTaskNamingCount"] == 2
+    assert ("GET", "/services/selectability/settings/preflight", None) in calls
+
+    out, err, code = run_main(["service", "execution-choices-settings"])
+    assert code in (None, 0), err
+    assert api_calls == [("GET", "/services/execution-choices/settings", None)]
+    assert "OFF (not enforced)" in out
+
+    out, err, code = run_main(["service", "execution-choices-settings", "--preflight", "--json"])
+    assert code in (None, 0), err
+    parsed = json.loads(out)
+    assert parsed["windowDays"] == 30
+    assert parsed["counts"]["wouldRefuseAuditCount"] == 3
+    assert ("GET", "/services/execution-choices/settings/preflight", None) in calls
+
+
+def test_invoker_disclosure_read_via_resource_api(monkeypatch):
+    calls = []
+    def fake_api(method, path, data=None, headers=None):
+        calls.append((method, path, data))
+        return 200, json.dumps({"success": True, "invokerDisclosure": {
+            "serviceId": SERVICE_ID, "standing": "owner", "groupIds": [], "subjectMode": "pairwise",
+            "handleDisclosed": False, "pushEnabled": True}})
+    monkeypatch.setattr(cli, "resource_api", fake_api)
+    out, err, code = run_main(["service", "invoker-disclosure", "my-runner"])
+    assert code in (None, 0), err
+    assert calls == [("GET", "/services/my-runner/invoker-disclosure", None)]
+    assert "Subject mode: pairwise" in out and "Push: on" in out and "Disclosed Groups (0): none" in out
+
+
+def _disclosure_transport(calls, widen_needs_step_up):
+    class FakeTransport:
+        def call(self, method, path, body=None, extra_headers=None):
+            calls.append((method, path, dict(body) if isinstance(body, dict) else body))
+            if method == "POST" and path == "/auth/step-up":
+                return 200, json.dumps({"success": True, "stepUpToken": "rhsu_widen_tok"})
+            if method == "PUT" and path == "/services/my-runner/invoker-disclosure":
+                if widen_needs_step_up and "stepUpToken" not in body:
+                    return 403, json.dumps({"success": False, "code": "STEP_UP_REQUIRED",
+                                            "stepUp": {"action": "service.invoker_disclosure.widen", "targetId": SERVICE_ID}})
+                return 200, json.dumps({"success": True, "invokerDisclosure": {"serviceId": SERVICE_ID}})
+            raise AssertionError(f"Unexpected call {method} {path}")
+    return FakeTransport()
+
+
+def test_invoker_disclosure_narrow_needs_no_step_up(monkeypatch):
+    import relayhall_session
+    calls = []
+    monkeypatch.setattr(cli, "session_transport", lambda **kw: _disclosure_transport(calls, False))
+    monkeypatch.setattr(relayhall_session, "require_terminal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(relayhall_session.getpass, "getpass", lambda _prompt: pytest.fail("no step-up for a narrowing"))
+    out, err, code = run_main(["service", "set-invoker-disclosure", "my-runner", "--handle", "off", "--push", "off", "--groups", "", "--json"])
+    assert code in (None, 0), err
+    assert calls == [("PUT", "/services/my-runner/invoker-disclosure", {"groupIds": [], "handleDisclosed": False, "pushEnabled": False})]
+
+
+def test_invoker_disclosure_widen_asks_step_up_when_the_board_does(monkeypatch):
+    import relayhall_session
+    calls = []
+    monkeypatch.setattr(cli, "session_transport", lambda **kw: _disclosure_transport(calls, True))
+    monkeypatch.setattr(relayhall_session, "require_terminal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(relayhall_session.getpass, "getpass", lambda _prompt: "admin-pass")
+    out, err, code = run_main(["service", "set-invoker-disclosure", "my-runner", "--subject-mode", "direct", "--json"])
+    assert code in (None, 0), err
+    assert calls == [
+        ("PUT", "/services/my-runner/invoker-disclosure", {"subjectMode": "direct"}),
+        ("POST", "/auth/step-up", {"password": "admin-pass", "action": "service.invoker_disclosure.widen", "targetId": SERVICE_ID}),
+        ("PUT", "/services/my-runner/invoker-disclosure", {"subjectMode": "direct", "stepUpToken": "rhsu_widen_tok"}),
+    ]
+
+
+def test_invoker_disclosure_set_names_at_least_one_setting(monkeypatch):
+    import relayhall_session
+    monkeypatch.setattr(cli, "session_transport", lambda **kw: _disclosure_transport([], False))
+    monkeypatch.setattr(relayhall_session, "require_terminal", lambda *_a, **_kw: None)
+    out, err, code = run_main(["service", "set-invoker-disclosure", "my-runner"])
+    assert code == 2

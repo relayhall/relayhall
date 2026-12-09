@@ -40,6 +40,7 @@
 export type TransportClass = 'any' | 'mcp' | 'api';
 
 const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClass }> = [
+  { pattern: /^\/tools(\/|$)/, transport: 'any' },
   { pattern: /^\/tool-catalogue(\/|$)/, transport: 'any' },
   { pattern: /^\/appearance(\/|$)/, transport: 'any' },
   { pattern: /^\/plugins(\/|$)/, transport: 'any' },
@@ -54,6 +55,9 @@ const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClas
   // Card 5854f0d6: Needs your action and the Timeline, served over REST to the
   // dashboard; no MCP tool composes them.
   { pattern: /^\/notifications(\/|$)/, transport: 'any' },
+  // Card e8abb985 OL-3: the drifted-holder queue, served over REST to the dashboard and the CLI and
+  // composed by the one MCP read tool through the in-process ingress.
+  { pattern: /^\/drift(\/|$)/, transport: 'any' },
   { pattern: /^\/telemetry(\/|$)/, transport: 'any' },
   // Connector holds (E492): the own-chain read is served over REST and
   // composed by the one MCP read tool; the set, clear and release writes
@@ -104,6 +108,7 @@ const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClas
   // registration family: their handlers refuse every bearer whatever the
   // transport pin, and no MCP tool names them.
   { pattern: /^\/knowledge-source-administration(\/|$)/, transport: 'any' },
+  { pattern: /^\/knowledge-digestion-settings(\/|$)/, transport: 'any' },
   { pattern: /^\/knowledge-source-status(\/|$)/, transport: 'any' },
   // F14-3b (E548): the Access tab read, served to sessions and to rh_ bearers
   // (at most the owner view) over REST and MCP alike
@@ -114,6 +119,9 @@ const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClas
   { pattern: /^\/knowledge-source-statistics(\/|$)/, transport: 'any' },
   // KV-S8: Second Brain content and digestion statistics per source over REST and MCP.
   { pattern: /^\/knowledge-source-content-statistics(\/|$)/, transport: 'any' },
+  // Stats & Analytics v2 S1 (card 529a9c61): the stats subjects, served to
+  // sessions and rh_ bearers over REST and MCP alike (relayhall_stats_subjects_list).
+  { pattern: /^\/stats(\/|$)/, transport: 'any' },
   // Repository map, slice RM-1 (E538): the record family, served to sessions and
   // to rh_ bearers over REST (and, from RM-5, the MCP tools that dispatch
   // through it), so 'any'.
@@ -150,6 +158,7 @@ const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClas
   { pattern: /^\/models(\/|$)/, transport: 'any' },
   { pattern: /^\/litellm(\/|$)/, transport: 'any' },
   { pattern: /^\/sessions(\/|$)/, transport: 'any' },
+  { pattern: /^\/assertions(\/|$)/, transport: 'any' },
   { pattern: /^\/gateway(\/|$)/, transport: 'any' },
   { pattern: /^\/identity-links(\/|$)/, transport: 'any' },
   { pattern: /^\/reports(\/|$)/, transport: 'any' },

@@ -30,6 +30,13 @@ process.env.RELAYHALL_CREDENTIAL_ACTIVE_KEY = process.env.RELAYHALL_CREDENTIAL_A
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
+  // E1225 (owner, 30 Nov 2026): "a limit should catch a hung job, not a slow
+  // one". Jest's 5-second default per test is a hang detector, not a speed
+  // assertion, and on a loaded CI runner it failed tests that were merely
+  // slow. 30 seconds still fails a hung test well inside its job. A suite or
+  // test that names its own timeout keeps it; a test that asserts SPEED does
+  // so with an explicit elapsed-time expectation, never through this value.
+  testTimeout: 30000,
   roots: ['<rootDir>/src'],
   testMatch: ['**/__tests__/**/*.test.ts'],
   // Card fb06c930: the retry contract is measured against a REAL PostgreSQL and
@@ -126,11 +133,19 @@ module.exports = {
     '<rootDir>/src/__tests__/authorizationPlannerCostLive.test.ts',
     // Owner ruling E492 (Budgets H1): connector holds are measured on stored rows in their disposable PostgreSQL.
     '<rootDir>/src/__tests__/connectorHoldsLive.test.ts',
+    '<rootDir>/src/__tests__/usageQuotaPlanesLive.test.ts',
+    '<rootDir>/src/__tests__/quotaOverridesLive.test.ts',
+    '<rootDir>/src/__tests__/quotaWarrantBlueprintLive.test.ts',
+    // Runner identity S1 (card 7ad3f3f0): invoker provenance and disclosure on stored rows in their disposable PostgreSQL.
+    '<rootDir>/src/__tests__/runnerInvokerIdentityLive.test.ts',
+    '<rootDir>/src/__tests__/connectorClientStateLive.test.ts',
     // Owner ruling E492 (Budgets H2): the hold Connector and its reads, on stored rows in their disposable PostgreSQL.
     '<rootDir>/src/__tests__/connectorHoldEnrolmentLive.test.ts',
     // C9 live Blueprint contract fails closed without its disposable PostgreSQL.
     '<rootDir>/src/__tests__/blueprintLiveContract.test.ts',
     '<rootDir>/src/__tests__/blueprintCreatorAccessLive.test.ts',
+    // S-BP-SAVE (E1191): the dashboard draft-save request against the real route.
+    '<rootDir>/src/__tests__/blueprintDraftSaveLive.test.ts',
     '<rootDir>/src/__tests__/blueprintGateAuthorityLive.test.ts',
     '<rootDir>/src/__tests__/blueprintExamplesLive.test.ts',
     '<rootDir>/src/__tests__/blueprintDescriptorLive.test.ts',
@@ -144,6 +159,40 @@ module.exports = {
     '<rootDir>/src/__tests__/personalityVersionLive.test.ts',
     '<rootDir>/src/__tests__/idempotencyContract.test.ts',
     '<rootDir>/src/__tests__/listPointParity.test.ts',
+    '<rootDir>/src/__tests__/listPointParityObjectsLive.test.ts',
+    // E1191 (S-PERF-REPORTS): the in-query Reports list against the Node narrowing, on migrated
+    // PostgreSQL; ci-full runs it inside npm run test:list-parity.
+    '<rootDir>/src/__tests__/reportsListInQueryLive.test.ts',
+    // Card fc7ebe9f: GET /tasks admits before it limits (paired, byte-identical answers
+    // with and without hidden matches); ci-full runs it inside npm run test:list-parity.
+    '<rootDir>/src/__tests__/taskListAdmitBeforeLimitLive.test.ts',
+    // Card 9e40f835: GET /personalities/:id admits its linkedTasks and linkedSessions (paired,
+    // byte-identical answers with and without hidden linked rows); inside npm run test:list-parity.
+    '<rootDir>/src/__tests__/personalityLinksAdmitLive.test.ts',
+    '<rootDir>/src/__tests__/pageBeforeHideHubFeedLive.test.ts',
+    '<rootDir>/src/__tests__/pageBeforeHideReadsLive.test.ts',
+    '<rootDir>/src/__tests__/pageBeforeHideKnowledgeLive.test.ts',
+    '<rootDir>/src/__tests__/pageBeforeHideCostLive.test.ts',
+    // Card 1528ae7b: five detail-read fields answer only from rows the caller may read (paired,
+    // byte-identical answers on REST, MCP and the CLI with and without hidden rows); inside
+    // npm run test:list-parity.
+    '<rootDir>/src/__tests__/detailFieldLeaksLive.test.ts',
+    // Card ccd3939c: a GET /tasks/board item names only Tasks the caller may read
+    // (dependsOn, blockingTasks, dependentTasks, parentId), as do the Task write
+    // answers (paired, byte-identical on REST, MCP and the CLI); inside
+    // npm run test:list-parity.
+    '<rootDir>/src/__tests__/boardEmbedLeakLive.test.ts',
+    // Card e48fff86 (E1247/E1252): deleted Report readers, byte-identical never-existed answers (real PostgreSQL; test:list-parity).
+    '<rootDir>/src/__tests__/deletedReportReadersLive.test.ts',
+    '<rootDir>/src/__tests__/deletedReportRestoreLive.test.ts',
+    // Card 00dcd30a: the access inspection reads (self preview, Explorer, SR-3, object access)
+    // give the same bytes with and without hidden rows on REST, MCP and the CLI;
+    // inside npm run test:authority-preview.
+    '<rootDir>/src/__tests__/explorerConcealmentLive.test.ts',
+    // Card 55646349: socket frames and ?parentId= paired over real rows; runs in test:list-parity.
+    '<rootDir>/src/__tests__/parentIdLeaksLive.test.ts',
+    // Card 1aeae416 (V-92): parent integrity on POST/PATCH/DELETE paired over real rows; runs in test:list-parity / test:parent-integrity.
+    '<rootDir>/src/__tests__/taskParentIntegrityLive.test.ts',
     // Card 95572530: which ROWS a project-bounded selector reaches is a
     // property of SQL over real rows. It fails - never skips - without a
     // real PostgreSQL, and runs from `npm run test:project-bounded` on the
@@ -179,6 +228,9 @@ module.exports = {
     // approval and hand-off rows; fails - never skips - without a real PostgreSQL;
     // 'npm run test:step-up-grace'.
     '<rootDir>/src/__tests__/stepUpGraceLive.test.ts',
+    // E1425 (cards aa3f2a58, 86bdd138; design v0.2 S5): credential and warrant.create approved with one
+    // sign-in, every decision naming its batch (migration 233). 'npm run test:step-up-batch-credential-warrant'.
+    '<rootDir>/src/__tests__/stepUpBatchCredentialWarrantLive.test.ts',
     // Card 8491557e: the touch-burst gate measures POOL behaviour under
     // contention - a tuple lock and a connection ceiling, neither of which a
     // mocked pool has - so it fails, never skips, without a real PostgreSQL,
@@ -384,6 +436,9 @@ module.exports = {
     // gate chain and unconditionally in CI against the same
     // 'services: postgres' block.
     '<rootDir>/src/__tests__/approvalsHubLive.test.ts',
+    // Card aa3f2a58 (My requests, slices S1 and S4): the chain read, its concealment and the MCP subtree
+    // status on a REAL PostgreSQL; it runs from 'npm run test:my-requests' in the full tier.
+    '<rootDir>/src/__tests__/myRequestsChainLive.test.ts',
     // Card 785e1eed P2-B (AZ-A10 clause 6): the date an assigning act sets on
     // the grant rows its assignment writes, the shared row's maximum over its
     // links, the audit before and after, and the unchanged terminal reapers are
@@ -393,6 +448,7 @@ module.exports = {
     // 'npm run test:role-grant-expiry' on the VM gate chain and unconditionally
     // in CI against the same 'services: postgres' block.
     '<rootDir>/src/__tests__/roleGrantExpiryLive.test.ts',
+    '<rootDir>/src/__tests__/taskExecutionWarrantVisibilityLive.test.ts',
     // P2-D live source/evaluator/router parity; mandatory disposable-PG gate.
     '<rootDir>/src/__tests__/authorityPreviewLive.test.ts',
     // Card c334177b: whether an Agent minted with NO object rule can work its
@@ -486,6 +542,14 @@ module.exports = {
     // CI tier.
     '<rootDir>/src/__tests__/accessExplorerLive.test.ts',
     '<rootDir>/src/__tests__/accessMapLive.test.ts',
+    '<rootDir>/src/__tests__/accessMapV2AdmissionLive.test.ts',
+    '<rootDir>/src/__tests__/accessMapV2VisibilityLive.test.ts',
+    '<rootDir>/src/__tests__/accessMapV2CacheLive.test.ts',
+    '<rootDir>/src/__tests__/accessMapV2LinksLive.test.ts',
+    '<rootDir>/src/__tests__/accessMapV2LoopbackLive.test.ts',
+    '<rootDir>/src/__tests__/accessMapV2PathLive.test.ts',
+    '<rootDir>/src/__tests__/accessMapV2RequirementsLive.test.ts',
+    '<rootDir>/src/__tests__/accessMapV2SimulationLive.test.ts',
     // Card 4e159741 (RH-LENSES-d): the lens contract. Whether a bearer holding
     // root is refused the admin lens while the same Account's login session
     // and dashboard token receive it, and whether every outcome and body of the
@@ -521,6 +585,9 @@ module.exports = {
     // 'npm run test:knowledge-write' on the VM gate chain and unconditionally
     // in CI against the same 'services: postgres' block.
     '<rootDir>/src/__tests__/knowledgeWriteDoorLive.test.ts',
+    '<rootDir>/src/__tests__/knowledgeDocumentUploadLive.test.ts',
+    '<rootDir>/src/__tests__/knowledgeDocumentUploadMcpLive.test.ts',
+    '<rootDir>/src/__tests__/knowledgeDocumentAttachmentCensusLive.test.ts',
     // Card 1a38270d (AZ-A13 stage 2): editing a Connector credential, a warrant
     // and a grant in place, and the authority-edit Approval kind, are
     // properties of stored credential, warrant, grant, approval, ledger and
@@ -577,6 +644,10 @@ module.exports = {
     // fails - never skips - without a database, and runs from
     // 'npm run test:knowledge-source-pages' in the CI full tier.
     '<rootDir>/src/__tests__/knowledgeSourcePagesLive.test.ts',
+    // ATT-B5 (E1259): deployment digestion settings over PostgreSQL 16 +
+    // production routers + StepUpService + ServiceRegistry; runs from
+    // 'npm run test:knowledge-digestion' in the CI full tier.
+    '<rootDir>/src/__tests__/knowledgeDigestionSettingsLive.test.ts',
     // Owner ruling E612 (slice KA-1): the administrator bearer over stored chains and credentials; it runs from
     // `npm run test:knowledge-source-pages` in the full tier.
     '<rootDir>/src/__tests__/knowledgeAdministratorBearerLive.test.ts',
@@ -643,6 +714,9 @@ module.exports = {
     // disposable PostgreSQL, and runs from 'npm run test:board-metrics' in
     // the full tier.
     '<rootDir>/src/__tests__/boardMetricsLive.test.ts',
+    // Card 6f981219 (K-B, K-C): the bridge's holds and agents members, measured on stored hold and telemetry
+    // rows on a disposable PostgreSQL; runs from 'npm run test:board-metrics' in ci-full.
+    '<rootDir>/src/__tests__/pluginBridgeHoldsLive.test.ts',
     // Card 76369965: relayhall_lease_claim through the production MCP route
     // and router - claim, exact retry, renew and release for the admitted
     // Connectors, and each route refusal by name. It fails - never skips -
@@ -670,6 +744,10 @@ module.exports = {
     // never skips - without a disposable PostgreSQL, and runs from
     // 'npm run test:bulk-archive-retry' in the full tier.
     '<rootDir>/src/__tests__/taskBulkArchiveRetryLive.test.ts',
+    // E1546 M2 (242_task_batch_idempotency.sql): keyed PATCH /tasks/batch
+    // retry, partial resumption, carried readBack, and migration 242 CHECK
+    // constraints against a real PG16. Runs via 'npm run test:tasks-batch-retry'.
+    '<rootDir>/src/__tests__/tasksBatchRetryLive.test.ts',
     // Card 742fae98: the Map's Reports display mode - per-task Report counts
     // from GET /tasks/graph as two Accounts read them, anchored on each
     // Account's Report point reads, and the Collapsed | Expanded preference
@@ -699,9 +777,105 @@ module.exports = {
     // Card fce79f19 (E950): unified sharing and delegated object role grants + Knowledge export parity require migrated PG16; ci-full runs them via npm run test:object-role-sharing.
     '<rootDir>/src/__tests__/objectRoleSharingLive.test.ts',
     '<rootDir>/src/__tests__/knowledgeObjectRoleParityLive.test.ts',
+    // PAK M K2: Project-derived knowledge source coverage requires migrated PG16.
+    '<rootDir>/src/__tests__/knowledgeProjectSourceCoverageLive.test.ts',
     // Card cccec258 (Wave 10 F8, E743/E944): live gateway perimeter, 2-link intersection, and 4-surface attribution.
     '<rootDir>/src/__tests__/gatewayBorderLive.test.ts',
     '<rootDir>/src/__tests__/gatewayAttributionLive.test.ts',
+    // F9 Tool Registry Slice 1 (E1053): live PG16 contract suite.
+    '<rootDir>/src/__tests__/f9ToolRegistryLive.test.ts',
+    // E1083 Bulk Change Requests Slice 1 live PG16 suite; runs via npm run test:bulk-change-requests.
+    '<rootDir>/src/__tests__/bulkChangeRequestsLive.test.ts',
+    // Decision Wake v1.1 Slice 1 (E1085): requires migrated PostgreSQL 16; ci-full runs it via npm run test:connector-notifications.
+    '<rootDir>/src/__tests__/decisionWakeLive.test.ts',
+    '<rootDir>/src/__tests__/telemetryRollupsLive.test.ts',
+    // Card 38dc2510 (V-50): breakdowns from the rollups; live PG16, ci-full runs it via npm run test:telemetry-projection.
+    '<rootDir>/src/__tests__/telemetryBreakdownRollupsLive.test.ts',
+    // Card bfdb4229 (E1202 S1): interactive stats series & retention freeze; live PG16, ci-full runs it via npm run test:telemetry-projection.
+    '<rootDir>/src/__tests__/telemetryStatsSeriesLive.test.ts',
+    // Q3b (1fa0fd4b & 4b5f4bcb): historical backfill live PG16 proof; runs via npm run test:telemetry-projection.
+    '<rootDir>/src/__tests__/telemetryBackfillLive.test.ts',
+    // Stats & Analytics v2 S1/S2 (card 529a9c61): the stats audience, 623632b0 kept for sessions and presence,
+    // concealment, filters and the series cache key on the real routes; live PG16, ci-full runs it via
+    // npm run test:telemetry-projection.
+    '<rootDir>/src/__tests__/statsAudienceLive.test.ts',
+    // Stats v2 S3 (card 529a9c61): migration 231, the work-metric freeze and backfill need migrated PostgreSQL; ci-full runs it in test:telemetry-projection.
+    '<rootDir>/src/__tests__/workMetricRollupsLive.test.ts',
+    // Stats v2 S4 (card 529a9c61): GET /stats/work and /stats/compare live PG16 suite; ci-full runs it in test:telemetry-projection.
+    '<rootDir>/src/__tests__/workStatsLive.test.ts',
+    // Sessions "My agents" (card 89796bca): whose mine|all on the real routes, MCP and the CLI; live PG16,
+    // ci-full runs it via npm run test:telemetry-projection.
+    '<rootDir>/src/__tests__/telemetrySessionsWhoseLive.test.ts',
+    // Tools Page & Area-Audience Amendment v1.6 (E1127-E1134): live PG16 suite.
+    '<rootDir>/src/__tests__/toolsPageV16Live.test.ts',
+    '<rootDir>/src/__tests__/taskRoleModelV14Live.test.ts',
+    // TRM Shepherd execution delta v2 (E1190/E1194): the Shepherd run live suite needs migrated PG16; ci-full runs it via npm run test:shepherd-run.
+    '<rootDir>/src/__tests__/shepherdRunLive.test.ts',
+    // SD-A1 (2cef5587): live PG16 shepherded-Task acknowledge contract; ci-full runs it via npm run test:shepherd-acknowledge.
+    '<rootDir>/src/__tests__/shepherdAcknowledgeLive.test.ts',
+    // Card 2686b928 (E1190 S2): per-Task role profiles REST/MCP/CLI parity, live PG16; npm run test:task-role-profiles-planes.
+    '<rootDir>/src/__tests__/taskRoleProfilesPlanesLive.test.ts',
+    // Card be301477 (E1190 S3): the Verifier role profile Connector rule, live PG16; npm run test:verifier-profile-connector.
+    '<rootDir>/src/__tests__/verifierProfileConnectorLive.test.ts',
+    // Card 754c6f9f (E1190 S5): a role-bound Agent edits only its own role's profile, live PG16; npm run test:task-role-profile-cross-role.
+    '<rootDir>/src/__tests__/taskRoleProfileCrossRoleLive.test.ts',
+    // Card 0e8d333e (V-62): a role scope is not a write scope, REST/MCP/CLI, live PG16; npm run test:role-scope-route-act.
+    '<rootDir>/src/__tests__/roleScopeRouteActLive.test.ts',
+    '<rootDir>/src/__tests__/f8HardeningLive.test.ts',
+    // Item 25: live PG16 statement_timeout & telemetryReadPool isolation proof; runs via npm run test:telemetry-projection.
+    '<rootDir>/src/__tests__/perfIsolationLive.test.ts',
+    // SETGOV 6cd12685 / E1158: executed seeded projection requires real PostgreSQL 16; ci-full runs it via npm run test:setgov-seed-projection.
+    '<rootDir>/src/__tests__/setgovSeedProjectionLive.test.ts',
+    // Card 01703f1f: review-lifecycle defects live PG16 proof; ci-full runs it via npm run test:review-lifecycle-defects.
+    '<rootDir>/src/__tests__/reviewLifecycleDefectsLive.test.ts',
+    // Archived-Project cascade hiding & lossless restore live PG16 suite; runs via npm run test:archived-project-cascade.
+    '<rootDir>/src/__tests__/archivedProjectCascadeLive.test.ts',
+    '<rootDir>/src/__tests__/taskReadListCteParityLive.test.ts',
+    '<rootDir>/src/__tests__/connectorPairingLive.test.ts',
+    // SD-C1 (card 048b4cca): Connector selectability schema, backfill & census live PG16 suite; npm run test:connector-selectability-migration.
+    '<rootDir>/src/__tests__/connectorSelectabilityMigrationLive.test.ts',
+    // CC-1 (card 430db0a2): Content-change channel consent record, fingerprints, concealment & erasure live PG16 suite; npm run test:content-consent.
+    '<rootDir>/src/__tests__/contentConsentRecordLive.test.ts',
+    // CC-2 (card 82ac79c4): Explicit consent acts, Q12c, unconfirmed starts & Q5c edit hooks live PG16 suite; npm run test:content-consent-acts.
+    '<rootDir>/src/__tests__/contentConsentActsLive.test.ts',
+    // CC-3 (card a4226e05): Run-start holds, claim fingerprints, Brief gate & wakes live PG16 suite; npm run test:content-consent-holds.
+    '<rootDir>/src/__tests__/contentConsentHoldsLive.test.ts',
+    // CC-4 (card 15ca2b1d): Text locked while claimed live PG16 suite; npm run test:content-consent-locked.
+    '<rootDir>/src/__tests__/contentConsentLockedLive.test.ts',
+    // CC-5 (card eca91d4c): Notes, Verifier feedback, contentHold visibility & non-disclosing warnings live PG16 suite; npm run test:content-consent-feedback.
+    '<rootDir>/src/__tests__/contentConsentFeedbackAndVisibilityLive.test.ts',
+    // SD-C2 (card 5069f32e): Connector selectability naming enforcement, concealment, re-check, on_approval & switch-off parity; npm run test:connector-selectability-enforce.
+    '<rootDir>/src/__tests__/connectorSelectabilityEnforceLive.test.ts',
+    // SD-C2b (card 664044f6): Connector naming clearing, reopen rule & census live PG16 suite; npm run test:connector-selectability-clearing.
+    '<rootDir>/src/__tests__/connectorSelectabilityClearingLive.test.ts',
+    // SD-C3 (card 178f9aa3): Connector selectability enforcement switch, preflight & switch-on re-validation live PG16 suite; npm run test:connector-selectability-switch.
+    '<rootDir>/src/__tests__/connectorSelectabilitySwitchLive.test.ts',
+    // Execution Options v3.8 X1: general rule, convention, one place, effective values, keep-or-clear, N4, E1348, Agent-in-role, Shepherd Amendment 3 §2; npm run test:execution-options-x1.
+    '<rootDir>/src/__tests__/executionOptionsX1Live.test.ts',
+    // Execution Options v3.8 X6: Blueprint v1.2, unitInputs, capture keys-only/omitted, preview/setup changed-descriptor misfits, E1402; npm run test:blueprint-x6.
+    '<rootDir>/src/__tests__/blueprintUnitInputsX6Live.test.ts',
+    // Execution Options v3.8 X2 (E1370): descriptor publish warnings & MCP descriptor read concealment live PG16 suite; npm run test:mcp-descriptor-read.
+    '<rootDir>/src/__tests__/mcpDescriptorReadLive.test.ts',
+    // Card e8abb985 OL-1: option history, descriptor diff, publish impact and audit row live PG16 suite; npm run test:option-history.
+    '<rootDir>/src/__tests__/descriptorOptionHistoryLive.test.ts',
+    // Card e8abb985 OL-2: drift gate on live PostgreSQL (npm run test:option-lifecycle).
+    '<rootDir>/src/__tests__/optionLifecycleLive.test.ts',
+    // Card e8abb985 OL-3: the Affected assignments queue and the adjust kind on live PostgreSQL (npm run test:option-queue).
+    '<rootDir>/src/__tests__/connectorDriftQueueLive.test.ts',
+    // Card e8abb985 OL-4: the bulk remap (dry run, hash, apply, idempotency, C3) on live PostgreSQL (npm run test:option-remap).
+    '<rootDir>/src/__tests__/connectorDriftRemapLive.test.ts',
+    // RB2 (v3.8 §8.3 & §18 row 17): pre-run Auto permission resolution & V-127 B4 concealment live PG16 suite; npm run test:role-permission-auto.
+    '<rootDir>/src/__tests__/rolePermissionLive.test.ts',
+    // X3 (v3.8 §2, §2.1, §10 row 24, Q10a): automation mark, agent-only limits & executionChoicesEnforced switch live PG16 suite; npm run test:execution-choices-x3.
+    '<rootDir>/src/__tests__/executionChoicesAndAutomationMarkLive.test.ts',
+    // Execution Options v3.8 X4 (§3.6, §4.4, §6.2-§6.4): unit roles, unitInputs, keep-or-clear & Shepherd delta naming live PG16 suite; npm run test:execution-units-x4.
+    '<rootDir>/src/__tests__/executionUnitsAndInputsLive.test.ts',
+    // Execution Options v3.8 X5: task.execution_settings change requests (§7, §18 rows 14-15, 20; E1286, E1293, E1368, E1369); npm run test:execution-options-x5.
+    '<rootDir>/src/__tests__/executionOptionsX5Live.test.ts',
+    // RB3 (v3.8 §8.3, §8.2, §18 rows 16-17): per-role Warrant selection, mint honoring & Who-change reset live PG16 suite; npm run test:role-permission-warrant.
+    '<rootDir>/src/__tests__/rolePermissionWarrantLive.test.ts',
+    // E1549 Slice 2 (ce190068): Knowledge board overview stats & All sources parity live PG16 suite; npm run test:knowledge-board-overview.
+    '<rootDir>/src/__tests__/knowledgeBoardOverviewLive.test.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   // No module mapping for the MCP SDK: `@modelcontextprotocol/server` (v2,

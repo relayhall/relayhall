@@ -96,6 +96,16 @@ describe('BlueprintTile & BlueprintMapThumbnail (BP-USE §4.5, ff841b29)', () =>
       />,
     );
     expect(screen.getByText('Owner: Linus Torvalds')).toBeInTheDocument();
+
+    // Falls back to ownerPrincipalId when authorPrincipalId is absent
+    rerender(
+      <BlueprintTile
+        blueprint={makeSummary({ ownerDisplayName: null, authorPrincipalId: undefined, ownerPrincipalId: RAW_OWNER_UUID })}
+        principals={principals}
+        onSelect={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Owner: Grace Hopper')).toBeInTheDocument();
     expect(container.textContent).not.toContain(RAW_OWNER_UUID);
 
     // Group ownerDisplayName includes (Group)

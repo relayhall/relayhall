@@ -63,6 +63,8 @@ export interface InProcessRequest {
   path: string;
   query?: Record<string, string | undefined>;
   body?: unknown;
+  /** Raw byte body for binary streaming endpoints (e.g. PUT /knowledge-writes/documents/propose). */
+  rawBody?: Buffer;
   /** Extra request headers (If-Match, Idempotency-Key, If-None-Match, …). */
   headers?: Record<string, string>;
   /** The caller's `Authorization` header, forwarded verbatim (§2.1). */
@@ -126,20 +128,29 @@ function buildUrl(path: string, query?: Record<string, string | undefined>): str
  * (de73f9f8 §2.1, SEP-1303 semantics).
  */
 export function dispatchInProcess(input: InProcessRequest): Promise<InProcessResponse> {
-  const payload = input.body === undefined ? undefined : Buffer.from(JSON.stringify(input.body), 'utf8');
+  const isRaw = input.rawBody !== undefined;
+  const payload = isRaw
+    ? input.rawBody
+    : input.body === undefined
+      ? undefined
+      : Buffer.from(JSON.stringify(input.body), 'utf8');
+  const loweredHeaders = Object.fromEntries(
+    Object.entries(input.headers ?? {}).map(([key, value]) => [key.toLowerCase(), value]),
+  );
   // ORDER IS THE CONTROL. Tool-supplied headers go in FIRST; identity and the
   // framing headers are written over them. A tool that (now or later) put a
   // caller-steerable value under `authorization` could otherwise swap the
   // credential this whole path exists to carry faithfully — and it would look
   // like an ordinary header map while doing it.
   const headers: Record<string, string> = {
-    ...Object.fromEntries(
-      Object.entries(input.headers ?? {}).map(([key, value]) => [key.toLowerCase(), value]),
-    ),
+    ...loweredHeaders,
     host: 'in-process.mcp.invalid',
     authorization: input.authorization,
     ...(payload
-      ? { 'content-type': 'application/json', 'content-length': String(payload.byteLength) }
+      ? {
+        'content-type': isRaw ? (loweredHeaders['content-type'] || 'application/octet-stream') : 'application/json',
+        'content-length': String(payload.byteLength),
+      }
       : {}),
   };
   return dispatchThroughApp(getInternalApp(), input.method, buildUrl(input.path, input.query), headers, payload);
@@ -169,6 +180,7 @@ export function dispatchThroughApp(
   req.headers = headers;
   if (payload) req.push(payload);
   req.push(null);
+  req.complete = true;
 
   const res = new ServerResponse(req);
   const chunks: Buffer[] = [];

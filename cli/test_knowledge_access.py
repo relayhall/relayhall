@@ -177,7 +177,7 @@ USABLE = {"success": True, "sources": [
         {"basis": "grant"},
         {"basis": "compartment", "projectId": "p-1", "projectName": "Launch plan", "operation": "read",
          "expiresAt": "2026-11-30T00:00:00.000Z", "via": "group"}]},
-    {"id": SECOND, "name": "Handbook", "slug": "handbook", "usableBecause": [{"basis": "selector"}]},
+    {"id": SECOND, "name": "Handbook", "slug": "handbook", "usableBecause": [{"basis": "selector"}, {"basis": "project", "projectId": "p-1", "projectName": "Launch plan"}]},
 ]}
 OWN_STATUS = {"success": True, "sourceId": SOURCE, "audience": "own", "windowDays": 7,
               "reached": {"searches": 2, "gets": 1, "lastAt": None}, "sourceFailure": {"searches": 1, "gets": 0, "lastAt": None},
@@ -204,7 +204,7 @@ def test_without_an_id_it_reads_the_own_set_and_each_status_and_nothing_else(mon
     out = capsys.readouterr().out
     assert "Sources you can use: 2" in out
     assert "Why: an access grant on this source; compartment read on Project Launch plan (p-1) through a Group" in out
-    assert "Why: an access profile whose selector covers this source" in out
+    assert "Why: an access profile whose selector covers this source; Project Launch plan (p-1) read access" in out
     assert "Your searches, last 7 days: reached 3, failed 1, refused for you 0" in out
     assert "Your searches: not available for this source" in out
     assert "access-request file --kind change" in out

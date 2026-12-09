@@ -1064,6 +1064,152 @@ describe('A-L10…A-L15 — the SCIM Groups rung, through the production router'
   });
 });
 
+describe('SSO recipe gaps G2-G4 — what a directory client sends, through the production router', () => {
+  async function scimCall(method: string, routePath: string, body?: unknown): Promise<Answer> {
+    return call(SCIM, method, routePath, body);
+  }
+  const q = (filter: string): string => `/scim/v2/Groups?filter=${encodeURIComponent(filter)}`;
+
+  async function threeGroups(): Promise<{ eng: any; sales: any; ops: any; salesExt: string }> {
+    const salesExt = `Sales-${tag()}`;
+    const eng = await scimCall('POST', '/scim/v2/Groups', { displayName: 'Engineering', externalId: `eng-${tag()}`, members: [] });
+    const sales = await scimCall('POST', '/scim/v2/Groups', { displayName: 'Sales', externalId: salesExt, members: [] });
+    const ops = await scimCall('POST', '/scim/v2/Groups', { displayName: 'Operations', externalId: `ops-${tag()}`, members: [] });
+    expect([eng.status, sales.status, ops.status]).toEqual([201, 201, 201]);
+    return { eng: eng.json, sales: sales.json, ops: ops.json, salesExt };
+  }
+
+  // MUTATION PROOF: with the filter dropped (route or query), this answer is
+  // all three Groups and the totalResults / ids assertions below go red. The
+  // lane ran exactly that mutation; see the lane evidence.
+  it('G2: displayName eq answers ONLY the matching Group, case-insensitively (caseExact false)', async () => {
+    const { sales } = await threeGroups();
+    const exact = await scimCall('GET', q('displayName eq "Sales"'));
+    expect(exact.status).toBe(200);
+    expect(exact.json.totalResults).toBe(1);
+    expect(exact.json.Resources.map((r: any) => r.id)).toEqual([sales.id]);
+
+    const folded = await scimCall('GET', q('DisplayName EQ "sALES"'));
+    expect(folded.json.Resources.map((r: any) => r.id)).toEqual([sales.id]);
+
+    const none = await scimCall('GET', q('displayName eq "Marketing"'));
+    expect(none.status).toBe(200);
+    expect({ total: none.json.totalResults, resources: none.json.Resources })
+      .toEqual({ total: 0, resources: [] });
+  });
+
+  it('G2: externalId eq answers ONLY the matching Group, byte-exactly (caseExact true)', async () => {
+    const { sales, salesExt } = await threeGroups();
+    const exact = await scimCall('GET', q(`externalId eq "${salesExt}"`));
+    expect(exact.json.totalResults).toBe(1);
+    expect(exact.json.Resources.map((r: any) => r.id)).toEqual([sales.id]);
+    const otherCase = await scimCall('GET', q(`externalId eq "${salesExt.toUpperCase()}"`));
+    expect(otherCase.json.totalResults).toBe(0);
+  });
+
+  it('G2: the filter stays inside this Identity provider', async () => {
+    await threeGroups();
+    const other = await pool.query(
+      `INSERT INTO identity_providers (name, status, issuer, discovery_url, client_id, subject_immutable)
+       VALUES ($1, 'disabled', $2, $3, 'other', TRUE) RETURNING id`,
+      [`other ${tag()}`, `https://other.invalid/${tag()}`, `https://other.invalid/${tag()}/c`],
+    );
+    await pool.query(
+      `INSERT INTO directory_group_references (identity_provider_id, external_group_ref, display_name)
+       VALUES ($1, $2, 'Sales')`,
+      [String(other.rows[0].id), `other-${tag()}`],
+    );
+    const answer = await scimCall('GET', q('displayName eq "Sales"'));
+    expect(answer.json.totalResults).toBe(1);
+  });
+
+  it('G2: an unsupported filter is 400 invalidFilter, never the whole list', async () => {
+    await threeGroups();
+    for (const filter of ['displayName co "Sal"', 'id eq "x"', 'displayName eq "a" or displayName eq "b"']) {
+      const refused = await scimCall('GET', q(filter));
+      expect({ filter, status: refused.status, scimType: refused.json?.scimType })
+        .toEqual({ filter, status: 400, scimType: 'invalidFilter' });
+      expect(refused.contentType).toContain('application/scim+json');
+      expect(refused.json.Resources).toBeUndefined();
+    }
+  });
+
+  it('G2: excludedAttributes=members omits members on the list and the point read', async () => {
+    const account = await provisionedAccount('g2-excl');
+    const created = await scimCall('POST', '/scim/v2/Groups',
+      { displayName: 'Big', externalId: `big-${tag()}`, members: [{ value: account }] });
+    expect(created.status).toBe(201);
+    const listed = await scimCall('GET', `${q('displayName eq "Big"')}&excludedAttributes=members`);
+    expect(listed.json.Resources).toHaveLength(1);
+    expect(listed.json.Resources[0].members).toBeUndefined();
+    const point = await scimCall('GET', `/scim/v2/Groups/${created.json.id}?excludedAttributes=members`);
+    expect(point.status).toBe(200);
+    expect(point.json.members).toBeUndefined();
+    const full = await scimCall('GET', `/scim/v2/Groups/${created.json.id}`);
+    expect(full.json.members.map((m: any) => m.value)).toEqual([account]);
+  });
+
+  it('G4: POST /Users with active=false creates a DISABLED Account with the inactive flag; active=true enables it', async () => {
+    const userName = `g4-${tag()}`;
+    const created = await scimCall('POST', '/scim/v2/Users',
+      { schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'], userName, externalId: `ext-${tag()}`, active: false });
+    expect({ status: created.status, active: created.json?.active, body: created.text.slice(0, 200) })
+      .toEqual({ status: 201, active: false, body: created.text.slice(0, 200) });
+    const row = await pool.query(
+      `SELECT p.status, d.deprovision_signal, d.deprovisioned_at IS NOT NULL AS flagged_at
+         FROM principals p JOIN directory_provisioned_accounts d ON d.account_principal_id = p.id
+        WHERE p.id = $1`,
+      [created.json.id],
+    );
+    expect(row.rows[0]).toEqual({ status: 'disabled', deprovision_signal: 'inactive', flagged_at: true });
+    const audits = await pool.query(
+      `SELECT action FROM audit_events WHERE resource_id = $1 ORDER BY occurred_at, action`, [created.json.id],
+    );
+    expect(audits.rows.map((r: any) => r.action).sort())
+      .toEqual(['directory.account.deprovision', 'directory.account.provision']);
+
+    const enabled = await scimCall('PATCH', `/scim/v2/Users/${created.json.id}`, {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+      Operations: [{ op: 'Replace', path: 'active', value: 'True' }],
+    });
+    expect(enabled.status).toBe(200);
+    expect(enabled.json.active).toBe(true);
+    const after = await pool.query(
+      `SELECT p.status, d.deprovision_signal FROM principals p
+         JOIN directory_provisioned_accounts d ON d.account_principal_id = p.id WHERE p.id = $1`,
+      [created.json.id],
+    );
+    expect(after.rows[0]).toEqual({ status: 'active', deprovision_signal: null });
+  });
+
+  it('G3: a PATCH in the default directory attribute mapping answers 200, keeps the work email, ignores the rest', async () => {
+    const created = await scimCall('POST', '/scim/v2/Users', { userName: `g3-${tag()}`, externalId: `ext-${tag()}` });
+    expect(created.status).toBe(201);
+    const patched = await scimCall('PATCH', `/scim/v2/Users/${created.json.id}`, {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+      Operations: [
+        { op: 'Add', path: 'title', value: 'Engineer' },
+        { op: 'Add', path: 'emails[type eq "work"].value', value: 'g3@example.test' },
+        { op: 'Replace', path: 'name.givenName', value: 'Grace' },
+        { op: 'Replace', path: 'name.familyName', value: 'Hopper' },
+        { op: 'Add', path: 'urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department', value: 'R&D' },
+        { op: 'Replace', path: 'displayName', value: 'Grace Hopper' },
+      ],
+    });
+    expect({ status: patched.status, body: patched.text.slice(0, 300) })
+      .toEqual({ status: 200, body: patched.text.slice(0, 300) });
+    expect(patched.json.emails).toEqual([{ value: 'g3@example.test', primary: true }]);
+    expect(patched.json.displayName).toBe('Grace Hopper');
+    expect(patched.json.title).toBeUndefined();
+    const roles = await scimCall('PATCH', `/scim/v2/Users/${created.json.id}`, {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+      Operations: [{ op: 'Add', path: 'roles', value: [{ value: 'admin' }] }],
+    });
+    expect(roles.status).toBe(400);
+    expect(roles.json.scimType).toBe('invalidValue');
+  });
+});
+
 // ═══════════════════════ 6. the catalog and *Use this group* ═════════════════
 
 describe('A-L16…A-L18, A-L35-v1, R-10 — the catalog and its projection', () => {
@@ -1428,4 +1574,92 @@ it('BOOT-A: the production Access-surface census accepts every mounted root fami
   const { accessSurfaceService } = require('../services/AccessSurfaceService');
   expect(await accessSurfaceService.auditCatalogue()).toEqual([]);
 });
+});
+
+// ═══════════════════ 8. 9f59a4ad — SCIM /Groups concurrency ═════════════════
+
+describe('9f59a4ad — SCIM /Groups concurrent create, patch, and delete', () => {
+  it('concurrent POST /scim/v2/Groups for the same ref commits once (201) and refuses the loser (409 uniqueness)', async () => {
+    const extRef = `conc-post-${tag()}`;
+    const [r1, r2] = await Promise.all([
+      call(SCIM, 'POST', '/scim/v2/Groups', { displayName: 'First', externalId: extRef, members: [] }),
+      call(SCIM, 'POST', '/scim/v2/Groups', { displayName: 'Second', externalId: extRef, members: [] }),
+    ]);
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([201, 409]);
+    const conflict = r1.status === 409 ? r1 : r2;
+    expect(conflict.json.scimType).toBe('uniqueness');
+    const winner = r1.status === 201 ? r1 : r2;
+    const readBack = await call(SCIM, 'GET', `/scim/v2/Groups/${winner.json.id}`);
+    expect(readBack.status).toBe(200);
+    expect(readBack.json.displayName).toBe(winner.json.displayName);
+    await assertImageHolds('9f59a4ad concurrent POST');
+  });
+
+  it('concurrent PATCH /scim/v2/Groups/:id additions preserve both members without lost update', async () => {
+    const extRef = `conc-patch-${tag()}`;
+    const acctA = await makeAccount('user', 'cp-a');
+    const acctB = await makeAccount('user', 'cp-b');
+    await pool.query(
+      `INSERT INTO directory_provisioned_accounts (account_principal_id, identity_provider_id, external_id, user_name)
+       VALUES ($1, $3, $4, $4), ($2, $3, $5, $5)`,
+      [acctA, acctB, PROVIDER_ID, `cp-a-${tag()}`, `cp-b-${tag()}`],
+    );
+    const created = await call(SCIM, 'POST', '/scim/v2/Groups', {
+      displayName: 'Concurrent Patch',
+      externalId: extRef,
+      members: [],
+    });
+    expect(created.status).toBe(201);
+    const groupId = String(created.json.id);
+
+    const [p1, p2] = await Promise.all([
+      call(SCIM, 'PATCH', `/scim/v2/Groups/${groupId}`, {
+        schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+        Operations: [{ op: 'add', path: 'members', value: [{ value: acctA }] }],
+      }),
+      call(SCIM, 'PATCH', `/scim/v2/Groups/${groupId}`, {
+        schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+        Operations: [{ op: 'add', path: 'members', value: [{ value: acctB }] }],
+      }),
+    ]);
+    expect([p1.status, p2.status]).toEqual([200, 200]);
+
+    const readBack = await call(SCIM, 'GET', `/scim/v2/Groups/${groupId}`);
+    expect(readBack.status).toBe(200);
+    const values = (readBack.json.members as Array<{ value: string }>).map((m) => m.value).sort();
+    expect(values).toEqual([acctA, acctB].sort());
+    await assertImageHolds('9f59a4ad concurrent PATCH');
+  });
+
+  it('concurrent PATCH and DELETE never resurrects a deleted Group reference', async () => {
+    const extRef = `conc-del-${tag()}`;
+    const acct = await makeAccount('user', 'cd-a');
+    await pool.query(
+      `INSERT INTO directory_provisioned_accounts (account_principal_id, identity_provider_id, external_id, user_name)
+       VALUES ($1, $2, $3, $3)`,
+      [acct, PROVIDER_ID, `cd-a-${tag()}`],
+    );
+    const created = await call(SCIM, 'POST', '/scim/v2/Groups', {
+      displayName: 'Concurrent Delete',
+      externalId: extRef,
+      members: [],
+    });
+    expect(created.status).toBe(201);
+    const groupId = String(created.json.id);
+
+    const [delRes, patchRes] = await Promise.all([
+      call(SCIM, 'DELETE', `/scim/v2/Groups/${groupId}`),
+      call(SCIM, 'PATCH', `/scim/v2/Groups/${groupId}`, {
+        schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+        Operations: [{ op: 'add', path: 'members', value: [{ value: acct }] }],
+      }),
+    ]);
+    expect(delRes.status).toBe(204);
+    // Depending on lock scheduling, PATCH either finishes before DELETE (200) and
+    // is then removed, or acquires the lock after DELETE and returns 404.
+    expect([200, 404]).toContain(patchRes.status);
+    expect(await referenceIdFor(extRef)).toBeNull();
+    await assertImageHolds('9f59a4ad concurrent PATCH+DELETE');
+  });
 });

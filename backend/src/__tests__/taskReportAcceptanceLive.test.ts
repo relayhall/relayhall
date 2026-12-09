@@ -151,13 +151,13 @@ async function makeProject(owner: string): Promise<string> {
   return String(result.rows[0].id);
 }
 
-async function makeTask(owner: string, status = 'todo'): Promise<string> {
+async function makeTask(owner: string, status = 'todo', creator: string = owner): Promise<string> {
   const projectId = await makeProject(owner);
   const result = await pool.query(
     `INSERT INTO tasks (title, status, visibility, project_id, owner_principal_id,
                         creator_principal_id, shepherd_principal_id)
-     VALUES ($1, $2, 'private', $3, $4, $4, $4) RETURNING id`,
-    [`report link task ${tag()}`, status, projectId, owner],
+     VALUES ($1, $2, 'private', $3, $4, $5, $4) RETURNING id`,
+    [`report link task ${tag()}`, status, projectId, owner, creator],
   );
   return String(result.rows[0].id);
 }
@@ -589,12 +589,12 @@ test('PG recompute exception rolls back already-written Report/reference and ope
 });
 
 test('PG legacy private standalone Report genuine author reference reaches current terminal parent human without grants',async()=>{
- const task=await makeTask(AUTHOR.principalId,'in-progress');const report=await insertReport(AUTHOR.handle,AUTHOR.principalId,[]);
- await pool.query("UPDATE reports SET visibility='private',origin='api',source_task_id=NULL WHERE id=$1",[report]);
- expect((await call(AUTHOR,'POST',`/tasks/${task}/stream`,{content:'canonical legacy evidence',reportId:report})).status).toBe(201);
  const child=(await pool.query("INSERT INTO principals(kind,handle,display_name,status,parent_principal_id) VALUES('service',$1,'legacy task owner','active',$2) RETURNING id",[`legacy-service-${tag()}`,STRANGER.principalId])).rows[0].id;
  await pool.query("INSERT INTO principal_credentials(principal_id,credential_type,secret_hash,scopes) VALUES($1,'api_key','test-only','[\"tasks:read\"]')",[child]);
- await pool.query("UPDATE tasks SET status='completed',creator_principal_id=$2,owner_principal_id=$2,shepherd_principal_id=$2,verifier_principal_id=NULL WHERE id=$1",[task,child]);
+ const task=await makeTask(AUTHOR.principalId,'in-progress',child);const report=await insertReport(AUTHOR.handle,AUTHOR.principalId,[]);
+ await pool.query("UPDATE reports SET visibility='private',origin='api',source_task_id=NULL WHERE id=$1",[report]);
+ expect((await call(AUTHOR,'POST',`/tasks/${task}/stream`,{content:'canonical legacy evidence',reportId:report})).status).toBe(201);
+ await pool.query("UPDATE tasks SET status='completed',owner_principal_id=$2,shepherd_principal_id=$2,verifier_principal_id=NULL WHERE id=$1",[task,child]);
  expect((await call(STRANGER,'GET',`/reports/${report}`)).status).toBe(200);
  await pool.query('DELETE FROM task_references WHERE task_id=$1',[task]);expect((await call(STRANGER,'GET',`/reports/${report}`)).status).toBe(404);
 });

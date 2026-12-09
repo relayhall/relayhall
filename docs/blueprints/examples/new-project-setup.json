@@ -1,0 +1,225 @@
+{
+  "blueprint": {
+    "description": "An interview-driven starter for a new Project. The questions collect the project's description, goal, planned phases, environments and repositories once; the tasks then turn those answers into a Project description and goal, a Charter, Phases with goals, typed Resources, default roles and a first backlog. A person decides at the end whether the Project is ready to start or needs another pass. Tasks begin parked; ordinary write authority and the named decider govern the work.",
+    "key": "new-project-setup",
+    "name": "New project setup",
+    "provenance": "human-authored",
+    "summary": "Start a new Project the same way every time: brief, Charter, Phases, resources, roles and a first backlog, ending in a kick-off decision.",
+    "tags": [
+      "project-setup",
+      "governed-work"
+    ],
+    "version": 3
+  },
+  "dependencies": [
+    {
+      "dependsOn": "write-brief",
+      "task": "plan-phases"
+    },
+    {
+      "dependsOn": "write-brief",
+      "task": "register-resources"
+    },
+    {
+      "dependsOn": "draft-charter",
+      "task": "set-roles"
+    },
+    {
+      "dependsOn": "plan-phases",
+      "task": "seed-backlog"
+    },
+    {
+      "dependsOn": "register-resources",
+      "task": "readiness-review"
+    },
+    {
+      "dependsOn": "set-roles",
+      "task": "readiness-review"
+    },
+    {
+      "dependsOn": "seed-backlog",
+      "task": "readiness-review"
+    },
+    {
+      "dependsOn": "readiness-review",
+      "task": "kickoff-decision"
+    }
+  ],
+  "humanGates": [
+    {
+      "arms": [
+        {
+          "key": "start",
+          "label": "Start",
+          "tasks": [
+            "start-work"
+          ]
+        },
+        {
+          "key": "revise",
+          "label": "Revise",
+          "tasks": [
+            "revise-setup"
+          ]
+        }
+      ],
+      "decider": "{{kickoff_decider}}",
+      "decisionPrompt": "Is this Project ready to start, or does the setup need another pass?",
+      "key": "kickoff-decision",
+      "phase": "phase-kick-off",
+      "title": "Kick-off decision"
+    }
+  ],
+  "parameters": [
+    {
+      "key": "project_name",
+      "label": "Project name",
+      "order": 0,
+      "promptText": "What is the new Project called?",
+      "required": true,
+      "type": "string"
+    },
+    {
+      "key": "project_description",
+      "label": "Project description",
+      "order": 1,
+      "promptText": "Describe the Project in a few sentences: what it is, who it is for, and what is in and out of scope.",
+      "required": true,
+      "type": "text"
+    },
+    {
+      "key": "project_goal",
+      "label": "Project goal",
+      "order": 2,
+      "promptText": "What does done look like? State the outcome the Project must reach and how you will know it has.",
+      "required": true,
+      "type": "text"
+    },
+    {
+      "key": "planned_phases",
+      "label": "Planned phases",
+      "order": 3,
+      "promptText": "Which phases do you expect, in order, and what is the goal of each? A rough list is enough.",
+      "required": false,
+      "type": "text"
+    },
+    {
+      "key": "environments",
+      "label": "Environments",
+      "order": 4,
+      "promptText": "Which environments belong to this Project (for example development, test, production)? Give each a name and an address.",
+      "required": false,
+      "type": "text"
+    },
+    {
+      "key": "repositories",
+      "label": "Git repositories",
+      "order": 5,
+      "promptText": "Which Git repositories belong to this Project? Give each a name or an address.",
+      "required": false,
+      "type": "text"
+    },
+    {
+      "key": "working_rules",
+      "label": "Working rules",
+      "order": 6,
+      "promptText": "Any rules the Charter must state: who approves what, how releases happen, what must never be done without a person.",
+      "required": false,
+      "type": "text"
+    },
+    {
+      "key": "kickoff_decider",
+      "label": "Kick-off decider",
+      "order": 7,
+      "promptText": "Who decides that the Project is ready to start?",
+      "required": true,
+      "type": "principal-ref"
+    }
+  ],
+  "phases": [
+    {
+      "key": "phase-define",
+      "name": "Define",
+      "position": 0
+    },
+    {
+      "key": "phase-set-up",
+      "name": "Set up",
+      "position": 1
+    },
+    {
+      "key": "phase-kick-off",
+      "name": "Kick off",
+      "position": 2
+    }
+  ],
+  "references": [],
+  "reports": [],
+  "schemaVersion": "rh.blueprint/1.0",
+  "target": {
+    "mode": "new-project",
+    "project": {
+      "name": "{{project_name}}"
+    }
+  },
+  "tasks": [
+    {
+      "definitionOfDone": "The Project description says what the Project is, who it is for and what is out of scope. The Project goal states one checkable outcome. Both are saved on the Project and read back.",
+      "description": "Description given at setup: {{project_description}}\n\nGoal given at setup: {{project_goal}}",
+      "key": "write-brief",
+      "phase": "phase-define",
+      "title": "Write the Project description and goal"
+    },
+    {
+      "definitionOfDone": "The Charter names the roles, who approves what, how work is reviewed and released, and what always needs a person. It is saved as the Project's Charter and appears in a Task Brief.",
+      "description": "Working rules given at setup: {{working_rules}}",
+      "key": "draft-charter",
+      "phase": "phase-define",
+      "title": "Draft the Charter"
+    },
+    {
+      "definitionOfDone": "Each planned Phase exists in order with a one-sentence goal. Phases that are only ideas are listed in the Report, not created.",
+      "description": "Phases expected at setup: {{planned_phases}}",
+      "key": "plan-phases",
+      "phase": "phase-set-up",
+      "title": "Create the Phases with their goals"
+    },
+    {
+      "definitionOfDone": "Every environment and repository is a typed Resource on the Project with a name and an address. Resource values hold names and addresses only.",
+      "description": "Environments given at setup: {{environments}}\n\nRepositories given at setup: {{repositories}}",
+      "key": "register-resources",
+      "phase": "phase-set-up",
+      "title": "Register environments and repositories as Resources"
+    },
+    {
+      "definitionOfDone": "The Project has an owner, a default Shepherd and a default Verifier who is not the implementer. The people and groups who need the Project can read it; nobody has more access than their work needs.",
+      "key": "set-roles",
+      "phase": "phase-set-up",
+      "title": "Set default roles and access"
+    },
+    {
+      "definitionOfDone": "The first Phase holds its opening Tasks, each with a definition of done and its dependencies. Later Phases hold at most a placeholder Task each.",
+      "key": "seed-backlog",
+      "phase": "phase-set-up",
+      "title": "Seed the first backlog"
+    },
+    {
+      "definitionOfDone": "A Report lists the description, goal, Charter, Phases, Resources, roles and backlog as they now stand on the board, and names anything still missing.",
+      "key": "readiness-review",
+      "phase": "phase-kick-off",
+      "title": "Readiness review"
+    },
+    {
+      "definitionOfDone": "The first Phase is in progress and its first Task is armed.",
+      "key": "start-work",
+      "phase": "phase-kick-off",
+      "title": "Start the first Phase"
+    },
+    {
+      "definitionOfDone": "The gaps named at the kick-off decision are closed and a new readiness Report says so.",
+      "key": "revise-setup",
+      "phase": "phase-kick-off",
+      "title": "Revise the setup"
+    }
+  ]
+}

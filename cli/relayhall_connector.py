@@ -54,10 +54,13 @@ import http.client
 import json
 import os
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,9 +70,18 @@ from xml.sax.saxutils import escape as xml_escape
 import relayhall_connector_antigravity as antigravity_module
 import relayhall_connector_collector as collector_module
 import relayhall_connector_custody as custody_module
+import relayhall_connector_identity as identity_module
+import relayhall_connector_layout as layout_module
+import relayhall_connector_local_quotas as local_quotas_module
 import relayhall_connector_relay as relay_module
 import relayhall_connector_ring as ring_module
+import relayhall_connector_setup as setup_module
+import relayhall_connector_signing as signing_module
+import relayhall_connector_update as update_module
 from relayhall_connector_custody import CustodyError, UnsupportedPlatform, validate_name, validate_token
+from relayhall_connector_layout import LayoutError
+from relayhall_connector_signing import SigningError
+from relayhall_connector_update import UpdateVerificationError
 from relayhall_inert import inert_error, strip_terminal_controls
 from relayhall_connector_mcp import (
     LOOPBACK_HOSTS, TRANSPORT_ERRORS, McpProxy, board_opener, mcp_url_for, scrub,
@@ -124,6 +136,14 @@ class ConnectorError(Exception):
 
 # ── the runtime: everything that touches the machine, injectable ──────────
 
+def _default_cli_script():
+    resolved = Path(__file__).resolve()
+    for parent in resolved.parents:
+        if parent.name.lower().endswith(".pyz") and parent.is_file():
+            return parent
+    return resolved.parent / "relayhall"
+
+
 class Runtime:
     """What the verbs touch. Tests replace members; nothing else selects them."""
 
@@ -136,12 +156,31 @@ class Runtime:
         # None: each board call builds board_opener(board) (no redirects; no
         # environment proxy for a loopback board). A test may set one.
         self.opener = None
-        self.script = Path(__file__).resolve().parent / "relayhall"
+        self.script = _default_cli_script()
         self.python = sys.executable
         self._custody = None
         self.state_root = None
+        self.client_dir = None
+        self.bundle_dir = None
         # How often a running daemon re-reads the settings that decide its shape (review B1). Tests shorten it.
         self.settings_poll_seconds = SETTINGS_POLL_SECONDS
+        # Pairing approval polling stays within the 5/min/IP exchange throttle unless shortened by tests.
+        self.pairing_poll_seconds = 13.0
+        self.pairing_max_polls = None
+
+    def client_root(self):
+        if self.client_dir is not None:
+            return Path(self.client_dir)
+        return layout_module.default_client_root(self.environ, self.platform)
+
+    def link_dir(self, target_dir, link_path):
+        return layout_module.switch_dir_link(target_dir, link_path, self.platform)
+
+    def update_user_path(self, bin_dir, add=True):
+        return layout_module.update_windows_user_path(bin_dir, add=add)
+
+    def installed_identity(self):
+        return identity_module.client_identity(self.script, platform_name=self.platform)
 
     def opener_for(self, url):
         return self.opener if self.opener is not None else board_opener(url)
@@ -232,13 +271,48 @@ class Runtime:
     def ws_connect(self, url, headers, timeout):
         return ring_module.WebSocket.connect(url, headers, timeout)
 
+    def local_quota_cycle(self, name, manifest):
+        """Read local harness quota files (E1217) when present, falling back to E1216 declaration."""
+        def run_once():
+            folder = state_dir(self, name)
+            board = manifest["board"]
+            outcome = local_quotas_module.collect_local_quotas(
+                manifest,
+                folder,
+                lambda: load_custody_token(self, name, manifest),
+                environ=self.environ,
+                home=_home(self),
+                opener=self.opener_for(board),
+                wall=self.now,
+            )
+            if outcome.get("status") == "no-source":
+                return self.declare_not_configured(name, manifest)
+            return outcome.get("outcome")
+        return run_once
+
+    def collector_cycle(self, name, manifest):
+        """What the daemon runs every five minutes: one collector cycle in its own process when `collector.json` is
+        present; otherwise local harness quota files (E1217), falling back to hourly "quota not collected"
+        declaration (card 802d42a3, E1216), in process."""
+        folder = state_dir(self, name)
+        if (folder / collector_module.COLLECTOR_FILE).is_file():
+            return ring_module.collector_subprocess(self, name)
+        if manifest.get("harness") not in collector_module.SOURCES:
+            return None
+        return self.local_quota_cycle(name, manifest)
+
+    def declare_not_configured(self, name, manifest):
+        """Card 802d42a3: tell the board this connector collects no plan quota. Tests replace it."""
+        return collector_module.declare_not_configured(manifest, state_dir(self, name),
+                                                       lambda: load_custody_token(self, name, manifest),
+                                                       opener=self.opener_for(manifest["board"]))
+
     def ring(self, name, manifest, policy):
         """The wake ring for one installed connector (slice S5). Tests replace it."""
         folder = state_dir(self, name)
-        cycle = (ring_module.collector_subprocess(self, name)
-                 if (folder / collector_module.COLLECTOR_FILE).is_file() else None)
+        cycle = self.collector_cycle(name, manifest)
         return ring_module.Ring(
-            name, manifest, folder, policy, lambda: self.custody().load(name), environ=self.child_env(),
+            name, manifest, folder, policy, lambda: load_custody_token(self, name, manifest), environ=self.child_env(),
             python=self.console_python(), script=self.script, opener=self.opener_for(manifest["board"]),
             trust_gate=ring_module.default_trust_gate(self, name, manifest, policy), collector_cycle=cycle)
 
@@ -250,16 +324,13 @@ class Runtime:
             except (relay_module.RelayError, ConnectorError, OSError):
                 return None
         return relay_module.Relay(settings["port"], current_digest, manifest["board"],
-                                  lambda: self.custody().load(name),
+                                  lambda: load_custody_token(self, name, manifest),
                                   state_path=state_dir(self, name) / relay_module.STATE_FILE,
                                   opener=self.opener_for(manifest["board"]))
 
     def relay_daemon(self, name, manifest, relay):
         """`connector run` with the relay on and the ring off. Tests replace it."""
-        folder = state_dir(self, name)
-        cycle = (ring_module.collector_subprocess(self, name)
-                 if (folder / collector_module.COLLECTOR_FILE).is_file() else None)
-        return relay_module.RelayDaemon(relay, cycle)
+        return relay_module.RelayDaemon(relay, self.collector_cycle(name, manifest))
 
     def collector(self, name, manifest):
         """The usage-quota collector for one installed connector (slice S3). Tests replace it."""
@@ -269,7 +340,7 @@ class Runtime:
         build = antigravity_module.AntigravityCollector if manifest.get("harness") == "antigravity" \
             else collector_module.Collector
         return build(
-            name, manifest, state_dir(self, name), lambda: self.custody().load(name), self.child_env(),
+            name, manifest, state_dir(self, name), lambda: load_custody_token(self, name, manifest), self.child_env(),
             opener=self.opener_for(manifest["board"]))
 
 
@@ -301,17 +372,23 @@ def validate_alias(alias):
     return alias
 
 
-def board_json(rt, board, method, path, token=None, timeout=30):
-    """(status, parsed body) for one board call. Unreachable is a ConnectorError."""
-    request = urllib.request.Request(board + "/api" + path, method=method)
+def board_json_with_headers(rt, board, method, path, token=None, timeout=30, payload=None):
+    """(status, lowercased headers dict, parsed body) for one board call."""
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(board + "/api" + path, data=data, method=method)
     request.add_header("Accept", "application/json")
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
+    headers = {}
     try:
         with rt.opener_for(board).open(request, timeout=timeout) as response:
             status, body = response.status, response.read()
+            headers = {k.lower(): v for k, v in getattr(response, "headers", {}).items()}
     except urllib.error.HTTPError as error:
         status = error.code
+        headers = {k.lower(): v for k, v in (getattr(error, "headers", None) or {}).items()}
         try:
             body = error.read()
         except OSError:
@@ -326,6 +403,12 @@ def board_json(rt, board, method, path, token=None, timeout=30):
         parsed = json.loads(body.decode("utf-8")) if body else None
     except (UnicodeDecodeError, ValueError):
         parsed = None
+    return status, headers, parsed
+
+
+def board_json(rt, board, method, path, token=None, timeout=30, payload=None):
+    """(status, parsed body) for one board call. Unreachable is a ConnectorError."""
+    status, _headers, parsed = board_json_with_headers(rt, board, method, path, token=token, timeout=timeout, payload=payload)
     return status, parsed
 
 
@@ -358,7 +441,7 @@ def mcp_probe(rt, board, token):
     """One `initialize` straight to the MCP endpoint: does the pin admit MCP?"""
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-06-18", "capabilities": {},
-        "clientInfo": {"name": "relayhall-connector-install", "version": "1"}}}).encode()
+        "clientInfo": {"name": "relayhall-connector-install", "version": rt.installed_identity()["version"]}}}).encode()
     request = urllib.request.Request(mcp_url_for(board), data=body, method="POST")
     request.add_header("Content-Type", "application/json")
     request.add_header("Accept", "application/json, text/event-stream")
@@ -389,6 +472,100 @@ def read_token(args, rt):
         return validate_token(line)
     except CustodyError as error:
         raise ConnectorError(str(error)) from None
+
+
+def read_pairing_code(rt):
+    raw_code = rt.stdin.readline()
+    if not isinstance(raw_code, str) or not raw_code.strip() or len(raw_code.strip()) > 64:
+        raise ConnectorError("A pairing code on stdin is required with --pair-stdin. Nothing was changed.")
+    return raw_code.strip()
+
+
+def _parse_iso_deadline(value, fallback_seconds=600.0):
+    if isinstance(value, str) and value:
+        try:
+            dt = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            now = datetime.datetime.now(datetime.timezone.utc)
+            delta = (dt - now).total_seconds()
+            if delta > 0:
+                return min(delta, fallback_seconds)
+        except ValueError:
+            pass
+    return fallback_seconds
+
+
+def resolve_share_os_hostname(args=None):
+    if args is not None and getattr(args, "no_device_name", False):
+        return False
+    env_val = os.environ.get("RELAYHALL_SHARE_OS_HOSTNAME", "").strip().lower()
+    if env_val in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+def exchange_pairing_code(rt, board, pairing_code, share_os_hostname=None):
+    identity = rt.installed_identity() or {}
+    share = resolve_share_os_hostname(None) if share_os_hostname is None else bool(share_os_hostname)
+    device_info = {
+        "deviceOs": rt.platform,
+        "clientVersion": identity.get("version"),
+    }
+    if share:
+        device_info["deviceName"] = socket.gethostname() or "unknown"
+    status, headers, parsed = board_json_with_headers(
+        rt, board, "POST", "/connectors/pairing/exchange",
+        payload={"code": pairing_code, **device_info},
+    )
+    claim_secret = None
+    polls = 0
+    deadline = time.monotonic() + 600.0
+    while True:
+        if status == 200 and isinstance(parsed, dict) and parsed.get("status") == "issued":
+            try:
+                return validate_token(parsed.get("token"))
+            except CustodyError as error:
+                raise ConnectorError(str(error)) from None
+        if status == 202 and isinstance(parsed, dict) and parsed.get("status") == "confirmation_required":
+            if claim_secret is None:
+                claim_secret = parsed.get("claimSecret") or ""
+                if not claim_secret:
+                    raise ConnectorError("The board requested device approval without a claim handle. Nothing was changed.")
+                phrase = inert_error(str(parsed.get("phrase") or ""))
+                say(rt, f"Confirm on your RelayHall page that the words match: {phrase}")
+                say(rt, "Waiting for approval in your browser...")
+                deadline = min(deadline, time.monotonic() + _parse_iso_deadline(parsed.get("expiresAt")))
+            max_polls = getattr(rt, "pairing_max_polls", None)
+            if max_polls is not None and polls >= max_polls:
+                raise ConnectorError("Pairing approval timed out before confirmation. Nothing was changed.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ConnectorError("Pairing approval expired before confirmation. Nothing was changed.")
+            wait_s = min(float(getattr(rt, "pairing_poll_seconds", 13.0)), remaining)
+            if wait_s > 0:
+                time.sleep(wait_s)
+            polls += 1
+            status, headers, parsed = board_json_with_headers(
+                rt, board, "POST", "/connectors/pairing/exchange",
+                payload={"code": pairing_code, "claimSecret": claim_secret, **device_info},
+            )
+            continue
+        if status == 429 and claim_secret is not None:
+            retry_raw = headers.get("retry-after", "13")
+            try:
+                retry_s = max(1.0, float(retry_raw))
+            except ValueError:
+                retry_s = 13.0
+            remaining = deadline - time.monotonic()
+            if remaining <= retry_s:
+                raise ConnectorError("Pairing approval timed out while waiting on rate limit. Nothing was changed.")
+            time.sleep(min(retry_s + 0.5, remaining))
+            status, headers, parsed = board_json_with_headers(
+                rt, board, "POST", "/connectors/pairing/exchange",
+                payload={"code": pairing_code, "claimSecret": claim_secret, **device_info},
+            )
+            continue
+        refusal = _refusal(parsed) or f"Pairing exchange failed (HTTP {status})."
+        raise ConnectorError(f"{refusal} Nothing was changed.")
 
 
 def _iso(moment):
@@ -437,6 +614,24 @@ def save_manifest(rt, manifest):
     if custody_module.TOKEN_SHAPE.search(text):  # belt and braces: the record never holds a token
         raise ConnectorError("refusing to write a local record that looks like it holds a credential.")
     _write_text(state_dir(rt, manifest["name"]) / MANIFEST, text)
+
+
+def custody_board_id(manifest):
+    return manifest.get("boardId") if isinstance(manifest, dict) else None
+
+
+def load_custody_token(rt, name, manifest=None):
+    info = manifest if manifest is not None else load_manifest(rt, name)
+    board_id = custody_board_id(info)
+    custody = rt.custody()
+    if board_id:
+        try:
+            return custody.load(name, board_id=board_id)
+        except CustodyError:
+            if custody.exists(name):
+                return custody.load(name)
+            raise
+    return custody.load(name)
 
 
 def installed_names(rt):
@@ -1348,8 +1543,33 @@ def remove_telemetry(rt, manifest, notes):
 def remove_recorded(rt, manifest, notes):
     ok = True
     name = manifest["name"]
+    if manifest.get("sessionHook"):
+        ok = setup_module.remove_session_hook(
+            manifest["sessionHook"], relay_module._load_settings, relay_module._write_settings, notes
+        ) and ok
     if manifest.get("telemetry"):
         ok = remove_telemetry(rt, manifest, notes) and ok
+    folder = state_dir(rt, name)
+    if (manifest.get("reporting") or {}).get("collectorGenerated"):
+        cfile = folder / collector_module.COLLECTOR_FILE
+        if cfile.is_file():
+            try:
+                cfile.unlink()
+                notes.append(f"collector: removed generated {cfile}.")
+            except OSError:
+                pass
+    if (manifest.get("wake") or {}).get("ringGenerated"):
+        rfile = folder / ring_module.RING_FILE
+        if rfile.is_file():
+            existing_ring = setup_module._read_json_file(rfile)
+            if isinstance(existing_ring, dict) and not any(
+                v == "run" for v in (existing_ring.get("kinds") or {}).values()
+            ):
+                try:
+                    rfile.unlink()
+                    notes.append(f"wake: removed generated {rfile}.")
+                except OSError:
+                    pass
     if manifest.get("task"):
         ok = remove_task(rt, manifest["task"], name, notes) and ok
     if manifest.get("config"):
@@ -1358,16 +1578,30 @@ def remove_recorded(rt, manifest, notes):
         ok = remove_skill(rt, manifest["skill"], notes) and ok
     if manifest.get("custody"):
         try:
-            removed = rt.custody().delete(name)
+            board_id = custody_board_id(manifest)
+            removed = rt.custody().delete(name, board_id=board_id)
+            if not removed and board_id is not None:
+                removed = rt.custody().delete(name)
             notes.append("custody: removed the stored token." if removed else "custody: no stored token was left.")
         except CustodyError as error:
             notes.append(f"custody: {error}")
             ok = False
+    if ok and manifest.get("bundleLayout") and manifest.get("boardId"):
+        other_on_board = [
+            other for other in installed_names(rt)
+            if other != name and (load_manifest(rt, other) or {}).get("boardId") == manifest["boardId"]
+        ]
+        if not other_on_board:
+            layout_module.remove_board_launcher(
+                rt.client_root(), manifest["boardId"],
+                platform_name=rt.platform, path_fn=rt.update_user_path,
+            )
     if ok:
         folder = state_dir(rt, name)
         backups = folder / BACKUPS
         recorded = {p for p in ((manifest.get("config") or {}).get("backup"),
-                                (manifest.get("skill") or {}).get("backup")) if p}
+                                (manifest.get("skill") or {}).get("backup"),
+                                (manifest.get("sessionHook") or {}).get("backup")) if p}
         for path in recorded:
             try:
                 Path(path).unlink()
@@ -1376,7 +1610,7 @@ def remove_recorded(rt, manifest, notes):
         # The collector's own runtime state (its last attempt, last readings, override cache, lock). The
         # person's collector.json and the append-only trust ledger stay: install did not write them.
         shutil.rmtree(folder / collector_module.RUNTIME_DIR, ignore_errors=True)
-        for leftover in (folder / MANIFEST, folder / "run-state.json", folder / relay_module.STATE_FILE):
+        for leftover in (folder / MANIFEST, folder / "run-state.json", folder / relay_module.STATE_FILE, folder / setup_module.CLIENT_STATE_RECORD):
             try:
                 leftover.unlink()
             except FileNotFoundError:
@@ -1398,6 +1632,17 @@ def remove_recorded(rt, manifest, notes):
 
 # ── verbs ─────────────────────────────────────────────────────────────────
 
+def _predicted_bundle_paths(client_root, board_id, platform_name):
+    current_dir = Path(client_root) / board_id / "current"
+    win = (platform_name or "").lower().startswith("win")
+    py = current_dir / "runtime" / ("python.exe" if win else "bin/python3")
+    if not win and not py.exists():
+        py = current_dir / "runtime" / "python3"
+    pyw = current_dir / "runtime" / ("pythonw.exe" if win else py.relative_to(current_dir / "runtime"))
+    script = current_dir / "relayhall-connector.pyz"
+    return str(py), str(pyw), str(script)
+
+
 def cmd_install(args, rt):
     harness = (args.harness or "").strip().lower()
     if harness not in HARNESSES:
@@ -1407,15 +1652,98 @@ def cmd_install(args, rt):
     alias = validate_alias(args.alias)
     if args.name:
         validate_name(args.name)
+    trust_root = getattr(args, "trust_root", None)
+    if trust_root is not None and trust_root not in layout_module.TRUST_ROOTS:
+        raise ConnectorError(f"--trust-root must be one of {', '.join(layout_module.TRUST_ROOTS)}; "
+                             "Nothing was changed.")
+    instance_key = getattr(args, "instance_key", None)
+    instance_public_key_arg = getattr(args, "instance_public_key", None)
+    parsed_inst_pub = None
+    if instance_public_key_arg:
+        parsed_inst_pub = signing_module.parse_ed25519_public_key(instance_public_key_arg)
+        inst_fp = signing_module.key_fingerprint(parsed_inst_pub)
+        if instance_key and not inst_fp.lower().startswith(instance_key.lower()):
+            raise ConnectorError("--instance-public-key does not match --instance-key fingerprint. Nothing was changed.")
+        if not instance_key:
+            instance_key = inst_fp
+    board_alias = getattr(args, "board_alias", None)
+    board_id = layout_module.board_id_for(board, instance_key)
+    existing_board_rec = layout_module._read_json(rt.client_root() / board_id / layout_module.BOARD_METADATA) or {}
+    existing_trust = existing_board_rec.get("trustRoot")
+    if not existing_trust and args.name:
+        prev_named = load_manifest(rt, args.name)
+        if prev_named and prev_named.get("board") == board:
+            existing_trust = prev_named.get("trustRoot")
+    if trust_root is not None and existing_trust and trust_root != existing_trust:
+        raise ConnectorError(
+            f"board {board} is already installed with trust root {existing_trust!r}; "
+            "switching trust root requires uninstall / a new pairing. Nothing was changed."
+        )
+    resolved_trust = trust_root or existing_trust or "publisher"
+
+    explicit_bundle = getattr(args, "bundle_dir", None) or rt.bundle_dir
+    bundle_dir = layout_module.detect_bundle_dir(rt.script, explicit_bundle)
+    if bundle_dir is not None:
+        try:
+            layout_module.verify_staged_bundle(bundle_dir)
+            bundle_path = Path(bundle_dir)
+            sig_path = bundle_path / "manifest.json.sig"
+            pub_override = getattr(rt, "publisher_key_path", None)
+            pub_key = None
+            try:
+                pub_key = signing_module.load_bundled_publisher_public_key(
+                    bundle_path / "relayhall-connector.pyz",
+                    override_path=pub_override,
+                )
+            except SigningError as error:
+                if error.code != "PUBLISHER_KEY_UNCONFIGURED":
+                    raise
+            if sig_path.is_file() or pub_key is not None or parsed_inst_pub is not None:
+                if not sig_path.is_file():
+                    raise UpdateVerificationError(
+                        "MANIFEST_SIGNATURE_MISSING",
+                        f"bundle {bundle_path} is missing manifest.json.sig.",
+                    )
+                verified_manifest, _sig_env = update_module.verify_bundle_manifest_signature(
+                    (bundle_path / "manifest.json").read_bytes(),
+                    sig_path.read_bytes(),
+                    trust_root=resolved_trust,
+                    publisher_public_key=pub_key,
+                    instance_public_key=parsed_inst_pub,
+                )
+                update_module.verify_staged_files_against_manifest(bundle_path, verified_manifest)
+        except (LayoutError, SigningError, UpdateVerificationError) as error:
+            raise ConnectorError(f"{error} Nothing was changed.") from None
+
     custody = rt.custody()  # refuses on a platform without custody, before anything is asked
     if rt.environ.get("RELAYHALL_TOKEN"):
         say(rt, "Note: RELAYHALL_TOKEN is set in this shell. The connector never reads it.")
-    token = read_token(args, rt)
+
+    migrate_mode = bool(getattr(args, "migrate", False))
+    pair_stdin = bool(getattr(args, "pair_stdin", False))
+    token_stdin = bool(getattr(args, "token_stdin", False))
+    if pair_stdin and token_stdin:
+        raise ConnectorError("Choose either --pair-stdin or --token-stdin, not both. Nothing was changed.")
+    pairing_code = read_pairing_code(rt) if pair_stdin else None
+
+    migrating_from = None
+    token = None
+    if migrate_mode and args.name and not token_stdin and not pair_stdin:
+        candidate_prev = load_manifest(rt, args.name)
+        if candidate_prev and candidate_prev.get("board") == board and candidate_prev.get("harness") == harness:
+            migrating_from = candidate_prev
+            token = load_custody_token(rt, args.name, candidate_prev)
+        else:
+            token = read_token(args, rt)
+    elif not pair_stdin:
+        token = read_token(args, rt)
 
     status, _parsed = board_json(rt, board, "GET", "/health")
     if status is None or status >= 500:
         raise ConnectorError(f"the board at {board} is not healthy (GET /api/health answered HTTP {status}). "
                              "Nothing was changed.")
+    if pair_stdin:
+        token = exchange_pairing_code(rt, board, pairing_code, share_os_hostname=resolve_share_os_hostname(args))
     principal, scopes = whoami(rt, board, token)
     if principal.get("kind") != "service":
         raise ConnectorError(f"this token belongs to a {principal.get('kind')!r} principal, not a connector. Make the "
@@ -1428,7 +1756,7 @@ def cmd_install(args, rt):
                              "--name. Nothing was changed.") from None
     mcp_probe(rt, board, token)
 
-    previous = load_manifest(rt, name)
+    previous = migrating_from or load_manifest(rt, name)
     if previous and (previous.get("board") != board or previous.get("harness") != harness):
         raise ConnectorError(f"connector {name!r} is already installed for {previous.get('harness')} on "
                              f"{previous.get('board')}; uninstall it first. Nothing was changed.")
@@ -1437,87 +1765,218 @@ def cmd_install(args, rt):
         raise ConnectorError(f"connector {name!r} is already installed as the MCP server "
                              f"{previous.get('alias', DEFAULT_ALIAS)!r}; uninstall it first to change --alias. "
                              "Nothing was changed.")
-    plan = plan_config(rt, harness, alias, name, token)
 
-    moment = rt.now()
-    manifest = dict(previous or {})
-    manifest.update({"version": 1, "name": name, "harness": harness, "board": board, "alias": alias,
-                     "principal": {"id": principal.get("id"), "handle": principal.get("handle")},
-                     "installedAt": manifest.get("installedAt") or _iso(moment), "updatedAt": _iso(moment)})
-    save_manifest(rt, manifest)
+    board_id = layout_module.board_id_for(board, instance_key)
+    prev_trust = (previous.get("trustRoot") if previous else None) or existing_trust
+    if trust_root is not None and prev_trust and trust_root != prev_trust:
+        raise ConnectorError(
+            f"board {board} is already installed with trust root {prev_trust!r}; "
+            "switching trust root requires uninstall / a new pairing. Nothing was changed."
+        )
+    resolved_trust = trust_root or prev_trust or "publisher"
+    if bundle_dir is not None or trust_root is not None:
+        say(rt, f"Trust root for {board}: {resolved_trust}.")
+        if resolved_trust == "publisher":
+            say(rt, "Publisher trust: core client updates require the publisher signature; a compromised board cannot forge core code.")
+        else:
+            say(rt, "Instance trust: this board signs core updates with its instance key.")
+        if not getattr(args, "yes", False):
+            if not _ask_machine_yes(rt, f"Confirm trust root '{resolved_trust}' for {board} and install? [y/N]: "):
+                raise ConnectorError("Install cancelled: trust root confirmation declined. Nothing was changed.")
+
+    saved_python, saved_script, saved_pythonw = rt.python, rt.script, rt.pythonw
+    layout_info = None
+    if bundle_dir is not None:
+        pred_py, pred_pyw, pred_script = _predicted_bundle_paths(rt.client_root(), board_id, rt.platform)
+        rt.python = pred_py
+        rt.script = Path(pred_script)
+        rt.pythonw = lambda: pred_pyw
     try:
-        custody.store(name, token)
-        manifest["custody"] = {"kind": custody.kind}
-        save_manifest(rt, manifest)
-        if plan is not None and not plan.unchanged:
-            first = (previous or {}).get("config")
-            record = apply_config(rt, plan, manifest, moment, backup=not first)
-            if first and record.get("fileBackup"):
-                # A re-install that changes the file keeps the first record (uninstall restores from it) and
-                # names the newest copy of the whole file, so no copy install made goes unrecorded.
-                first = dict(first, fileBackup=record["fileBackup"])
-            manifest["config"] = first or record
-            save_manifest(rt, manifest)
-        elif plan is not None and not manifest.get("config"):
-            manifest["config"] = {"path": str(plan.path), "kind": plan.kind, "created": False, "replaced": False,
-                                  "createdContainer": False, "backup": None}
-            save_manifest(rt, manifest)
-        skill_record, skill_note = install_skill(rt, manifest, token, moment)
-        if skill_record and not manifest.get("skill"):
-            manifest["skill"] = skill_record
-            save_manifest(rt, manifest)
-        manifest["task"] = register_task(rt, name)
-        save_manifest(rt, manifest)
-    except Exception as error:  # roll back what this run recorded, then report without the token
-        notes = []
-        if not previous:
-            remove_recorded(rt, manifest, notes)
-        reason = scrub(error, token)
-        raise ConnectorError(f"install did not finish ({reason}). " +
-                             ("Everything it had written was removed: " + " ".join(notes) if notes
-                              else "The earlier installation is unchanged except where noted.")) from None
+        plan = plan_config(rt, harness, alias, name, token)
 
-    label = HARNESSES[harness]["label"]
-    say(rt, f"Installed RelayHall connector {name!r} for {label} on {board}.")
-    say(rt, f"  principal  {principal.get('id')} ({principal.get('handle')})")
-    say(rt, f"  custody    {custody.describe(name)}")
-    if plan is None:
-        say(rt, f"  mcp entry  not written: the installer does not edit {label}'s configuration yet. Add this "
-                "stdio server by hand (it holds no token):")
-        say(rt, manual_entry(rt, harness, alias, name))
-    else:
-        say(rt, f"  mcp entry  {'unchanged' if plan.unchanged else 'written'}: {plan.path} ({alias!r} starts "
-                "the local proxy; no token in the file)")
-        if plan.replaced:
-            say(rt, f"             it replaced an earlier {alias!r} entry (it held no credential), kept in the "
-                    "connector's folder; uninstall puts it back.")
-        if not plan.unchanged and (manifest.get("config") or {}).get("fileBackup"):
-            say(rt, f"  backup     {manifest['config']['fileBackup']}: the file as it was before this install "
-                    "(owner-only where the platform allows; uninstall keeps it)")
-        elif not plan.unchanged and plan.file_backup_refusal:
-            say(rt, f"  backup     no backup of {plan.path}: it holds a credential "
-                    f"({scrub(plan.file_backup_refusal, token)}), and a copy would put that credential on disk a "
-                    f"second time. Only the {alias!r} entry was changed; uninstall removes it again.")
-        if not plan.unchanged and holds_token(plan.before, token):
-            say(rt, f"WARNING: {plan.path} still holds the token you just installed, outside the {alias!r} entry. "
-                    "It is the SAME credential the connector now keeps, so do NOT revoke it; remove it from that "
-                    "file so the token lives only in custody.")
-    if manifest.get("skill"):
-        say(rt, f"  skill      {manifest['skill']['path']}")
-    elif skill_note:
-        say(rt, f"  skill      {skill_note}")
-    say(rt, f"  task       {manifest['task']['name']!r} runs the connector at sign-in (per user, no administrator)")
-    missing = missing_harness_scopes(scopes)
-    if missing:
-        say(rt, f"WARNING: this token lacks {', '.join(missing)} of the harness set; `relayhall connector check` "
-                "will fail until it is widened on the Credentials page.")
-    if rt.environ.get("RELAYHALL_TOKEN"):
-        say(rt, "RELAYHALL_TOKEN is set in this shell, and the connector does not need it. Once `connector check` "
-                "passes, remove it from your persistent user environment as well (for example, in PowerShell: "
-                "[Environment]::SetEnvironmentVariable('RELAYHALL_TOKEN', $null, 'User')), so the token is held "
-                "only in custody.")
-    say(rt, f"Restart {label} so it starts the proxy, then run `relayhall connector check --name {name}`.")
-    return 0
+        moment = rt.now()
+        manifest = dict(previous or {})
+        manifest.update({
+            "version": 1, "name": name, "harness": harness, "board": board, "alias": alias,
+            "boardId": board_id, "trustRoot": resolved_trust,
+            "principal": {"id": principal.get("id"), "handle": principal.get("handle")},
+            "installedAt": manifest.get("installedAt") or _iso(moment), "updatedAt": _iso(moment),
+        })
+        if instance_key:
+            manifest["instanceKeyFingerprint"] = instance_key
+        if bundle_dir is not None:
+            layout_info = layout_module.stage_and_install_bundle(
+                rt.client_root(), board, bundle_dir,
+                instance_key=instance_key,
+                instance_public_key=instance_public_key_arg,
+                trust_root=resolved_trust,
+                board_alias=board_alias,
+                platform_name=rt.platform,
+                link_fn=rt.link_dir,
+                path_fn=rt.update_user_path,
+                now_iso=_iso(moment),
+            )
+            rt.python = layout_info["pythonPath"]
+            rt.script = Path(layout_info["scriptPath"])
+            pyw_final = layout_info["pythonwPath"]
+            rt.pythonw = lambda: pyw_final
+            manifest["bundleLayout"] = {
+                "clientRoot": layout_info["clientRoot"],
+                "boardDir": layout_info["boardDir"],
+                "currentDir": layout_info["currentDir"],
+                "runtimeDigest": layout_info["runtimeDigest"],
+                "sourceDigest": layout_info["sourceDigest"],
+                "alias": layout_info["alias"],
+            }
+            manifest["clientVersion"] = layout_info["installedVersion"]
+
+        save_manifest(rt, manifest)
+        try:
+            custody.store(name, token, board_id=board_id)
+            if custody.exists(name, board_id=None):
+                custody.delete(name, board_id=None)
+            manifest["custody"] = {"kind": custody.kind, "boardId": board_id}
+            save_manifest(rt, manifest)
+            if plan is not None and not plan.unchanged:
+                first = (previous or {}).get("config")
+                record = apply_config(rt, plan, manifest, moment, backup=not first)
+                if first and record.get("fileBackup"):
+                    # A re-install that changes the file keeps the first record (uninstall restores from it) and
+                    # names the newest copy of the whole file, so no copy install made goes unrecorded.
+                    first = dict(first, fileBackup=record["fileBackup"])
+                manifest["config"] = first or record
+                save_manifest(rt, manifest)
+            elif plan is not None and not manifest.get("config"):
+                manifest["config"] = {"path": str(plan.path), "kind": plan.kind, "created": False, "replaced": False,
+                                      "createdContainer": False, "backup": None}
+                save_manifest(rt, manifest)
+            skill_record, skill_note = install_skill(rt, manifest, token, moment)
+            if skill_record and not manifest.get("skill"):
+                manifest["skill"] = skill_record
+                save_manifest(rt, manifest)
+            manifest["task"] = register_task(rt, name)
+            save_manifest(rt, manifest)
+            board_setup = setup_module.fetch_board_setup(board_json, rt, board, token)
+            full_setup = (
+                bundle_dir is not None
+                or board_setup is not None
+                or getattr(args, "reporting", None) is not None
+                or getattr(args, "wake", None) is not None
+            )
+            setup_notes = []
+            if full_setup:
+                hook_rec, hook_note = setup_module.install_session_hook(
+                    rt, manifest, token, moment,
+                    home=_home(rt),
+                    settings_path_fn=relay_module.settings_path,
+                    load_settings_fn=relay_module._load_settings,
+                    write_settings_fn=relay_module._write_settings,
+                    backup_path=state_dir(rt, name) / BACKUPS / f"settings.json.{_stamp(moment)}.bak",
+                    has_secret_fn=lambda raw, tok: prose_carries_credential(raw) or holds_token(raw, tok),
+                )
+                if hook_rec:
+                    manifest["sessionHook"] = hook_rec
+                    save_manifest(rt, manifest)
+                elif hook_note:
+                    setup_notes.append(hook_note)
+                setup_notes.extend(setup_module.apply_reporting_setup(
+                    rt, manifest, moment,
+                    folder=state_dir(rt, name),
+                    board_setup=board_setup,
+                    requested_reporting=getattr(args, "reporting", None),
+                    home=_home(rt),
+                    save_manifest_fn=lambda m: save_manifest(rt, m),
+                    relay_module=relay_module,
+                    collector_module=collector_module,
+                    iso_fn=_iso,
+                ))
+                setup_notes.extend(setup_module.apply_wake_setup(
+                    manifest,
+                    folder=state_dir(rt, name),
+                    desired_wake=getattr(args, "wake", None) or "notify",
+                    ring_module=ring_module,
+                    save_manifest_fn=lambda m: save_manifest(rt, m),
+                ))
+                cs_res = setup_module.send_client_state_report(
+                    rt, name, manifest, token,
+                    folder=state_dir(rt, name),
+                    home=_home(rt),
+                    board_json_fn=board_json,
+                    config_state_fn=config_state,
+                    settings_path_fn=relay_module.settings_path,
+                    load_settings_fn=relay_module._load_settings,
+                    identity_module=identity_module,
+                    collector_module=collector_module,
+                    ring_module=ring_module,
+                    board_setup=board_setup,
+                    force=True,
+                )
+                if cs_res.get("ok"):
+                    setup_notes.append("client state: reported to board (§7.1)")
+        except Exception as error:  # roll back what this run recorded, then report without the token
+            notes = []
+            if not previous:
+                remove_recorded(rt, manifest, notes)
+            reason = scrub(error, token)
+            raise ConnectorError(f"install did not finish ({reason}). " +
+                                 ("Everything it had written was removed: " + " ".join(notes) if notes
+                                  else "The earlier installation is unchanged except where noted.")) from None
+
+        label = HARNESSES[harness]["label"]
+        say(rt, f"Installed RelayHall connector {name!r} for {label} on {board}.")
+        say(rt, f"  principal  {principal.get('id')} ({principal.get('handle')})")
+        say(rt, f"  custody    {custody.describe(name, board_id=board_id)}")
+        if plan is None:
+            say(rt, f"  mcp entry  not written: the installer does not edit {label}'s configuration yet. Add this "
+                    "stdio server by hand (it holds no token):")
+            say(rt, manual_entry(rt, harness, alias, name))
+        else:
+            say(rt, f"  mcp entry  {'unchanged' if plan.unchanged else 'written'}: {plan.path} ({alias!r} starts "
+                    "the local proxy; no token in the file)")
+            if plan.replaced:
+                say(rt, f"             it replaced an earlier {alias!r} entry (it held no credential), kept in the "
+                        "connector's folder; uninstall puts it back.")
+            if not plan.unchanged and (manifest.get("config") or {}).get("fileBackup"):
+                say(rt, f"  backup     {manifest['config']['fileBackup']}: the file as it was before this install "
+                        "(owner-only where the platform allows; uninstall keeps it)")
+            elif not plan.unchanged and plan.file_backup_refusal:
+                say(rt, f"  backup     no backup of {plan.path}: it holds a credential "
+                        f"({scrub(plan.file_backup_refusal, token)}), and a copy would put that credential on disk a "
+                        f"second time. Only the {alias!r} entry was changed; uninstall removes it again.")
+            if not plan.unchanged and holds_token(plan.before, token):
+                say(rt, f"WARNING: {plan.path} still holds the token you just installed, outside the {alias!r} entry. "
+                        "It is the SAME credential the connector now keeps, so do NOT revoke it; remove it from that "
+                        "file so the token lives only in custody.")
+        if manifest.get("skill"):
+            say(rt, f"  skill      {manifest['skill']['path']}")
+        elif skill_note:
+            say(rt, f"  skill      {skill_note}")
+        say(rt, f"  task       {manifest['task']['name']!r} runs the connector at sign-in (per user, no administrator)")
+        if manifest.get("sessionHook"):
+            say(rt, f"  hook       {manifest['sessionHook']['settingsPath']} (SessionStart)")
+        for s_note in setup_notes:
+            say(rt, f"  {s_note}")
+        missing = missing_harness_scopes(scopes)
+        if missing:
+            say(rt, f"WARNING: this token lacks {', '.join(missing)} of the harness set; `relayhall connector check` "
+                    "will fail until it is widened on the Credentials page.")
+        if layout_info is not None:
+            say(rt, f"  client     {layout_info['installedVersion']} ({layout_info['currentDir']})")
+            say(rt, f"  trust root {layout_info['trustRoot']}"
+                + (f" (instance fingerprint {instance_key[:16]}; screen label only, §6.6)" if instance_key else ""))
+            if layout_info["trustRoot"] == "instance":
+                say(rt, "             this board signs its own client code; the RelayHall publisher has not checked it.")
+            say(rt, f"  launcher   {layout_info['launcherPath']} ({'default relayhall' if layout_info['defaultClaimed'] else 'board launcher; plain relayhall unchanged'})")
+            say(rt, f"  {layout_module.MULTI_BOARD_BOUNDARY_NOTICE}")
+        if rt.environ.get("RELAYHALL_TOKEN"):
+            say(rt, "RELAYHALL_TOKEN is set in this shell, and the connector does not need it. Once `connector check` "
+                    "passes, remove it from your persistent user environment as well (for example, in PowerShell: "
+                    "[Environment]::SetEnvironmentVariable('RELAYHALL_TOKEN', $null, 'User')), so the token is held "
+                    "only in custody.")
+        say(rt, f"Restart {label} so it starts the proxy, then run `relayhall connector check --name {name}`.")
+        return 0
+    finally:
+        rt.python, rt.script, rt.pythonw = saved_python, saved_script, saved_pythonw
 
 
 def mcp_round_trip(rt, name, expected_id):
@@ -1561,7 +2020,7 @@ def mcp_round_trip(rt, name, expected_id):
     try:
         send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {},
-            "clientInfo": {"name": "relayhall-connector-check", "version": "1"}}})
+            "clientInfo": {"name": "relayhall-connector-check", "version": rt.installed_identity()["version"]}}})
         initialized = wait_for(1, 30)
         if initialized is None or "error" in initialized:
             detail = (initialized or {}).get("error", {}).get("message") if initialized else "no reply to initialize"
@@ -1598,7 +2057,7 @@ def cmd_check(args, rt):
     say(rt, f"Checking RelayHall connector {name!r} ({manifest['harness']}, {manifest['board']})")
     token = None
     try:
-        token = rt.custody().load(name)
+        token = load_custody_token(rt, name, manifest)
         record("custody", True, rt.custody().label)
     except CustodyError as error:
         record("custody", False, str(error))
@@ -1630,7 +2089,28 @@ def cmd_check(args, rt):
         check_ring(rt, name, manifest, record, token)
     if manifest.get("telemetry") or (manifest.get("relay") or {}).get("enabled"):
         say(rt, f"  info  telemetry: {telemetry_line(manifest, state_dir(rt, name))}")
-    say(rt, "  info  not checked in this version: service descriptor")
+    board_setup = setup_module.fetch_board_setup(board_json, rt, board, token) if token else None
+    state_payload = setup_module.build_state_payload(
+        rt, name, manifest,
+        folder=state_dir(rt, name),
+        home=_home(rt),
+        config_state_fn=config_state,
+        settings_path_fn=relay_module.settings_path,
+        load_settings_fn=relay_module._load_settings,
+        identity_module=identity_module,
+        collector_module=collector_module,
+        ring_module=ring_module,
+        board_setup=board_setup,
+    )
+    for row_text in setup_module.format_readiness_lines(
+        rt, name, manifest, state_payload,
+        folder=state_dir(rt, name),
+        task_state_fn=task_state,
+        ring_module=ring_module,
+    ):
+        say(rt, row_text)
+    if board_setup is None:
+        say(rt, "  info  not checked in this version: service descriptor")
     passed = all(results)
     say(rt, "All checks passed." if passed else "Some checks failed.")
     return 0 if passed else EXIT_FAILED
@@ -1742,14 +2222,28 @@ def cmd_status(args, rt):
             say(rt, f"connector  {name}: not installed")
             continue
         principal = manifest.get("principal") or {}
+        board_id = custody_board_id(manifest)
+        ident = rt.installed_identity()
         try:
             custody = rt.custody()
-            held = ("present" if custody.exists(name) else "missing") + f" ({custody.label})"
+            present = custody.exists(name, board_id=board_id) or (bool(board_id) and custody.exists(name))
+            held = ("present" if present else "missing") + f" ({custody.label})"
         except CustodyError as error:
             held = f"unavailable ({error})"
         say(rt, f"connector  {name}")
         say(rt, f"  harness    {manifest.get('harness')}")
         say(rt, f"  board      {manifest.get('board')}")
+        if board_id:
+            trust_val = manifest.get("trustRoot", "publisher")
+            trust_note = " (client signed by this instance, not by the RelayHall publisher)" if trust_val == "instance" else ""
+            say(rt, f"  boardId    {board_id} (trust={trust_val}{trust_note})")
+        if manifest.get("bundleLayout"):
+            bl = manifest["bundleLayout"]
+            say(rt, f"  client     {manifest.get('clientVersion') or ident['version']} ({bl.get('currentDir')})")
+        elif ident.get("sourceDigest"):
+            say(rt, f"  client     {ident['version']} (sourceDigest={ident['sourceDigest'][:16]})")
+        else:
+            say(rt, f"  client     {ident['version']}")
         say(rt, f"  principal  {principal.get('id')} ({principal.get('handle')})")
         say(rt, f"  custody    {held}")
         say(rt, f"  mcp entry  {manifest.get('alias')}: {config_state(rt, manifest)}")
@@ -1763,9 +2257,22 @@ def cmd_status(args, rt):
             last = collector_module._read_json(folder / collector_module.RUNTIME_DIR / "last-attempt.json")
             say(rt, f"  collector  {collector_module.summary(last) + ' at ' + str(last.get('finishedAt')) if last else 'configured, not run yet'}")
         else:
-            say(rt, "  collector  not configured")
+            local_state = collector_module._read_json(folder / collector_module.RUNTIME_DIR / local_quotas_module.LOCAL_STATE_FILE)
+            if isinstance(local_state, dict) and local_state.get("status"):
+                src = ", ".join(local_state.get("sources") or []) or "local"
+                err = f" ({local_state['errorCode']})" if local_state.get("errorCode") else ""
+                say(rt, f"  collector  local quotas ({src}): {local_state['status']}{err} at {local_state.get('checkedAt')}")
+            else:
+                declared = collector_module._read_json(folder / collector_module.RUNTIME_DIR
+                                                       / collector_module.NOT_CONFIGURED_RECORD) or {}
+                when = declared.get("at") if declared.get("result") == "declared" else None
+                say(rt, "  collector  not configured" + (f" (quota not collected, declared to the board at {when})"
+                                                         if isinstance(when, str) else ""))
         say(rt, f"  ring       {ring_status(folder)}")
         say(rt, f"  telemetry  {telemetry_line(manifest, folder)}")
+    boards = layout_module.list_boards(rt.client_root()) if rt.client_dir is not None or (rt.environ.get("LOCALAPPDATA") or not str(rt.platform).lower().startswith("win")) else []
+    if len(boards) > 1 or any((load_manifest(rt, n) or {}).get("bundleLayout") for n in names):
+        say(rt, f"  {layout_module.MULTI_BOARD_BOUNDARY_NOTICE}")
     return 0
 
 
@@ -1818,8 +2325,10 @@ def cmd_mcp_run(args, rt):
         agent_secret = ring_module.load_run_credential(args.run, record["runId"])
     except ring_module.RingError as error:
         raise ConnectorError(f"the run folder cannot serve a proxy ({error.code}).") from None
+    # TRM Shepherd execution delta v2 section 3.5: a Shepherd run's proxy exposes only the Shepherd tools.
+    allowed = ring_module.SHEPHERD_TOOLS if record.get("kind") in ring_module.SHEPHERD_RUN_KINDS else None
     proxy = McpProxy(agent_secret, mcp_url_for(board), stdout=rt.stdout_binary(), stderr=rt.stderr,
-                     opener=rt.opener_for(board))
+                     opener=rt.opener_for(board), allowed_tools=allowed)
     return proxy.serve(rt.stdin_binary())
 
 
@@ -1832,7 +2341,7 @@ def cmd_mcp(args, rt):
     manifest = load_manifest(rt, name)
     if not manifest:
         raise ConnectorError(f"connector {name!r} is not installed.")
-    token = rt.custody().load(name)
+    token = load_custody_token(rt, name, manifest)
     proxy = McpProxy(token, mcp_url_for(manifest["board"]), stdout=rt.stdout_binary(), stderr=rt.stderr,
                      opener=rt.opener_for(manifest["board"]))
     return proxy.serve(rt.stdin_binary())
@@ -1881,6 +2390,27 @@ def cmd_run(args, rt):
                 result += "; " + collector_module.summary(outcome)
                 # Another cycle already running (a person's `collect --once`) is not this run's failure.
                 code = 0 if outcome.get("status") == "busy" else collector.exit_code(outcome)
+            elif manifest.get("harness") in collector_module.SOURCES:
+                local_res = local_quotas_module.collect_local_quotas(
+                    manifest,
+                    state_dir(rt, name),
+                    lambda: load_custody_token(rt, name, manifest),
+                    environ=rt.environ,
+                    home=_home(rt),
+                    opener=rt.opener_for(manifest["board"]),
+                    wall=rt.now,
+                )
+                if local_res.get("status") == "no-source":
+                    result += "; collector not configured"
+                    declared = rt.declare_not_configured(name, manifest)
+                    if declared in ("declared", "already"):
+                        result += " (quota not collected, declared to the board)"
+                    elif declared != "no-quota-source":
+                        result += f" (not declared to the board: {declared})"
+                else:
+                    result += f"; {local_res.get('outcome')}"
+                    if local_res.get("status") in ("refused", "failed"):
+                        code = EXIT_FAILED
             else:
                 result += "; collector not configured"
         _run_state(rt, name, moment, result + note)
@@ -1893,10 +2423,20 @@ def run_ring(rt, name, manifest, policy, moment, relay=None):
     """The daemon (slice S5): one instance per connector, until it is stopped or fails. It serves the ring when
     `policy` is given and the loopback relay when `relay` is (telemetry design S-B: the same lock, the same task)."""
     try:
-        rt.custody().load(name)
+        daemon_token = load_custody_token(rt, name, manifest)
     except CustodyError as error:
         _run_state(rt, name, moment, f"custody failed: {error}")
         return EXIT_FAILED
+    try:
+        setup_module.send_client_state_report(
+            rt, name, manifest, daemon_token,
+            folder=state_dir(rt, name), home=_home(rt), board_json_fn=board_json,
+            config_state_fn=config_state, settings_path_fn=relay_module.settings_path,
+            load_settings_fn=relay_module._load_settings, identity_module=identity_module,
+            collector_module=collector_module, ring_module=ring_module, force=True,
+        )
+    except Exception:
+        pass
     try:
         with collector_module.exclusive(state_dir(rt, name) / ring_module.STATE_DIR / "ring.lock"):
             server, relay_note = start_relay(rt, name, manifest, relay)
@@ -1981,6 +2521,19 @@ class SettingsWatch:
         def loop():
             while not self.done.wait(self.rt.settings_poll_seconds):
                 try:
+                    m_cur = load_manifest(self.rt, self.name)
+                    if m_cur:
+                        tok_cur = load_custody_token(self.rt, self.name, m_cur)
+                        setup_module.send_client_state_report(
+                            self.rt, self.name, m_cur, tok_cur,
+                            folder=state_dir(self.rt, self.name), home=_home(self.rt), board_json_fn=board_json,
+                            config_state_fn=config_state, settings_path_fn=relay_module.settings_path,
+                            load_settings_fn=relay_module._load_settings, identity_module=identity_module,
+                            collector_module=collector_module, ring_module=ring_module, force=False,
+                        )
+                except Exception:
+                    pass
+                try:
                     shape = daemon_shape(self.rt, self.name)
                 except Exception:  # noqa: BLE001 - an unreadable record is read again next tick
                     continue
@@ -2000,6 +2553,33 @@ class SettingsWatch:
             self.thread.join(timeout=5)
 
 
+def statusline_command_for(rt, name):
+    """Build the command Claude Code runs on stdin to cache `rate_limits` for this connector."""
+    argv = [rt.python, str(rt.script), "connector", "statusline", "--name", validate_name(name)]
+    if str(rt.platform).lower().startswith("win"):
+        return subprocess.list2cmdline(argv)
+    return shlex.join(argv)
+
+
+def cmd_statusline(args, rt):
+    """Ingest Claude Code `statusLine` stdin JSON, strip all non-quota fields, and cache atomically."""
+    name = validate_name(args.name) if getattr(args, "name", None) else resolve_name(rt, None)
+    if not load_manifest(rt, name):
+        return 0
+    raw = rt.stdin.read(local_quotas_module.MAX_STATUSLINE_BYTES + 1)
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    try:
+        local_quotas_module.capture_claude_status_line(
+            raw,
+            local_quotas_module.statusline_cache_path(state_dir(rt, name)),
+            wall=rt.now,
+        )
+    except collector_module.Refusal:
+        return 0
+    return 0
+
+
 def cmd_telemetry(args, rt):
     """`telemetry on | off | status` (telemetry design S-B2): Claude Code's own export, pointed at the relay."""
     name = resolve_name(rt, args.name)
@@ -2010,8 +2590,10 @@ def cmd_telemetry(args, rt):
     if args.telemetry_command == "status":
         lines = relay_module.telemetry_status(manifest, rt.environ, _home(rt), folder)
     elif args.telemetry_command == "on":
-        lines = relay_module.telemetry_on(manifest, rt.environ, _home(rt), lambda m: save_manifest(rt, m),
-                                          port=args.port)
+        lines = relay_module.telemetry_on(
+            manifest, rt.environ, _home(rt), lambda m: save_manifest(rt, m),
+            port=args.port, statusline_command=statusline_command_for(rt, name),
+        )
     else:
         lines = relay_module.telemetry_off(manifest, rt.environ, _home(rt), lambda m: save_manifest(rt, m))
     say(rt, f"connector  {name}")
@@ -2020,9 +2602,255 @@ def cmd_telemetry(args, rt):
     return 0
 
 
-VERBS = {"install": cmd_install, "check": cmd_check, "status": cmd_status,
+def cmd_default(args, rt):
+    """Explicitly move the plain `relayhall` launcher to another installed board (E1316)."""
+    if getattr(args, "list_boards", False):
+        boards = layout_module.list_boards(rt.client_root())
+        if not boards:
+            say(rt, "No installed board layouts found.")
+            return 0
+        for b in boards:
+            marker = " [default]" if b.get("isDefault") else ""
+            say(rt, f"  {b.get('alias')}  {b.get('board')} ({b.get('boardId')}, trust={b.get('trustRoot')}){marker}")
+        if len(boards) > 1:
+            say(rt, f"  {layout_module.MULTI_BOARD_BOUNDARY_NOTICE}")
+        return 0
+    if not getattr(args, "board", None):
+        raise ConnectorError("pass a board alias, boardId, or origin (or --list).")
+    switched = layout_module.set_default_board(rt.client_root(), args.board, platform_name=rt.platform)
+    say(rt, f"Default launcher `relayhall` now points to {switched['alias']} ({switched['board']}, {switched['launcherPath']}).")
+    say(rt, f"  {layout_module.MULTI_BOARD_BOUNDARY_NOTICE}")
+    return 0
+
+
+def _ask_machine_yes(rt, prompt):
+    say(rt, prompt)
+    line = rt.stdin.readline()
+    return isinstance(line, str) and line.strip().lower() in ("y", "yes")
+
+
+def _resolve_update_target(args, rt):
+    client_root = rt.client_root()
+    board_selector = getattr(args, "board", None)
+    conn_name = getattr(args, "name", None)
+    manifest = None
+    if conn_name:
+        conn_name = validate_name(conn_name)
+        manifest = load_manifest(rt, conn_name)
+        if not manifest:
+            raise ConnectorError(f"connector {conn_name!r} is not installed.")
+        board_id = custody_board_id(manifest) or layout_module.board_id_for(manifest["board"], manifest.get("instanceKeyFingerprint"))
+    elif board_selector:
+        boards = layout_module.list_boards(client_root)
+        matched = [b for b in boards if board_selector in (b.get("alias"), b.get("boardId"), b.get("board"))]
+        if not matched:
+            raise ConnectorError(f"no installed board matches {board_selector!r}.")
+        board_id = matched[0]["boardId"]
+    else:
+        names = installed_names(rt)
+        if len(names) == 1:
+            conn_name = names[0]
+            manifest = load_manifest(rt, conn_name)
+            board_id = custody_board_id(manifest) or layout_module.board_id_for(manifest["board"], manifest.get("instanceKeyFingerprint"))
+        else:
+            boards = layout_module.list_boards(client_root)
+            if len(boards) == 1:
+                board_id = boards[0]["boardId"]
+            elif not boards and not names:
+                raise ConnectorError("no RelayHall connector or board client is installed.")
+            else:
+                raise ConnectorError("multiple boards or connectors installed; pass --name or --board.")
+    board_dir = client_root / board_id
+    board_record = layout_module._read_json(board_dir / layout_module.BOARD_METADATA)
+    if not isinstance(board_record, dict):
+        if manifest and manifest.get("board"):
+            board_record = {
+                "boardId": board_id,
+                "board": manifest["board"],
+                "trustRoot": manifest.get("trustRoot", "publisher"),
+                "instanceKeyFingerprint": manifest.get("instanceKeyFingerprint"),
+                "installedVersion": manifest.get("clientVersion") or rt.installed_identity().get("version"),
+                "sourceDigest": (manifest.get("bundleLayout") or {}).get("sourceDigest"),
+                "lastServedSetSequence": 0,
+            }
+        else:
+            raise ConnectorError(f"board metadata missing for {board_id}; re-install the client bundle first.")
+    return conn_name, manifest, board_id, board_dir, board_record
+
+
+def cmd_update(args, rt):
+    conn_name, manifest, board_id, board_dir, board_record = _resolve_update_target(args, rt)
+    board_url = validate_board(board_record["board"])
+    trust_root = board_record.get("trustRoot") or "publisher"
+    if trust_root not in layout_module.TRUST_ROOTS:
+        raise ConnectorError(f"invalid recorded trustRoot {trust_root!r}.")
+
+    pub_override = getattr(rt, "publisher_key_path", None)
+    publisher_key = None
+    try:
+        publisher_key = signing_module.load_bundled_publisher_public_key(rt.script, override_path=pub_override)
+    except SigningError as error:
+        if trust_root == "publisher" or error.code != "PUBLISHER_KEY_UNCONFIGURED":
+            raise
+
+    pinned_fp = board_record.get("instanceKeyFingerprint")
+    inst_pub_raw = board_record.get("instancePublicKey")
+    opener = rt.opener_for(board_url)
+    instance_key = None
+    if inst_pub_raw:
+        instance_key = signing_module.parse_ed25519_public_key(inst_pub_raw)
+        if pinned_fp and not signing_module.key_fingerprint(instance_key).lower().startswith(str(pinned_fp).lower()):
+            raise UpdateVerificationError("INSTANCE_KEY_MISMATCH", "Saved instancePublicKey does not match saved fingerprint.")
+    elif pinned_fp:
+        # TOFU-verified against the pinned instance fingerprint (§6.6) on first update.
+        raw_stmt = update_module._http_get_bytes(
+            opener, f"{board_url.rstrip('/')}/connectors/client/served-set", max_bytes=update_module.MAX_SERVED_SET_BYTES
+        )
+        parsed_stmt = json.loads(raw_stmt.decode("utf-8"))
+        cand_pub_b64 = parsed_stmt.get("instancePublicKeyBase64") if isinstance(parsed_stmt, dict) else None
+        if not cand_pub_b64:
+            raise UpdateVerificationError("INSTANCE_KEY_MISSING", "Served-set missing instancePublicKeyBase64 for pinned board.")
+        instance_key = signing_module.parse_ed25519_public_key(cand_pub_b64)
+        if not signing_module.key_fingerprint(instance_key).lower().startswith(str(pinned_fp).lower()):
+            raise UpdateVerificationError("INSTANCE_KEY_MISMATCH", "Board public key does not match pinned --instance-key fingerprint.")
+        inst_pub_raw = cand_pub_b64
+
+    ident = rt.installed_identity()
+    installed_version = board_record.get("installedVersion") or (manifest.get("clientVersion") if manifest else None) or ident.get("version")
+    installed_digest = board_record.get("sourceDigest") or ((manifest.get("bundleLayout") or {}).get("sourceDigest") if manifest else None) or ident.get("sourceDigest")
+    plat_key = getattr(args, "platform", None) or update_module.platform_key_for_identity(rt.platform, getattr(rt, "machine", None))
+    last_seq = int(board_record.get("lastServedSetSequence") or 0)
+
+    res = update_module.perform_board_update(
+        client_root=rt.client_root(),
+        board_dir=board_dir,
+        board_url=board_url,
+        instance_key_fingerprint=pinned_fp,
+        trust_root=trust_root,
+        installed_version=installed_version,
+        installed_source_digest=installed_digest,
+        instance_public_key=instance_key,
+        publisher_public_key=publisher_key,
+        last_sequence=last_seq,
+        platform_key=plat_key,
+        opener=opener,
+        ask_yes_fn=lambda prompt: _ask_machine_yes(rt, prompt),
+        platform_name=rt.platform,
+        link_fn=rt.link_dir,
+        path_fn=rt.update_user_path,
+        now_utc=rt.now(),
+        yes=bool(getattr(args, "yes", False)),
+        confirm_downgrade=bool(getattr(args, "confirm_downgrade", False)),
+    )
+
+    # Persist updated sequence & pinned full instance public key while keeping trustRoot fixed (§6.4).
+    updated_board = layout_module._read_json(board_dir / layout_module.BOARD_METADATA)
+    if isinstance(updated_board, dict):
+        updated_board["lastServedSetSequence"] = max(int(updated_board.get("lastServedSetSequence") or 0), int(res["sequence"]))
+        if inst_pub_raw and not updated_board.get("instancePublicKey"):
+            updated_board["instancePublicKey"] = inst_pub_raw
+        layout_module._write_json(board_dir / layout_module.BOARD_METADATA, updated_board)
+
+    if res["status"] == "up_to_date":
+        say(rt, f"Connector client on {board_url} is already up to date ({res['version']}).")
+        return 0
+
+    layout_info = res["layoutInfo"]
+    if manifest and conn_name:
+        manifest["clientVersion"] = layout_info["installedVersion"]
+        manifest["bundleLayout"] = {
+            "clientRoot": layout_info["clientRoot"],
+            "boardDir": layout_info["boardDir"],
+            "currentDir": layout_info["currentDir"],
+            "runtimeDigest": layout_info["runtimeDigest"],
+            "sourceDigest": layout_info["sourceDigest"],
+            "alias": layout_info["alias"],
+        }
+        save_manifest(rt, manifest)
+    say(rt, f"Updated connector client on {board_url} to {res['version']} (digest {res['sourceDigest'][:12]}, trust={trust_root}).")
+    if manifest and conn_name:
+        try:
+            tok_upd = load_custody_token(rt, conn_name, manifest)
+            setup_module.send_client_state_report(
+                rt, conn_name, manifest, tok_upd,
+                folder=state_dir(rt, conn_name), home=_home(rt), board_json_fn=board_json,
+                config_state_fn=config_state, settings_path_fn=relay_module.settings_path,
+                load_settings_fn=relay_module._load_settings, identity_module=identity_module,
+                collector_module=collector_module, ring_module=ring_module, force=True,
+            )
+        except Exception:
+            pass
+    return 0
+
+
+def cmd_configure(args, rt):
+    """Regenerate §4 steps 4-5 (reporting + wake) from board descriptor/policy or user flags."""
+    name = resolve_name(rt, getattr(args, "name", None))
+    manifest = load_manifest(rt, name)
+    if not manifest:
+        raise ConnectorError(f"connector {name!r} is not installed.")
+    token = load_custody_token(rt, name, manifest)
+    board = manifest["board"]
+    board_setup = setup_module.fetch_board_setup(board_json, rt, board, token)
+    requested_rep = getattr(args, "reporting", None)
+    prev_rep = manifest.get("reporting") if isinstance(manifest.get("reporting"), dict) else {}
+    board_rep = (board_setup or {}).get("reporting") if isinstance(board_setup, dict) else None
+    policy_allowed = True if board_rep is None else bool(board_rep.get("allowed", True))
+    widening = (
+        policy_allowed
+        and (
+            (requested_rep == "on" and prev_rep.get("choice") == "off")
+            or (requested_rep is None and prev_rep.get("mode") == "policy" and bool(board_rep and board_rep.get("defaultOn")))
+        )
+    )
+    if widening and not getattr(args, "yes", False):
+        if not _ask_machine_yes(rt, f"Policy allows reporting for {name!r}. Enable collector/OTLP reporting? [y/N]: "):
+            requested_rep = "off"
+    notes = []
+    notes.extend(setup_module.apply_reporting_setup(
+        rt, manifest, rt.now(),
+        folder=state_dir(rt, name),
+        board_setup=board_setup,
+        requested_reporting=requested_rep,
+        home=_home(rt),
+        save_manifest_fn=lambda m: save_manifest(rt, m),
+        relay_module=relay_module,
+        collector_module=collector_module,
+        iso_fn=_iso,
+    ))
+    desired_wake = getattr(args, "wake", None) or "keep"
+    notes.extend(setup_module.apply_wake_setup(
+        manifest,
+        folder=state_dir(rt, name),
+        desired_wake=desired_wake,
+        ring_module=ring_module,
+        save_manifest_fn=lambda m: save_manifest(rt, m),
+    ))
+    cs = setup_module.send_client_state_report(
+        rt, name, manifest, token,
+        folder=state_dir(rt, name), home=_home(rt), board_json_fn=board_json,
+        config_state_fn=config_state, settings_path_fn=relay_module.settings_path,
+        load_settings_fn=relay_module._load_settings, identity_module=identity_module,
+        collector_module=collector_module, ring_module=ring_module, board_setup=board_setup, force=True,
+    )
+    if cs.get("ok"):
+        notes.append("client state: reported to board (§7.1)")
+    say(rt, f"Configured RelayHall connector {name!r}.")
+    for row_text in notes:
+        say(rt, f"  {row_text}")
+    return 0
+
+
+def cmd_session_hook(_args, rt):
+    """Emit deterministic Claude Code SessionStart JSON with zero credentials."""
+    say(rt, setup_module.session_hook_output())
+    return 0
+
+
+VERBS = {"install": cmd_install, "configure": cmd_configure, "session-hook": cmd_session_hook,
+         "check": cmd_check, "status": cmd_status, "update": cmd_update,
          "uninstall": cmd_uninstall, "mcp": cmd_mcp, "run": cmd_run, "collect": cmd_collect,
-         "telemetry": cmd_telemetry}
+         "telemetry": cmd_telemetry, "statusline": cmd_statusline, "default": cmd_default}
 
 
 def register(sub):
@@ -2037,8 +2865,44 @@ def register(sub):
     install.add_argument("--board", required=True, help="The board's origin, e.g. https://board.example")
     install.add_argument("--name", help="Local connector name (default: the connector's board handle)")
     install.add_argument("--alias", default=DEFAULT_ALIAS, help=f"MCP server name in the harness (default {DEFAULT_ALIAS})")
-    install.add_argument("--token-stdin", action="store_true",
-                         help="Read the token as one line on stdin instead of the hidden prompt")
+    stdin_mode = install.add_mutually_exclusive_group()
+    stdin_mode.add_argument("--token-stdin", action="store_true",
+                            help="Read the token as one line on stdin instead of the hidden prompt")
+    stdin_mode.add_argument("--pair-stdin", action="store_true",
+                            help="Read a one-time pairing code as one line on stdin and exchange it for a token")
+    install.add_argument("--instance-key", help="Board instance key or 16-64 hex fingerprint for per-board layout")
+    install.add_argument("--instance-public-key", help="Pinned Ed25519 public key (base64/hex) for served-set verification")
+    install.add_argument("--trust-root", choices=layout_module.TRUST_ROOTS,
+                         help="Pin trust root for this board (publisher or instance; fixed at install)")
+    install.add_argument("--board-alias", help="Per-board launcher suffix (relayhall-<alias>)")
+    install.add_argument("--bundle-dir", help="Path to verified unpacked self-contained client bundle")
+    install.add_argument("--migrate", action="store_true",
+                         help="Migrate an existing Python-based install onto this board's bundle & custody")
+    install.add_argument("--yes", action="store_true",
+                         help="Confirm trust root and install non-interactively")
+    install.add_argument("--reporting", choices=("on", "off"), default=None,
+                         help="Set reporting on or off when policy allows (default: follow board policy)")
+    install.add_argument("--wake", choices=("notify", "off"), default=None,
+                         help="Configure wake receiver mode (default: receive and notify; never switches unattended runs on)")
+    install.add_argument("--no-device-name", action="store_true",
+                         help="Do not share the local OS hostname with the board when pairing")
+    cfg = verbs.add_parser("configure", help="Regenerate reporting and wake settings from board descriptor/policy")
+    cfg.add_argument("--name", help="Connector name (default: the only one installed)")
+    cfg.add_argument("--reporting", choices=("on", "off"), default=None,
+                     help="Override reporting choice when policy allows")
+    cfg.add_argument("--wake", choices=("notify", "off", "keep"), default="keep",
+                     help="Update wake receiver mode without switching unattended runs on")
+    cfg.add_argument("--yes", action="store_true", help="Confirm widening non-interactively")
+    verbs.add_parser("session-hook", help="Print Claude Code SessionStart JSON (called by user hook)")
+    upd = verbs.add_parser("update", help="Download, verify (§6.2), and replace the installed client bundle")
+    upd.add_argument("--name", help="Connector name to update")
+    upd.add_argument("--board", help="Board alias, boardId, or origin URL")
+    upd.add_argument("--platform", help="Override target platform key (e.g. windows-x64)")
+    upd.add_argument("--yes", action="store_true", help="Confirm update installation non-interactively")
+    upd.add_argument("--confirm-downgrade", action="store_true", help="Second yes required for admin-pinned downgrade")
+    default_p = verbs.add_parser("default", help="Switch the plain `relayhall` launcher to a chosen board")
+    default_p.add_argument("board", nargs="?", help="Board alias, boardId, or origin URL")
+    default_p.add_argument("--list", dest="list_boards", action="store_true", help="List installed boards")
     for verb, text in (("check", "Verify custody, the board, whoami and the MCP proxy"),
                        ("status", "Show names, ids and states (local only)"),
                        ("uninstall", "Remove exactly what install created")):
@@ -2067,6 +2931,8 @@ def register(sub):
         if verb == "on":
             child.add_argument("--port", type=int, help="The relay's loopback port (default: the one chosen before, "
                                                          "else a free one)")
+    statusline = verbs.add_parser("statusline", help="Ingest Claude Code statusLine stdin JSON and cache rate_limits (not for interactive use)")
+    statusline.add_argument("--name", help="Connector name (default: the only one installed)")
 
 
 def run(args, global_token=None, rt=None):
@@ -2079,8 +2945,8 @@ def run(args, global_token=None, rt=None):
         return EXIT_FAILED
     try:
         # install validates its arguments first, then refuses the same way. A run's proxy (`mcp --run`) reads
-        # only its run folder, never the connector's custody.
-        if verb != "install" and not (verb == "mcp" and getattr(args, "run", None)):
+        # only its run folder, never the connector's custody; `statusline` caches only rate_limits locally.
+        if verb not in ("install", "statusline", "session-hook") and not (verb == "mcp" and getattr(args, "run", None)):
             rt.custody()  # macOS and Linux: the Windows-only sentence, before any local state is read
         return VERBS[verb](args, rt)
     except relay_module.TelemetryUnsupported as error:
@@ -2094,7 +2960,7 @@ def run(args, global_token=None, rt=None):
         # it was made inert where it was interpolated. Last guard: controls stripped, the CLI's line breaks kept.
         print(f"relayhall connector {verb}: {strip_terminal_controls(error)}", file=rt.stderr)
         return EXIT_UNSUPPORTED
-    except (ConnectorError, CustodyError) as error:
+    except (ConnectorError, CustodyError, LayoutError, UpdateVerificationError, SigningError) as error:
         # The CLI composed this message (it may be multi-line, e.g. an "add this entry by hand" block); board text in
         # it was made inert where it was interpolated. Last guard: controls stripped, the CLI's line breaks kept.
         print(f"relayhall connector {verb}: {strip_terminal_controls(error)}", file=rt.stderr)

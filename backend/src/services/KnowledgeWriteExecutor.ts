@@ -1,4 +1,4 @@
-import { isStoredLoginSessionKind } from '../utils/administratorSession';
+import { isLoginSessionKind, isStoredLoginSessionKind } from '../utils/administratorSession';
 // KnowledgeWriteExecutor.ts — RB-11 Governor v0 (card `b796067e`), THE CORE
 // DOOR for note writes (ratified design C.12, ruling E97; declared change D-8).
 //
@@ -61,6 +61,7 @@ import {
   type KnowledgeWriteOp,
   type KnowledgeWriteSourceArmRow,
 } from './KnowledgeArmEvaluator';
+import { admitKnowledgeItem, knowledgeProjectNarrowing, narrowingAdmitsUnplacedRead } from './KnowledgeProjectNarrowing';
 import { signKnowledgeWriteAssertion } from './KnowledgeAssertionSigner';
 import { sealKnowledgeHandle, unsealKnowledgeHandle, KnowledgeHandleError } from './KnowledgeHandleSealer';
 import { knowledgeNoteIdField, knowledgeNoteIdReader } from './KnowledgeNoteId';
@@ -83,7 +84,10 @@ import {
 import {
   DESCRIPTOR_DOCUMENT_MEDIA_TYPES,
   DESCRIPTOR_DOCUMENT_MAX_BYTES,
+  DESCRIPTOR_MEDIA_MEDIA_TYPES,
+  DESCRIPTOR_MEDIA_MAX_BYTES,
   type DescriptorDocumentMediaType,
+  type DescriptorMediaMediaType,
 } from '../utils/serviceDescriptor';
 import { scopesSatisfy, type Scope } from '../utils/scopeMap';
 import { stepUpService, StepUpError } from './StepUpService';
@@ -250,7 +254,7 @@ const UNIFORM_MESSAGE = 'The knowledge write was refused.';
 // ──────────────────────────── caller input ─────────────────────────────
 
 /** A sealed address unsealed in the core: the source and compartment it names, and the ref. */
-interface UnsealedAddress { sourceId: string; compartment: string; ref: string }
+interface UnsealedAddress { sourceId: string; compartment: string; ref: string; categories?: string[] }
 
 export type GovernedLink =
   | { kind: 'note'; handle: string; handleSha256: string; address: UnsealedAddress; anchorText: string }
@@ -338,7 +342,7 @@ function requiredUuid(value: unknown, field: string): string {
 function unsealAddress(handle: unknown, field: string): UnsealedAddress {
   try {
     const payload = unsealKnowledgeHandle(handle);
-    return { sourceId: payload.s, compartment: payload.c, ref: payload.r };
+    return { sourceId: payload.s, compartment: payload.c, ref: payload.r, ...(payload.f?.categories ? { categories: payload.f.categories } : {}) };
   } catch (e) {
     // Only the HANDLE-shaped failures describe the caller's input. A missing
     // or broken keyset is an operator problem and rethrows to the generic 500,
@@ -729,6 +733,17 @@ async function resolveTaskContext(req: AuthRequest, requestedTaskId: string | nu
     const decision = await authorizationRepository.authorizePoint(actor, 'task', requestedTaskId, 'read');
     // An unknown task and an unreadable one are the SAME refusal: no existence oracle.
     if (!decision.allowed) return { ok: false, reason: 'task_unreadable', refusal: fail('refused', UNIFORM_MESSAGE) };
+    // ATT-B1 (§4 "Attaching from a Task", §15 row 36): for a login session the core vouches
+    // for Task context only when the person may BOTH read and write that Task.
+    if (isLoginSessionKind(req.authMethod) && req.authMethod !== 'cli_session') {
+      if (!scopesSatisfy(actor.scopes ?? null, 'tasks:write')) {
+        return { ok: false, reason: 'task_not_writable', refusal: fail('refused', UNIFORM_MESSAGE) };
+      }
+      const writeDecision = await authorizationRepository.authorizePoint(actor, 'task', requestedTaskId, 'write');
+      if (!writeDecision.allowed) {
+        return { ok: false, reason: 'task_not_writable', refusal: fail('refused', UNIFORM_MESSAGE) };
+      }
+    }
     taskId = requestedTaskId;
   }
   if (taskId === null) return { ok: true, context: null };
@@ -848,6 +863,28 @@ function extractResolvedTarget(answer: Record<string, unknown>): {
     return { kind, stableId: null };
   }
   return null;
+}
+
+/**
+ * S0a (card 029705b4): the Project-coverage ALLOW-LIST at the write door. A
+ * propose admitted to the source only through Project coverage lands only in a
+ * matched Project's compartment (the governor's resolved target) and, in a Task
+ * context, only in that Task's Project. Service-level writers are unaffected.
+ */
+async function projectWriteTargetAdmitted(
+  req: AuthRequest,
+  sourceId: string,
+  evaluation: KnowledgeWriteArmEvaluation | null,
+  act: ActContext,
+  resolved: { kind: KnowledgeResolvedTargetKind; stableId: string | null },
+): Promise<boolean> {
+  if (evaluation?.coverageBasis !== 'project') return true;
+  if (resolved.kind !== 'project' || resolved.stableId === null) return false;
+  if (act.context !== null && act.context.projectId.toLowerCase() !== resolved.stableId.toLowerCase()) return false;
+  return admitKnowledgeItem(
+    knowledgeProjectNarrowing(req, sourceId, 'project'),
+    { kind: 'project', project: resolved.stableId.toLowerCase() },
+  );
 }
 
 function matchesRequestedTarget(
@@ -1020,6 +1057,12 @@ export function knowledgeDocumentProposeUrl(base: string): string {
   return url.toString();
 }
 
+export function knowledgeMediaProposeUrl(base: string): string {
+  const url = new URL(base);
+  url.pathname = `${url.pathname.replace(/\/+$/, '')}/media/propose`;
+  return url.toString();
+}
+
 /** Seal a committed ref into a v2 handle against the source's CURRENT descriptor version. */
 function sealCommitted(row: WriteSourceRow, compartment: string, ref: string): string {
   return sealKnowledgeHandle({
@@ -1176,6 +1219,22 @@ async function executeKnowledgeWriteInner(
   }
 
   // ── 3. THE SOURCE AND THE WRITE ARM SET (C.12) ──
+  const allowProjectCoverage = request.op === 'propose'
+    ? (
+      // A document act under Project coverage needs a Task context; the resolved target
+      // must then be a matched Project's compartment (S0a, `projectWriteTargetAdmitted`).
+      request.kind === 'document'
+        ? act.context !== null
+        : (
+          request.target?.kind === 'project'
+          || (
+            (request.target === null || request.target.kind === 'default')
+            && request.revisionOf === null
+            && act.context !== null
+          )
+        )
+    )
+    : binding?.resolvedKind === 'project';
   let row: WriteSourceRow | null = null;
   let evaluation: KnowledgeWriteArmEvaluation | null = null;
   const sourceId = request.op === 'propose' ? request.source : act.sourceId;
@@ -1183,7 +1242,7 @@ async function executeKnowledgeWriteInner(
     act.sourceId = sourceId;
     row = await readSourceRow(sourceId);
     if (!row) return auditedRefusal(act, 'refused_unknown_source', fail('refused', UNIFORM_MESSAGE));
-    const armed = await evaluateKnowledgeWriteArms(req, row, op, act.context, effectiveKind);
+    const armed = await evaluateKnowledgeWriteArms(req, row, op, act.context, effectiveKind, { allowProjectCoverage });
     if (armed === 'arms') return auditedRefusal(act, 'refused_arms', fail('refused', UNIFORM_MESSAGE));
     if (armed === 'not_write_capable') {
       return auditedRefusal(act, 'source_not_write_capable',
@@ -1196,7 +1255,7 @@ async function executeKnowledgeWriteInner(
     // answer does not count the estate (N12).
     const admitted: Array<{ row: WriteSourceRow; evaluation: KnowledgeWriteArmEvaluation }> = [];
     for (const candidate of await readWriteConfiguredRows()) {
-      const armed = await evaluateKnowledgeWriteArms(req, candidate, op, act.context, effectiveKind);
+      const armed = await evaluateKnowledgeWriteArms(req, candidate, op, act.context, effectiveKind, { allowProjectCoverage });
       if (typeof armed === 'object') admitted.push({ row: candidate, evaluation: armed });
     }
     if (admitted.length !== 1) {
@@ -1618,6 +1677,9 @@ async function executeKnowledgeWriteInner(
     if (!resolvedDoc) return protocolError();
     if (request.op === 'propose') {
       if (!matchesRequestedTarget(request, act, resolvedDoc)) return protocolError();
+      if (!(await projectWriteTargetAdmitted(req, row.id, evaluation, act, resolvedDoc))) {
+        return auditedRefusal(act, 'refused_arms', fail('refused', UNIFORM_MESSAGE), jtiExtra);
+      }
       const postDialDocRefusal = await enforceLiveTargetWriteTier(
         act,
         row.id,
@@ -1665,6 +1727,9 @@ async function executeKnowledgeWriteInner(
   if (!resolved) return protocolError();
   if (request.op === 'propose') {
     if (!matchesRequestedTarget(request, act, resolved)) return protocolError();
+    if (!(await projectWriteTargetAdmitted(req, row.id, evaluation, act, resolved))) {
+      return auditedRefusal(act, 'refused_arms', fail('refused', UNIFORM_MESSAGE), jtiExtra);
+    }
     const postDialRefusal = await enforceLiveTargetWriteTier(act, row.id, resolved, jtiExtra);
     if (postDialRefusal) return postDialRefusal;
     await recordKnowledgeProposalTarget({
@@ -1741,7 +1806,7 @@ export async function executeKnowledgeWrite(
 interface ParsedDocumentProposeHeaders {
   declaredLength: number;
   declaredSha256: string;
-  mediaType: DescriptorDocumentMediaType;
+  mediaType: DescriptorDocumentMediaType | DescriptorMediaMediaType;
   target:
     | { kind: 'default' } | { kind: 'personal' } | { kind: 'shared' } | { kind: 'public' }
     | { kind: 'project'; id: string } | { kind: 'group'; id: string } | { kind: 'compartment'; id: string }
@@ -1753,8 +1818,11 @@ interface ParsedDocumentProposeHeaders {
   nonce: string | null;
 }
 
+export type BinaryUploadClass = 'document' | 'media';
+
 export function parseKnowledgeDocumentProposeHeaders(
   headers: Record<string, string | string[] | undefined>,
+  uploadClass: BinaryUploadClass = 'document',
 ): ParsedDocumentProposeHeaders {
   const headerStr = (name: string): string | undefined => {
     const v = headers[name.toLowerCase()];
@@ -1781,10 +1849,11 @@ export function parseKnowledgeDocumentProposeHeaders(
   if (!Number.isSafeInteger(declaredLength) || declaredLength < 1) {
     invalid('Content-Length', "'Content-Length' must be at least 1 byte");
   }
-  if (declaredLength > DESCRIPTOR_DOCUMENT_MAX_BYTES) {
+  const hardMaxBytes = uploadClass === 'media' ? DESCRIPTOR_MEDIA_MAX_BYTES : DESCRIPTOR_DOCUMENT_MAX_BYTES;
+  if (declaredLength > hardMaxBytes) {
     throw new KnowledgeWriteInputRefusal(
       'too_large',
-      `'Content-Length' exceeds the ${DESCRIPTOR_DOCUMENT_MAX_BYTES}-byte document ceiling`,
+      `'Content-Length' exceeds the ${hardMaxBytes}-byte ${uploadClass === 'media' ? 'large media' : 'document'} ceiling`,
       'Content-Length',
     );
   }
@@ -1818,7 +1887,10 @@ export function parseKnowledgeDocumentProposeHeaders(
   if (typeof mediaType !== 'string' || mediaType.length < 1) {
     invalid('media_type', "'media_type' is required in X-RH-Document-Meta");
   }
-  if (!(DESCRIPTOR_DOCUMENT_MEDIA_TYPES as readonly string[]).includes(mediaType as string)) {
+  const allowedMedia = uploadClass === 'media'
+    ? (DESCRIPTOR_MEDIA_MEDIA_TYPES as readonly string[])
+    : (DESCRIPTOR_DOCUMENT_MEDIA_TYPES as readonly string[]);
+  if (!allowedMedia.includes(mediaType as string)) {
     throw new KnowledgeWriteInputRefusal(
       'media_type_unsupported',
       `'media_type' "${String(mediaType).slice(0, 64)}" is not supported`,
@@ -1887,7 +1959,7 @@ export function parseKnowledgeDocumentProposeHeaders(
   return {
     declaredLength,
     declaredSha256,
-    mediaType: mediaType as DescriptorDocumentMediaType,
+    mediaType: mediaType as DescriptorDocumentMediaType | DescriptorMediaMediaType,
     target,
     attachedTo,
     originalFilename,
@@ -1909,6 +1981,7 @@ async function executeKnowledgeDocumentProposeStreamInner(
   parsed: ParsedDocumentProposeHeaders,
   options: KnowledgeWriteOptions,
   act: ActContext,
+  uploadClass: BinaryUploadClass = 'document',
 ): Promise<KnowledgeWriteOutcome> {
   // ── 1. TASK CONTEXT (C.3) ──
   const task = await resolveTaskContext(req, parsed.taskId);
@@ -1922,7 +1995,32 @@ async function executeKnowledgeDocumentProposeStreamInner(
   }
   act.context = task.context;
 
+  if (
+    act.context !== null
+    && parsed.attachedTo === null
+    && parsed.target !== null
+    && parsed.target.kind !== 'default'
+    && parsed.target.kind !== 'shared'
+    && parsed.target.kind !== 'public'
+    && !(parsed.target.kind === 'project' && parsed.target.id === act.context.projectId)
+  ) {
+    act.sourceId = parsed.source;
+    drainFailedRequestStream(req);
+    return auditedRefusal(
+      act,
+      'target_mismatch',
+      fail('target_mismatch', "with 'taskId', 'target' must be absent, 'default', or the Task's Project", { field: 'target' }),
+      { contentSha256: parsed.declaredSha256, refSha256: DOCUMENT_PROPOSAL_CREATE_MARKER },
+    );
+  }
+
   // ── 2. SOURCE + DOCUMENT WRITE ARM SET (C.12, DD-5 §12.1) ──
+  const allowProjectCoverage = parsed.target?.kind === 'project'
+    || (
+      (parsed.target === null || parsed.target.kind === 'default')
+      && act.context !== null
+      && parsed.attachedTo === null
+    );
   let row: WriteSourceRow | null = null;
   let evaluation: KnowledgeWriteArmEvaluation | null = null;
   if (parsed.source !== null) {
@@ -1935,7 +2033,7 @@ async function executeKnowledgeDocumentProposeStreamInner(
         refSha256: DOCUMENT_PROPOSAL_CREATE_MARKER,
       });
     }
-    const armed = await evaluateKnowledgeWriteArms(req, row, 'propose', act.context, 'document');
+    const armed = await evaluateKnowledgeWriteArms(req, row, 'propose', act.context, 'document', { allowProjectCoverage });
     if (armed === 'arms') {
       drainFailedRequestStream(req);
       return auditedRefusal(act, 'refused_arms', fail('refused', UNIFORM_MESSAGE), {
@@ -1956,7 +2054,7 @@ async function executeKnowledgeDocumentProposeStreamInner(
   } else {
     const admitted: Array<{ row: WriteSourceRow; evaluation: KnowledgeWriteArmEvaluation }> = [];
     for (const candidate of await readWriteConfiguredRows()) {
-      const armed = await evaluateKnowledgeWriteArms(req, candidate, 'propose', act.context, 'document');
+      const armed = await evaluateKnowledgeWriteArms(req, candidate, 'propose', act.context, 'document', { allowProjectCoverage });
       if (typeof armed === 'object') admitted.push({ row: candidate, evaluation: armed });
     }
     if (admitted.length !== 1) {
@@ -1974,32 +2072,33 @@ async function executeKnowledgeDocumentProposeStreamInner(
   }
   act.accountPrincipalId = evaluation.accountPrincipalId;
 
-  // ── 3. DESCRIPTOR `document` BLOCK BOUNDS BEFORE DIALLING (DD-5 §12.1) ──
-  const docBlock = row.descriptor?.knowledgeSource?.write?.document;
-  if (!docBlock) {
+  // ── 3. DESCRIPTOR `document` / `media` BLOCK BOUNDS BEFORE DIALLING (DD-5 §12.1, ATT-B8 §9) ──
+  const writeBlock = row.descriptor?.knowledgeSource?.write;
+  const targetBlock = uploadClass === 'media' ? writeBlock?.media : writeBlock?.document;
+  if (!targetBlock) {
     drainFailedRequestStream(req);
     return auditedRefusal(
       act,
       'source_not_write_capable',
-      fail('source_not_write_capable', 'This knowledge source declares no document write block.'),
+      fail('source_not_write_capable', uploadClass === 'media' ? 'This knowledge source declares no large media write block.' : 'This knowledge source declares no document write block.'),
       { contentSha256: parsed.declaredSha256, refSha256: DOCUMENT_PROPOSAL_CREATE_MARKER },
     );
   }
-  if (parsed.declaredLength > docBlock.maxBytes) {
+  if (parsed.declaredLength > targetBlock.maxBytes) {
     drainFailedRequestStream(req);
     return auditedRefusal(
       act,
       'too_large',
-      fail('too_large', `document byte length (${parsed.declaredLength}) exceeds the source descriptor maxBytes (${docBlock.maxBytes})`, { field: 'Content-Length' }),
+      fail('too_large', `${uploadClass === 'media' ? 'media' : 'document'} byte length (${parsed.declaredLength}) exceeds the source descriptor maxBytes (${targetBlock.maxBytes})`, { field: 'Content-Length' }),
       { contentSha256: parsed.declaredSha256, refSha256: DOCUMENT_PROPOSAL_CREATE_MARKER },
     );
   }
-  if (!docBlock.mediaTypes.includes(parsed.mediaType)) {
+  if (!(targetBlock.mediaTypes as readonly string[]).includes(parsed.mediaType)) {
     drainFailedRequestStream(req);
     return auditedRefusal(
       act,
       'media_type_unsupported',
-      fail('media_type_unsupported', `media_type '${parsed.mediaType}' is not listed in the source descriptor's document.mediaTypes`, { field: 'media_type' }),
+      fail('media_type_unsupported', `media_type '${parsed.mediaType}' is not listed in the source descriptor's ${uploadClass === 'media' ? 'media' : 'document'}.mediaTypes`, { field: 'media_type' }),
       { contentSha256: parsed.declaredSha256, refSha256: DOCUMENT_PROPOSAL_CREATE_MARKER },
     );
   }
@@ -2016,7 +2115,9 @@ async function executeKnowledgeDocumentProposeStreamInner(
       );
     }
     const readArms = await evaluateKnowledgeArms(req, row);
-    if (!readArms) {
+    // S0a (card 029705b4): a sealed handle carries no placement, so a Project-only caller
+    // cannot be shown to read the linked target from a matched Project: refused.
+    if (!readArms || !narrowingAdmitsUnplacedRead(knowledgeProjectNarrowing(req, row.id, readArms))) {
       drainFailedRequestStream(req);
       return auditedRefusal(
         act,
@@ -2108,8 +2209,11 @@ async function executeKnowledgeDocumentProposeStreamInner(
 
   // ── 7. STREAM DIAL TO RELAYBRAIN (`PUT /knowledge/write/document/propose`) ──
   const dialed = await dialKnowledgeSourceStream({
-    url: knowledgeDocumentProposeUrl(row.knowledge_write_endpoint),
+    url: uploadClass === 'media'
+      ? knowledgeMediaProposeUrl(row.knowledge_write_endpoint)
+      : knowledgeDocumentProposeUrl(row.knowledge_write_endpoint),
     method: 'PUT',
+    ...(uploadClass === 'media' ? { timeoutMs: 900_000 } : {}),
     stream: req,
     declaredLength: parsed.declaredLength,
     expectedSha256: parsed.declaredSha256,
@@ -2205,6 +2309,13 @@ async function executeKnowledgeDocumentProposeStreamInner(
   if (!resolvedStream || !matchesRequestedDocumentTarget(parsed, act, resolvedStream)) {
     return protocolError();
   }
+  if (!(await projectWriteTargetAdmitted(req, row.id, evaluation, act, resolvedStream))) {
+    return auditedRefusal(act, 'refused_arms', fail('refused', UNIFORM_MESSAGE), {
+      ...jtiExtra,
+      contentSha256: parsed.declaredSha256,
+      refSha256: DOCUMENT_PROPOSAL_CREATE_MARKER,
+    });
+  }
   const postDialStreamRefusal = await enforceLiveTargetWriteTier(act, row.id, resolvedStream, {
     ...jtiExtra,
     contentSha256: parsed.declaredSha256,
@@ -2231,9 +2342,10 @@ async function executeKnowledgeDocumentProposeStreamInner(
  * Stream a document proposal through the door (`PUT /knowledge-writes/documents/propose`).
  * Stores zero document bytes on disk or in PostgreSQL.
  */
-export async function executeKnowledgeDocumentProposeStream(
+async function executeKnowledgeBinaryProposeStream(
   req: AuthRequest,
   options: KnowledgeWriteOptions,
+  uploadClass: BinaryUploadClass,
 ): Promise<KnowledgeWriteOutcome> {
   const scopeRefusal = checkKindScope(req, 'document');
   if (scopeRefusal) {
@@ -2243,7 +2355,7 @@ export async function executeKnowledgeDocumentProposeStream(
 
   let parsed: ParsedDocumentProposeHeaders;
   try {
-    parsed = parseKnowledgeDocumentProposeHeaders(req.headers);
+    parsed = parseKnowledgeDocumentProposeHeaders(req.headers, uploadClass);
   } catch (e) {
     drainFailedRequestStream(req);
     if (e instanceof KnowledgeWriteInputRefusal) {
@@ -2268,7 +2380,7 @@ export async function executeKnowledgeDocumentProposeStream(
     accountPrincipalId: null,
   };
   try {
-    return await executeKnowledgeDocumentProposeStreamInner(req, parsed, options, act);
+    return await executeKnowledgeDocumentProposeStreamInner(req, parsed, options, act, uploadClass);
   } catch (e) {
     if (e instanceof KnowledgeWriteAuditError) {
       const errorId = logCaughtFailure('record knowledge document write outcome', e.cause);
@@ -2276,4 +2388,18 @@ export async function executeKnowledgeDocumentProposeStream(
     }
     throw e;
   }
+}
+
+export async function executeKnowledgeDocumentProposeStream(
+  req: AuthRequest,
+  options: KnowledgeWriteOptions,
+): Promise<KnowledgeWriteOutcome> {
+  return executeKnowledgeBinaryProposeStream(req, options, 'document');
+}
+
+export async function executeKnowledgeMediaProposeStream(
+  req: AuthRequest,
+  options: KnowledgeWriteOptions,
+): Promise<KnowledgeWriteOutcome> {
+  return executeKnowledgeBinaryProposeStream(req, options, 'media');
 }

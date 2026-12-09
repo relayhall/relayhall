@@ -71,7 +71,7 @@ agent_guard_sql_set=agent_guard_task_scoped|{agent_guard_list,'REST search: the 
 def once(s,a,b):
  assert s.count(a)==1,('anchor count',s.count(a),a[:90]);return s.replace(a,b,1)
 controls=[
- ('list-inheritance-omitted',repo,'render: (paramOffset: number) => authorizationService.sqlCondition(actor, action, resource, paramOffset),',"render: (paramOffset: number) => authorizationService.sqlCondition(actor, action, { ...resource, inheritanceAnchor: 'FALSE' }, paramOffset),",'point, paginated SQL list, HTTP search and selector coverage agree before and after revocation','2','0'),
+ ('list-inheritance-omitted',repo,'const condition = authorizationService.sqlCondition(actor, action, resource, paramOffset);',"const condition = authorizationService.sqlCondition(actor, action, { ...resource, inheritanceAnchor: 'FALSE' }, paramOffset);",'point, paginated SQL list, HTTP search and selector coverage agree before and after revocation','2','0'),
  ('read-inheritance-widened',service,"grantAllows(verb === 'admin' ? 'write' : verb, action)","grantAllows(verb === 'admin' || verb === 'read' ? 'write' : verb, action)",'read Project Grant gives precisely its ordinary Task read/write subset','403','200'),
  ('admin-inheritance-widened',service,"return (verb === 'read' || verb === 'write' || verb === 'admin')\n    && grantAllows('write', action)\n    && grantAllows(verb === 'admin' ? 'write' : verb, action);","return grantAllows(verb, action);",'Project admin remains a read/write source at the canonical selector-only boundary','false','true'),
  ('inheritance-removed',service,"if (!inheritedProjectGrantAllows(verb, action)) continue;","if (verb !== ('none' as GrantVerb)) continue;",'read Project Grant gives precisely its ordinary Task read/write subset','200','404'),
@@ -82,7 +82,7 @@ controls=[
  ('phase-restriction',repo,"restrictedAccess: '(t.restricted_access OR COALESCE(ph.restricted_access, FALSE))'","restrictedAccess: '(t.restricted_access OR FALSE)'",'Task and Phase restrictions disable only inheritance and preserve exact Task grants','404','200'),
  ('archived-project',repo,'inheritanceAnchor: "t.project_id IS NOT NULL AND p.status = \'active\'"','inheritanceAnchor: "t.project_id IS NOT NULL"','uses the current own Project, never Phase ancestry, and requires an active existing Project','404','200'),
  ('expiry-ignored',grants,'`AND (g.expires_at IS NULL OR g.expires_at > NOW()) ` +','`AND TRUE ` +','revocation and expiry remove subsequent access without creating Task Grants or changing ownership','404','200'),
- ('membership-ignored',grants,'`WHERE gm.account_principal_id = ${p1}))) `','`WHERE (${p1} IS NOT NULL)))) `','Group membership is live and a disabled principal loses resource access','404','200'),
+ ('membership-ignored',grants,'`WHERE gm.account_principal_id = ${p1}${assumedUnion}))) `','`WHERE (${p1} IS NOT NULL)${assumedUnion}))) `','Group membership is live and a disabled principal loses resource access','404','200'),
  # E744 (Option A1): a parented link no longer reads its own sources, so its
  # stored own() cap is the whole of its side of the chain intersection. The
  # control widens that cap to admit everything (capSql stays read, so the

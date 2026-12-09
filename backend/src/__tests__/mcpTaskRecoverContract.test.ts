@@ -36,7 +36,10 @@
 import { toolByName } from '../mcp/registry';
 import { principalService, type Principal, type PrincipalCredential } from '../services/PrincipalService';
 import { authorizationRepository } from '../services/AuthorizationRepository';
+import { toolRegistryService } from '../services/ToolRegistryService';
+import { serviceRegistry } from '../services/ServiceRegistry';
 import * as executionProfile from '../utils/executionProfile';
+import * as executionOptionsPolicy from '../utils/executionOptionsPolicy';
 import { taskManagerDB as taskManager } from '../services/TaskManagerDB';
 import { loadMutatedModule } from './support/moduleMutation';
 
@@ -93,6 +96,7 @@ async function refusalOf(args: Record<string, unknown>): Promise<string> {
 beforeEach(() => {
   jest.restoreAllMocks();
   jest.spyOn(principalService, 'bumpLastSeen').mockImplementation(() => undefined as never);
+  jest.spyOn(toolRegistryService, 'isAreaAllowedForActor').mockResolvedValue(true);
   // The point predicate authorizes `shepherd` on this Task. Its answer needs a
   // database; that it is CONSULTED at all is the ceiling's own contract and is
   // drilled where the ceiling lives, not here.
@@ -116,7 +120,7 @@ describe('the tool advertises what the route requires', () => {
     // Card 785e1eed P2-B (AZ-A10 clause 6): and the reassignment's optional
     // date, which the route consumes beside the profile too.
     expect(Object.keys(schema.properties).sort())
-      .toEqual(['executionProfile', 'executionWarrantId', 'reason', 'roleGrantExpiresAt', 'task']);
+      .toEqual(['acknowledgeShepherd', 'executionProfile', 'executionWarrantId', 'reason', 'roleGrantExpiresAt', 'task']);
   });
 
   it('no longer advertises assignTo, which the route has never read', () => {
@@ -194,6 +198,9 @@ describe('a recovery actually happens', () => {
    * `recoverTask` receives is what this test reads.
    */
   function stubTheDatabaseLeaves(): jest.SpyInstance {
+    jest.spyOn(serviceRegistry, 'isPrincipalAutomationMarked').mockResolvedValue(false);
+    // ad038133 B5 (design C4): the owner's switch is a database read; OFF here.
+    jest.spyOn(executionOptionsPolicy, 'readExecutionChoicesEnforced').mockResolvedValue(false);
     jest.spyOn(executionProfile, 'validateConnectorProfile')
       .mockResolvedValue({ serviceId: SERVICE, descriptorVersion: 1, options: { model: 'x' } } as never);
     jest.spyOn(taskManager, 'getTask').mockResolvedValue({ id: TASK, title: 'melted' } as never);
@@ -242,12 +249,12 @@ describe('a recovery actually happens', () => {
     const line =
       "      const envelope = await board(ctx, { method: 'POST', path: `/tasks/"
       + '${encodeURIComponent(taskId)}'
-      + "/recover`, body: pick(args, ['reason', 'executionProfile', 'executionWarrantId', 'roleGrantExpiresAt']), "
+      + "/recover`, body: pick(args, ['reason', 'executionProfile', 'executionWarrantId', 'roleGrantExpiresAt', 'acknowledgeShepherd']), "
       + "requiredScope: 'tasks:write' });";
     const mutant = loadMutatedModule<typeof import('../mcp/registry')>('mcp/registry.ts', [{
       find: line,
       replace: line.replace(
-        "['reason', 'executionProfile', 'executionWarrantId', 'roleGrantExpiresAt']", "['reason']",
+        "['reason', 'executionProfile', 'executionWarrantId', 'roleGrantExpiresAt', 'acknowledgeShepherd']", "['reason']",
       ),
     }]);
     const mutated = mutant.toolByName('relayhall_task_recover');

@@ -125,30 +125,95 @@ const ALLOWED_ASSUME_MEMBERSHIP_ENCLOSING = new Set<string>([
   'utils/liveStewardCondition.ts::type:LiveStewardInput',
 ]);
 
+// E1299 closed, named list: 4 Group seams + 1 named place each for objectRole, grant, toolAudience, phaseRole + 2 simulation consumers.
+const ALLOWED_ASSUME_SIMULATION_ENCLOSING = new Set<string>([
+  'services/AccessMapService.ts::AccessMapService.prepareSimulationExecution',
+  'services/AccessMapService.ts::AccessMapService.simulateSummary',
+  'services/AccessMapService.ts::AccessMapService.parseAndExecuteItemsInTx',
+  'services/AccessExplorerService.ts::AccessExplorerService.buildAssumptionFilterSql',
+  'services/AccessExplorerService.ts::AccessExplorerService.countWithAssumption',
+  'services/AccessExplorerService.ts::AccessExplorerService.pageWithAssumption',
+  'services/AuthorizationService.ts::AuthorizationService.sqlCondition',
+  'services/AuthorizationService.ts::AuthorizationService.sqlConditionInner',
+  'services/GrantService.ts::GrantService.activeGrantCondition',
+  'services/AccessProfileService.ts::AccessProfileService.activeProfileCondition',
+  'utils/objectRoleCondition.ts::assumedObjectRoleClause',
+  'utils/objectRoleCondition.ts::assumedPhaseRoleClause',
+  'utils/objectRoleCondition.ts::activeObjectRoleTargetsCondition',
+  'utils/objectRoleCondition.ts::activeObjectRoleCondition',
+  'utils/toolAudienceCondition.ts::toolAudienceAllowedWithAssumption',
+  'utils/simulationAssumption.ts::type:SimulationAssumption',
+]);
+
 const ALLOWED_VERDICT_WITH_ASSUMED_CALLERS = new Set<string>([
   'services/AccessMapService.ts::AccessMapService.simulate',
   'services/AccessExplorerService.ts::AccessExplorerService.verdictWithAssumedMembership',
 ]);
 
-const ALLOWED_SIMULATE_ROUTE_AND_SERVICE = new Set<string>([
-  "routes/accessMap.ts::router.get('/simulate')",
-  'services/AccessMapService.ts::AccessMapService.simulate',
+const ALLOWED_COUNT_WITH_ASSUMPTION_CALLERS = new Set<string>([
+  'services/AccessMapService.ts::AccessMapService.simulateSummary',
+  'services/AccessExplorerService.ts::AccessExplorerService.countWithAssumption',
 ]);
 
+const ALLOWED_PAGE_WITH_ASSUMPTION_CALLERS = new Set<string>([
+  'services/AccessMapService.ts::AccessMapService.parseAndExecuteItemsInTx',
+  'services/AccessExplorerService.ts::AccessExplorerService.pageWithAssumption',
+]);
+
+const ALLOWED_SIMULATE_ROUTE_AND_SERVICE = new Set<string>([
+  "routes/accessMap.ts::router.get('/simulate')",
+  "routes/accessMap.ts::router.get('/simulate/summary')",
+  "routes/accessMap.ts::router.get('/simulate/items')",
+  'services/AccessMapService.ts::AccessMapService.simulate',
+  'services/AccessMapService.ts::AccessMapService.simulateSummary',
+  'services/AccessMapService.ts::AccessMapService.simulateItems',
+]);
+
+const ASSUMPTION_SYMBOLS = [
+  'assumeMembership',
+  'assumeSimulation',
+  'assumeGrant',
+  'assumeObjectRole',
+  'assumePhaseRole',
+  'verdictWithAssumedMembership',
+  'countWithAssumption',
+  'pageWithAssumption',
+  'toolAudienceAllowedWithAssumption',
+  'simulate',
+  'simulateSummary',
+  'simulateItems',
+] as const;
+
 function checkCensusViolations(files: Array<{ relFile: string; content: string }>): string[] {
-  const occurrences = scanAstSymbols(files, ['assumeMembership', 'verdictWithAssumedMembership', 'simulate']);
+  const occurrences = scanAstSymbols(files, ASSUMPTION_SYMBOLS);
   const errors: string[] = [];
   for (const hit of occurrences) {
     const key = `${hit.relFile}::${hit.enclosing}`;
     if (hit.symbol === 'assumeMembership' && !ALLOWED_ASSUME_MEMBERSHIP_ENCLOSING.has(key)) {
       errors.push(`Disallowed reference to assumeMembership in ${key} (line ${hit.line})`);
     }
+    if (
+      (hit.symbol === 'assumeSimulation' || hit.symbol === 'assumeGrant' || hit.symbol === 'assumeObjectRole'
+        || hit.symbol === 'assumePhaseRole' || hit.symbol === 'toolAudienceAllowedWithAssumption')
+      && !ALLOWED_ASSUME_SIMULATION_ENCLOSING.has(key)
+    ) {
+      errors.push(`Disallowed reference to ${hit.symbol} in ${key} (line ${hit.line})`);
+    }
     if (hit.symbol === 'verdictWithAssumedMembership' && !ALLOWED_VERDICT_WITH_ASSUMED_CALLERS.has(key)) {
       errors.push(`Disallowed reference to verdictWithAssumedMembership in ${key} (line ${hit.line})`);
     }
-    if (hit.symbol === 'simulate' && (hit.relFile === 'routes/accessMap.ts' || hit.relFile === 'services/AccessMapService.ts')) {
+    if (hit.symbol === 'countWithAssumption' && !ALLOWED_COUNT_WITH_ASSUMPTION_CALLERS.has(key)) {
+      errors.push(`Disallowed reference to countWithAssumption in ${key} (line ${hit.line})`);
+    }
+    if (hit.symbol === 'pageWithAssumption' && !ALLOWED_PAGE_WITH_ASSUMPTION_CALLERS.has(key)) {
+      errors.push(`Disallowed reference to pageWithAssumption in ${key} (line ${hit.line})`);
+    }
+    if (
+      (hit.symbol === 'simulate' || hit.symbol === 'simulateSummary' || hit.symbol === 'simulateItems')
+      && (hit.relFile === 'routes/accessMap.ts' || hit.relFile === 'services/AccessMapService.ts')
+    ) {
       if (!ALLOWED_SIMULATE_ROUTE_AND_SERVICE.has(key)) {
-        errors.push(`Disallowed reference to simulate in ${key} (line ${hit.line})`);
+        errors.push(`Disallowed reference to ${hit.symbol} in ${key} (line ${hit.line})`);
       }
     }
   }
@@ -237,10 +302,30 @@ describe('Permission Map v1.4 AST & Contract Census (E1084 Conditions 1-6)', () 
     );
   });
 
+  it('E1299 negative control: AST census catches assumeSimulation / countWithAssumption reaching neighbours, why, or writes', () => {
+    const mutatedNeighbours = allFiles.map((f) =>
+      f.relFile === 'services/AccessMapService.ts'
+        ? { ...f, content: f.content.replace('async neighbours(', 'async neighbours(assumeSimulation?: unknown, ') }
+        : f,
+    );
+    expect(checkCensusViolations(mutatedNeighbours).join('\n')).toContain(
+      'services/AccessMapService.ts::AccessMapService.neighbours',
+    );
+
+    const mutatedWrite = allFiles.map((f) =>
+      f.relFile === 'services/GrantService.ts'
+        ? { ...f, content: f.content.replace('async create(', 'async create(assumeSimulation?: unknown, ') }
+        : f,
+    );
+    expect(checkCensusViolations(mutatedWrite).join('\n')).toContain(
+      'services/GrantService.ts::GrantService.create',
+    );
+  });
+
   it('PM-VERDICT-BUDGET A: AccessMapService.neighbours never calls AccessExplorerService.verdict()', () => {
     const amContent = fs.readFileSync(path.join(SRC_ROOT, 'services/AccessMapService.ts'), 'utf8');
     const hits = scanAstSymbols([{ relFile: 'services/AccessMapService.ts', content: amContent }], ['verdict']);
-    const nonWhyNonSimulate = hits.filter((h) => !['AccessMapService.why', 'AccessMapService.simulate'].includes(h.enclosing));
+    const nonWhyNonSimulate = hits.filter((h) => !['AccessMapService.why', 'AccessMapService.path', 'AccessMapService.simulate', 'AccessMapService.requirements'].includes(h.enclosing));
     expect(nonWhyNonSimulate).toEqual([]);
   });
 
@@ -255,6 +340,7 @@ describe('Permission Map v1.4 AST & Contract Census (E1084 Conditions 1-6)', () 
     expect(OBJECT_PAGE_READ_SCOPE.skill).toEqual(['skills:read']);
     expect(OBJECT_PAGE_READ_SCOPE.personality).toEqual(['personalities:read']);
     expect(OBJECT_PAGE_READ_SCOPE.service).toEqual(['services:read']);
+    expect(OBJECT_PAGE_READ_SCOPE.tool).toEqual(['services:read']);
 
     expect(scopesSatisfy(['principals:read', 'blueprints:use'], 'blueprints:use')).toBe(true);
     const amSrc = fs.readFileSync(path.join(SRC_ROOT, 'services/AccessMapService.ts'), 'utf8');
@@ -280,18 +366,34 @@ describe('Permission Map v1.4 AST & Contract Census (E1084 Conditions 1-6)', () 
     expect(rule).toBeDefined();
     expect(rule?.methods).toEqual(['GET']);
     expect(rule?.scope).toBe('principals:read');
+    expect(routeTransportClassFor('/access-map/categories')).toBe('any');
     expect(routeTransportClassFor('/access-map/neighbours')).toBe('any');
+    expect(routeTransportClassFor('/access-map/search')).toBe('any');
+    expect(routeTransportClassFor('/access-map/path')).toBe('any');
+    expect(routeTransportClassFor('/access-map/requirements')).toBe('any');
     expect(routeTransportClassFor('/access-map/simulate')).toBe('any');
 
     const paths = (buildOpenApiSpec() as { paths: Record<string, unknown> }).paths;
+    expect(paths['/access-map/categories']).toBeDefined();
     expect(paths['/access-map/neighbours']).toBeDefined();
+    expect(paths['/access-map/search']).toBeDefined();
     expect(paths['/access-map/why']).toBeDefined();
+    expect(paths['/access-map/path']).toBeDefined();
+    expect(paths['/access-map/requirements']).toBeDefined();
     expect(paths['/access-map/simulate']).toBeDefined();
+    expect(paths['/access-map/simulate/summary']).toBeDefined();
+    expect(paths['/access-map/simulate/items']).toBeDefined();
 
     const apiDoc = fs.readFileSync(path.resolve(SRC_ROOT, '../../docs/api.md'), 'utf8');
+    expect(apiDoc).toContain('/access-map/categories');
     expect(apiDoc).toContain('/access-map/neighbours');
+    expect(apiDoc).toContain('/access-map/search');
     expect(apiDoc).toContain('/access-map/why');
+    expect(apiDoc).toContain('/access-map/path');
+    expect(apiDoc).toContain('/access-map/requirements');
     expect(apiDoc).toContain('/access-map/simulate');
+    expect(apiDoc).toContain('/access-map/simulate/summary');
+    expect(apiDoc).toContain('/access-map/simulate/items');
   });
 
   it('Runtime query guards: /access-map/neighbours & /why reject activeOnly=false and assumeMembership; /simulate rejects bearers', async () => {
@@ -317,6 +419,18 @@ describe('Permission Map v1.4 AST & Contract Census (E1084 Conditions 1-6)', () 
 
       const r3 = await httpGetJson(`${base}/access-map/why?principal=11111111-1111-4111-8111-111111111111&object=task:22222222-2222-4222-8222-222222222222&assumeMembership=foo`);
       expect(r3.status).toBe(400);
+
+      const rPathAssume = await httpGetJson(`${base}/access-map/path?from=account:11111111-1111-4111-8111-111111111111&to=task:22222222-2222-4222-8222-222222222222&assumeMembership=foo`);
+      expect(rPathAssume.status).toBe(400);
+      expect(rPathAssume.body.code).toBe('INVALID_ACCESS_MAP_QUERY');
+
+      const rReqActiveOnly = await httpGetJson(`${base}/access-map/requirements?principal=11111111-1111-4111-8111-111111111111&object=project:22222222-2222-4222-8222-222222222222&activeOnly=false`);
+      expect(rReqActiveOnly.status).toBe(400);
+      expect(rReqActiveOnly.body.code).toBe('INVALID_ACCESS_MAP_QUERY');
+
+      const rReqAssume = await httpGetJson(`${base}/access-map/requirements?principal=11111111-1111-4111-8111-111111111111&object=project:22222222-2222-4222-8222-222222222222&assumeMembership=foo`);
+      expect(rReqAssume.status).toBe(400);
+      expect(rReqAssume.body.code).toBe('INVALID_ACCESS_MAP_QUERY');
 
       const rBearerSim = await httpGetJson(
         `${base}/access-map/simulate?groupId=11111111-1111-4111-8111-111111111111`,

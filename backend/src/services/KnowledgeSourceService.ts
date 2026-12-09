@@ -16,11 +16,18 @@
 import { pool } from '../db/connection';
 import {
   isKnowledgeCapable,
+  isKnowledgeDocumentWriteCapable,
   KNOWLEDGE_BOARD_SOURCE_SLUG,
   type KnowledgeClaimsMode,
   type KnowledgeSubjectMode,
 } from './KnowledgeSourcePolicy';
-import type { DescriptorKnowledgeClass, ServiceDescriptor } from '../utils/serviceDescriptor';
+import type {
+  DescriptorDocumentMediaType,
+  DescriptorMediaMediaType,
+  DescriptorKnowledgeClass,
+  DescriptorKnowledgeWriteDocument,
+  ServiceDescriptor,
+} from '../utils/serviceDescriptor';
 
 /**
  * What a caller learns about a source it may query.
@@ -52,6 +59,13 @@ export interface KnowledgeSourceSummary {
   archiveCategories?: string[];
   /** Notes design v1.2 §6 (N9) and F14 §3.6 (N10): the notes capability flag the Notes tab reads. */
   notes?: { protocol_version: 1; neighbourhood?: true; links?: true; list?: true; backlinks?: true; edges?: true };
+  /** ATT-B5 (§6.1, §10): published document write & digestion flags when the source accepts documents. */
+  documents?: {
+    maxBytes: number;
+    mediaTypes: DescriptorDocumentMediaType[];
+    digestion: DescriptorKnowledgeWriteDocument['digestion'];
+  };
+  media?: { maxBytes: number; mediaTypes: DescriptorMediaMediaType[] };
 }
 
 interface CandidateRow {
@@ -60,6 +74,7 @@ interface CandidateRow {
   name: string;
   description: string;
   knowledge_query_endpoint: string | null;
+  knowledge_write_endpoint: string | null;
   knowledge_claims_mode: KnowledgeClaimsMode;
   knowledge_subject_mode: KnowledgeSubjectMode;
   descriptor: ServiceDescriptor | null;
@@ -86,6 +101,7 @@ export class KnowledgeSourceService {
     const result = await pool.query(
       `SELECT s.id, s.slug, s.name, s.description,
               s.knowledge_query_endpoint,
+              s.knowledge_write_endpoint,
               s.knowledge_claims_mode, s.knowledge_subject_mode,
               v.descriptor
          FROM services s
@@ -133,6 +149,36 @@ export class KnowledgeSourceService {
               ...(block.notes.backlinks === true ? { backlinks: true as const } : {}),
               ...(block.notes.edges === true ? { edges: true as const } : {}),
             } }
+            : {}),
+          ...(isKnowledgeDocumentWriteCapable(
+            {
+              slug: row.slug,
+              knowledgeQueryEndpoint: row.knowledge_query_endpoint,
+              knowledgeWriteEndpoint: row.knowledge_write_endpoint,
+              knowledgeClaimsMode: row.knowledge_claims_mode,
+            },
+            block,
+          ) && block.write?.document
+            ? {
+                documents: {
+                  maxBytes: block.write.document.maxBytes,
+                  mediaTypes: [...block.write.document.mediaTypes],
+                  digestion: {
+                    ...block.write.document.digestion,
+                    ...(block.write.document.digestion.ocrLanguages
+                      ? { ocrLanguages: [...block.write.document.digestion.ocrLanguages] }
+                      : {}),
+                  },
+                },
+                ...(block.write.media
+                  ? {
+                      media: {
+                        maxBytes: block.write.media.maxBytes,
+                        mediaTypes: [...block.write.media.mediaTypes],
+                      },
+                    }
+                  : {}),
+              }
             : {}),
         } : {}),
       });

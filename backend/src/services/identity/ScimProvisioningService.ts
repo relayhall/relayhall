@@ -264,12 +264,39 @@ function parseActive(value: unknown): boolean {
  * it already sent is not refused, and are then held to EQUALITY: the handle
  * was derived from the one at creation, and the other is the subject an
  * `expected` link records (SS-4) — neither is re-bindable through
- * provisioning. A filtered path (`emails[type eq "work"].value`) is not
- * honoured; the enumerated form is the whole grammar, for the reason
- * `parseUserFilter` gives.
+ * provisioning. ONE filtered path is honoured besides, matched exactly rather
+ * than by a general grammar (for the reason `parseUserFilter` gives):
+ * `emails[type eq "work"].value`, which is how the most common directory
+ * sends the address by default; it sets the one email this rung holds.
+ *
+ * Every OTHER path is classified by its root attribute (recipe gap G3):
+ *   - an AUTHORITY root (`roles`, `groups`, `entitlements[...]`, `password`,
+ *     `id`, `meta.*`) is REFUSED, exactly as in a body;
+ *   - anything else (`title`, `name.givenName`, `phoneNumbers[...]`, an
+ *     extension schema attribute, ...) is IGNORED. RFC 7644 §3.3 lets a
+ *     server ignore attributes it does not support, POST and PUT already do,
+ *     and the answer echoes only what was honoured, so the client still sees
+ *     exactly which attributes survived. Refusing them made every routine
+ *     update cycle of a default attribute mapping fail with 400.
  */
 const PATCHABLE_PATHS = ['active', 'displayName', 'name', 'name.formatted', 'emails', 'userName', 'externalId'] as const;
+const WORK_EMAIL_PATH = /^emails\[\s*type\s+eq\s+"work"\s*\]\.value$/i;
 const USER_SCHEMA_PATH_PREFIX = `${SCIM_USER_SCHEMA}:`;
+
+/** The root attribute a PATCH path addresses: the part before any `.` or
+ *  `[`, so `entitlements[type eq "x"].value` and `meta.lastModified` are
+ *  judged as `entitlements` and `meta`. */
+function rootAttributeOf(path: string): string {
+  const cut = path.search(/[.[]/);
+  return (cut === -1 ? path : path.slice(0, cut)).trim();
+}
+
+/** Whether a path addresses an AUTHORITY attribute (case-insensitive, as
+ *  RFC 7643 §2.1 makes attribute names). */
+function isAuthorityPath(path: string): boolean {
+  const root = rootAttributeOf(path).toLowerCase();
+  return REFUSED_USER_ATTRIBUTES.some((attribute) => attribute.toLowerCase() === root);
+}
 
 function normalisePatchPath(raw: string): string {
   const trimmed = raw.trim();
@@ -339,6 +366,24 @@ export interface ScimActingChain {
 }
 
 export class ScimProvisioningService {
+  private readonly userQueues = new Map<string, Promise<unknown>>();
+
+  /**
+   * Serialise mutations per `(provider, account)` in-process so concurrent
+   * `PUT` / `PATCH` / `DELETE` requests read the post-commit status and flag
+   * state of the previous act without interleaving across transactions.
+   */
+  private serializeUserMutation<T>(providerId: string, accountPrincipalId: string, act: () => Promise<T>): Promise<T> {
+    const key = `${providerId}:${accountPrincipalId}`;
+    const prev = this.userQueues.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(act);
+    const tail = run.then(() => undefined, () => undefined);
+    this.userQueues.set(key, tail);
+    void tail.then(() => {
+      if (this.userQueues.get(key) === tail) this.userQueues.delete(key);
+    });
+    return run;
+  }
   /**
    * The Identity provider this caller provisions for — or a refusal.
    *
@@ -411,17 +456,14 @@ export class ScimProvisioningService {
     if (Buffer.byteLength(userName, 'utf8') > 255) {
       throw new ScimError(400, 'invalidValue', 'userName exceeds 255 bytes');
     }
-    if (body.active !== undefined && body.active !== true) {
-      // Deprovisioning is the lifecycle rung's act and carries AZ-A4 clause 2's
-      // named mechanism with it. Creating an already-inactive Account here
-      // would be that clause implemented by half a wave, so it is refused
-      // rather than silently created-then-ignored.
-      throw new ScimError(
-        400,
-        'invalidValue',
-        'an Account is provisioned active; the lifecycle attribute is not settable at creation',
-      );
-    }
+    // G4: a directory provisions a person who is assigned but DISABLED with
+    // `active: false`, and a refusal here failed that person on every cycle.
+    // The Account is created and disabled in ONE transaction, through the
+    // same helper the lifecycle rung uses (`updatePrincipal`, AZ-A4 clause
+    // 2's mechanism), with the `inactive` deprovision flag raised and
+    // audited, so it reads exactly like an Account the directory disabled
+    // later: `active=true` re-enables it, and nothing else does from here.
+    const createInactive = body.active === undefined ? false : !parseActive(body.active);
 
     const handle = normalizeAccountHandle(userName);
     if (handle === '') {
@@ -494,6 +536,19 @@ export class ScimProvisioningService {
          VALUES ($1, $2, $3, $4, $5)`,
         [created.id, provider.id, externalId, userName, actor.principalId ?? null],
       );
+      if (createInactive) {
+        // The status write goes through the helper and nothing else (the
+        // lifecycle rung's rule); on a transaction client it publishes no
+        // cache entry, and the row is new, so no stale entry can exist.
+        const disabled = await principalService.updatePrincipal(created.id, { status: 'disabled' }, client);
+        if (!disabled) throw new ScimError(500, null, 'the provisioned Account could not be disabled');
+        await client.query(
+          `UPDATE directory_provisioned_accounts
+              SET deprovision_signal = $3, deprovisioned_at = now(), updated_at = now()
+            WHERE account_principal_id = $1 AND identity_provider_id = $2`,
+          [created.id, provider.id, 'inactive' satisfies DeprovisionSignal],
+        );
+      }
       // SS-22 / SS-24: the expectation, IN the same transaction as the
       // Account it names. Written only under `directory` mode — under
       // `invited` or `jit` the login path binds by invitation or provisions
@@ -531,9 +586,28 @@ export class ScimProvisioningService {
           role: FIXED_MINIMAL_ACCOUNT_ROLE,
           provisioning_mode: provider.provisioningMode,
           expected_link_id: expectedLinkId,
+          active: !createInactive,
         },
       }, client);
+      if (createInactive) {
+        // The signal is audited as the lifecycle rung audits it, in the same
+        // transaction, so the ledger shows WHY the new Account is disabled.
+        await auditService.record({
+          action: 'directory.account.deprovision',
+          actor,
+          resourceType: 'principal',
+          resourceId: created.id,
+          metadata: {
+            identity_provider_id: provider.id,
+            signal: 'inactive',
+            status_before: null,
+            status_after: 'disabled',
+            created_inactive: true,
+          },
+        }, client);
+      }
       await client.query('COMMIT');
+      if (createInactive) principalService.invalidatePrincipals([created.id]);
 
       const record = await this.getUser(provider, created.id);
       if (!record) {
@@ -552,6 +626,10 @@ export class ScimProvisioningService {
       if (isUniqueViolation(error, 'ux_directory_provisioned_accounts_external_id')) {
         await this.auditRefusal(actor, provider, 'external_id_already_provisioned', { externalId });
         throw new ScimError(409, 'uniqueness', 'this Identity provider has already provisioned that externalId');
+      }
+      if (isUniqueViolation(error)) {
+        await this.auditRefusal(actor, provider, 'subject_already_provisioned', { userName, externalId });
+        throw new ScimError(409, 'uniqueness', 'this Identity provider has already provisioned a resource with that identifier');
       }
       throw error;
     } finally {
@@ -634,36 +712,38 @@ export class ScimProvisioningService {
     accountPrincipalId: string,
     body: Record<string, unknown>,
   ): Promise<ScimUserRecord> {
-    const record = await this.requireUser(provider, accountPrincipalId);
-    // RFC 7644 §3.5.1: a PUT carries the resource as the client last READ it,
-    // `id` and `meta` included — readOnly attributes the receiving side MUST
-    // ignore on replace, and every shipped client sends them back. Found by
-    // the first live push from the estate Identity provider: its PUT carried
-    // the `id` it had been given and was refused as a client "choosing a
-    // resource identity". An `id` naming ANOTHER resource is not ignorable —
-    // that IS a client asking to re-identify — and is refused as `mutability`.
-    const { id: bodyId, meta: _meta, ...attributes } = body;
-    if (bodyId !== undefined && String(bodyId) !== record.id) {
-      throw new ScimError(400, 'mutability', 'id is readOnly and names this resource; a body naming a different id is refused');
-    }
-    this.refuseAuthorityAttributes(attributes);
-    const userName = claimedString(attributes.userName);
-    if (!userName) {
-      throw new ScimError(400, 'invalidValue', 'userName is required (RFC 7643 §4.1.1)');
-    }
-    // An attribute the body does not carry is left as it is. RFC 7644 §3.5.1
-    // lets the receiving side treat attributes it owns that way, and the
-    // alternative — reading absence as "remove the email" — would let a
-    // client that sends only the attributes it manages strip the ones it
-    // does not.
-    const changes = this.changesAgainst(record, {
-      userName,
-      externalId: attributes.externalId === undefined ? undefined : claimedString(attributes.externalId),
-      displayName: claimedDisplayName(attributes),
-      email: attributes.emails === undefined ? undefined : primaryEmail(attributes.emails),
-      active: attributes.active === undefined ? undefined : parseActive(attributes.active),
+    return this.serializeUserMutation(provider.id, accountPrincipalId, async () => {
+      const record = await this.requireUser(provider, accountPrincipalId);
+      // RFC 7644 §3.5.1: a PUT carries the resource as the client last READ it,
+      // `id` and `meta` included — readOnly attributes the receiving side MUST
+      // ignore on replace, and every shipped client sends them back. Found by
+      // the first live push from the estate Identity provider: its PUT carried
+      // the `id` it had been given and was refused as a client "choosing a
+      // resource identity". An `id` naming ANOTHER resource is not ignorable —
+      // that IS a client asking to re-identify — and is refused as `mutability`.
+      const { id: bodyId, meta: _meta, ...attributes } = body;
+      if (bodyId !== undefined && String(bodyId) !== record.id) {
+        throw new ScimError(400, 'mutability', 'id is readOnly and names this resource; a body naming a different id is refused');
+      }
+      this.refuseAuthorityAttributes(attributes);
+      const userName = claimedString(attributes.userName);
+      if (!userName) {
+        throw new ScimError(400, 'invalidValue', 'userName is required (RFC 7643 §4.1.1)');
+      }
+      // An attribute the body does not carry is left as it is. RFC 7644 §3.5.1
+      // lets the receiving side treat attributes it owns that way, and the
+      // alternative — reading absence as "remove the email" — would let a
+      // client that sends only the attributes it manages strip the ones it
+      // does not.
+      const changes = this.changesAgainst(record, {
+        userName,
+        externalId: attributes.externalId === undefined ? undefined : claimedString(attributes.externalId),
+        displayName: claimedDisplayName(attributes),
+        email: attributes.emails === undefined ? undefined : primaryEmail(attributes.emails),
+        active: attributes.active === undefined ? undefined : parseActive(attributes.active),
+      });
+      return this.applyChanges(provider, actor, record, changes, 'inactive');
     });
-    return this.applyChanges(provider, actor, record, changes, 'inactive');
   }
 
   /**
@@ -680,83 +760,96 @@ export class ScimProvisioningService {
     accountPrincipalId: string,
     body: Record<string, unknown>,
   ): Promise<ScimUserRecord> {
-    const record = await this.requireUser(provider, accountPrincipalId);
-    const schemas = Array.isArray(body.schemas) ? body.schemas : [];
-    if (!schemas.includes(SCIM_PATCH_OP_SCHEMA)) {
-      throw new ScimError(400, 'invalidValue', `a PATCH body declares schemas [${SCIM_PATCH_OP_SCHEMA}] (RFC 7644 §3.5.2)`);
-    }
-    const operations = body.Operations;
-    if (!Array.isArray(operations) || operations.length === 0) {
-      throw new ScimError(400, 'invalidValue', 'Operations must be a non-empty array (RFC 7644 §3.5.2)');
-    }
-    const claimed: ClaimedUserAttributes = {};
-    for (const raw of operations) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        throw new ScimError(400, 'invalidValue', 'each operation is an object carrying op, and path or value');
+    return this.serializeUserMutation(provider.id, accountPrincipalId, async () => {
+      const record = await this.requireUser(provider, accountPrincipalId);
+      const schemas = Array.isArray(body.schemas) ? body.schemas : [];
+      if (!schemas.includes(SCIM_PATCH_OP_SCHEMA)) {
+        throw new ScimError(400, 'invalidValue', `a PATCH body declares schemas [${SCIM_PATCH_OP_SCHEMA}] (RFC 7644 §3.5.2)`);
       }
-      const operation = raw as Record<string, unknown>;
-      const op = typeof operation.op === 'string' ? operation.op.trim().toLowerCase() : '';
-      if (op !== 'add' && op !== 'replace') {
-        throw new ScimError(
+      const operations = body.Operations;
+      if (!Array.isArray(operations) || operations.length === 0) {
+        throw new ScimError(400, 'invalidValue', 'Operations must be a non-empty array (RFC 7644 §3.5.2)');
+      }
+      const claimed: ClaimedUserAttributes = {};
+      for (const raw of operations) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new ScimError(400, 'invalidValue', 'each operation is an object carrying op, and path or value');
+        }
+        const operation = raw as Record<string, unknown>;
+        const op = typeof operation.op === 'string' ? operation.op.trim().toLowerCase() : '';
+        const refuseOp = () => new ScimError(
           400,
           'invalidValue',
           `op "${String(operation.op)}" is not honoured here: the lifecycle is driven by active, and removal from the provisioning scope is DELETE`,
         );
-      }
-      if (operation.path === undefined) {
-        const value = operation.value;
-        if (!value || typeof value !== 'object' || Array.isArray(value)) {
-          throw new ScimError(400, 'invalidValue', 'an operation without a path carries an object value');
+        if (op !== 'add' && op !== 'replace' && op !== 'remove') throw refuseOp();
+        // G3: an unmapped, non-authority path is IGNORED whatever the op, so a
+        // `remove` of an attribute this endpoint never held is not an error.
+        // Classified BEFORE the op check below, which still refuses `remove` on
+        // every attribute this rung does map.
+        if (typeof operation.path === 'string') {
+          const classified = normalisePatchPath(operation.path);
+          const mapped = (PATCHABLE_PATHS as readonly string[]).includes(classified) || WORK_EMAIL_PATH.test(classified);
+          if (!mapped) {
+            if (isAuthorityPath(classified)) {
+              // An authority attribute addressed by path is refused with the
+              // same sentence as one carried in a body.
+              this.refuseAuthorityAttributes({ [rootAttributeOf(classified).toLowerCase()]: true });
+              throw new ScimError(400, 'invalidValue', `path "${operation.path}" addresses an authority attribute`);
+            }
+            continue;
+          }
         }
-        const attributes = value as Record<string, unknown>;
-        this.refuseAuthorityAttributes(attributes);
-        if (attributes.userName !== undefined) claimed.userName = claimedString(attributes.userName);
-        if (attributes.externalId !== undefined) claimed.externalId = claimedString(attributes.externalId);
-        const displayName = claimedDisplayName(attributes);
-        if (displayName !== null) claimed.displayName = displayName;
-        if (attributes.emails !== undefined) claimed.email = primaryEmail(attributes.emails);
-        if (attributes.active !== undefined) claimed.active = parseActive(attributes.active);
-        continue;
+        if (op === 'remove') throw refuseOp();
+        if (operation.path === undefined) {
+          const value = operation.value;
+          if (!value || typeof value !== 'object' || Array.isArray(value)) {
+            throw new ScimError(400, 'invalidValue', 'an operation without a path carries an object value');
+          }
+          const attributes = value as Record<string, unknown>;
+          this.refuseAuthorityAttributes(attributes);
+          if (attributes.userName !== undefined) claimed.userName = claimedString(attributes.userName);
+          if (attributes.externalId !== undefined) claimed.externalId = claimedString(attributes.externalId);
+          const displayName = claimedDisplayName(attributes);
+          if (displayName !== null) claimed.displayName = displayName;
+          if (attributes.emails !== undefined) claimed.email = primaryEmail(attributes.emails);
+          if (attributes.active !== undefined) claimed.active = parseActive(attributes.active);
+          continue;
+        }
+        if (typeof operation.path !== 'string') {
+          throw new ScimError(400, 'invalidPath', 'path must be a string');
+        }
+        const path = normalisePatchPath(operation.path);
+        switch (path) {
+          case 'active':
+            claimed.active = parseActive(operation.value);
+            break;
+          case 'displayName':
+          case 'name.formatted':
+            claimed.displayName = claimedString(operation.value);
+            break;
+          case 'name':
+            claimed.displayName = claimedDisplayName({ name: operation.value });
+            break;
+          case 'emails':
+            claimed.email = primaryEmail(operation.value);
+            break;
+          case 'userName':
+            claimed.userName = claimedString(operation.value);
+            break;
+          case 'externalId':
+            claimed.externalId = claimedString(operation.value);
+            break;
+          default:
+            // The one honoured filtered path (classified above):
+            // `emails[type eq "work"].value` carries the address as a string.
+            claimed.email = claimedString(operation.value);
+            break;
+        }
       }
-      if (typeof operation.path !== 'string') {
-        throw new ScimError(400, 'invalidPath', 'path must be a string');
-      }
-      const path = normalisePatchPath(operation.path);
-      switch (path) {
-        case 'active':
-          claimed.active = parseActive(operation.value);
-          break;
-        case 'displayName':
-        case 'name.formatted':
-          claimed.displayName = claimedString(operation.value);
-          break;
-        case 'name':
-          claimed.displayName = claimedDisplayName({ name: operation.value });
-          break;
-        case 'emails':
-          claimed.email = primaryEmail(operation.value);
-          break;
-        case 'userName':
-          claimed.userName = claimedString(operation.value);
-          break;
-        case 'externalId':
-          claimed.externalId = claimedString(operation.value);
-          break;
-        default:
-          // An authority attribute addressed by path is refused with the same
-          // sentence as one carried in a body; everything else is a path this
-          // endpoint does not map, and a client is told so rather than having
-          // its operation silently dropped.
-          this.refuseAuthorityAttributes({ [path]: operation.value });
-          throw new ScimError(
-            400,
-            'invalidPath',
-            `path "${operation.path}" is not one this endpoint honours; it maps ${PATCHABLE_PATHS.join(', ')}`,
-          );
-      }
-    }
-    const changes = this.changesAgainst(record, claimed);
-    return this.applyChanges(provider, actor, record, changes, 'inactive');
+      const changes = this.changesAgainst(record, claimed);
+      return this.applyChanges(provider, actor, record, changes, 'inactive');
+    });
   }
 
   /**
@@ -771,8 +864,10 @@ export class ScimProvisioningService {
    * would POST again into the uniqueness refusal.
    */
   async deleteUser(provider: IdentityProvider, actor: AuditActor, accountPrincipalId: string): Promise<void> {
-    const record = await this.requireUser(provider, accountPrincipalId);
-    await this.applyChanges(provider, actor, record, { active: false }, 'removed');
+    await this.serializeUserMutation(provider.id, accountPrincipalId, async () => {
+      const record = await this.requireUser(provider, accountPrincipalId);
+      await this.applyChanges(provider, actor, record, { active: false }, 'removed');
+    });
   }
 
   /**

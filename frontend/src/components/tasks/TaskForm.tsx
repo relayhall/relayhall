@@ -6,11 +6,14 @@ import type { ConnectorDescriptor, ConnectorSummary } from '../../hooks/useConne
 import { principalDisplayLabel, type DirectoryPrincipal } from '../principals/principalDirectory';
 import { Button } from '../Button';
 import { Select } from '../ui/Select';
-import ExecutionProfileEditor from './ExecutionProfileEditor';
+import { IdentityPicker } from '../principals/IdentityPicker';
+import ExecutionProfileEditor, { DescriptorFieldControl } from './ExecutionProfileEditor';
+import { ConnectorTreePicker } from './ConnectorTreePicker';
 import AccessVehiclePicker, { type WarrantSuggestion } from './AccessVehiclePicker';
 import { ReportSearchPicker, type ReportCandidate } from './TaskReportLinksField';
 import { taskDetailSectionsFor } from './taskDetailSectionRegistry';
 import { PhaseSelect, type PhaseOption } from './PhaseSelect';
+import './RoleProfiles.css';
 import {
   DueAtInput,
   ModelInput,
@@ -38,6 +41,15 @@ export interface TaskFormDraftLink {
   type: string;
 }
 
+export interface BlueprintRoleProfileFormValue {
+  serviceName: string;
+  unitRef: string;
+  personality: string;
+  model: string;
+  effort: string;
+  executionProfile: TaskExecutionProfile | null;
+}
+
 export interface TaskFormValue {
   title: string;
   description: string;
@@ -61,6 +73,12 @@ export interface TaskFormValue {
   subtasks: TaskFormDraftSubtask[];
   links: TaskFormDraftLink[];
   blockedReason: string;
+  /** Task mode: optional explicit Shepherd principal UUID (null = inherit default/none). */
+  shepherdPrincipalId?: string | null;
+  /** Task mode: optional pre-assigned active human Account UUID (open pool when null). */
+  intendedAssigneePrincipalId?: string | null;
+  /** Task mode: optional run retry budget (0..20, default 3). */
+  maxRunRetries?: number;
   /** Task mode: chosen default Verifier principal UUID (null = inherit default). */
   verifierPrincipalId: string | null;
   /** Task & Blueprint modes: explicit "No verification (finish completes Task)". */
@@ -69,8 +87,15 @@ export interface TaskFormValue {
   shepherdHandle: string;
   /** Blueprint mode: principal handle or {{param}} for tasks[].roles.verifier. */
   verifierHandle: string;
+  /** Blueprint mode: optional principal handle or {{param}} for tasks[].roles.intendedAssignee. */
+  intendedAssigneeHandle?: string;
   /** Blueprint mode: Service name (not UUID) or {{param}} for defaults.executionProfile.service. */
   implementerServiceName: string;
+  /** Blueprint mode: Unit ref or {{param}} for defaults.executionProfile.unitRef. */
+  implementerUnitRef?: string;
+  /** Blueprint mode: per-role execution profiles for Shepherd & Verifier. */
+  shepherdProfile?: BlueprintRoleProfileFormValue;
+  verifierProfile?: BlueprintRoleProfileFormValue;
   /** Blueprint mode: retry budget (1..10) or {{param}} for defaults.maxRetries. */
   maxRetries?: number | string;
   /** Optional inline draft fields so parent dirty checks cover half-typed entries. */
@@ -84,12 +109,19 @@ export interface TaskFormOptionsInput {
   phases?: ReadonlyArray<PhaseOption>;
   personalities?: ReadonlyArray<PersonalitySummary>;
   principals?: ReadonlyArray<DirectoryPrincipal>;
+  viewerPrincipal?: DirectoryPrincipal | null;
   connectors?: ConnectorSummary[];
   connectorsLoading?: boolean;
   connectorsError?: string | null;
   descriptor?: ConnectorDescriptor | null;
   descriptorLoading?: boolean;
   descriptorError?: string | null;
+  shepherdDescriptor?: ConnectorDescriptor | null;
+  shepherdDescriptorLoading?: boolean;
+  shepherdDescriptorError?: string | null;
+  verifierDescriptor?: ConnectorDescriptor | null;
+  verifierDescriptorLoading?: boolean;
+  verifierDescriptorError?: string | null;
   warrantSuggestions?: WarrantSuggestion[];
   warrantSuggestionsLoading?: boolean;
   warrantSuggestionsUnavailable?: boolean;
@@ -115,6 +147,9 @@ export interface TaskFormProps {
   dueRefusal?: string | null;
   titleRef?: RefObject<HTMLInputElement>;
   reportIdsInLinks?: ReadonlySet<string>;
+  /** Card d7d19694: rail sections the caller renders itself (Task create's
+   *  per-role execution panels), keyed by their registry id. */
+  railExtras?: Record<string, ReactNode>;
 }
 
 const REPORT_LINK_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i;
@@ -169,6 +204,7 @@ export function TaskForm({
   dueRefusal = null,
   titleRef,
   reportIdsInLinks,
+  railExtras,
 }: TaskFormProps) {
   const [pickingReport, setPickingReport] = useState(false);
 
@@ -241,6 +277,20 @@ export function TaskForm({
     return entries;
   }, [currentPhase, currentProject, phases, principalMap]);
 
+  // The same entries as identities, so the shared picker can place each under
+  // its Account and Connector; the label keeps the default's source.
+  const taskDefaultVerifierLabels = useMemo(
+    () => new Map(taskDefaultVerifiers.map(entry => [entry.id, entry.label])),
+    [taskDefaultVerifiers],
+  );
+  const taskDefaultVerifierCandidates = useMemo(
+    () => taskDefaultVerifiers
+      .map((entry): DirectoryPrincipal => principalMap.get(entry.id)
+        ?? { id: entry.id, kind: 'unknown', handle: entry.id, displayName: null, status: 'active', parentPrincipalId: null })
+      .filter(p => p.kind !== 'agent'),
+    [taskDefaultVerifiers, principalMap],
+  );
+
   const inheritedDefaultLabel = useMemo(() => {
     const phaseDefault = currentPhase && currentPhase.status !== 'archived' ? currentPhase.defaultVerifierPrincipalId : null;
     const projectDefault = currentProject?.defaultVerifierPrincipalId ?? null;
@@ -250,9 +300,9 @@ export function TaskForm({
     return `Default (inherit: ${name})`;
   }, [currentPhase, currentProject, principalMap]);
 
-  // Blueprint mode: principal document pickers offer active principals with portable handles (<= 68 chars).
+  // Blueprint mode: principal document pickers offer active non-Agent principals with portable handles (<= 68 chars).
   const blueprintPrincipals = useMemo(
-    () => principals.filter(p => p.status === 'active' && Boolean(p.handle) && p.handle.length <= MAX_BLUEPRINT_HANDLE_LEN),
+    () => principals.filter(p => p.status === 'active' && p.kind !== 'agent' && Boolean(p.handle) && p.handle.length <= MAX_BLUEPRINT_HANDLE_LEN),
     [principals],
   );
 
@@ -556,6 +606,279 @@ export function TaskForm({
     ? VERIFICATION_NONE_SENTINEL
     : value.verifierHandle;
 
+  const emptyRoleProfile: BlueprintRoleProfileFormValue = {
+    serviceName: '',
+    unitRef: '',
+    personality: '',
+    model: '',
+    effort: '',
+    executionProfile: null,
+  };
+
+  const renderBlueprintRoleCard = (cfg: {
+    roleKey: 'implementer' | 'shepherd' | 'verifier';
+    heading: string;
+    hint: string;
+    emptyConnectorLabel: string;
+    identityControl: ReactNode;
+    identityExtrasKey: string;
+    hideExecutionSettings?: boolean;
+    hiddenExecutionNote?: string;
+    profile: BlueprintRoleProfileFormValue;
+    onProfileChange: (next: BlueprintRoleProfileFormValue) => void;
+    descriptor?: ConnectorDescriptor | null;
+    descriptorLoading?: boolean;
+    descriptorError?: string | null;
+    fieldKeys: {
+      service: string;
+      unitRef: string;
+      model: string;
+      effort: string;
+      personality: string;
+      optionPrefix: string;
+      paramPrefix: string;
+      unitInputPrefix: string;
+    };
+  }) => {
+    const {
+      roleKey,
+      heading,
+      hint,
+      emptyConnectorLabel,
+      identityControl,
+      identityExtrasKey,
+      hideExecutionSettings = false,
+      hiddenExecutionNote,
+      profile,
+      onProfileChange,
+      descriptor,
+      descriptorLoading,
+      descriptorError,
+      fieldKeys,
+    } = cfg;
+    const roleHasConnector = Boolean(profile.serviceName);
+    const serviceParameterized = isPlaceholder(profile.serviceName);
+    const allUnits = descriptor?.units ?? [];
+    const declaredUnits = allUnits.filter(u => !Array.isArray(u.roles) || u.roles.length === 0 || u.roles.includes(roleKey));
+    const activeUnit = allUnits.find(u => u.unitRef === profile.unitRef) ?? null;
+    const unitInputs = activeUnit?.inputs ?? [];
+
+    const setUnitInput = (inputKey: string, nextVal: string | number | boolean | undefined) => {
+      const baseExec = profile.executionProfile ?? {
+        serviceId: profile.serviceName,
+        options: {},
+      };
+      const nextInputs = { ...(baseExec.unitInputs ?? {}) };
+      if (nextVal === undefined) delete nextInputs[inputKey];
+      else nextInputs[inputKey] = nextVal;
+      const nextExec = { ...baseExec };
+      if (Object.keys(nextInputs).length > 0) nextExec.unitInputs = nextInputs;
+      else delete nextExec.unitInputs;
+      onProfileChange({ ...profile, executionProfile: nextExec });
+    };
+
+    return (
+      <section key={roleKey} className="task-role-profile task-role-card" aria-label={`${heading} role`}>
+        <div className="task-role-card-header">
+          <h4>{heading}</h4>
+          <p className="task-role-card-hint">{hint}</p>
+        </div>
+
+        <div className="task-role-identity">
+          <div className="task-detail-ai-field">
+            {identityControl}
+            {renderFieldExtras(identityExtrasKey)}
+          </div>
+        </div>
+
+        <div className="task-role-execution">
+          <span className="task-role-section-label">Execution options</span>
+          {hideExecutionSettings ? (
+            <p className="task-detail-hint">{hiddenExecutionNote}</p>
+          ) : (
+            <div className="task-create-rail-fields">
+              <div className="task-detail-ai-field">
+                <label>{`${heading} Connector`}
+                  <ConnectorTreePicker
+                    aria-label={`${heading} Connector`}
+                    value={profile.serviceName}
+                    connectors={connectors}
+                    principals={principals}
+                    viewerPrincipal={options.viewerPrincipal ?? null}
+                    valueFor={c => c.name}
+                    emptyLabel={emptyConnectorLabel}
+                    trailingOptions={
+                      profile.serviceName && !connectors.some(c => c.name === profile.serviceName)
+                        ? [{
+                            value: profile.serviceName,
+                            label: PLACEHOLDER_RE.test(profile.serviceName)
+                              ? `Parameter ${profile.serviceName}`
+                              : profile.serviceName,
+                          }]
+                        : []
+                    }
+                    disabled={isLocked(fieldKeys.service) || serviceParameterized}
+                    onChange={serviceName => {
+                      if (serviceName === profile.serviceName) return;
+                      if (!serviceName) {
+                        onProfileChange({
+                          ...profile,
+                          serviceName: '',
+                          unitRef: '',
+                          executionProfile: null,
+                        });
+                        return;
+                      }
+                      const matched = connectors.find(c => c.name === serviceName || c.slug === serviceName);
+                      onProfileChange({
+                        ...profile,
+                        serviceName,
+                        unitRef: '',
+                        executionProfile: {
+                          serviceId: matched?.id ?? serviceName,
+                          ...(matched?.currentDescriptorVersion != null ? { descriptorVersion: matched.currentDescriptorVersion } : {}),
+                          options: {},
+                        },
+                      });
+                    }}
+                  />
+                </label>
+                {renderFieldExtras(fieldKeys.service)}
+              </div>
+
+              {roleHasConnector && !serviceParameterized && (
+                <>
+                  <div className="task-detail-ai-field">
+                    <label>{`${heading} unit (optional)`}
+                      {declaredUnits.length > 0 && !isPlaceholder(profile.unitRef) ? (
+                        <Select
+                          aria-label={`${heading} unit`}
+                          value={profile.unitRef}
+                          disabled={isLocked(fieldKeys.unitRef)}
+                          onChange={event => {
+                            const nextUnitRef = event.target.value;
+                            const baseExec = profile.executionProfile
+                              ? { ...profile.executionProfile }
+                              : undefined;
+                            if (baseExec && nextUnitRef !== profile.unitRef) delete baseExec.unitInputs;
+                            onProfileChange({
+                              ...profile,
+                              unitRef: nextUnitRef,
+                              ...(baseExec ? { executionProfile: baseExec } : {}),
+                            });
+                          }}
+                        >
+                          <option value="">Default (none)</option>
+                          {declaredUnits.map(unit => (
+                            <option key={unit.unitRef} value={unit.unitRef}>
+                              {unit.title || unit.label ? `${unit.title || unit.label} (${unit.unitRef})` : unit.unitRef}
+                            </option>
+                          ))}
+                          {profile.unitRef && !declaredUnits.some(u => u.unitRef === profile.unitRef) && (
+                            <option value={profile.unitRef}>{profile.unitRef}</option>
+                          )}
+                        </Select>
+                      ) : (
+                        <input
+                          aria-label={`${heading} unit`}
+                          value={profile.unitRef}
+                          disabled={isLocked(fieldKeys.unitRef) || isPlaceholder(profile.unitRef)}
+                          placeholder="A unit the Connector declares"
+                          onChange={event => onProfileChange({ ...profile, unitRef: event.target.value })}
+                        />
+                      )}
+                    </label>
+                    {renderFieldExtras(fieldKeys.unitRef)}
+                  </div>
+
+                  {unitInputs.length > 0 && !isPlaceholder(profile.unitRef) && (
+                    <div className="execution-profile-editor">
+                      {unitInputs.map(inputField => (
+                        <div key={inputField.key} className="execution-profile-option">
+                          <DescriptorFieldControl
+                            field={inputField}
+                            raw={profile.executionProfile?.unitInputs?.[inputField.key]}
+                            onSet={nextVal => setUnitInput(inputField.key, nextVal)}
+                            idPrefix={`bp-role-${roleKey}-unit-input`}
+                            disabled={isLocked('defaults.executionProfile') || isLocked(fieldKeys.service)}
+                          />
+                          {renderFieldExtras(`${fieldKeys.unitInputPrefix}.${inputField.key}`)}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <ExecutionProfileEditor
+                    idPrefix={`bp-role-${roleKey}`}
+                    value={profile.executionProfile}
+                    onChange={executionProfile => onProfileChange({ ...profile, executionProfile })}
+                    connectors={connectors}
+                    connectorsLoading={options.connectorsLoading}
+                    connectorsError={options.connectorsError}
+                    descriptor={descriptor}
+                    descriptorLoading={descriptorLoading}
+                    descriptorError={descriptorError}
+                    hideServiceSelect={true}
+                    showUnitPicker={false}
+                    disabled={isLocked('defaults.executionProfile') || isLocked(fieldKeys.service)}
+                    renderOptionAdornment={
+                      fieldAdornment
+                        ? (optionKey, paramKey) =>
+                            fieldAdornment(
+                              paramKey
+                                ? `${fieldKeys.paramPrefix}.${optionKey}.${paramKey}`
+                                : `${fieldKeys.optionPrefix}.${optionKey}`,
+                            )
+                        : undefined
+                    }
+                  />
+                </>
+              )}
+
+              <div className="task-detail-ai-field">
+                <label>{`${heading} model`}
+                  <ModelInput
+                    ariaLabel={`${heading} model`}
+                    value={profile.model}
+                    disabled={isLocked(fieldKeys.model) || isPlaceholder(profile.model)}
+                    onChange={model => onProfileChange({ ...profile, model })}
+                  />
+                </label>
+                {renderFieldExtras(fieldKeys.model)}
+              </div>
+
+              <div className="task-detail-ai-field">
+                <label>{`${heading} effort`}
+                  <ThinkingSelect
+                    ariaLabel={`${heading} effort`}
+                    value={profile.effort}
+                    disabled={isLocked(fieldKeys.effort) || isPlaceholder(profile.effort)}
+                    onChange={effort => onProfileChange({ ...profile, effort })}
+                  />
+                </label>
+                {renderFieldExtras(fieldKeys.effort)}
+              </div>
+
+              <div className="task-detail-ai-field">
+                <label>{`${heading} personality`}
+                  <PersonalitySelect
+                    ariaLabel={`${heading} personality`}
+                    personalities={personalities}
+                    value={profile.personality}
+                    valueKey="slug"
+                    disabled={isLocked(fieldKeys.personality) || isPlaceholder(profile.personality)}
+                    onChange={personality => onProfileChange({ ...profile, personality })}
+                  />
+                </label>
+                {renderFieldExtras(fieldKeys.personality)}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+    );
+  };
+
   const railSections: Record<string, ReactNode> = {
     placement: (
       <section className="task-detail-rail-group">
@@ -620,195 +943,117 @@ export function TaskForm({
         </div>
       </section>
     ),
-    people: (
+    people: mode === 'task' ? (
       <section className="task-detail-rail-group">
         <h3>People</h3>
-        {mode === 'task' ? (
-          <div className="task-create-rail-fields">
-            <dl>
-              <div className="task-detail-field">
-                <dt>Shepherd</dt>
-                <dd className="task-detail-read-only">
-                  Set after creation by Shepherd or Administrator on the Task page
-                </dd>
-              </div>
-            </dl>
-            <label>Verifier
-              <Select
-                aria-label="Verifier"
-                value={taskVerifierSelectValue}
-                disabled={isLocked('verifierPrincipalId')}
-                onChange={event => {
-                  const next = event.target.value;
-                  if (next === VERIFICATION_NONE_SENTINEL) {
-                    onChange({ ...value, verificationNone: true, verifierPrincipalId: null });
-                  } else if (next === '') {
-                    onChange({ ...value, verificationNone: false, verifierPrincipalId: null });
-                  } else {
-                    onChange({ ...value, verificationNone: false, verifierPrincipalId: next });
-                  }
-                }}
-              >
-                <option value="">{inheritedDefaultLabel}</option>
-                {taskDefaultVerifiers.map(entry => (
-                  <option key={entry.id} value={entry.id}>{entry.label}</option>
-                ))}
-                <option value={VERIFICATION_NONE_SENTINEL}>No verification (finish completes Task)</option>
-              </Select>
-              {renderFieldExtras('verifierPrincipalId')}
-            </label>
-            <dl>
-              <div className="task-detail-field">
-                <dt>Implementer</dt>
-                <dd className="task-detail-read-only">
-                  {activeConnector?.name ?? (value.executionProfile?.serviceId || 'Basic (no Connector)')}
-                </dd>
-              </div>
-            </dl>
-          </div>
-        ) : (
-          <div className="task-create-rail-fields">
-            <div className="task-detail-ai-field">
-              <label>Shepherd
-                <Select
-                  aria-label="Shepherd"
-                  value={value.shepherdHandle}
-                  disabled={isLocked('roles.shepherd') || isPlaceholder(value.shepherdHandle)}
-                  onChange={event => onChange({ ...value, shepherdHandle: event.target.value })}
-                >
-                  <option value="">Unassigned</option>
-                  {blueprintPrincipals.map(principal => (
-                    <option key={principal.id} value={principal.handle}>
-                      {principalDisplayLabel(principal, principal.id)} (@{principal.handle})
-                    </option>
-                  ))}
-                  {value.shepherdHandle && !blueprintPrincipals.some(p => p.handle === value.shepherdHandle) && (
-                    <option value={value.shepherdHandle}>
-                      {PLACEHOLDER_RE.test(value.shepherdHandle) ? `Parameter ${value.shepherdHandle}` : `@${value.shepherdHandle}`}
-                    </option>
-                  )}
-                </Select>
-              </label>
-              {renderFieldExtras('roles.shepherd')}
+        <div className="task-create-rail-fields">
+          <label>Shepherd
+            <IdentityPicker
+              aria-label="Shepherd"
+              value={value.shepherdPrincipalId ?? ''}
+              disabled={isLocked('shepherdPrincipalId')}
+              onChange={next => onChange({ ...value, shepherdPrincipalId: next || null })}
+              leadingOptions={[{ value: '', label: 'Default (inherit Phase/Project or none)' }]}
+              candidates={principals.filter(p => p.status === 'active' && (p.kind === 'human' || p.kind === 'service'))}
+              context={principals}
+              labelFor={principal => `${principalDisplayLabel(principal, principal.id)} (@${principal.handle})`}
+            />
+            {renderFieldExtras('shepherdPrincipalId')}
+          </label>
+          <label>Intended Assignee
+            <IdentityPicker
+              aria-label="Intended Assignee"
+              value={value.intendedAssigneePrincipalId ?? ''}
+              disabled={isLocked('intendedAssigneePrincipalId')}
+              onChange={next => onChange({ ...value, intendedAssigneePrincipalId: next || null })}
+              leadingOptions={[{ value: '', label: 'Anyone who may take it' }]}
+              candidates={principals.filter(p => p.status === 'active' && p.kind === 'human')}
+              context={principals}
+              labelFor={principal => `${principalDisplayLabel(principal, principal.id)} (@${principal.handle})`}
+            />
+            {renderFieldExtras('intendedAssigneePrincipalId')}
+          </label>
+          <label>Verifier
+            <IdentityPicker
+              aria-label="Verifier"
+              value={taskVerifierSelectValue}
+              disabled={isLocked('verifierPrincipalId')}
+              leadingOptions={[{ value: '', label: inheritedDefaultLabel }]}
+              candidates={taskDefaultVerifierCandidates}
+              context={principals}
+              labelFor={principal => taskDefaultVerifierLabels.get(principal.id) ?? principal.handle}
+              trailingOptions={[{ value: VERIFICATION_NONE_SENTINEL, label: 'No verification (finish completes Task)' }]}
+              onChange={next => {
+                if (next === VERIFICATION_NONE_SENTINEL) {
+                  onChange({ ...value, verificationNone: true, verifierPrincipalId: null });
+                } else if (next === '') {
+                  onChange({ ...value, verificationNone: false, verifierPrincipalId: null });
+                } else {
+                  onChange({ ...value, verificationNone: false, verifierPrincipalId: next });
+                }
+              }}
+            />
+            {renderFieldExtras('verifierPrincipalId')}
+          </label>
+          <dl>
+            <div className="task-detail-field">
+              <dt>Implementer</dt>
+              <dd className="task-detail-read-only">
+                {activeConnector?.name ?? (value.executionProfile?.serviceId || (value.intendedAssigneePrincipalId ? 'Intended Person' : 'Anyone who may take it'))}
+              </dd>
             </div>
-            <div className="task-detail-ai-field">
-              <label>Verifier
-                <Select
-                  aria-label="Verifier"
-                  value={blueprintVerifierSelectValue}
-                  disabled={isLocked('roles.verifier') || isPlaceholder(value.verifierHandle)}
-                  onChange={event => {
-                    const next = event.target.value;
-                    if (next === VERIFICATION_NONE_SENTINEL) {
-                      onChange({ ...value, verificationNone: true, verifierHandle: '' });
-                    } else {
-                      onChange({ ...value, verificationNone: false, verifierHandle: next });
-                    }
-                  }}
-                >
-                  <option value="">Unassigned</option>
-                  {blueprintPrincipals.map(principal => (
-                    <option key={principal.id} value={principal.handle}>
-                      {principalDisplayLabel(principal, principal.id)} (@{principal.handle})
-                    </option>
-                  ))}
-                  {value.verifierHandle && !blueprintPrincipals.some(p => p.handle === value.verifierHandle) && (
-                    <option value={value.verifierHandle}>
-                      {PLACEHOLDER_RE.test(value.verifierHandle) ? `Parameter ${value.verifierHandle}` : `@${value.verifierHandle}`}
-                    </option>
-                  )}
-                  <option value={VERIFICATION_NONE_SENTINEL}>No verification (finish completes Task)</option>
-                </Select>
-              </label>
-              {renderFieldExtras('roles.verifier')}
-            </div>
-            <div className="task-detail-ai-field">
-              <label>Implementer
-                <Select
-                  aria-label="Implementer"
-                  value={value.implementerServiceName}
-                  disabled={isLocked('defaults.executionProfile.service') || isPlaceholder(value.implementerServiceName)}
-                  onChange={event => {
-                    const serviceName = event.target.value;
-                    if (serviceName === value.implementerServiceName) return;
-                    if (!serviceName) {
-                      onChange({
-                        ...value,
-                        implementerServiceName: '',
-                        executionProfile: null,
-                      });
-                      return;
-                    }
-                    const matched = connectors.find(c => c.name === serviceName || c.slug === serviceName);
-                    onChange({
-                      ...value,
-                      implementerServiceName: serviceName,
-                      executionProfile: {
-                        serviceId: matched?.id ?? serviceName,
-                        ...(matched?.currentDescriptorVersion != null ? { descriptorVersion: matched.currentDescriptorVersion } : {}),
-                        options: {},
-                      },
-                    });
-                  }}
-                >
-                  <option value="">Basic (no Connector)</option>
-                  {connectors.map(connector => (
-                    <option key={connector.id} value={connector.name}>{connector.name}</option>
-                  ))}
-                  {value.implementerServiceName && !connectors.some(c => c.name === value.implementerServiceName) && (
-                    <option value={value.implementerServiceName}>
-                      {PLACEHOLDER_RE.test(value.implementerServiceName)
-                        ? `Parameter ${value.implementerServiceName}`
-                        : value.implementerServiceName}
-                    </option>
-                  )}
-                </Select>
-              </label>
-              {renderFieldExtras('defaults.executionProfile.service')}
-            </div>
-          </div>
-        )}
+          </dl>
+        </div>
       </section>
-    ),
-    execution: (
+    ) : null,
+    execution: mode === 'task' ? (
       <section className="task-detail-rail-group">
         <h3>Execution</h3>
         <div className="task-create-rail-fields">
-          {(mode === 'task' || (hasConnector && !isPlaceholder(value.implementerServiceName))) && (
-            <ExecutionProfileEditor
-              value={value.executionProfile}
-              onChange={executionProfile => onChange({ ...value, executionProfile })}
-              connectors={connectors}
-              connectorsLoading={options.connectorsLoading}
-              connectorsError={options.connectorsError}
-              descriptor={options.descriptor}
-              descriptorLoading={options.descriptorLoading}
-              descriptorError={options.descriptorError}
-              hideServiceSelect={mode === 'blueprint'}
-              disabled={isLocked('defaults.executionProfile')}
-              renderOptionAdornment={
-                mode === 'blueprint' && fieldAdornment
-                  ? (optionKey, paramKey) =>
-                      fieldAdornment(
-                        paramKey
-                          ? `defaults.executionProfile.parameters.${optionKey}.${paramKey}`
-                          : `defaults.executionProfile.options.${optionKey}`,
-                      )
-                  : undefined
-              }
+          <ExecutionProfileEditor
+            value={value.executionProfile}
+            onChange={executionProfile => onChange({ ...value, executionProfile })}
+            connectors={connectors}
+            connectorsLoading={options.connectorsLoading}
+            connectorsError={options.connectorsError}
+            descriptor={options.descriptor}
+            descriptorLoading={options.descriptorLoading}
+            descriptorError={options.descriptorError}
+            principals={principals}
+            viewerPrincipal={options.viewerPrincipal ?? null}
+            hideServiceSelect={false}
+            disabled={isLocked('defaults.executionProfile')}
+          />
+          <AccessVehiclePicker
+            phaseId={value.phaseId || null}
+            assigned={Boolean(value.executionProfile?.serviceId)}
+            value={value.executionWarrantId}
+            onChange={executionWarrantId => onChange({ ...value, executionWarrantId })}
+            suggestions={options.warrantSuggestions}
+            loading={options.warrantSuggestionsLoading}
+            unavailable={options.warrantSuggestionsUnavailable}
+          />
+          <div className="task-detail-ai-field">
+            <label htmlFor="task-create-max-run-retries">Max run retries</label>
+            <input
+              id="task-create-max-run-retries"
+              type="number"
+              min={0}
+              max={20}
+              placeholder="3"
+              value={value.maxRunRetries ?? ''}
+              disabled={isLocked('maxRunRetries')}
+              onChange={event => {
+                const raw = event.target.value;
+                if (raw === '') {
+                  onChange({ ...value, maxRunRetries: undefined });
+                  return;
+                }
+                const num = Number(raw);
+                onChange({ ...value, maxRunRetries: Number.isFinite(num) ? Math.min(20, Math.max(0, Math.round(num))) : 3 });
+              }}
             />
-          )}
-          {mode === 'task' && (
-            <AccessVehiclePicker
-              phaseId={value.phaseId || null}
-              assigned={Boolean(value.executionProfile?.serviceId)}
-              value={value.executionWarrantId}
-              onChange={executionWarrantId => onChange({ ...value, executionWarrantId })}
-              suggestions={options.warrantSuggestions}
-              loading={options.warrantSuggestionsLoading}
-              unavailable={options.warrantSuggestionsUnavailable}
-            />
-          )}
+          </div>
           {!hasConnector && (
             <>
               <div className="task-detail-ai-field">
@@ -816,8 +1061,8 @@ export function TaskForm({
                   <PersonalitySelect
                     personalities={personalities}
                     value={value.personalityId}
-                    valueKey={mode === 'blueprint' ? 'slug' : 'id'}
-                    disabled={isLocked('defaults.personality') || isPlaceholder(value.personalityId)}
+                    valueKey="id"
+                    disabled={isLocked('defaults.personality')}
                     onChange={personalityId => onChange({ ...value, personalityId })}
                   />
                 </label>
@@ -827,7 +1072,7 @@ export function TaskForm({
                 <label>Model
                   <ModelInput
                     value={value.model}
-                    disabled={isLocked('defaults.model') || isPlaceholder(value.model)}
+                    disabled={isLocked('defaults.model')}
                     onChange={model => onChange({ ...value, model })}
                   />
                 </label>
@@ -837,7 +1082,7 @@ export function TaskForm({
                 <label>Thinking
                   <ThinkingSelect
                     value={value.thinking}
-                    disabled={isLocked('thinking') || isPlaceholder(value.thinking)}
+                    disabled={isLocked('thinking')}
                     onChange={thinking => onChange({ ...value, thinking })}
                   />
                 </label>
@@ -847,8 +1092,159 @@ export function TaskForm({
           )}
         </div>
       </section>
-    ),
+    ) : null,
     ...(mode === 'blueprint' ? {
+      'role-execution': (
+        <section className="task-detail-rail-group task-role-profiles" aria-labelledby="bp-role-execution-heading">
+          <h3 id="bp-role-execution-heading">Execution &amp; Roles</h3>
+          {renderBlueprintRoleCard({
+            roleKey: 'implementer',
+            heading: 'Assignee',
+            hint: 'Executes the task and produces deliverables',
+            emptyConnectorLabel: 'Basic (no Connector)',
+            identityExtrasKey: 'roles.intendedAssignee',
+            identityControl: (
+              <label>Assignee
+                <IdentityPicker
+                  aria-label="Assignee"
+                  value={value.intendedAssigneeHandle ?? ''}
+                  disabled={isLocked('roles.intendedAssignee') || isPlaceholder(value.intendedAssigneeHandle)}
+                  onChange={next => onChange({ ...value, intendedAssigneeHandle: next })}
+                  leadingOptions={[{ value: '', label: 'Anyone who may take it' }]}
+                  candidates={blueprintPrincipals}
+                  context={principals}
+                  valueFor={principal => principal.handle}
+                  labelFor={principal => `${principalDisplayLabel(principal, principal.id)} (@${principal.handle})`}
+                  trailingOptions={value.intendedAssigneeHandle && !blueprintPrincipals.some(p => p.handle === value.intendedAssigneeHandle)
+                    ? [{ value: value.intendedAssigneeHandle, label: PLACEHOLDER_RE.test(value.intendedAssigneeHandle) ? `Parameter ${value.intendedAssigneeHandle}` : `@${value.intendedAssigneeHandle}` }]
+                    : []}
+                />
+              </label>
+            ),
+            profile: {
+              serviceName: value.implementerServiceName,
+              unitRef: value.implementerUnitRef ?? '',
+              personality: value.personalityId,
+              model: value.model,
+              effort: value.thinking,
+              executionProfile: value.executionProfile,
+            },
+            onProfileChange: next => onChange({
+              ...value,
+              implementerServiceName: next.serviceName,
+              implementerUnitRef: next.unitRef,
+              personalityId: next.personality,
+              model: next.model,
+              thinking: next.effort,
+              executionProfile: next.executionProfile,
+            }),
+            descriptor: options.descriptor,
+            descriptorLoading: options.descriptorLoading,
+            descriptorError: options.descriptorError,
+            fieldKeys: {
+              service: 'defaults.executionProfile.service',
+              unitRef: 'defaults.executionProfile.unitRef',
+              model: 'defaults.model',
+              effort: 'thinking',
+              personality: 'defaults.personality',
+              optionPrefix: 'defaults.executionProfile.options',
+              paramPrefix: 'defaults.executionProfile.parameters',
+              unitInputPrefix: 'defaults.executionProfile.unitInputs',
+            },
+          })}
+          {renderBlueprintRoleCard({
+            roleKey: 'shepherd',
+            heading: 'Shepherd',
+            hint: 'Guides progress and clears blockers',
+            emptyConnectorLabel: 'None (inherit / unassigned)',
+            identityExtrasKey: 'roles.shepherd',
+            identityControl: (
+              <label>Shepherd
+                <IdentityPicker
+                  aria-label="Shepherd"
+                  value={value.shepherdHandle}
+                  disabled={isLocked('roles.shepherd') || isPlaceholder(value.shepherdHandle)}
+                  onChange={next => onChange({ ...value, shepherdHandle: next })}
+                  leadingOptions={[{ value: '', label: 'Unassigned' }]}
+                  candidates={blueprintPrincipals}
+                  context={principals}
+                  valueFor={principal => principal.handle}
+                  labelFor={principal => `${principalDisplayLabel(principal, principal.id)} (@${principal.handle})`}
+                  trailingOptions={value.shepherdHandle && !blueprintPrincipals.some(p => p.handle === value.shepherdHandle)
+                    ? [{ value: value.shepherdHandle, label: PLACEHOLDER_RE.test(value.shepherdHandle) ? `Parameter ${value.shepherdHandle}` : `@${value.shepherdHandle}` }]
+                    : []}
+                />
+              </label>
+            ),
+            profile: value.shepherdProfile ?? emptyRoleProfile,
+            onProfileChange: next => onChange({ ...value, shepherdProfile: next }),
+            descriptor: options.shepherdDescriptor,
+            descriptorLoading: options.shepherdDescriptorLoading,
+            descriptorError: options.shepherdDescriptorError,
+            fieldKeys: {
+              service: 'roleProfiles.shepherd.service',
+              unitRef: 'roleProfiles.shepherd.unitRef',
+              model: 'roleProfiles.shepherd.model',
+              effort: 'roleProfiles.shepherd.effort',
+              personality: 'roleProfiles.shepherd.personality',
+              optionPrefix: 'roleProfiles.shepherd.executionProfile.options',
+              paramPrefix: 'roleProfiles.shepherd.executionProfile.parameters',
+              unitInputPrefix: 'roleProfiles.shepherd.executionProfile.unitInputs',
+            },
+          })}
+          {renderBlueprintRoleCard({
+            roleKey: 'verifier',
+            heading: 'Verifier',
+            hint: 'Checks completed work before acceptance',
+            emptyConnectorLabel: 'None (inherit / unassigned)',
+            identityExtrasKey: 'roles.verifier',
+            hideExecutionSettings: value.verificationNone,
+            hiddenExecutionNote: 'No verification — finishing this Task marks it completed without a Verifier profile.',
+            identityControl: (
+              <label>Verifier
+                <IdentityPicker
+                  aria-label="Verifier"
+                  value={blueprintVerifierSelectValue}
+                  disabled={isLocked('roles.verifier') || isPlaceholder(value.verifierHandle)}
+                  leadingOptions={[{ value: '', label: 'Unassigned' }]}
+                  candidates={blueprintPrincipals}
+                  context={principals}
+                  valueFor={principal => principal.handle}
+                  labelFor={principal => `${principalDisplayLabel(principal, principal.id)} (@${principal.handle})`}
+                  trailingOptions={[
+                    ...(value.verifierHandle && !blueprintPrincipals.some(p => p.handle === value.verifierHandle)
+                      ? [{ value: value.verifierHandle, label: PLACEHOLDER_RE.test(value.verifierHandle) ? `Parameter ${value.verifierHandle}` : `@${value.verifierHandle}` }]
+                      : []),
+                    { value: VERIFICATION_NONE_SENTINEL, label: 'No verification (finish completes Task)' },
+                  ]}
+                  onChange={next => {
+                    if (next === VERIFICATION_NONE_SENTINEL) {
+                      onChange({ ...value, verificationNone: true, verifierHandle: '', verifierProfile: emptyRoleProfile });
+                    } else {
+                      onChange({ ...value, verificationNone: false, verifierHandle: next });
+                    }
+                  }}
+                />
+              </label>
+            ),
+            profile: value.verifierProfile ?? emptyRoleProfile,
+            onProfileChange: next => onChange({ ...value, verifierProfile: next }),
+            descriptor: options.verifierDescriptor,
+            descriptorLoading: options.verifierDescriptorLoading,
+            descriptorError: options.verifierDescriptorError,
+            fieldKeys: {
+              service: 'roleProfiles.verifier.service',
+              unitRef: 'roleProfiles.verifier.unitRef',
+              model: 'roleProfiles.verifier.model',
+              effort: 'roleProfiles.verifier.effort',
+              personality: 'roleProfiles.verifier.personality',
+              optionPrefix: 'roleProfiles.verifier.executionProfile.options',
+              paramPrefix: 'roleProfiles.verifier.executionProfile.parameters',
+              unitInputPrefix: 'roleProfiles.verifier.executionProfile.unitInputs',
+            },
+          })}
+        </section>
+      ),
       'dates-counters': (
         <section className="task-detail-rail-group">
           <h3>Retries</h3>
@@ -943,7 +1339,7 @@ export function TaskForm({
         <aside className="task-detail-left-rail" aria-labelledby="task-create-details-heading">
           <h2 id="task-create-details-heading" className="task-create-details-heading">Details</h2>
           {taskDetailSectionsFor('left-rail').map(descriptor => (
-            <div key={descriptor.id}>{descriptor.render({} as Task, { sections: railSections })}</div>
+            <div key={descriptor.id}>{descriptor.render({} as Task, { sections: railExtras ? { ...railSections, ...railExtras } : railSections })}</div>
           ))}
         </aside>
         <div className="task-detail-work" role="region" id="task-detail-work" aria-label={mode === 'blueprint' ? 'Blueprint Task content' : 'New Task content'}>

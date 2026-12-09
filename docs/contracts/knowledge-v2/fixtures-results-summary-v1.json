@@ -1,0 +1,40 @@
+{
+  "contract": "E1191 knowledge search results summary v1: the count line and No close match, the same on dashboard, MCP and CLI",
+  "rules": {
+    "countText": "null when no group has a result; otherwise '<n> result(s) from <m> source(s)' where n counts every result and m counts the groups with at least one result (singular 'result'/'source' at exactly 1)",
+    "noCloseMatch": "true when at least one group has results and every group with results is noStrongMatch (fixtures-ratings-v1.5.json): it rated at least one result and rated none 'strong'; unrated results inside such a group are ignored; a group with results and no rated result makes it false; empty groups are ignored; a strength other than 'strong' or 'weak' counts as unrated (the core's validator drops it)",
+    "noCloseMatchText": "No close match. Nearest results by meaning:"
+  },
+  "cases": [
+    {"name": "no groups", "groups": [], "countText": null, "noCloseMatch": false},
+    {"name": "only empty groups", "groups": [{"results": []}, {"results": []}], "countText": null, "noCloseMatch": false},
+    {"name": "one unrated result", "groups": [{"results": [{}]}], "countText": "1 result from 1 source", "noCloseMatch": false},
+    {"name": "one weak result", "groups": [{"results": [{"strength": "weak"}]}], "countText": "1 result from 1 source", "noCloseMatch": true},
+    {"name": "two sources all weak, one empty source ignored", "groups": [
+      {"results": [{"strength": "weak"}, {"strength": "weak"}, {"strength": "weak"}, {"strength": "weak"}, {"strength": "weak"}, {"strength": "weak"}, {"strength": "weak"}, {"strength": "weak"}]},
+      {"results": []},
+      {"results": [{"strength": "weak"}, {"strength": "weak"}, {"strength": "weak"}]}
+    ], "countText": "11 results from 2 sources", "noCloseMatch": true},
+    {"name": "one strong result anywhere clears it", "groups": [
+      {"results": [{"strength": "weak"}, {"strength": "weak"}]},
+      {"results": [{"strength": "weak"}, {"strength": "strong"}]}
+    ], "countText": "4 results from 2 sources", "noCloseMatch": false},
+    {"name": "a source that rates nothing clears it", "groups": [
+      {"results": [{"strength": "weak"}]},
+      {"results": [{}, {}]}
+    ], "countText": "3 results from 2 sources", "noCloseMatch": false},
+    {"name": "partly rated weak group still counts as weak", "groups": [
+      {"results": [{"strength": "weak"}, {}]}
+    ], "countText": "2 results from 1 source", "noCloseMatch": true},
+    {"name": "a rating source with no results and an unrated source with results", "groups": [
+      {"results": []},
+      {"results": [{}, {}]}
+    ], "countText": "2 results from 1 source", "noCloseMatch": false},
+    {"name": "an unknown rating value counts as unrated", "groups": [
+      {"results": [{"strength": "medium"}]}
+    ], "countText": "1 result from 1 source", "noCloseMatch": false},
+    {"name": "an unknown rating value beside a weak one is ignored", "groups": [
+      {"results": [{"strength": "weak"}, {"strength": "medium"}]}
+    ], "countText": "2 results from 1 source", "noCloseMatch": true}
+  ]
+}

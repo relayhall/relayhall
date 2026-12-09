@@ -110,6 +110,7 @@ const { jsonBodyOptions } = require('../utils/jsonBodyTypes');
 const { principalService } = require('../services/PrincipalService');
 const { loginSessionService, SESSION_COOKIE_NAME } = require('../services/LoginSessionService');
 const { resetTelemetryPepperCache } = require('../utils/telemetryPepper');
+const { resetTelemetryRollupModeCache, resetTelemetrySeriesCache } = require('../services/TelemetryProjectionService');
 const { TELEMETRY_MIN_INTERVAL_MS } = require('../services/TelemetryRateLimitService');
 // The PRODUCTION builder of the MCP-derived session shape (card `35b73092`),
 // so the short-session fixtures carry exactly what that path stores.
@@ -558,14 +559,25 @@ afterAll(async () => {
  * cannot (`toBeGreaterThanOrEqual`, the biconditional over whatever root
  * lists) stay as they are.
  */
+/**
+ * Card 89796bca (E1432): a list read defaults to the caller's OWN Account
+ * (`whose` mine), root included. Every root list read in this suite is about
+ * the estate-wide arm, so it asks for `whose=all`; every other caller's read
+ * is unchanged (for them mine and all are the same set).
+ */
+function rootWide(who: Caller, query: string): string {
+  if (who !== ROOT) return query;
+  return query ? `${query}&whose=all` : '?whose=all';
+}
+
 async function sessionsOf(who: Caller, query = ''): Promise<any[]> {
-  const answer = await call(who, 'GET', `/telemetry/sessions${query}`);
+  const answer = await call(who, 'GET', `/telemetry/sessions${rootWide(who, query)}`);
   expect(answer.status).toBe(200);
   return answer.json.sessions as any[];
 }
 
 async function sourcesOf(who: Caller, query = ''): Promise<any[]> {
-  const answer = await call(who, 'GET', `/telemetry/presence${query}`);
+  const answer = await call(who, 'GET', `/telemetry/presence${rootWide(who, query)}`);
   expect(answer.status).toBe(200);
   return answer.json.sources as any[];
 }
@@ -1052,7 +1064,7 @@ describe('short sessions are hidden before the LIMIT and counted; the filter and
   const where = (predicate: (f: Fixture) => boolean): Fixture[] => fixtures.filter(predicate);
 
   async function listOf(who: Caller, query = ''): Promise<any> {
-    const answer = await call(who, 'GET', `/telemetry/sessions${query}`);
+    const answer = await call(who, 'GET', `/telemetry/sessions${rootWide(who, query)}`);
     expect({ query, status: answer.status }).toEqual({ query, status: 200 });
     return answer.json;
   }
@@ -1582,6 +1594,8 @@ describe('S-D2 / S-D3: efforts, effortMix and allTokens by translation and provi
   }
 
   test('REST, MCP and the CLI give the same rows and the same refusals to the same credential', async () => {
+    resetTelemetryRollupModeCache();
+    resetTelemetrySeriesCache();
     const anthropic = (await call(E.reader, 'GET', '/telemetry/sessions?includeShort=true')).json.sessions
       .find((row: any) => row.allTokens === 200);
     const reads: Array<[string, string, string, Record<string, unknown>, string[]]> = [
@@ -1594,6 +1608,8 @@ describe('S-D2 / S-D3: efforts, effortMix and allTokens by translation and provi
         { sessionRef: anthropic.sessionRef, connectorId: anthropic.connectorId, sourceProduct: anthropic.sourceProduct },
         ['telemetry', 'session', anthropic.sessionRef, '--connector', anthropic.connectorId, '--product', anthropic.sourceProduct]],
       ['stats', '/telemetry/stats', 'relayhall_telemetry_stats_get', {}, ['telemetry', 'stats']],
+      ['series', '/telemetry/stats/series?range=24h&by=connector', 'relayhall_telemetry_series_get',
+        { range: '24h', by: 'connector' }, ['telemetry', 'series', '--range', '24h', '--by', 'connector']],
     ];
     const seen: Record<string, Record<string, number>> = {};
     for (const who of [ACCOUNT_BEARER, CONNECTOR_READER, STRANGER_READER, REPORTER_ONLY]) {
@@ -1621,10 +1637,10 @@ describe('S-D2 / S-D3: efforts, effortMix and allTokens by translation and provi
     // sessions; a stranger's Connector reads nothing (and the foreign session is not found); the
     // reporter, without services:read, is refused on every read.
     expect(seen).toEqual({
-      'account bearer': { presence: 200, sessions: 200, 'sessions of one connector': 200, 'one session': 200, stats: 200 },
-      'connector reader': { presence: 200, sessions: 200, 'sessions of one connector': 200, 'one session': 200, stats: 200 },
-      'stranger connector reader': { presence: 200, sessions: 200, 'sessions of one connector': 200, 'one session': 404, stats: 200 },
-      'reporter only': { presence: 403, sessions: 403, 'sessions of one connector': 403, 'one session': 403, stats: 403 },
+      'account bearer': { presence: 200, sessions: 200, 'sessions of one connector': 200, 'one session': 200, stats: 200, series: 200 },
+      'connector reader': { presence: 200, sessions: 200, 'sessions of one connector': 200, 'one session': 200, stats: 200, series: 200 },
+      'stranger connector reader': { presence: 200, sessions: 200, 'sessions of one connector': 200, 'one session': 404, stats: 200, series: 200 },
+      'reporter only': { presence: 403, sessions: 403, 'sessions of one connector': 403, 'one session': 403, stats: 403, series: 403 },
     });
     for (const who of [ACCOUNT_BEARER, CONNECTOR_READER]) {
       expect(summary((await call(who, 'GET', '/telemetry/sessions?includeShort=true')).json.sessions))
@@ -1643,6 +1659,51 @@ describe('S-D2 / S-D3: efforts, effortMix and allTokens by translation and provi
     const strangerStats = (await call(STRANGER_READER, 'GET', '/telemetry/stats')).json;
     expect(strangerStats.effortMix).toEqual([{ effort: null, sessions: 0 }]);
     expect(strangerStats.modelMixByHarness).toEqual([]);
+    const strangerSeries = (await call(STRANGER_READER, 'GET', '/telemetry/stats/series?range=24h&by=connector')).json;
+    expect(strangerSeries.series).toEqual([]);
+    expect(JSON.stringify(strangerSeries)).not.toContain(E.connectorId);
+
+    const readerStats = (await call(CONNECTOR_READER, 'GET', '/telemetry/stats')).json;
+    const readerSeries = (await call(CONNECTOR_READER, 'GET', '/telemetry/stats/series?range=24h&by=connector')).json;
+    const sumField = (field: string) => readerSeries.series
+      .flatMap((line: any) => line.points)
+      .reduce((acc: number, pt: any) => acc + Number(pt[field] ?? 0), 0);
+    expect(sumField('events')).toBe(readerStats.totals.events);
+    expect(sumField('allTokens')).toBe(readerStats.totals.allTokens);
+    expect(sumField('allTokensUnknownConvention')).toBe(readerStats.totals.allTokensUnknownConvention);
+  });
+
+  test('series enforces 400 INVALID_SERIES_PARAMETER and 503 TELEMETRY_ROLLUPS_NOT_READY identically across REST, MCP and CLI', async () => {
+    const restBad = await call(CONNECTOR_READER, 'GET', '/telemetry/stats/series?range=bad&by=harness');
+    const mcpBad = await viaMcp(CONNECTOR_READER, 'relayhall_telemetry_series_get', { range: 'bad', by: 'harness' });
+    const cliBad = await viaCli(CONNECTOR_READER, ['telemetry', 'series', '--range', 'bad', '--by', 'harness', '--json']);
+    expect(restBad.status).toBe(400);
+    expect(restBad.json.code).toBe('INVALID_SERIES_PARAMETER');
+    expect([mcpBad.isError, mcpBad.text.includes('(HTTP 400)'), mcpBad.text.includes('[INVALID_SERIES_PARAMETER]')]).toEqual([true, true, true]);
+    expect(cliBad.code).toBe(6);
+    expect(comparable(JSON.parse(cliBad.stdout))).toEqual(comparable(restBad.json));
+
+    const prevRollup = (await pool.query('SELECT mode, backfill_status FROM telemetry_rollup_state WHERE id = 1')).rows[0];
+    await pool.query(`UPDATE telemetry_rollup_state SET mode = 'off', backfill_status = 'pending' WHERE id = 1`);
+    resetTelemetryRollupModeCache();
+    resetTelemetrySeriesCache();
+    try {
+      const rest503 = await call(CONNECTOR_READER, 'GET', '/telemetry/stats/series?range=24h&by=harness');
+      const mcp503 = await viaMcp(CONNECTOR_READER, 'relayhall_telemetry_series_get', { range: '24h', by: 'harness' });
+      const cli503 = await viaCli(CONNECTOR_READER, ['telemetry', 'series', '--range', '24h', '--by', 'harness', '--json']);
+      expect(rest503.status).toBe(503);
+      expect(rest503.json.code).toBe('TELEMETRY_ROLLUPS_NOT_READY');
+      expect([mcp503.isError, mcp503.text.includes('(HTTP 503)'), mcp503.text.includes('[TELEMETRY_ROLLUPS_NOT_READY]')]).toEqual([true, true, true]);
+      expect(cli503.code).toBe(7);
+      expect(comparable(JSON.parse(cli503.stdout))).toEqual(comparable(rest503.json));
+    } finally {
+      await pool.query(
+        'UPDATE telemetry_rollup_state SET mode = $1, backfill_status = $2 WHERE id = 1',
+        [prevRollup?.mode ?? 'on', prevRollup?.backfill_status ?? 'not_needed'],
+      );
+      resetTelemetryRollupModeCache();
+      resetTelemetrySeriesCache();
+    }
   });
 
   test('a foreign session and a missing one answer identically on all three bearer planes', async () => {

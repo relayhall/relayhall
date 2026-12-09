@@ -33,7 +33,7 @@ vi.mock('../hooks/usePrincipals', () => ({
 vi.mock('../components/tasks/TaskColumn', () => ({
   TaskColumn: ({ status }: { status: string }) => <section data-status={status} />,
 }));
-vi.mock('../components/Toast', () => ({ ToastContainer: () => null }));
+vi.mock('../components/Toast', () => ({ TOAST_UNTIL_CLOSED: Number.POSITIVE_INFINITY, ToastContainer: () => null }));
 
 const RELAYHALL_ID = '11111111-1111-4111-8111-111111111111';
 const SHOP_ID = '22222222-2222-4222-8222-222222222222';

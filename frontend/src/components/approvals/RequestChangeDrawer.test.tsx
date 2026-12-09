@@ -7,6 +7,7 @@ import '@testing-library/jest-dom/vitest';
 
 import { authenticatedFetch } from '../../utils/auth';
 import { RequestChangeDrawer, RequestChangeDrawerButton } from './RequestChangeDrawer';
+import { chooseIdentityValue } from '../principals/identityPickerTestUtils';
 
 vi.mock('../../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 vi.mock('../../hooks/usePrincipals', () => ({
@@ -87,7 +88,7 @@ describe('RequestChangeDrawer (T3 S9)', () => {
     await userEvent.selectOptions(within(dialog).getByLabelText(/What to request/), 'phase.default_verifier');
     const verifierSelect = within(dialog).getByLabelText('Default Verifier');
     expect(within(verifierSelect).queryByText('disabled-user')).not.toBeInTheDocument();
-    await userEvent.selectOptions(verifierSelect, '22222222-2222-4222-8222-222222222222');
+    chooseIdentityValue(verifierSelect, '22222222-2222-4222-8222-222222222222');
 
     await userEvent.type(within(dialog).getByLabelText(/^Reason/), 'Assign reviewer as the default Verifier for Phase 1.');
     await userEvent.click(within(dialog).getByRole('button', { name: 'File the request' }));

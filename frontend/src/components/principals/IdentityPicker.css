@@ -1,0 +1,112 @@
+/* The shared identity picker (card c081e504, ruling E1184). It wears the
+   control-kit searchable select's trigger, popover and search box
+   (SearchableSelect.css) and adds only the tree rows and the
+   disabled / spawned toggle. Theme tokens only. */
+
+.identity-picker {
+  min-width: 0;
+}
+
+.identity-picker-popover {
+  min-width: 280px;
+}
+
+.identity-picker-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.identity-picker-tree {
+  min-height: 0;
+}
+
+.identity-picker-group {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.identity-picker-row {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+}
+
+.identity-picker-row-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding-block: var(--space-2);
+  padding-inline-end: var(--space-3);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.identity-picker-row-line:hover {
+  background: var(--bg-surface-hover);
+}
+
+.identity-picker-row--active {
+  color: var(--text-primary);
+}
+
+.identity-picker-row--active > .identity-picker-row-line {
+  background: var(--bg-surface-hover);
+  outline: 1px solid var(--border-strong);
+  outline-offset: -1px;
+}
+
+.identity-picker-row--selected {
+  font-weight: var(--font-medium);
+}
+
+.identity-picker-row--selected > .identity-picker-row-line {
+  background: var(--accent-soft);
+}
+
+.identity-picker-row--context {
+  color: var(--text-secondary);
+}
+
+.identity-picker-row--context > .identity-picker-row-line {
+  cursor: default;
+}
+
+.identity-picker-row--disabled {
+  color: var(--text-quaternary);
+}
+
+.identity-picker-twisty {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: var(--space-5);
+  color: var(--text-secondary);
+}
+
+.identity-picker-row-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.identity-picker-row-meta {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-normal);
+}
+
+.identity-picker-check {
+  flex-shrink: 0;
+  color: var(--text-accent);
+}

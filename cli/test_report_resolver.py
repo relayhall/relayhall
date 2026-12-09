@@ -8,6 +8,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import pathlib
 import types
 import unittest
@@ -164,6 +165,85 @@ class ArchivedReportLifecycleTests(unittest.TestCase):
         with contextlib.redirect_stdout(stdout):
             self.cli.cmd_report_unarchive(args)
         self.assertEqual(self.calls[-1], ("POST", f"/reports/{self.ARCHIVED}/unarchive"))
+
+
+class DeletedReportFlagTests(unittest.TestCase):
+    """E1247 CLI --include-deleted forwarding across list, search and prefix-resolved get."""
+
+    DELETED = "33333333-3333-4333-8333-333333333333"
+
+    def setUp(self):
+        self.cli = load_cli()
+        self.calls = []
+        deleted_row = {"id": self.DELETED, "title": "Tombstoned report", "status": "active"}
+
+        def fake_api(method, path, data=None, **kwargs):
+            self.calls.append((method, path))
+            if method == "GET" and path.startswith("/reports?"):
+                if "include_deleted=true" in path and ("q=33333333" in path or "offset=100" in path or "tags=" in path or "q=tomb" in path):
+                    return {"reports": [deleted_row], "total": 1, "hasMore": False}
+                if "include_deleted=true" in path and "offset=" not in path and "q=" not in path:
+                    return {"reports": newest_page(), "total": 150, "hasMore": True}
+                return {"reports": [], "total": 0, "hasMore": False}
+            if method == "GET" and path == f"/reports/{self.DELETED}?include_deleted=true":
+                return {"success": True, "report": deleted_row}
+            if method == "POST" and path == f"/reports/{self.DELETED}/restore":
+                return {
+                    "success": True,
+                    "report": {"id": self.DELETED, "title": "Tombstoned report", "deleted_at": None},
+                    "readers": [
+                        {"principalId": "a1", "kind": "human", "handle": "owner", "displayName": "Owner", "role": "user", "retainedAccessWhileDeleted": True},
+                        {"principalId": "a2", "kind": "human", "handle": "reader", "displayName": None, "role": "user", "retainedAccessWhileDeleted": False},
+                    ],
+                    "readAccess": {"visibility": "private", "projectId": None, "totalCount": 2, "regainedCount": 1},
+                }
+            self.fail(f"unexpected API call: {method} {path}")
+        self.cli.api = fake_api
+
+    def test_old_deleted_report_get_forwards_include_deleted_through_prefix_search(self):
+        args = types.SimpleNamespace(id="33333333", include_deleted=True)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.cli.cmd_report_get(args)
+        self.assertEqual(self.calls, [
+            ("GET", "/reports?limit=100&include_archived=true&include_deleted=true"),
+            ("GET", "/reports?q=33333333&limit=100&include_archived=true&include_deleted=true"),
+            ("GET", f"/reports/{self.DELETED}?include_deleted=true"),
+        ])
+
+    def test_old_deleted_report_short_prefix_forwards_include_deleted_through_paging(self):
+        self.assertEqual(self.cli.resolve_report_id("333333", include_deleted=True), self.DELETED)
+        self.assertEqual(self.calls, [
+            ("GET", "/reports?limit=100&include_archived=true&include_deleted=true"),
+            ("GET", "/reports?limit=100&offset=100&include_archived=true&include_deleted=true"),
+        ])
+
+    def test_list_and_search_forward_include_deleted(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.cli.cmd_report_list(types.SimpleNamespace(tags="tomb", include_deleted=True, limit=20, offset=0))
+            self.cli.cmd_report_search(types.SimpleNamespace(query="tomb", include_deleted=True, limit=20, offset=0))
+        self.assertIn("include_deleted=true", self.calls[0][1])
+        self.assertIn("include_deleted=true", self.calls[1][1])
+
+    def test_deleted_report_restore_resolves_prefix_with_include_deleted_and_lists_readers(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.cli.cmd_report_restore(types.SimpleNamespace(id="33333333", json=False))
+        out = stdout.getvalue()
+        self.assertEqual(self.calls[-1], ("POST", f"/reports/{self.DELETED}/restore"))
+        self.assertIn("Restored report 33333333: Tombstoned report", out)
+        self.assertIn("2 principal(s) can read (1 regained access)", out)
+        self.assertIn("Owner (@owner) [human] (retained while deleted)", out)
+        self.assertIn("@reader [human] (regains access)", out)
+
+    def test_deleted_report_restore_json_prints_envelope(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.cli.cmd_report_restore(types.SimpleNamespace(id=self.DELETED, json=True))
+        parsed = json.loads(stdout.getvalue())
+        self.assertTrue(parsed["success"])
+        self.assertEqual(parsed["readAccess"]["regainedCount"], 1)
 
 
 if __name__ == "__main__":

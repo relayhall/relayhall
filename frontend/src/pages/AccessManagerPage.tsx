@@ -9,6 +9,8 @@ import { Fingerprint,
 import { Button } from '../components/Button';
 import { Select } from '../components/ui/Select';
 import { SearchableSelect } from '../components/ui/SearchableSelect';
+import { IdentityPicker } from '../components/principals/IdentityPicker';
+import { PhasePicker, ProjectPicker, TaskSearchPicker } from '../components/pickers/ObjectPickers';
 import { ConfirmationModal } from '../components/ConfirmationModal';
 import { StepUpDialog } from '../components/access/StepUpDialog';
 import { STEP_UP_RETRY_DESCRIPTION, useStepUpRetry } from '../components/access/useStepUpRetry';
@@ -56,6 +58,7 @@ import './AccessManagerPage.css';
  */
 
 import { AGENT_WORKING_SCOPES } from '../types/connections';
+import { ScrollTable } from '../components/ui/ScrollTable';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -82,6 +85,8 @@ interface WarrantItem {
   transportPin: string;
   maxConcurrent: number | null;
   maxTotal: number | null;
+  /** F7-QUOTA S3: the limits an Agent minted under it takes when it has no override; absent keys are the deployment default. */
+  agentQuota?: Partial<Record<AgentQuotaKey, number>>;
   mintedTotal: number;
   liveMinted: number;
   suspendedReason: string | null;
@@ -135,8 +140,9 @@ export const RolePanel: React.FC<{
   issuerRole: string | null;
   ownPrincipalId: string | null;
   onChanged?: () => void;
+  onSearchTargets?: (query: string) => void;
   surface: (kind: 'notice' | 'error', message: string) => void;
-}> = ({ principals, issuerRole, ownPrincipalId, onChanged, surface }) => {
+}> = ({ principals, issuerRole, ownPrincipalId, onChanged, onSearchTargets, surface }) => {
   const [principalId, setPrincipalId] = useState('');
   const [role, setRole] = useState('');
   const [busy, setBusy] = useState(false);
@@ -206,19 +212,16 @@ export const RolePanel: React.FC<{
         <div className="axm-editor-grid">
           <div className="form-group">
             <label htmlFor="axm-role-principal">Account</label>
-            <SearchableSelect
+            <IdentityPicker
               id="axm-role-principal"
               required
               value={principalId}
               searchPlaceholder="Search accounts…"
-              options={[
-                { value: '', label: 'Choose an identity…' },
-                ...targets.map((principal) => ({
-                  value: principal.id,
-                  label: `${principalLabel(principal)} · ${principal.kind} · ${principal.role || 'no role'}`,
-                  keywords: [principal.handle, principal.displayName ?? '', principal.kind, principal.role || 'no role'],
-                })),
-              ]}
+              leadingOptions={[{ value: '', label: 'Choose an identity…' }]}
+              candidates={targets}
+              context={principals}
+              labelFor={(principal) => `${principalLabel(principal)} · ${principal.kind} · ${principal.role || 'no role'}`}
+              onSearchChange={onSearchTargets}
               onChange={(nextValue) => { setPrincipalId(nextValue); setRole(''); }}
             />
           </div>
@@ -497,8 +500,8 @@ const MintAgentPanel: React.FC<{
         <form className="axm-editor" onSubmit={mint} aria-label="Mint a task-bounded agent">
           <div className="axm-editor-grid">
             <div className="form-group">
-              <label htmlFor="axm-mint-task">Task id</label>
-              <input id="axm-mint-task" className="form-input" type="text" required pattern="[0-9a-fA-F\-]{36}" value={taskId} onChange={(event) => setTaskId(event.target.value)} />
+              <label htmlFor="axm-mint-task">Task</label>
+              <TaskSearchPicker id="axm-mint-task" required value={taskId} onChange={(next) => setTaskId(next)} />
             </div>
             <div className="form-group">
               <label htmlFor="axm-mint-label">Label <span className="axm-muted">optional</span></label>
@@ -724,11 +727,37 @@ export function revokeConfirmLabel(count: DependentCount): string {
   return count.total > 0 ? `Revoke and unassign ${count.total}` : 'Revoke';
 }
 
+/** F7-QUOTA S3: the Agent limits a warrant may set (the counted quotas); the server checks bounds and raises. */
+export const WARRANT_AGENT_QUOTAS = [
+  { key: 'request_pending', draft: 'agentRequestPending', id: 'axm-w-aq-request-pending', label: 'Agent open requests' },
+  { key: 'request_daily', draft: 'agentRequestDaily', id: 'axm-w-aq-request-daily', label: 'Agent requests per 24 hours' },
+  { key: 'run_daily', draft: 'agentRunDaily', id: 'axm-w-aq-run-daily', label: 'Agent runs per 24 hours' },
+] as const;
+type AgentQuotaKey = typeof WARRANT_AGENT_QUOTAS[number]['key'];
+
 const EMPTY_WARRANT_DRAFT = {
   name: '', holderPrincipalId: '', anchorType: 'task', anchorId: '',
   ceilingProfileId: '', ceilingScopes: '', expiresAt: '', maxConcurrent: '', maxTotal: '',
-  transportPin: 'any',
+  transportPin: 'any', agentRequestPending: '', agentRequestDaily: '', agentRunDaily: '',
 };
+
+/** The draft's Agent limits as the board stores them: canonical key order, empty fields left out. */
+export function draftAgentQuota(draft: Record<string, string>): Partial<Record<AgentQuotaKey, number>> {
+  const out: Partial<Record<AgentQuotaKey, number>> = {};
+  for (const field of WARRANT_AGENT_QUOTAS) if (draft[field.draft]?.trim()) out[field.key] = Number(draft[field.draft]);
+  return out;
+}
+
+/** Whether an agentQuota edit may widen: a key dropped back to the default, a new key, or a higher value (the server decides). */
+/** A warrant's stored Agent limits as draft fields (the edit form starts from them). */
+export function quotaDraftOf(warrant: { agentQuota?: Partial<Record<AgentQuotaKey, number>> }): Record<string, string> {
+  return Object.fromEntries(WARRANT_AGENT_QUOTAS.map(({ key, draft }) => [draft, warrant.agentQuota?.[key] === undefined ? '' : String(warrant.agentQuota[key])]));
+}
+
+export function agentQuotaMayWiden(before: Partial<Record<AgentQuotaKey, number>>, after: Partial<Record<AgentQuotaKey, number>>): boolean {
+  return WARRANT_AGENT_QUOTAS.some(({ key }) => (before[key] === undefined) !== (after[key] === undefined)
+    || (before[key] !== undefined && after[key] !== undefined && after[key]! > before[key]!));
+}
 
 /**
  * THE PINNED CEILING RULES a warrant's details list (card 785e1eed, lane P2-F).
@@ -837,6 +866,8 @@ const WarrantRegistry: React.FC<{
   }));
 
   const [draft, setDraft] = useState({ ...EMPTY_WARRANT_DRAFT });
+  /** The Project a Phase anchor is chosen from (E1237); the anchor itself is the Phase id. */
+  const [anchorPhaseProject, setAnchorPhaseProject] = useState('');
   // Lane P2-F: the ceiling-rules field. The rows live here, beside the draft,
   // because this component owns the exclusion with the profile selector and
   // the submit; `rulesAttempted` turns the problem list on after a refused
@@ -1065,6 +1096,8 @@ const WarrantRegistry: React.FC<{
       const value = draft[key] ? Number(draft[key]) : null;
       if (value !== editWarrant[key]) fields[key] = value;
     }
+    const agentQuota = draftAgentQuota(draft);
+    if (JSON.stringify(agentQuota) !== JSON.stringify(draftAgentQuota(quotaDraftOf(editWarrant)))) fields.agentQuota = agentQuota;
     if (ruleRows.length) fields.ceilingRules = rowsToRules(ruleRows);
     else if (draft.ceilingProfileId) fields.ceilingProfileId = draft.ceilingProfileId;
     return fields;
@@ -1086,7 +1119,8 @@ const WarrantRegistry: React.FC<{
     || ('ceilingScopes' in fieldsNow && editWarrant.ceilingScopes !== null && (fieldsNow.ceilingScopes === null || (fieldsNow.ceilingScopes as string[]).some(scope => !editWarrant.ceilingScopes!.includes(scope))))
     || (['maxConcurrent', 'maxTotal'] as const).some(key => key in fieldsNow && editWarrant[key] !== null && (fieldsNow[key] === null || Number(fieldsNow[key]) > editWarrant[key]!))
     || ('expiresAt' in fieldsNow && editWarrant.expiresAt !== null && (fieldsNow.expiresAt === null || Date.parse(String(fieldsNow.expiresAt)) > Date.parse(editWarrant.expiresAt)))
-    || ('transportPin' in fieldsNow && editWarrant.transportPin !== 'any'));
+    || ('transportPin' in fieldsNow && editWarrant.transportPin !== 'any')
+    || ('agentQuota' in fieldsNow && agentQuotaMayWiden(editWarrant.agentQuota ?? {}, fieldsNow.agentQuota as Partial<Record<AgentQuotaKey, number>>)));
   const saveWarrantEdit = async () => {
     if (!editWarrant || busyId !== null) return;
     setRulesAttempted(true);
@@ -1170,6 +1204,8 @@ const WarrantRegistry: React.FC<{
           if (draft.expiresAt) body.expiresAt = new Date(draft.expiresAt).toISOString();
           if (draft.maxConcurrent) body.maxConcurrent = Number(draft.maxConcurrent);
           if (draft.maxTotal) body.maxTotal = Number(draft.maxTotal);
+          const agentQuota = draftAgentQuota(draft);
+          if (Object.keys(agentQuota).length) body.agentQuota = agentQuota;
           // Card 72b8fb97 (SU-33): a token that no longer counts when the
           // create arrives is answered with the challenge for
           // (warrant.create, holder); the SAME create is sent ONE more time
@@ -1250,34 +1286,34 @@ const WarrantRegistry: React.FC<{
             </div>
             <div className="form-group">
               <label htmlFor="axm-w-holder">Holder (connector or service account)</label>
-              <SearchableSelect
+              <IdentityPicker
                 id="axm-w-holder"
                 disabled={Boolean(editWarrant)}
                 required
                 value={draft.holderPrincipalId}
                 searchPlaceholder="Search holders…"
-                options={[
-                  { value: '', label: 'Choose a holder…' },
-                  ...holders.map((holder) => ({
-                    value: holder.id,
-                    label: principalLabel(holder),
-                    keywords: [holder.handle, holder.displayName ?? '', holder.kind],
-                  })),
-                ]}
+                leadingOptions={[{ value: '', label: 'Choose a holder…' }]}
+                candidates={holders}
+                context={principals}
+                labelFor={principalLabel}
                 onChange={(nextValue) => setDraft({ ...draft, holderPrincipalId: nextValue })}
               />
             </div>
             <div className="form-group">
               <label htmlFor="axm-w-anchor-type">Anchor</label>
-              <Select id="axm-w-anchor-type" disabled={Boolean(editWarrant)} value={draft.anchorType} onChange={(event) => setDraft({ ...draft, anchorType: event.target.value })}>
+              <Select id="axm-w-anchor-type" disabled={Boolean(editWarrant)} value={draft.anchorType} onChange={(event) => setDraft({ ...draft, anchorType: event.target.value, anchorId: '' })}>
                 <option value="task">task</option>
                 <option value="phase">phase</option>
                 <option value="project">project</option>
               </Select>
             </div>
             <div className="form-group">
-              <label htmlFor="axm-w-anchor-id">Anchor id</label>
-              <input id="axm-w-anchor-id" disabled={Boolean(editWarrant)} className="form-input" type="text" required pattern="[0-9a-fA-F\-]{36}" value={draft.anchorId} onChange={(event) => setDraft({ ...draft, anchorId: event.target.value })} />
+              <label htmlFor="axm-w-anchor-id">Anchor {draft.anchorType}</label>
+              {draft.anchorType === 'project'
+                ? <ProjectPicker id="axm-w-anchor-id" disabled={Boolean(editWarrant)} required value={draft.anchorId} onChange={(next) => setDraft({ ...draft, anchorId: next })} />
+                : draft.anchorType === 'phase'
+                  ? <PhasePicker id="axm-w-anchor-id" disabled={Boolean(editWarrant)} required projectId={anchorPhaseProject} onProjectChange={setAnchorPhaseProject} value={draft.anchorId} onChange={(next) => setDraft({ ...draft, anchorId: next })} />
+                  : <TaskSearchPicker id="axm-w-anchor-id" disabled={Boolean(editWarrant)} required value={draft.anchorId} onChange={(next) => setDraft({ ...draft, anchorId: next })} />}
             </div>
             {/* THE CEILING, ONE OF TWO FORMS (lane P2-F). The profile selector
                 and the rules field below exclude each other: rules disable the
@@ -1344,13 +1380,19 @@ const WarrantRegistry: React.FC<{
               <label htmlFor="axm-w-max-total">Max total <span className="axm-muted">optional</span></label>
               <input id="axm-w-max-total" className="form-input" type="number" min={1} value={draft.maxTotal} onChange={(event) => setDraft({ ...draft, maxTotal: event.target.value })} />
             </div>
+            {WARRANT_AGENT_QUOTAS.map((field) => (
+              <div className="form-group" key={field.key}>
+                <label htmlFor={field.id}>{field.label} <span className="axm-muted">optional; empty is the default, above it needs an administrator</span></label>
+                <input id={field.id} className="form-input" type="number" min={0} step={1} value={draft[field.draft]} onChange={(event) => setDraft({ ...draft, [field.draft]: event.target.value })} />
+              </div>
+            ))}
           </div>
           {editWarrant && <>
             <h3>Edit {editWarrant.name}</h3>
             {editWidens ? <>
               <p>This change may widen authority and needs confirmation with a lifetime.</p>
               <label htmlFor="warrant-edit-lifetime">Lifetime for this edit</label><Select id="warrant-edit-lifetime" value={editLifetime} onChange={event => setEditLifetime(event.target.value as typeof editLifetime)}><option value="until-task">Until this task ends</option><option value="keep">Keep (until narrowed)</option></Select>
-              {editLifetime === 'until-task' && <><label htmlFor="warrant-edit-task">Related task ID</label><input id="warrant-edit-task" pattern="[0-9a-fA-F-]{36}" value={editTask} onChange={event => setEditTask(event.target.value)} /><label htmlFor="warrant-edit-revert">Revert at (required without a task)</label><input id="warrant-edit-revert" type="datetime-local" required={!editTask.trim()} value={editRevert} onChange={event => setEditRevert(event.target.value)} /></>}
+              {editLifetime === 'until-task' && <><label htmlFor="warrant-edit-task">Related task</label><TaskSearchPicker id="warrant-edit-task" value={editTask} onChange={next => setEditTask(next)} /><label htmlFor="warrant-edit-revert">Revert at (required without a task)</label><input id="warrant-edit-revert" type="datetime-local" required={!editTask.trim()} value={editRevert} onChange={event => setEditRevert(event.target.value)} /></>}
             </> : <label><input type="checkbox" checked={narrowAgents} onChange={event => setNarrowAgents(event.target.checked)} /> Narrow all live minted Agents to this ceiling (incompatible Agents are revoked)</label>}
             <Button type="button" onClick={() => { setEditWarrant(null); setCreating(false); setRuleRows([]); }}>Cancel edit</Button>
           </>}
@@ -1392,6 +1434,7 @@ const WarrantRegistry: React.FC<{
                       {' · '}{warrant.liveMinted} live / {warrant.mintedTotal} total minted
                       {warrant.maxConcurrent !== null && ` (cap ${warrant.maxConcurrent} concurrent)`}
                       {warrant.maxTotal !== null && ` (cap ${warrant.maxTotal} total)`}
+                      {WARRANT_AGENT_QUOTAS.filter(({ key }) => warrant.agentQuota?.[key] !== undefined).map(({ key, label }) => ` (${label.toLowerCase()} ${warrant.agentQuota![key]})`).join('')}
                     </small>
                   </span>
                   {warrant.status === 'suspended' && (
@@ -1402,7 +1445,7 @@ const WarrantRegistry: React.FC<{
                   <span className="axm-item-meta">{warrant.expiresAt ? `expires ${new Date(warrant.expiresAt).toLocaleString()}` : 'task-terminal expiry'}</span>
                   {(warrant.status === 'active' || warrant.status === 'suspended') && <Button variant="secondary" size="compact" disabled={busyId !== null} onClick={() => {
                     setEditWarrant(warrant); if (expandedId !== warrant.id) void expand(warrant.id); setCreating(true); setRuleRows([]); setRulesAttempted(false); setRefusal(null); setNarrowAgents(false); setEditLifetime('until-task'); setEditTask(warrant.anchors.length === 1 && warrant.anchors[0].anchorType === 'task' ? warrant.anchors[0].anchorId : ''); setEditRevert('');
-                    setDraft({ ...EMPTY_WARRANT_DRAFT, name: warrant.name, holderPrincipalId: warrant.holderPrincipalId, anchorType: warrant.anchors[0]?.anchorType || 'task', anchorId: warrant.anchors[0]?.anchorId || '', ceilingProfileId: '', ceilingScopes: warrant.ceilingScopes?.join(', ') || '', transportPin: warrant.transportPin, maxConcurrent: warrant.maxConcurrent === null ? '' : String(warrant.maxConcurrent), maxTotal: warrant.maxTotal === null ? '' : String(warrant.maxTotal), expiresAt: formatInstantForDateTimeLocal(warrant.expiresAt ?? '').slice(0, 16) });
+                    setDraft({ ...EMPTY_WARRANT_DRAFT, name: warrant.name, holderPrincipalId: warrant.holderPrincipalId, anchorType: warrant.anchors[0]?.anchorType || 'task', anchorId: warrant.anchors[0]?.anchorId || '', ceilingProfileId: '', ceilingScopes: warrant.ceilingScopes?.join(', ') || '', transportPin: warrant.transportPin, maxConcurrent: warrant.maxConcurrent === null ? '' : String(warrant.maxConcurrent), maxTotal: warrant.maxTotal === null ? '' : String(warrant.maxTotal), ...quotaDraftOf(warrant), expiresAt: formatInstantForDateTimeLocal(warrant.expiresAt ?? '').slice(0, 16) });
                   }}>Edit</Button>}
                   <Button variant="secondary" size="compact" ariaExpanded={expanded} onClick={() => expand(warrant.id)}>
                     {expanded ? 'Hide' : 'Details'}
@@ -1564,18 +1607,13 @@ export const InventoryPanel: React.FC<{
       </p>
       <label className="axm-filter axm-filter--wide">
         Identity
-        <SearchableSelect
+        <IdentityPicker
           value={principalId}
           aria-label="Identity to inspect"
           searchPlaceholder="Search identities…"
-          options={[
-            { value: '', label: 'Choose an identity…' },
-            ...principals.map((principal) => ({
-              value: principal.id,
-              label: `${principalLabel(principal)} · ${principal.kind}`,
-              keywords: [principal.handle, principal.displayName ?? '', principal.kind],
-            })),
-          ]}
+          leadingOptions={[{ value: '', label: 'Choose an identity…' }]}
+          candidates={principals}
+          labelFor={(principal) => `${principalLabel(principal)} · ${principal.kind}`}
           onChange={(nextValue) => { setCredentialId(''); setCredentialDraft(''); inspect(nextValue, resourceType, ''); }}
         />
       </label>
@@ -1625,6 +1663,7 @@ export const InventoryPanel: React.FC<{
         (access.grants.length === 0 && access.profiles.length === 0) ? (
           <div className="axm-empty">No stored grants or profile rules for this identity.</div>
         ) : (
+          <ScrollTable caption="Object authority sources">
           <div className="axm-table" role="table" aria-label="Object authority sources">
             <div className="axm-trow axm-trow--head" role="row">
               <span role="columnheader">Source</span><span role="columnheader">Authority</span><span role="columnheader">Selector</span>
@@ -1644,6 +1683,7 @@ export const InventoryPanel: React.FC<{
               </div>
             ))}
           </div>
+          </ScrollTable>
         )
       )}
     </section>
@@ -1724,24 +1764,21 @@ const RevealPanel: React.FC<{
       </p>
       <label className="axm-filter axm-filter--wide">
         Identity
-        <SearchableSelect
+        <IdentityPicker
           value={principalId}
           aria-label="Identity whose credentials to list"
           searchPlaceholder="Search delegated identities…"
-          options={[
-            { value: '', label: 'Choose a delegated identity…' },
-            ...delegated.map((principal) => ({
-              value: principal.id,
-              label: `${principalLabel(principal)} · ${principal.kind}`,
-              keywords: [principal.handle, principal.displayName ?? '', principal.kind],
-            })),
-          ]}
+          leadingOptions={[{ value: '', label: 'Choose a delegated identity…' }]}
+          candidates={delegated}
+          context={principals}
+          labelFor={(principal) => `${principalLabel(principal)} · ${principal.kind}`}
           onChange={(nextValue) => selectIdentity(nextValue)}
         />
       </label>
       {loading && <div className="axm-state"><Loader2 className="axm-spin" aria-hidden="true" /> Loading credentials…</div>}
       {!loading && principalId && credentials.length === 0 && <div className="axm-empty">No credentials on this identity.</div>}
       {!loading && credentials.length > 0 && (
+        <ScrollTable caption="Credentials">
         <div className="axm-table" role="table" aria-label="Credentials">
           <div className="axm-trow axm-trow--head" role="row">
             <span role="columnheader">Key</span><span role="columnheader">Scopes</span><span role="columnheader">State</span><span role="columnheader">Reveals</span><span role="columnheader">Action</span>
@@ -1773,6 +1810,7 @@ const RevealPanel: React.FC<{
             );
           })}
         </div>
+        </ScrollTable>
       )}
     </section>
   );
@@ -1829,6 +1867,7 @@ export const RemediationQueues: React.FC<{
           {queue.length === 0 ? (
             <div className="axm-empty">The remediation queue is empty.</div>
           ) : (
+            <ScrollTable caption="Remediation queue">
             <div className="axm-table" role="table" aria-label="Remediation queue">
               <div className="axm-trow axm-trow--head" role="row">
                 <span role="columnheader">Identity</span><span role="columnheader">Why it is here</span><span role="columnheader">Live credentials</span><span role="columnheader">Status</span>
@@ -1842,6 +1881,7 @@ export const RemediationQueues: React.FC<{
                 </div>
               ))}
             </div>
+            </ScrollTable>
           )}
         </>
       )}
@@ -1934,6 +1974,7 @@ export const GroupDirectoryBindings: React.FC<{
       {loading && <div className="axm-state"><Loader2 className="axm-spin" aria-hidden="true" /> Loading Groups…</div>}
       {!loading && groups.length === 0 && <div className="axm-empty">No Groups exist yet.</div>}
       {!loading && groups.length > 0 && (
+        <ScrollTable caption="Group directory bindings">
         <div className="axm-table axm-table--binding" role="table" aria-label="Group directory bindings">
           <div className="axm-trow axm-trow--binding axm-trow--head" role="row">
             <span role="columnheader">Group</span>
@@ -2017,6 +2058,7 @@ export const GroupDirectoryBindings: React.FC<{
             );
           })}
         </div>
+        </ScrollTable>
       )}
     </section>
   );
@@ -2278,6 +2320,7 @@ export const IdentityProviders: React.FC<{
         <div className="axm-empty">No Identity provider is configured. Sign-in uses passwords only.</div>
       )}
       {!loading && providers.length > 0 && (
+        <ScrollTable caption="Identity providers">
         <div className="axm-table axm-table--idp" role="table" aria-label="Identity providers">
           <div className="axm-trow axm-trow--idp axm-trow--head" role="row">
             <span role="columnheader">Provider</span>
@@ -2493,6 +2536,7 @@ export const IdentityProviders: React.FC<{
             );
           })()}
         </div>
+        </ScrollTable>
       )}
     </section>
   );

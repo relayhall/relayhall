@@ -3,7 +3,7 @@ import { usePlugins } from '../contexts/PluginContext';
 import { PluginFrame } from '../components/PluginFrame';
 import { MyPluginsPanel } from '../components/plugins/MyPluginsPanel';
 import { useAdminAudience } from '../hooks/useAdminAudience';
-import { deploymentPluginSettingsInAdministration } from '../config/adminNavigation';
+import { adminCatalogueVisible, deploymentPluginSettingsInAdministration } from '../config/adminNavigation';
 import type { PluginInfo, PluginSettingsEntry } from '../types/plugin';
 import './PluginSettingsPage.css';
 
@@ -51,7 +51,8 @@ function registeredEntries(plugins: PluginInfo[]): Array<{ plugin: PluginInfo; s
  * slice ADM-S4). The query is a link, never authority: an entry the registry
  * did not offer cannot mount a frame.
  */
-export function PluginSettingsEntries({ scopes, emptyText }: { scopes: readonly SettingScope[]; emptyText: string }) {
+export function PluginSettingsEntries({ scopes, emptyText, headingLevel = 3, canOpenAppearance = false }: { scopes: readonly SettingScope[]; emptyText: string; headingLevel?: 2 | 3; canOpenAppearance?: boolean }) {
+  const GroupHeading = headingLevel === 2 ? 'h2' : 'h3';
   const { plugins } = usePlugins();
   const [params, setParams] = useSearchParams();
   const entries = registeredEntries(plugins).filter(({ setting }) => scopes.includes(setting.scope));
@@ -62,7 +63,7 @@ export function PluginSettingsEntries({ scopes, emptyText }: { scopes: readonly 
     {scopes.map(scope => {
       const group = entries.filter(e => e.setting.scope === scope);
       return group.length > 0 && <section key={scope} aria-label={scope === 'personal' ? 'Personal plugin settings' : 'Deployment plugin settings'}>
-        <h3>{scope === 'personal' ? 'Personal — your account' : 'Deployment — shared configuration'}</h3>
+        <GroupHeading>{scope === 'personal' ? 'Personal — your account' : 'Deployment — shared configuration'}</GroupHeading>
         <ul className="plugin-settings-list">{group.map(({ plugin, setting }) => {
           const editability = settingEditability(setting);
           return <li key={plugin.name + ':' + setting.id}>
@@ -75,8 +76,13 @@ export function PluginSettingsEntries({ scopes, emptyText }: { scopes: readonly 
     })}
     {(params.has('plugin') || params.has('setting')) && !selected && <p role="status">This settings page is not available to this account.</p>}
     {selected && <section aria-label={selected.setting.label} className="plugin-settings-detail">
-      <h3>{selected.setting.label}</h3><p>{settingsEffect(selected.setting, selected.plugin.hostProxyAccess).scope}</p>
+      <GroupHeading>{selected.setting.label}</GroupHeading><p>{settingsEffect(selected.setting, selected.plugin.hostProxyAccess).scope}</p>
       <p>{selectedEditability ? selectedEditability.detail : settingsEffect(selected.setting, selected.plugin.hostProxyAccess).access}</p>
+      {selected.plugin.name === 'relayhall-orb' && canOpenAppearance && (
+        <p className="plugin-settings-appearance-link">
+          <Link to="/admin/appearance#orb-branding">Customize Orb logo &amp; colors in Administration → Appearance</Link>
+        </p>
+      )}
       <PluginFrame surface="embedded" key={selected.plugin.name + ':' + selected.setting.id} pluginName={selected.plugin.name} proxyPath={selected.setting.path} apiBase={import.meta.env.VITE_API_BASE_URL || '/api'} />
     </section>}
   </>;
@@ -122,6 +128,7 @@ export function PluginSettingsPage() {
     <PluginSettingsEntries
       scopes={inAdministration ? ['personal'] : ['personal', 'deployment']}
       emptyText="No plugin settings are available to this account. Installed plugins may not provide a settings page."
+      canOpenAppearance={adminCatalogueVisible('appearance', audience)}
     />
   </section>;
 }

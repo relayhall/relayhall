@@ -1,17 +1,26 @@
-import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useState, ReactNode } from 'react';
 import { setDeploymentAccentOverride } from '../utils/theme';
 import { RelayHallPublicConfig, DEFAULT_CONFIG, fetchConfig } from '../config/relayhall';
+import { auth } from '../utils/auth';
+import { loadAppearanceRuntime, type AppearanceRuntimeView } from '../services/appearance';
+import { applyAppearanceRuntime, canBypassCustomAssets } from '../utils/appearanceRuntime';
 
 interface RelayHallConfigContextType {
   config: RelayHallPublicConfig;
+  runtime: AppearanceRuntimeView | null;
+  safeAppearanceActive: boolean;
   loading: boolean;
   error: Error | null;
+  refreshConfig: () => Promise<void>;
 }
 
 const RelayHallConfigContext = createContext<RelayHallConfigContextType>({
   config: DEFAULT_CONFIG,
+  runtime: null,
+  safeAppearanceActive: false,
   loading: true,
   error: null,
+  refreshConfig: async () => {},
 });
 
 export function useRelayHallConfig() {
@@ -24,36 +33,53 @@ interface RelayHallConfigProviderProps {
 
 export function RelayHallConfigProvider({ children }: RelayHallConfigProviderProps) {
   const [config, setConfig] = useState<RelayHallPublicConfig>(DEFAULT_CONFIG);
+  const [runtime, setRuntime] = useState<AppearanceRuntimeView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
+  const safeAppearanceActive =
+    typeof window !== 'undefined' &&
+    canBypassCustomAssets(window.location.pathname, window.location.search).safeModeParam;
 
-  useEffect(() => {
-    async function loadConfig() {
-      try {
-        const fetchedConfig = await fetchConfig();
-        setConfig(fetchedConfig);
-        
-        // Only an EXPLICIT deployment accent override reaches CSS, and it is
-        // theme-aware (68b1e12f): applyTheme keeps it OUT of high-contrast,
-        // whose accent is part of that Theme's contrast contract. null means
-        // the Theme's own accent rules.
-        if (typeof fetchedConfig.accentColor === 'string' && fetchedConfig.accentColor.startsWith('#')) {
-          setDeploymentAccentOverride(fetchedConfig.accentColor);
-        }
-        
-        setLoading(false);
-      } catch (err) {
-        console.error('Error loading config:', err);
-        setError(err instanceof Error ? err : new Error('Unknown error'));
-        setLoading(false);
+  const refreshConfig = useCallback(async () => {
+    try {
+      const fetchedConfig = await fetchConfig();
+      setConfig(fetchedConfig);
+
+      // Only an EXPLICIT deployment accent override reaches CSS, and it is
+      // theme-aware (68b1e12f): applyTheme keeps it OUT of high-contrast,
+      // whose accent is part of that Theme's contrast contract. null clears
+      // any previous override so the Theme's own accent takes over.
+      const accent = typeof fetchedConfig.accentColor === 'string' && fetchedConfig.accentColor.startsWith('#')
+        ? fetchedConfig.accentColor
+        : null;
+      setDeploymentAccentOverride(accent);
+
+      const authenticated = auth.isAuthenticated();
+      const runtimeView = authenticated ? await loadAppearanceRuntime() : null;
+      setRuntime(runtimeView);
+      if (typeof window !== 'undefined') {
+        applyAppearanceRuntime(runtimeView, {
+          authenticated,
+          pathname: window.location.pathname,
+          search: window.location.search,
+        });
       }
-    }
 
-    loadConfig();
+      setError(null);
+      setLoading(false);
+    } catch (err) {
+      console.error('Error loading config:', err);
+      setError(err instanceof Error ? err : new Error('Unknown error'));
+      setLoading(false);
+    }
   }, []);
 
+  useEffect(() => {
+    void refreshConfig();
+  }, [refreshConfig]);
+
   return (
-    <RelayHallConfigContext.Provider value={{ config, loading, error }}>
+    <RelayHallConfigContext.Provider value={{ config, runtime, safeAppearanceActive, loading, error, refreshConfig }}>
       {children}
     </RelayHallConfigContext.Provider>
   );

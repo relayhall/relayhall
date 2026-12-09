@@ -546,16 +546,16 @@ describe('converted surfaces render kit controls with accessible names', () => {
  */
 const EXCEPTIONS: Record<string, { count: number; why: string }> = {
   'pages/TasksPage.tsx': {
-    count: 4,
-    why: 'two APG menu entries (role=menuitem, role=menuitemcheckbox), the mobile column tab strip, and the search toggle that owns a ref for focus return',
+    count: 6,
+    why: 'four APG menu entries (three role=menuitem including Archive details, one role=menuitemcheckbox), the mobile column tab strip, and the search toggle that owns a ref for focus return',
   },
   'pages/TaskDetailPage.tsx': {
-    count: 4,
-    why: 'three role=menuitem entries and the Timeline toggle which needs a forwarded ref for focus return; stacked-region navigation uses native destination links',
+    count: 17,
+    why: 'thirteen APG role=menuitem entries inside the overflow actions menu (three static Unarchive/Archive/Delete plus ten folded header actions: Copy Task ID, View context, Share, Copy link, Go to Timeline, Re-arm, Mark Stuck, Return with feedback; E1418; and on a phone Arm/Park and Claim Task, V-172 option A), the Timeline toggle, the compact Header v2 activity-status popover trigger which owns triggerRef for Escape focus return, and the disabled, inert, aria-hidden measuring copies of those two raw controls (a copy must carry the measured control own markup (E1418 fold ruler); its kit-button copies use the kit); stacked-region navigation uses native destination links',
   },
   'components/tasks/TaskCard.tsx': {
-    count: 4,
-    why: 'two structural controls (the board opener and drag handle are ref-managed under the board roving-tabindex contract and carry the data-task-id/onFocus hooks the routed return depends on; the map card opener is a link since E795) plus TWO CHIPS — project badge and tag — exempted by OWNER RULING de70a6dd R7, amendment 7-A1 on design 77950a97. Retirement removes the unsupported session link; it adds no exemption',
+    count: 2,
+    why: 'one structural control (the drag handle is ref-managed under the board roving-tabindex contract; the board opener, map card opener since E795, and project badge since E1489 are real <a> links) plus ONE CHIP — tag — exempted by OWNER RULING de70a6dd R7, amendment 7-A1 on design 77950a97. Retirement removes the unsupported session link and converts the project badge to a link; it adds no exemption',
   },
   'components/tasks/TaskCardMoveMenu.tsx': {
     count: 1,
@@ -614,7 +614,7 @@ describe('structural ratchet: the raw-control census (NOT the rendered proof)', 
   test('TaskCard retirement count rejects an additional raw JSX control',()=>{
     const file='components/tasks/TaskCard.tsx';
     const mutant=read(file)+'\nexport const CensusMutation = () => <button type="button">Extra control</button>;\n';
-    expect(()=>assertCount(mutant,file,EXCEPTIONS[file].count)).toThrow('has 5 raw');
+    expect(()=>assertCount(mutant,file,EXCEPTIONS[file].count)).toThrow('has 3 raw');
   });
 });
 

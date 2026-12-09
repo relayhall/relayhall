@@ -6,7 +6,10 @@ import { personalityService } from '../services/PersonalityService';
 import { AuthRequest } from '../middleware/auth';
 import { resolveActorRole } from '../utils/taskAutomationRole';
 import { resolveIssuerAuthority } from '../utils/credentialAuthority';
-import { filterAuthorizedResources } from '../middleware/sharedAuthorization';
+import { actorFromRequest, authorizedListScope, filterAuthorizedResources } from '../middleware/sharedAuthorization';
+import { taskManagerDB as taskManager } from '../services/TaskManagerDB';
+import { telemetryReadScopeFor } from '../services/TelemetryReadScope';
+import { scopesSatisfy } from '../utils/scopeMap';
 
 const router = Router();
 
@@ -60,6 +63,67 @@ router.get('/', async (req: AuthRequest, res: Response) => {
   }
 });
 
+/** The most linked rows one detail read returns (each list). */
+const LINKED_LIMIT = 50;
+
+/**
+ * `linkedTasks` (card 9e40f835): the Tasks naming this Personality that THIS
+ * caller may read, and nothing about the others. They are read through
+ * `TaskManagerDB.queryReadableTasks`, the Task list's own admission (card
+ * fc7ebe9f): the shared Task read predicate is a conjunct of the query's WHERE,
+ * before the ORDER BY and the LIMIT, so a hidden Task is ABSENT - it takes no
+ * place in the window, moves no row and is counted nowhere. Without
+ * `tasks:read` (the scope every Task read rides) the list is empty, as the
+ * Sessions list's `linkedTasks` is. The row-form narrowing is the same second,
+ * defensive check GET /tasks keeps. The row shape is the one this route has
+ * always returned.
+ */
+/** A linked Task as this route answers it: a summary row that names no other
+ *  Task (no relation field), so the Task answer census can see it is not a
+ *  whole Task (card ccd3939c, V-84 K1: an `unknown` answer is judged by name). */
+interface LinkedTaskRow {
+  id: string;
+  title: string;
+  status: string;
+  priority: string;
+  project: string | null;
+  created_at: unknown;
+  completed_at: unknown;
+}
+
+async function linkedTasksFor(req: AuthRequest, personalityId: string): Promise<LinkedTaskRow[]> {
+  if (!scopesSatisfy(req.scopes, 'tasks:read')) return [];
+  const admitted = await taskManager.queryReadableTasks(
+    { personalityId, includeArchived: true, limit: LINKED_LIMIT },
+    authorizedListScope(req, 'task', 'read'),
+  );
+  const readable = await filterAuthorizedResources(req, 'read', admitted, (task) => ({ type: 'task', id: task.id }));
+  return readable.map((task: any): LinkedTaskRow => ({
+    id: task.id,
+    title: task.title,
+    status: task.status,
+    priority: task.priority,
+    project: task.project ?? null,
+    created_at: task.created,
+    completed_at: task.completedAt ?? null,
+  }));
+}
+
+/**
+ * `linkedSessions` (card 9e40f835): agent sessions are telemetry, so they are
+ * read as every telemetry read is - under `services:read`, the read scope the
+ * telemetry surfaces ride (there is no `telemetry:read`, `utils/scopeMap.ts`),
+ * and narrowed to the caller's own Account subtree by `TelemetryReadScope`
+ * (root reads all). A caller without that standing gets an empty list, the
+ * same bytes as a Personality no session used.
+ */
+async function linkedSessionsFor(req: AuthRequest, personalityId: string): Promise<unknown[]> {
+  if (!scopesSatisfy(req.scopes, 'services:read')) return [];
+  const scope = telemetryReadScopeFor(req.authorizationActor ?? actorFromRequest(req));
+  if (!scope) return [];
+  return personalityService.getLinkedSessions(personalityId, scope);
+}
+
 /** GET /personalities/:id — full detail including content */
 router.get('/:id', async (req: AuthRequest, res: Response) => {
   try {
@@ -76,8 +140,8 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
     }
 
     const [sessions, tasks] = await Promise.all([
-      personalityService.getLinkedSessions(type.id),
-      personalityService.getLinkedTasks(type.id),
+      linkedSessionsFor(req, type.id),
+      linkedTasksFor(req, type.id),
     ]);
 
     res.json({ success: true, personality: type, linkedSessions: sessions, linkedTasks: tasks });

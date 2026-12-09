@@ -301,6 +301,7 @@ router.post('/token', async (req: Request, res: Response): Promise<void> => {
         callingSourceCredentialId: probe.credentialId,
         callingSourceScopes: probe.scopes ?? [],
         requestedScopes,
+        audience: body.audience,
         ttlSeconds: body.ttl_seconds,
       });
       const expiresIn = Math.max(1, Math.floor((new Date(minted.expiresAt).getTime() - Date.now()) / 1000));
@@ -312,6 +313,8 @@ router.post('/token', async (req: Request, res: Response): Promise<void> => {
         token_type: 'Bearer',
         expires_in: expiresIn,
         scope: minted.scopes.join(' '),
+        audience: minted.audienceServiceId ?? 'board',
+        audience_kind: minted.audienceKind,
         project_filter_ids: minted.projectFilterIds,
         venue_ref: minted.venueRef,
         clearance_epoch: minted.clearanceEpoch,

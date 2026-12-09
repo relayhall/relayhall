@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Loader2, Network } from 'lucide-react';
+import { Loader2, Network, Search, X } from 'lucide-react';
 import { Button } from '../components/Button';
 import { authenticatedFetch } from '../utils/auth';
 import { readJson } from '../components/access/accessShared';
@@ -10,8 +10,11 @@ import { adminAudienceFrom } from '../config/adminNavigation';
 import { formatDateTime } from '../utils/dateFormat';
 import { GroupDirectoryBindings, IdentityProviders } from './AccessManagerPage';
 import './AdministrationPages.css';
+import { ScrollTable } from '../components/ui/ScrollTable';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
+const DIRECTORY_CATALOG_LIMIT = 25;
+const CATALOG_SEARCH_DEBOUNCE_MS = 250;
 
 /**
  * DIRECTORY - the admin lens's first section (RH-LENSES-d, card 4e159741;
@@ -65,6 +68,12 @@ interface SyncRow {
 /** A section the server answered, refused (root ceiling: not shown), or failed to answer. */
 type Section<T> = { state: 'loading' } | { state: 'ready'; rows: T[] } | { state: 'refused' } | { state: 'failed'; message: string };
 
+type CatalogSection =
+  | { state: 'loading' }
+  | { state: 'ready'; rows: CatalogRow[]; total: number; hasMore: boolean; nextOffset: number | null; loadingMore: boolean }
+  | { state: 'refused' }
+  | { state: 'failed'; message: string };
+
 async function readSection<T>(path: string, field: string): Promise<Section<T>> {
   try {
     const response = await authenticatedFetch(`${API_BASE}${path}`);
@@ -86,25 +95,106 @@ export const DirectoryPage: React.FC = () => {
   const rootEditors = !identityLoading && adminAudienceFrom({ me, scopes, settingsSurfaces }, false).canManage;
   const [providers, setProviders] = useState<Section<ProviderRow>>({ state: 'loading' });
   const [sync, setSync] = useState<Section<SyncRow>>({ state: 'loading' });
-  const [catalog, setCatalog] = useState<Section<CatalogRow>>({ state: 'loading' });
+  const [catalog, setCatalog] = useState<CatalogSection>({ state: 'loading' });
+  const [catalogQuery, setCatalogQuery] = useState('');
+  const [debouncedCatalogQuery, setDebouncedCatalogQuery] = useState('');
+  const catalogSeqRef = useRef(0);
   const [using, setUsing] = useState<CatalogRow | null>(null);
   const [groupName, setGroupName] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    const [p, s, c] = await Promise.all([
+  useEffect(() => {
+    const trimmed = catalogQuery.trim();
+    if (!trimmed) {
+      setDebouncedCatalogQuery('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedCatalogQuery(trimmed), CATALOG_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [catalogQuery]);
+
+  const loadHealthSections = useCallback(async () => {
+    const [p, s] = await Promise.all([
       readSection<ProviderRow>('/identity-providers', 'identityProviders'),
       readSection<SyncRow>('/groups/directory-sync', 'providers'),
-      readSection<CatalogRow>('/directory-group-references', 'references'),
     ]);
     setProviders(p);
     setSync(s);
-    setCatalog(c);
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  const loadCatalog = useCallback(async (offset: number, q: string, append: boolean) => {
+    const seq = ++catalogSeqRef.current;
+    if (append) {
+      setCatalog((prev) => (prev.state === 'ready' ? { ...prev, loadingMore: true } : prev));
+    }
+    try {
+      const params = new URLSearchParams({
+        limit: String(DIRECTORY_CATALOG_LIMIT),
+        offset: String(offset),
+      });
+      if (q) params.set('q', q);
+      const response = await authenticatedFetch(`${API_BASE}/directory-group-references?${params.toString()}`);
+      if (seq !== catalogSeqRef.current) return;
+      if (response.status === 403 || response.status === 404) {
+        setCatalog({ state: 'refused' });
+        return;
+      }
+      const data = await readJson(response);
+      if (seq !== catalogSeqRef.current) return;
+      const incoming = Array.isArray(data.references) ? (data.references as CatalogRow[]) : [];
+      const hasMore = Boolean(data.hasMore);
+      const nextOffset = typeof data.nextOffset === 'number'
+        ? data.nextOffset
+        : (hasMore ? offset + incoming.length : null);
+      setCatalog((prev) => {
+        if (append && prev.state === 'ready') {
+          const seen = new Set(prev.rows.map((row) => row.id));
+          const merged = [...prev.rows];
+          for (const row of incoming) {
+            if (!seen.has(row.id)) {
+              seen.add(row.id);
+              merged.push(row);
+            }
+          }
+          return {
+            state: 'ready',
+            rows: merged,
+            total: typeof data.total === 'number' ? data.total : merged.length,
+            hasMore,
+            nextOffset,
+            loadingMore: false,
+          };
+        }
+        return {
+          state: 'ready',
+          rows: incoming,
+          total: typeof data.total === 'number' ? data.total : incoming.length,
+          hasMore,
+          nextOffset,
+          loadingMore: false,
+        };
+      });
+    } catch (caught) {
+      if (seq !== catalogSeqRef.current) return;
+      if (append) {
+        setCatalog((prev) => (prev.state === 'ready' ? { ...prev, loadingMore: false } : prev));
+        setError(caught instanceof Error ? caught.message : 'The board did not answer');
+      } else {
+        setCatalog({ state: 'failed', message: caught instanceof Error ? caught.message : 'The board did not answer' });
+      }
+    }
+  }, []);
+
+  useEffect(() => { void loadHealthSections(); }, [loadHealthSections]);
+  useEffect(() => { void loadCatalog(0, debouncedCatalogQuery, false); }, [loadCatalog, debouncedCatalogQuery]);
+
+  const loadMoreCatalog = () => {
+    if (catalog.state !== 'ready' || !catalog.hasMore || catalog.loadingMore) return;
+    const offset = catalog.nextOffset ?? catalog.rows.length;
+    void loadCatalog(offset, debouncedCatalogQuery, true);
+  };
 
   const providerName = useMemo(() => {
     const names = new Map<string, string>();
@@ -139,7 +229,7 @@ export const DirectoryPage: React.FC = () => {
       setNotice(`Created the group "${data.groupName}" from ${using.externalGroupRef}, with ${data.memberCountApplied} `
         + `${data.memberCountApplied === 1 ? 'member' : 'members'}.`);
       setUsing(null);
-      await load();
+      await Promise.all([loadHealthSections(), loadCatalog(0, debouncedCatalogQuery, false)]);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'The group could not be created');
     } finally {
@@ -194,6 +284,7 @@ export const DirectoryPage: React.FC = () => {
             <p className="admin-page-empty">No directory has synchronised yet. A sign-in that carries groups, or a SCIM push, records the first sync.</p>
           )}
           {sync.state === 'ready' && sync.rows.length > 0 && (
+            <ScrollTable caption="Last successful sync per directory">
             <table className="admin-page-table">
               <caption className="admin-page-caption">Last successful sync per directory</caption>
               <thead><tr><th scope="col">Directory</th><th scope="col">Last success</th><th scope="col">State</th></tr></thead>
@@ -212,6 +303,7 @@ export const DirectoryPage: React.FC = () => {
                 ))}
               </tbody>
             </table>
+            </ScrollTable>
           )}
         </section>
       )}
@@ -221,7 +313,43 @@ export const DirectoryPage: React.FC = () => {
         {catalog.state === 'loading' && <p className="admin-page-muted"><Loader2 className="admin-page-spin" aria-hidden="true" /> Loading…</p>}
         {catalog.state === 'failed' && <p className="admin-page-error" role="alert">{catalog.message}</p>}
         {catalog.state === 'refused' && <p className="admin-page-empty">There are no directory groups to show here.</p>}
-        {catalog.state === 'ready' && catalog.rows.length === 0 && (
+        {catalog.state === 'ready' && (catalog.rows.length > 0 || catalog.total > 0 || catalogQuery.trim().length > 0) && (
+          <div className="admin-catalog-toolbar">
+            <div className="admin-catalog-search">
+              <Search size={16} aria-hidden="true" />
+              <input
+                type="text"
+                value={catalogQuery}
+                onChange={(event) => setCatalogQuery(event.target.value)}
+                placeholder="Search directory groups…"
+                aria-label="Search directory groups"
+              />
+              {catalogQuery && (
+                <button
+                  type="button"
+                  className="admin-catalog-search-clear"
+                  aria-label="Clear directory group search"
+                  onClick={() => { setCatalogQuery(''); setDebouncedCatalogQuery(''); }}
+                >
+                  <X size={16} />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+        {catalog.state === 'ready' && catalog.rows.length === 0 && catalogQuery.trim().length > 0 && (
+          <div className="admin-page-empty">
+            <p>No directory groups match your search.</p>
+            <Button
+              variant="secondary"
+              size="compact"
+              onClick={() => { setCatalogQuery(''); setDebouncedCatalogQuery(''); }}
+            >
+              Clear search
+            </Button>
+          </div>
+        )}
+        {catalog.state === 'ready' && catalog.rows.length === 0 && catalogQuery.trim().length === 0 && (
           <div className="admin-page-empty">
             <p><strong>No directory groups to show.</strong></p>
             <p>
@@ -232,49 +360,77 @@ export const DirectoryPage: React.FC = () => {
           </div>
         )}
         {catalog.state === 'ready' && catalog.rows.length > 0 && (
-          <table className="admin-page-table">
-            <caption className="admin-page-caption">Every directory group the board has seen, with how many people carry it</caption>
-            <thead>
-              <tr>
-                <th scope="col">Directory group</th>
-                <th scope="col">Identity provider</th>
-                <th scope="col">People</th>
-                <th scope="col">Seen through</th>
-                <th scope="col">Last seen</th>
-                <th scope="col">Board group</th>
-              </tr>
-            </thead>
-            <tbody>
-              {catalog.rows.map((row) => (
-                <tr key={row.id}>
-                  <td>
-                    {row.displayName && <span className="admin-page-name">{row.displayName}</span>}
-                    <code className="admin-page-ref">{row.externalGroupRef}</code>
-                  </td>
-                  <td>{providerName(row.identityProviderId)}</td>
-                  <td>{row.memberCount}</td>
-                  <td>{row.sources.join(', ') || 'retained'}</td>
-                  <td>{when(row.lastSeenAt)}</td>
-                  <td>
-                    {row.boundGroupName
-                      ? <Link to="/admin/groups">{row.boundGroupName}</Link>
-                      : lenses.admin
-                        ? (
-                          <Button
-                            size="compact"
-                            variant="secondary"
-                            onClick={() => startUsing(row)}
-                            ariaLabel={`Use the directory group ${row.displayName ?? row.externalGroupRef}`}
-                          >
-                            Use this group
-                          </Button>
-                        )
-                        : <span className="admin-page-muted">Not used</span>}
-                  </td>
+          <>
+            <ScrollTable caption="Directory groups">
+            <table className="admin-page-table">
+              <caption className="admin-page-caption">Every directory group the board has seen, with how many people carry it</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Directory group</th>
+                  <th scope="col">Identity provider</th>
+                  <th scope="col">People</th>
+                  <th scope="col">Seen through</th>
+                  <th scope="col">Last seen</th>
+                  <th scope="col">Board group</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {catalog.rows.map((row) => (
+                  <tr key={row.id}>
+                    <td>
+                      {row.displayName && <span className="admin-page-name">{row.displayName}</span>}
+                      <code className="admin-page-ref">{row.externalGroupRef}</code>
+                    </td>
+                    <td>{providerName(row.identityProviderId)}</td>
+                    <td>{row.memberCount}</td>
+                    <td>{row.sources.join(', ') || 'retained'}</td>
+                    <td>{when(row.lastSeenAt)}</td>
+                    <td>
+                      {row.boundGroupName
+                        ? <Link to="/admin/groups">{row.boundGroupName}</Link>
+                        : lenses.admin
+                          ? (
+                            <Button
+                              size="compact"
+                              variant="secondary"
+                              onClick={() => startUsing(row)}
+                              ariaLabel={`Use the directory group ${row.displayName ?? row.externalGroupRef}`}
+                            >
+                              Use this group
+                            </Button>
+                          )
+                          : <span className="admin-page-muted">Not used</span>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </ScrollTable>
+            <div className="admin-catalog-pagination">
+              {catalog.hasMore ? (() => {
+                const remaining = Math.max(0, catalog.total - catalog.rows.length);
+                return (
+                  <Button
+                    variant="secondary"
+                    size="standard"
+                    fullWidth
+                    ariaDisabled={catalog.loadingMore}
+                    onClick={loadMoreCatalog}
+                  >
+                    {catalog.loadingMore
+                      ? 'Loading more directory groups…'
+                      : remaining > 0
+                        ? `Load more directory groups (showing ${catalog.rows.length} of ${catalog.total} — ${remaining} remaining)`
+                        : `Load more directory groups (showing ${catalog.rows.length} of ${catalog.total})`}
+                  </Button>
+                );
+              })() : (
+                <span className="admin-catalog-status">
+                  Showing {catalog.rows.length} of {catalog.total} directory groups
+                </span>
+              )}
+            </div>
+          </>
         )}
         {using && (
           <form className="admin-page-form" onSubmit={bindReference} aria-labelledby="directory-use-heading">

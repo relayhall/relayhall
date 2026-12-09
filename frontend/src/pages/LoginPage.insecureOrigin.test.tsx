@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { render, screen, cleanup } from '@testing-library/react';
+import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 
 import { LoginPage } from './LoginPage';
 import { DEFAULT_CONFIG, RelayHallPublicConfig } from '../config/relayhall';
+import { auth } from '../utils/auth';
 
 /**
  * SIGN-IN ON AN ORIGIN THE BROWSER DOES NOT TRUST.
@@ -25,7 +26,7 @@ import { DEFAULT_CONFIG, RelayHallPublicConfig } from '../config/relayhall';
 vi.mock('../utils/auth', () => ({
   auth: {
     login: vi.fn(), loginWithAccount: vi.fn(), completeFirstRun: vi.fn(),
-    startSso: vi.fn(), isAuthenticated: () => false,
+    clearToken: vi.fn(), startSso: vi.fn(), isAuthenticated: () => false,
   },
 }));
 
@@ -53,6 +54,10 @@ function browserSays(secure: boolean | undefined) {
 
 afterEach(() => {
   mockConfig.current = null;
+  vi.mocked(auth.login).mockReset();
+  vi.mocked(auth.loginWithAccount).mockReset();
+  vi.mocked(auth.completeFirstRun).mockReset();
+  vi.mocked(auth.clearToken).mockReset();
   // jsdom itself defines no isSecureContext; restore exactly that.
   delete (window as unknown as Record<string, unknown>).isSecureContext;
   cleanup();
@@ -94,6 +99,46 @@ describe('the login form', () => {
     render(<LoginPage onLoginSuccess={vi.fn()} />);
     expect(screen.queryByText(NOTICE)).not.toBeInTheDocument();
   });
+
+  test('warns when SSO is enabled on an insecure origin', () => {
+    mockConfig.current = {
+      ...DEFAULT_CONFIG,
+      auth: { ...DEFAULT_CONFIG.auth, sessions: false, sso: { enabled: true, displayName: 'Corp SSO' }, firstRun: false },
+    };
+    browserSays(false);
+    render(<LoginPage onLoginSuccess={vi.fn()} />);
+    expect(screen.getByRole('alert')).toHaveTextContent(NOTICE);
+  });
+
+  test('explains the dropped Secure cookie instead of looping on Account login', async () => {
+    mockConfig.current = withAuth(true, false);
+    browserSays(false);
+    vi.mocked(auth.loginWithAccount).mockResolvedValue({ success: true });
+    const onLoginSuccess = vi.fn();
+    render(<LoginPage onLoginSuccess={onLoginSuccess} />);
+
+    fireEvent.change(screen.getByLabelText('Account'), { target: { value: 'ada' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'her-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Login' }));
+
+    await waitFor(() => expect(auth.loginWithAccount).toHaveBeenCalledWith('ada', 'her-password'));
+    expect(onLoginSuccess).not.toHaveBeenCalled();
+    expect(auth.clearToken).toHaveBeenCalled();
+    expect(screen.getByText(/dropped the Secure session cookie/i)).toBeInTheDocument();
+  });
+
+  test('still allows deployment password break-glass login on an insecure origin', async () => {
+    mockConfig.current = withAuth(true, false);
+    browserSays(false);
+    vi.mocked(auth.login).mockResolvedValue({ success: true });
+    const onLoginSuccess = vi.fn();
+    render(<LoginPage onLoginSuccess={onLoginSuccess} />);
+
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'deployment-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Login' }));
+
+    await waitFor(() => expect(onLoginSuccess).toHaveBeenCalled());
+  });
 });
 
 describe('the first-run step', () => {
@@ -114,5 +159,23 @@ describe('the first-run step', () => {
     render(<LoginPage onLoginSuccess={vi.fn()} />);
     expect(screen.getByRole('button', { name: 'Create the first administrator' })).toBeInTheDocument();
     expect(screen.queryByText(NOTICE)).not.toBeInTheDocument();
+  });
+
+  test('confirms administrator creation without entering a 401 loop on an insecure origin', async () => {
+    mockConfig.current = withAuth(true, true);
+    browserSays(false);
+    vi.mocked(auth.completeFirstRun).mockResolvedValue({ success: true });
+    const onLoginSuccess = vi.fn();
+    render(<LoginPage onLoginSuccess={onLoginSuccess} />);
+
+    fireEvent.change(screen.getByLabelText('Account name'), { target: { value: 'ada' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'a-long-enough-password' } });
+    fireEvent.change(screen.getByLabelText('Confirm password'), { target: { value: 'a-long-enough-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create the first administrator' }));
+
+    await waitFor(() => expect(auth.completeFirstRun).toHaveBeenCalledWith('ada', '', 'a-long-enough-password'));
+    expect(onLoginSuccess).not.toHaveBeenCalled();
+    expect(auth.clearToken).toHaveBeenCalled();
+    expect(screen.getByRole('status')).toHaveTextContent(/Administrator account created/i);
   });
 });

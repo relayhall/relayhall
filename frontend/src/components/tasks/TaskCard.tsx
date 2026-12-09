@@ -1,7 +1,8 @@
 import { activityApplies } from '../../hooks/useTaskActivity';
 import type { TaskAgentWrite } from '../../hooks/useTaskAgentWrites';
 import { TaskAgentWriteLine, agentWriteTitle, agentWriteWords } from './TaskAgentWriteLine';
-import { sessionLineApplies, type TaskSessionActivity } from '../../hooks/useTaskSessionActivity';
+import { activeWorkSessionCount, sessionLineApplies, type TaskSessionActivity } from '../../hooks/useTaskSessionActivity';
+import { classifyMapActivityGlow } from '../map/mapActivityGlow';
 import { TaskSessionLine, formatTokenSpend, sessionActivityWords, sessionProducts, sinceLastSeen } from './TaskSessionLine';
 import { formatElapsed } from '../../utils/dateFormat';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
@@ -13,6 +14,7 @@ import { captureTaskBoardOrigin } from '../../utils/taskBoardNavigation';
 import { dueTone, formatDateTimeLong, formatRelativeDue } from '../../utils/dateFormat';
 import { PersonalityBadge } from '../PersonalityBadge';
 import { VerificationNoneBadge } from './VerificationNoneBadge';
+import { NeedsAdjustmentBadge } from './RoleNeedsAdjustmentNotice';
 import { PrincipalAvatar } from '../PrincipalAvatar';
 import type { Principal } from '../../types/task';
 import { openInPlace, useRouteHref } from '../../utils/openInPlace';
@@ -46,6 +48,8 @@ interface TaskCardProps {
    *  (and a count when more than one is active) at every zoom, and the
    *  products and token spend, or the stale nudge, at close zoom. */
   mapSessions?: TaskSessionActivity | null;
+  /** Map density only: synchronized clock timestamp for deterministic glow timeout transitions. */
+  mapGlowNowMs?: number;
   /** Map density only (§3): subtask progress for the tile bar; per-state
    *  counts draw it with Task detail's segments (E795). */
   mapProgress?: { done: number; total: number; byStatus?: Partial<Record<string, number>> | null } | null;
@@ -128,6 +132,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
   density = 'board',
   mapAgent = null,
   mapSessions = null,
+  mapGlowNowMs,
   mapProgress = null,
   mapDetail = null,
   onOpen,
@@ -173,6 +178,8 @@ export const TaskCard: React.FC<TaskCardProps> = ({
     captureTaskBoardOrigin(task.id, `${location.pathname}${location.search}`);
     navigate(`/tasks/${task.id}`);
   };
+  const routeHref = useRouteHref();
+  const taskHref = routeHref(`/tasks/${encodeURIComponent(task.id)}`);
 
   // Legacy board deep links resolve against loaded cards, then replace with the
   // canonical full-UUID page route. No modal state survives this handoff.
@@ -259,24 +266,56 @@ export const TaskCard: React.FC<TaskCardProps> = ({
   // EXACTLY ONE real opener (the stretched link): the <article> carries no
   // role and no onClick, so the tile is a single tab stop with one name.
   if (density === 'map-tile' || density === 'map-detail') {
-    const mapWords = mapWrite ? agentWriteWords(mapWrite) : null;
-    const sessionWords = mapSession ? sessionActivityWords(mapSession) : null;
-    const sessionSince = mapSession ? sinceLastSeen(mapSession) : null;
+    const glow = classifyMapActivityGlow({
+      status: task.status,
+      mapSession: mapSessions,
+      mapWrite: mapAgent,
+      nodeAgent: (task as { agent?: string | null }).agent ?? null,
+      updatedAt: task.updated ?? null,
+      nowMs: mapGlowNowMs,
+    });
+    const isAgentActive = glow.tier !== 'none';
+    const rawSession = mapSessions && mapSessions.sessions.length > 0 ? mapSessions : null;
+    const displaySession = mapSession ?? (glow.tier !== 'none' ? rawSession : null);
+    const displayWrite = mapWrite ?? (glow.tier === 'api-write' && mapAgent && mapAgent.state !== 'none' ? mapAgent : null);
+    const mapWords = displayWrite ? agentWriteWords(displayWrite) : null;
+    const sessionWords = displaySession ? sessionActivityWords(displaySession) : null;
+    const sessionSince = displaySession ? sinceLastSeen(displaySession) : null;
     // Close zoom: the products and the token spend while a session runs, the
     // nudge when every linked session went stale, the line's words otherwise.
-    const sessionClose = !mapSession || !sessionWords ? null
-      : mapSession.activeCount > 0
-        ? [sessionProducts(mapSession).join(', '),
-          mapSession.totals.allTokens === null ? null : `${formatTokenSpend(mapSession.totals.allTokens)} tok`]
+    const mapWorkActiveCount = activeWorkSessionCount(displaySession);
+    const mapHasWorkActive = glow.tier === 'working' && mapWorkActiveCount > 0;
+    const sessionClose = !displaySession || !sessionWords ? null
+      : mapHasWorkActive
+        ? [sessionProducts(displaySession).join(', '),
+          displaySession.totals.allTokens === null ? null : `${formatTokenSpend(displaySession.totals.allTokens)} tok`]
           .filter(Boolean).join(' · ')
-        : mapSession.needsAttention
+        : displaySession.needsAttention
           ? `Stale ${sessionSince === null ? '' : `${formatElapsed(sessionSince)} `}· needs nudge`
-          : sessionWords.sentence;
-    const slotSentence = sessionWords ? sessionWords.sentence : mapWords ? mapWords.sentence : null;
+          : glow.tier === 'api-write'
+            ? [`API write · ${glow.label ?? sessionProducts(displaySession).join(', ')}`,
+              displaySession.totals.allTokens === null ? null : `${formatTokenSpend(displaySession.totals.allTokens)} tok`]
+              .filter(Boolean).join(' · ')
+            : displaySession.activeCount > 0 || glow.tier === 'api-read'
+              ? [`Referenced · ${sessionProducts(displaySession).join(', ')}`,
+                displaySession.totals.allTokens === null ? null : `${formatTokenSpend(displaySession.totals.allTokens)} tok`]
+                .filter(Boolean).join(' · ')
+              : sessionWords.sentence;
+    const slotSentence = sessionWords ? sessionWords.sentence : mapWords ? mapWords.sentence : glow.label;
+    const pillTierClass = glow.tier === 'working'
+      ? ''
+      : glow.tier === 'api-write'
+        ? ' task-card-map-agent--api-write'
+        : glow.tier === 'api-read'
+          ? ' task-card-map-agent--api-read'
+          : ' task-card-map-agent--quiet';
+    const dotHollow = glow.tier === 'none';
     return (
       <article
         className={`task-card task-card-compact task-card--${density} ${getPriorityClass()}`}
         data-status={task.status}
+        data-agent-active={isAgentActive ? 'true' : 'false'}
+        data-agent-glow={glow.tier}
       >
         {/* E795: a real link to the Task's page, so middle-click, Ctrl/Cmd+click
             and "Open link in new tab" work; a plain click still opens in place.
@@ -289,18 +328,18 @@ export const TaskCard: React.FC<TaskCardProps> = ({
         {/* The agent-write badge is deliberately the FIRST child and lives
             OUTSIDE the faded content: §3 says it survives every zoom, so
             it must not be part of what the far detail band fades out. */}
-        {mapSession && sessionWords ? (
+        {displaySession && sessionWords ? (
           <span
-            className={`task-card-map-agent${mapSession.activeCount > 0 ? '' : ' task-card-map-agent--quiet'}`}
-            data-state={mapSession.state}
+            className={`task-card-map-agent${pillTierClass}`}
+            data-state={glow.tier === 'working' ? 'active' : glow.tier !== 'none' ? glow.tier : displaySession.activeCount > 0 ? 'idle' : displaySession.state}
             data-sessions=""
             title={sessionWords.sentence}
           >
-            <span className={`task-card-map-agent-dot${mapSession.activeCount > 0 ? '' : ' task-card-map-agent-dot--hollow'}`} aria-hidden="true" />
+            <span className={`task-card-map-agent-dot${dotHollow ? ' task-card-map-agent-dot--hollow' : ''}`} aria-hidden="true" />
             {/* The count survives every zoom with the dot, and only when more
-                than one linked session is active. */}
-            {mapSession.activeCount > 1 ? (
-              <span className="task-card-map-agent-count" aria-hidden="true">{mapSession.activeCount}</span>
+                than one linked work session is active. */}
+            {mapWorkActiveCount > 1 ? (
+              <span className="task-card-map-agent-count" aria-hidden="true">{mapWorkActiveCount}</span>
             ) : null}
             <span className={`task-card-map-agent-name${contracted(!mapDetail || mapDetail.agentName)}`} aria-hidden="true">
               {sessionClose}
@@ -308,13 +347,13 @@ export const TaskCard: React.FC<TaskCardProps> = ({
             <span className="sr-only">{sessionWords.sentence}</span>
           </span>
         ) : null}
-        {!mapSession && mapWrite && mapWords ? (
+        {!displaySession && displayWrite && mapWords ? (
           <span
-            className={`task-card-map-agent${mapWrite.state === 'active' ? '' : ' task-card-map-agent--quiet'}`}
-            data-state={mapWrite.state}
-            title={agentWriteTitle(mapWrite, mapWords) ?? mapWords.sentence}
+            className={`task-card-map-agent${glow.tier === 'api-write' ? ' task-card-map-agent--api-write' : glow.tier === 'working' ? '' : ' task-card-map-agent--quiet'}`}
+            data-state={displayWrite.state}
+            title={agentWriteTitle(displayWrite, mapWords) ?? mapWords.sentence}
           >
-            <span className={`task-card-map-agent-dot${mapWrite.state === 'active' ? '' : ' task-card-map-agent-dot--hollow'}`} aria-hidden="true" />
+            <span className={`task-card-map-agent-dot${glow.tier === 'none' ? ' task-card-map-agent-dot--hollow' : ''}`} aria-hidden="true" />
             {/* The DOT is ungated (§3: it survives every zoom); only the
                 WORDS are close-only, and the table decides that — not CSS.
                 The label inside them is the server's text, rendered as text. */}
@@ -322,6 +361,19 @@ export const TaskCard: React.FC<TaskCardProps> = ({
               {mapWords.sentence}
             </span>
             <span className="sr-only">{mapWords.exact ? `${mapWords.sentence}, last write ${mapWords.exact}` : mapWords.sentence}</span>
+          </span>
+        ) : null}
+        {!displaySession && !displayWrite && glow.tier === 'working' && glow.label ? (
+          <span
+            className="task-card-map-agent"
+            data-state="active"
+            title={glow.label}
+          >
+            <span className="task-card-map-agent-dot" aria-hidden="true" />
+            <span className={`task-card-map-agent-name${contracted(!mapDetail || mapDetail.agentName)}`} aria-hidden="true">
+              {glow.label}
+            </span>
+            <span className="sr-only">{glow.label}</span>
           </span>
         ) : null}
         <p className={`task-card-title-compact${contracted(!mapDetail || mapDetail.title)}`}>
@@ -407,29 +459,35 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           <GripVertical size={16} aria-hidden="true" />
         </button>
 
-        {/* Stretched open surface: a non-interactive overlay forwarding to the
-            opener's action. The accessibility tree keeps exactly ONE named
-            opener (the title button); this adds no role and no tab stop. */}
-        <span
+        {/* Stretched open surface (E1191 S-LINKS): the same address as the
+            title link, so middle-click, Ctrl/Cmd+click and "Open link in new
+            tab" work anywhere on the card body, as on the Map (E795). It is
+            hidden from the accessibility tree and out of the tab order, so
+            the tree keeps exactly ONE named opener (the title link). */}
+        <a
+          href={taskHref}
           className="task-card-open-surface"
           aria-hidden="true"
-          onClick={openTask}
+          tabIndex={-1}
+          draggable={false}
+          onClick={event => openInPlace(event, openTask)}
         />
         {/* Compact Card Content */}
         <div className="task-card-compact-header">
           {/* Title (1 line, truncated) */}
           <h3 className="task-card-title-compact">
-            <button
-              type="button"
+            <a
+              href={taskHref}
               className="task-card-open-button"
               data-task-id={task.id}
               aria-label={`Open task: ${task.title}`}
               tabIndex={openerTabbable ? 0 : -1}
+              draggable={false}
               onFocus={() => onOpenerFocus?.(task.id)}
-              onClick={openTask}
+              onClick={event => openInPlace(event, openTask)}
             >
               {task.title}
-            </button>
+            </a>
           </h3>
           
           {/* Header Icons: Auto-start, Blocked/NeedsReview */}
@@ -472,18 +530,18 @@ export const TaskCard: React.FC<TaskCardProps> = ({
 
         {/* Project Badge — before tags */}
         {task.project && (
-          <button
-            type="button"
+          <a
+            href={routeHref(`/projects?open=${encodeURIComponent(task.project!)}`)}
             className="task-card-project-badge"
             onClick={(e) => {
               e.stopPropagation();
-              navigate(`/projects?open=${encodeURIComponent(task.project!)}`);
+              openInPlace(e, () => navigate(`/projects?open=${encodeURIComponent(task.project!)}`));
             }}
             title={`Project: ${task.project}`}
           >
             <Folder size={16} aria-hidden="true" />
             <span>{task.project}</span>
-          </button>
+          </a>
         )}
         
         {/* Personality badge */}
@@ -493,6 +551,9 @@ export const TaskCard: React.FC<TaskCardProps> = ({
 
         {/* E462 S4b: verification mode none (its finish completes the Task) */}
         {task.verificationNone === true && <VerificationNoneBadge />}
+
+        {/* Card e8abb985 OL-2c (design §4.4): a role's drift holds automatic runs (the list flag only, C2) */}
+        {task.executionNeedsAdjustment === true && <NeedsAdjustmentBadge />}
 
         {/* Tags — after project */}
         {task.tags && task.tags.length > 0 && (

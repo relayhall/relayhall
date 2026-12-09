@@ -1,6 +1,7 @@
 import { defineConfig, build, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { gzipSync, constants as zlibConstants } from 'node:zlib';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -66,8 +67,45 @@ function diagramFrame(): Plugin {
   };
 }
 
+/**
+ * PRECOMPRESSED ASSETS (E1191, S-PERF-EDGE). After every other plugin has
+ * written its files (the diagram frame above included), write `<file>.gz`
+ * beside each script, stylesheet, document, SVG and JSON file of at least
+ * 1 kB, compressed once at the highest level. nginx serves them with
+ * `gzip_static on` (nginx.conf), so no request pays for compression and the
+ * bytes on the wire are the smallest gzip can make. Node's zlib only: no new
+ * dependency.
+ */
+const PRECOMPRESS = /\.(js|css|html|svg|json)$/;
+function precompress(): Plugin {
+  let outDir = resolve(ROOT, 'dist');
+  const walk = (dir: string): string[] => readdirSync(dir).flatMap((name) => {
+    const full = resolve(dir, name);
+    return statSync(full).isDirectory() ? walk(full) : [full];
+  });
+  return {
+    name: 'relayhall-precompress',
+    apply: 'build',
+    configResolved(config) {
+      outDir = resolve(config.root, config.build.outDir);
+    },
+    closeBundle: {
+      order: 'post',
+      sequential: true,
+      handler() {
+        for (const file of walk(outDir)) {
+          if (!PRECOMPRESS.test(file)) continue;
+          const body = readFileSync(file);
+          if (body.length < 1024) continue;
+          writeFileSync(`${file}.gz`, gzipSync(body, { level: zlibConstants.Z_BEST_COMPRESSION }));
+        }
+      },
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), diagramFrame()],
+  plugins: [react(), diagramFrame(), precompress()],
   base: process.env.VITE_BASE_PATH || (process.env.NODE_ENV === 'production' ? '/dashboard/' : '/dashboard-dev/'),
   server: {
     host: '0.0.0.0',

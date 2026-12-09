@@ -34,6 +34,10 @@
 
 import http from 'http';
 import crypto from 'crypto';
+import { spawn } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 const TEST_DB_URL = process.env.RELAYHALL_TEST_DB_URL;
 if (!TEST_DB_URL) {
@@ -775,5 +779,163 @@ describe('(S) the switches', () => {
     process.env.RELAYHALL_STEP_UP_GRACE = 'off';
     const off = await call(who, 'GET', '/auth/step-up/methods');
     expect(off.json).toEqual(before.json);
+  });
+});
+
+describe('(CLI) E1530 relayhall approval approve-batch live integration', () => {
+  const CLI_PATH = path.resolve(__dirname, '../../../cli/relayhall');
+
+  function runCliPty(configDir: string, argv: string[], password: string | null): Promise<{ code: number; stdout: string; stderr: string; prompted: boolean }> {
+    const py = [
+      'import json, os, pty, select, sys, time',
+      'cli_path, cfg, pw = sys.argv[1], sys.argv[2], sys.argv[3]',
+      'argv = json.loads(sys.argv[4])',
+      'env = {k: v for k, v in os.environ.items() if k != "RELAYHALL_TOKEN"}',
+      'env["RELAYHALL_API_URL"] = sys.argv[5]',
+      'env["RELAYHALL_CONFIG_DIR"] = cfg',
+      'out_r, out_w = os.pipe()',
+      'err_r, err_w = os.pipe()',
+      'pid, master = pty.fork()',
+      'if pid == 0:',
+      '    os.dup2(out_w, 1)',
+      '    os.dup2(err_w, 2)',
+      '    for fd in (out_r, out_w, err_r, err_w): os.close(fd)',
+      '    os.execve(sys.executable, [sys.executable, cli_path, *argv], env)',
+      'for fd in (out_w, err_w): os.close(fd)',
+      'cap = {out_r: b"", err_r: b"", master: b""}',
+      'open_fds = {out_r, err_r, master}',
+      'prompted = False',
+      'deadline = time.time() + 20',
+      'while open_fds and time.time() < deadline:',
+      '    ready, _, _ = select.select(list(open_fds), [], [], 0.2)',
+      '    for fd in ready:',
+      '        try: data = os.read(fd, 4096)',
+      '        except OSError: data = b""',
+      '        if not data: open_fds.discard(fd); continue',
+      '        cap[fd] += data',
+      '        if fd == master and not prompted and b"assword" in cap[master]:',
+      '            prompted = True',
+      '            if pw != "__NONE__": os.write(master, (pw + chr(10)).encode())',
+      '_, status = os.waitpid(pid, 0)',
+      'for fd in (out_r, err_r, master): os.close(fd)',
+      'print(json.dumps({"code": os.waitstatus_to_exitcode(status), "stdout": cap[out_r].decode(), "stderr": cap[err_r].decode(), "prompted": prompted}))',
+    ].join('\n');
+    return new Promise((resolve, reject) => {
+      const child = spawn('python3', ['-c', py, CLI_PATH, configDir, password ?? '__NONE__', JSON.stringify(argv), origin]);
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d: Buffer) => { out += d.toString('utf8'); });
+      child.stderr.on('data', (d: Buffer) => { err += d.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code !== 0) {
+          reject(new Error(`pty helper failed (${code}): ${err}`));
+          return;
+        }
+        resolve(JSON.parse(out.trim()));
+      });
+    });
+  }
+
+  test('login --account + approve-batch approves multiple requests with matching session_id and device_key', async () => {
+    const req1 = await goalRequest('cli batch goal 1');
+    const req2 = await goalRequest('cli batch goal 2');
+    const cfg = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-e1530-cli-'));
+    try {
+      const login = await runCliPty(cfg, ['login', '--account', DECIDER_ACCOUNT.handle], PASSWORD);
+      expect(login.code).toBe(0);
+      expect(login.prompted).toBe(true);
+
+      const batch = await runCliPty(cfg, ['approval', 'approve-batch', req1.id, req2.id, '--json'], PASSWORD);
+      expect(batch.code).toBe(0);
+      expect(batch.prompted).toBe(true);
+      const parsedJson = JSON.parse(batch.stdout);
+      expect(parsedJson).toMatchObject({ success: true, approvedCount: 2, totalCount: 2 });
+
+      expect(await approvalStatus(req1.id)).toBe('approved');
+      expect(await approvalStatus(req2.id)).toBe('approved');
+
+      const tokens = await pool.query(
+        `SELECT target_id, session_id::text AS session_id, device_key, consumed_at
+           FROM step_up_tokens
+          WHERE principal_id = $1 AND provenance = 'batch' AND target_id = ANY($2::text[])`,
+        [DECIDER_ACCOUNT.id, [req1.id, req2.id]],
+      );
+      expect(tokens.rows).toHaveLength(2);
+      expect(tokens.rows.every((r: any) => r.consumed_at !== null)).toBe(true);
+      expect(tokens.rows[0].session_id).toBe(tokens.rows[1].session_id);
+      expect(tokens.rows[0].device_key).toBe(tokens.rows[1].device_key);
+    } finally {
+      fs.rmSync(cfg, { recursive: true, force: true });
+    }
+  });
+
+  test('N1 parity: batch token minted under CLI User-Agent is refused on different User-Agent and succeeds when matching', async () => {
+    const who = await decider('cli-ua-parity');
+    const req1 = await goalRequest('cli ua parity goal');
+    const manifest = await manifestOf(who, [req1.id]);
+    const minted = await call(who, 'POST', '/auth/step-up', {
+      password: PASSWORD,
+      action: 'approval.decide_batch',
+      targetId: manifestHashOf(manifest),
+      manifest,
+    }, { 'User-Agent': 'relayhall-cli/1.0' });
+    expect(minted.status).toBe(200);
+    const token = minted.json.batch[0].stepUpToken;
+
+    const mismatch = await call(who, 'POST', `/approvals/${req1.id}/approve`, {
+      stepUpToken: token,
+      shownDigest: manifest[0].decisionDigest,
+    }, { 'User-Agent': 'another-cli-ua' });
+    expect([mismatch.status, mismatch.json?.code]).toEqual([403, 'STEP_UP_REQUIRED']);
+    expect(await approvalStatus(req1.id)).toBe('pending');
+    expect((await tokenRow(token)).consumed_at).toBeNull();
+
+    const matched = await call(who, 'POST', `/approvals/${req1.id}/approve`, {
+      stepUpToken: token,
+      shownDigest: manifest[0].decisionDigest,
+    }, { 'User-Agent': 'relayhall-cli/1.0' });
+    expect(matched.status).toBe(200);
+    expect(await approvalStatus(req1.id)).toBe('approved');
+    expect((await tokenRow(token)).consumed_at).not.toBeNull();
+  });
+
+  test('SSO-only Account session fails fast pre-prompt via GET /auth/step-up/methods', async () => {
+    const ssoUser = await makeAccount('admin', 'sso-only');
+    const idp = await pool.query(
+      `INSERT INTO identity_providers (name, status, issuer, discovery_url, client_id, subject_immutable, provisioning_mode)
+       VALUES ($1, 'active', $2, $3, 'cli-sso-test', true, 'jit') RETURNING id`,
+      [`sso-test-${tag()}`, `https://idp-${tag()}.example.test`, `https://idp-${tag()}.example.test/.well-known/openid-configuration`],
+    );
+    const providerId = String(idp.rows[0].id);
+    const link = await pool.query(
+      `INSERT INTO identity_links (account_principal_id, link_kind, state, identity_provider_id, subject, promoted_at)
+       VALUES ($1, 'sso', 'proven', $2, $3, now()) RETURNING id`,
+      [ssoUser.id, providerId, `sub-${tag()}`],
+    );
+    const linkId = String(link.rows[0].id);
+    const ssoSess = await loginSessionService.mint({ principalId: ssoUser.id, identityProviderId: providerId, identityLinkId: linkId });
+    const req1 = await goalRequest('sso failfast goal');
+    const cfg = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-e1530-sso-'));
+    try {
+      fs.writeFileSync(path.join(cfg, 'session.json'), JSON.stringify({
+        api: origin,
+        account: ssoUser.handle,
+        cookie: ssoSess.token,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        expiresAtEpoch: 4070908800,
+      }), { mode: 0o600 });
+
+      const res = await runCliPty(cfg, ['approval', 'approve-batch', req1.id], PASSWORD);
+      expect(res.code).toBe(3);
+      expect(res.prompted).toBe(false);
+      expect(res.stderr).toContain('SSO step-up only');
+      expect(await approvalStatus(req1.id)).toBe('pending');
+    } finally {
+      fs.rmSync(cfg, { recursive: true, force: true });
+      await pool.query('DELETE FROM auth_sessions WHERE principal_id = $1', [ssoUser.id]);
+      await pool.query('DELETE FROM identity_links WHERE id = $1', [linkId]);
+      await pool.query('DELETE FROM identity_providers WHERE id = $1', [providerId]);
+    }
   });
 });

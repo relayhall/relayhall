@@ -12,6 +12,12 @@ import {
  */
 export function safeResourceSummary(resource: Pick<Resource, 'kind' | 'details'>): string {
   const details = resource.details as unknown as Record<string, unknown>;
+  if (resource.kind === 'document') {
+    if (details.status !== 'readable') return '';
+    const media = typeof details.mediaType === 'string' ? details.mediaType : '';
+    const bytes = typeof details.byteLength === 'number' ? `${details.byteLength} bytes` : '';
+    return [media, bytes].filter(Boolean).join(' · ');
+  }
   if (resource.kind === 'workspace') {
     return typeof details.path === 'string' ? details.path : '';
   }
@@ -69,4 +75,5 @@ export const KIND_FIELD_KEYS: Record<ResourceKind, string[]> = {
   environment: ['environmentUrl', 'environmentStage'],
   workspace: ['workspacePath', 'workspacePurpose'],
   reference: ['referenceUrl', 'referenceCategory'],
+  document: [],
 };

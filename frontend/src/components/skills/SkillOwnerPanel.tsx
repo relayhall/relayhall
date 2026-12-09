@@ -1,10 +1,11 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import type { Skill } from '../../types/skill';
 import { authenticatedFetch } from '../../utils/auth';
 import { usePrincipals } from '../../hooks/usePrincipals';
 import { Button } from '../Button';
-import { Select } from '../ui/Select';
+import { IdentityPicker } from '../principals/IdentityPicker';
+import { PrincipalName } from '../principals/principalDirectory';
 import './SkillPage.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -20,6 +21,7 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
  */
 export const SkillOwnerPanel: React.FC<{ skill: Skill; onSaved: () => void }> = ({ skill, onSaved }) => {
   const { principals } = usePrincipals();
+  const directory = useMemo(() => new Map(principals.map((p) => [p.id, { ...p, displayName: p.displayName ?? null }])), [principals]);
   const accounts = principals.filter(principal => principal.kind === 'human'
     && !principal.parentPrincipalId && principal.status === 'active');
   const [target, setTarget] = useState(skill.owner_principal_id || '');
@@ -43,13 +45,18 @@ export const SkillOwnerPanel: React.FC<{ skill: Skill; onSaved: () => void }> = 
   return (
     <section className="skill-page-panel" aria-labelledby="skill-owner-heading">
       <h3 id="skill-owner-heading" className="skill-page-label">Owner</h3>
+      <p className="skill-page-text">Current owner: <strong>{skill.owner_principal_id ? <PrincipalName id={skill.owner_principal_id} directory={directory} /> : 'Unassigned'}</strong></p>
       {error && <div className="skill-page-error" role="alert"><AlertTriangle size={16} aria-hidden="true" /> {error}</div>}
       <div className="form-row skill-page-form-row">
         <div className="form-group"><label htmlFor="skill-owner-select">New owner</label>
-          <Select id="skill-owner-select" value={target} onChange={e => setTarget(e.target.value)}>
-            <option value="">Choose an Account</option>
-            {accounts.map(account => <option key={account.id} value={account.id}>{account.displayName || account.handle}</option>)}
-          </Select>
+          <IdentityPicker
+            id="skill-owner-select"
+            value={target}
+            onChange={setTarget}
+            leadingOptions={[{ value: '', label: 'Choose an Account' }]}
+            candidates={accounts}
+            context={principals}
+          />
         </div>
         <div className="form-group"><label htmlFor="skill-owner-reason">Reason</label>
           <input id="skill-owner-reason" className="form-input" value={reason} maxLength={2000}

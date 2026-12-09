@@ -107,6 +107,7 @@ vi.mock('../../utils/auth', () => ({
 }));
 
 import { KnowledgeAccess } from './KnowledgeAccess';
+import { chooseIdentityValue } from '../principals/identityPickerTestUtils';
 
 const AccessTab = () => <KnowledgeAccess viewer="administrator" sources={[{ ...SOURCE, inProcess: false }]} />;
 
@@ -151,7 +152,7 @@ function methodsReads(): Array<{ url: string; options?: RequestInit }> {
 /** Choose the Account, give a reason, press "Add with step-up"; returns the dialog. */
 async function askToAdd(user: ReturnType<typeof userEvent.setup>, accountId: string): Promise<HTMLElement> {
   const form = await screen.findByRole('form', { name: 'Add a shared-area writer' });
-  await user.selectOptions(within(form).getByLabelText('Account'), accountId);
+  chooseIdentityValue(within(form).getByLabelText('Account'), accountId);
   await user.type(within(form).getByLabelText('Why can this Account write the shared area?'), 'Keeps the shared runbooks current for everyone.');
   await user.click(within(form).getByRole('button', { name: 'Add with step-up' }));
   return screen.findByRole('dialog');

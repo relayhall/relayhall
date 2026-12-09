@@ -195,6 +195,7 @@ export interface McpCaller {
   credentialId: string;
   principalId: string | null;
   delegationLinks: DelegationActorLink[] | null;
+  scopes?: string[] | null;
   isGatewayService?: boolean;
   gatewayOboContext?: GatewayOboContext | null;
 }
@@ -221,6 +222,7 @@ export async function resolveMcpCaller(ctx: McpCallContext): Promise<McpCaller |
     credentialId: probe.credentialId,
     principalId: probe.principal?.id ?? null,
     delegationLinks: probe.delegationLinks ?? null,
+    scopes: probe.scopes ?? null,
     isGatewayService: probe.isGatewayService === true,
     gatewayOboContext,
   };

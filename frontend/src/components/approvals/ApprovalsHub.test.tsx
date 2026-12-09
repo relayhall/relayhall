@@ -499,7 +499,14 @@ describe('links inside an item: the dashboard token link (card 6dc53ea0)', () =>
     await userEvent.click(within(row).getByRole('button', { name: 'Review' }));
     const detail = row.querySelector('.axm-item-detail')!;
     const links = within(detail as HTMLElement).getAllByRole('link');
-    expect(links.map((link) => link.textContent)).toEqual(['Asked task', 'Related task', 'Phase one', 'Project one']);
+    expect(links.map((link) => link.textContent)).toEqual([
+      'View on Access Map',
+      'Owner on Access Map',
+      'Asked task',
+      'Related task',
+      'Phase one',
+      'Project one',
+    ]);
     for (const link of links) expect(link).toHaveClass('approvals-queue-link');
   });
 
@@ -545,8 +552,8 @@ describe('a change request is decided only where the server says so (card 502fb1
     renderHub();
     const row = (await screen.findByText('conn-req1')).closest('li')!;
     await userEvent.click(within(row).getByRole('button', { name: 'Review' }));
-    const region = within(row).getByRole('region', { name: 'Before and after' });
-    expect(within(region).getByRole('table', { name: 'Fields' })).toBeInTheDocument();
+    const region = within(row).getByRole('region', { name: 'What changes' });
+    expect(within(region).getByRole('table', { name: 'What changes' })).toBeInTheDocument();
     expect(within(region).queryByRole('table', { name: 'Relationships' })).not.toBeInTheDocument();
     expect(within(row).queryByText('Hub test: 1 principal gains read on 1 object')).not.toBeInTheDocument();
     expect(within(row).queryByRole('button', { name: /Approve/ })).not.toBeInTheDocument();

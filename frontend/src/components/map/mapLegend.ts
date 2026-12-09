@@ -91,6 +91,7 @@ export const COLOUR_WORD = {
   '--status-review': 'orange',
   '--status-success': 'green',
   '--status-success-strong': 'green',
+  '--status-skipped': 'green',
   '--status-archived': 'green',
   '--status-warning': 'amber',
   '--status-warning-strong': 'amber',
@@ -100,6 +101,7 @@ export const COLOUR_WORD = {
   '--border-strong': 'grey',
   '--border-default': 'grey',
   '--border-subtle': 'grey',
+  '--bg-chip-neutral': 'grey',
   '--overlay-strong': 'grey',
   '--overlay-medium': 'grey',
 } as const;
@@ -214,7 +216,7 @@ const CONNECTIONS: readonly MapLegendEntry[] = [
     'map-edge--dependency map-edge--aggregate',
     '--border-default',
     'none',
-    'Dependencies between phases or projects, once zoomed out. This line has no state colour.',
+    'Dependencies between phases or projects, once zoomed out. This line has no state colour; thicker lines carry more links.',
     { width: '2' },
   ),
   line(
@@ -323,7 +325,7 @@ const TILE_STATUS: Readonly<Record<TaskStatus, { look: string; meaning: string; 
   },
   stuck: {
     look: 'Red border and tint',
-    meaning: 'Task is stuck. Close up it also carries a pulsing red ring.',
+    meaning: 'Task is stuck. Close up it also carries a red ring that pulses when motion is enabled (steady under reduced motion).',
     ink: { 'border-color': token('--status-danger'), background: 'var(--status-danger-soft)' },
     chip: 'stuck',
   },
@@ -334,9 +336,9 @@ const TILE_STATUS: Readonly<Record<TaskStatus, { look: string; meaning: string; 
     chip: 'completed',
   },
   archived: {
-    look: 'Darker green border and tint',
-    meaning: 'Task is archived.',
-    ink: { 'border-color': token('--status-archived'), background: 'var(--status-archived-soft)' },
+    look: 'Dashed green border and tint',
+    meaning: 'Task is archived (shown when Show archived is on).',
+    ink: { 'border-color': token('--status-archived'), 'border-style': 'dashed', background: 'var(--status-archived-soft)' },
     chip: 'archived',
   },
 };
@@ -408,11 +410,11 @@ const TILES: readonly MapLegendEntry[] = [
 ];
 
 const PRIORITY_INK: Readonly<Record<TaskPriority, { ink: MapLegendToken; within?: string }>> = {
-  urgent: { ink: '--danger-color' },
+  urgent: { ink: '--danger-color', within: 'task-card' },
   high: { ink: '--status-success-strong', within: 'task-card' },
-  normal: { ink: '--accent-hover' },
-  low: { ink: '--overlay-strong', within: 'task-card' },
-  someday: { ink: '--accent-hover' },
+  normal: { ink: '--accent-hover', within: 'task-card' },
+  low: { ink: '--bg-chip-neutral', within: 'task-card' },
+  someday: { ink: '--accent-hover', within: 'task-card' },
 };
 
 /**
@@ -428,8 +430,8 @@ const SUBTASK_SEGMENT_WORDS: Readonly<Record<SubtaskSegment['status'], { backgro
     look: 'Green segment', meaning: 'Subtasks completed.',
   },
   skipped: {
-    background: `linear-gradient(90deg, ${token('--overlay-strong')}, ${token('--overlay-strong')})`,
-    look: 'Light grey segment', meaning: 'Subtasks skipped.',
+    background: `linear-gradient(90deg, ${token('--status-skipped')}, ${token('--status-skipped')})`,
+    look: 'Light green segment', meaning: 'Subtasks skipped: decided and done.',
   },
   review: {
     background: `linear-gradient(90deg, ${token('--status-review')}, ${token('--status-review')})`,
@@ -504,14 +506,18 @@ const BADGES: readonly MapLegendEntry[] = [
         within,
         text: letter,
       },
-      // Low has no solid fill, so it keeps the chip's default ink.
-      ink: { background: token(ink), color: priority === 'low' ? 'var(--text-primary)' : 'var(--text-on-fill)' },
+      // Low keeps primary ink over an opaque neutral chip fill framed by a strong border.
+      ink: {
+        background: token(ink),
+        color: priority === 'low' ? 'var(--text-primary)' : 'var(--text-on-fill)',
+        ...(priority === 'low' ? { 'border-color': token('--border-strong') } : {}),
+      },
     };
   }),
   {
     id: 'badge-agent',
     look: 'Green pill with a pulsing filled dot',
-    meaning: 'An agent wrote to this task in the last nine minutes. The words show close up.',
+    meaning: 'Tier 1 working session: an agent harness is actively focused on this task within the last 5 minutes (steady under reduced motion). The words show close up.',
     swatch: {
       form: 'inline',
       className: 'task-card-map-agent',
@@ -522,9 +528,37 @@ const BADGES: readonly MapLegendEntry[] = [
     also: [{ className: 'task-card-map-agent-dot', ink: { background: token('--status-success') } }],
   },
   {
+    id: 'badge-agent-api-write',
+    look: 'Cyan pill with a glowing cyan dot',
+    meaning: 'Tier 2 API/MCP write: an agent wrote or completed a touch within 2.5 minutes (60 s on Completed), or handed focus to another task.',
+    swatch: {
+      form: 'inline',
+      className: 'task-card-map-agent task-card-map-agent--api-write',
+      child: 'task-card-map-agent-dot',
+      text: 'api write',
+    },
+    ink: { 'border-color': token('--status-info'), color: 'var(--text-info)' },
+    also: [{ className: 'task-card-map-agent-dot', within: 'task-card-map-agent task-card-map-agent--api-write',
+      ink: { background: token('--status-info') } }],
+  },
+  {
+    id: 'badge-agent-api-read',
+    look: 'Soft cyan pill with a shimmering cyan dot',
+    meaning: 'Tier 2 API/MCP read: an agent read this task over MCP within the last 60 seconds.',
+    swatch: {
+      form: 'inline',
+      className: 'task-card-map-agent task-card-map-agent--api-read',
+      child: 'task-card-map-agent-dot',
+      text: 'api read',
+    },
+    ink: { 'border-color': token('--status-info'), color: 'var(--text-info)', opacity: '0.78' },
+    also: [{ className: 'task-card-map-agent-dot', within: 'task-card-map-agent task-card-map-agent--api-read',
+      ink: { background: token('--status-info') } }],
+  },
+  {
     id: 'badge-agent-quiet',
     look: 'Grey pill with a still hollow ring',
-    meaning: 'No agent write to this task in the last nine minutes, or none recorded. The words show close up.',
+    meaning: 'No live working session or recent API touch (stale nudge stays visible up to nine minutes). The words show close up.',
     swatch: {
       form: 'inline',
       className: 'task-card-map-agent task-card-map-agent--quiet',
@@ -537,11 +571,27 @@ const BADGES: readonly MapLegendEntry[] = [
   },
   {
     id: 'badge-agent-far',
-    look: 'Pulsing cyan dot',
-    meaning: 'An agent is working on this task now, zoomed out.',
-    swatch: { form: 'fill', className: 'map-tile--shape', child: 'map-tile-shape-agent' },
+    look: 'Pulsing green dot and glowing border',
+    meaning: 'Tier 1 working session zoomed out (stays steady under reduced motion).',
+    swatch: { form: 'fill', className: 'map-tile--shape', attrs: { 'data-agent-active': 'true', 'data-agent-glow': 'working' }, child: 'map-tile-shape-agent' },
     ink: {},
-    also: [{ className: 'map-tile-shape-agent', ink: { background: token('--status-info') } }],
+    also: [{ className: 'map-tile-shape-agent', ink: { background: token('--status-success') } }],
+  },
+  {
+    id: 'badge-agent-far-api-write',
+    look: 'Breathing cyan dot and halo',
+    meaning: 'Tier 2 API/MCP write zoomed out (stays steady under reduced motion).',
+    swatch: { form: 'fill', className: 'map-tile--shape', attrs: { 'data-agent-active': 'true', 'data-agent-glow': 'api-write' }, child: 'map-tile-shape-agent map-tile-shape-agent--api-write' },
+    ink: {},
+    also: [{ className: 'map-tile-shape-agent map-tile-shape-agent--api-write', ink: { background: token('--status-info') } }],
+  },
+  {
+    id: 'badge-agent-far-api-read',
+    look: 'Soft shimmering cyan dot and halo',
+    meaning: 'Tier 2 API/MCP read zoomed out (stays steady under reduced motion).',
+    swatch: { form: 'fill', className: 'map-tile--shape', attrs: { 'data-agent-active': 'true', 'data-agent-glow': 'api-read' }, child: 'map-tile-shape-agent map-tile-shape-agent--api-read' },
+    ink: {},
+    also: [{ className: 'map-tile-shape-agent map-tile-shape-agent--api-read', ink: { background: token('--status-info'), opacity: '0.72' } }],
   },
   ...SUBTASK_BAR,
   {
@@ -646,28 +696,28 @@ const REGIONS: readonly MapLegendEntry[] = [
   {
     id: 'region-counter-done',
     look: 'Green count',
-    meaning: 'On a project or phase card: tasks completed or archived.',
+    meaning: 'On a project or phase card: tasks completed or archived (checkmark icon when narrow).',
     swatch: { form: 'inline', className: 'map-lane-counter map-lane-counter--done', text: '4' },
     ink: { color: token('--status-success') },
   },
   {
     id: 'region-counter-live',
     look: 'Yellow count',
-    meaning: 'On a project or phase card: tasks active, or agents working now. A word beside it says which when there is room.',
+    meaning: 'On a project or phase card: tasks active (play icon), or agents working now (broadcast icon). A word beside it says which when there is room.',
     swatch: { form: 'inline', className: 'map-lane-counter map-lane-counter--live', text: '3' },
     ink: { color: token('--status-in-progress') },
   },
   {
     id: 'region-counter-stuck',
     look: 'Red count',
-    meaning: 'On a project or phase card: tasks blocked.',
+    meaning: 'On a project or phase card: tasks blocked (alert icon when narrow).',
     swatch: { form: 'inline', className: 'map-lane-counter map-lane-counter--stuck', text: '1' },
     ink: { color: token('--status-danger') },
   },
   {
     id: 'region-counter-next',
     look: 'Sky blue count',
-    meaning: 'On a project or phase card: tasks in Ideas or To Do.',
+    meaning: 'On a project or phase card: tasks in Ideas or To Do (clock icon when narrow).',
     swatch: { form: 'inline', className: 'map-lane-counter map-lane-counter--next', text: '2' },
     ink: { color: token('--status-todo') },
   },

@@ -86,7 +86,7 @@ async function prerequisiteSkill(name:string) {
 }
 async function draft(doc:any) { return ok(await call(author,'POST','/blueprints',doc),201).blueprint.id as string; }
 async function publish(doc:any) { const id=await draft(doc);ok(await call(author,'POST',`/blueprints/${id}/versions/1/submit`,{}));ok(await call(reviewer,'POST',`/blueprints/${id}/versions/1/publish`,{}));return id; }
-async function target() { return (await pool.query("INSERT INTO projects(name,status,visibility) VALUES($1,'active','private') RETURNING id",[`Existing ${tag()}`])).rows[0].id as string; }
+async function target(ownerId: string = author.id) { return (await pool.query("INSERT INTO projects(name,status,visibility,owner_principal_id) VALUES($1,'active','private',$2) RETURNING id",[`Existing ${tag()}`, ownerId])).rows[0].id as string; }
 async function population() {
  const tables=['projects','phases','tasks','subtasks','task_dependencies','reports','blueprint_instantiations','blueprint_instantiation_requests','grants'];
  return Object.fromEntries(await Promise.all(tables.map(async table=>[table,Number((await pool.query(`SELECT count(*) AS n FROM ${table}`)).rows[0].n)])));
@@ -99,7 +99,7 @@ jest.setTimeout(90000);
 
 describe('Blueprint live creation, visibility and retry boundaries',()=>{
  test('D-1 identity: every actual canonical writer carries the caller on the same client; all objects have detached stamps',async()=>{
-  const doc=document();const skillName='proof-skill-'+tag();const skillId=await prerequisiteSkill(skillName);doc.references=[{kind:'skill',name:skillName,minVersion:1,requirement:'required',usedBy:['first']}];doc.tasks[0].references=[skillName];doc.parameters.push({key:'verifier',label:'Verifier',promptText:'Who verifies?',type:'principal-ref',required:true});doc.tasks[1].roles={verifier:'{{verifier}}'};const id=await publish(doc);const auditBefore=new Set((await pool.query('SELECT id FROM audit_events')).rows.map((row:any)=>row.id));const spies=writes();const response=await call(user,'POST',`/blueprints/${id}/instantiations`,request(undefined,{verifier:reviewer.id}),tag());for(const args of spies[2].mock.calls as any[][])expect(args[1].principalId).toBe(user.id);const result=ok(response,201);
+  const doc=document();const skillName='proof-skill-'+tag();const skillId=await prerequisiteSkill(skillName);doc.references=[{kind:'skill',name:skillName,minVersion:1,requirement:'required',usedBy:['first']}];doc.tasks[0].references=[skillName];doc.parameters.push({key:'verifier',label:'Verifier',promptText:'Who verifies?',type:'principal-ref',required:true});doc.tasks=[doc.tasks[0]];doc.dependencies=[];doc.humanGates=[{key:'second',title:'Second',phase:'prepare',decider:'{{verifier}}',decisionPrompt:'Verify work',arms:[{key:'go',label:'Go',tasks:['first']}]}];const id=await publish(doc);const auditBefore=new Set((await pool.query('SELECT id FROM audit_events')).rows.map((row:any)=>row.id));const spies=writes();const response=await call(user,'POST',`/blueprints/${id}/instantiations`,request(undefined,{verifier:reviewer.id}),tag());for(const args of spies[2].mock.calls as any[][])expect(args[1].principalId).toBe(user.id);const result=ok(response,201);
   expect(spies.slice(0,4).map(spy=>spy.mock.calls.length)).toEqual([1,1,2,1]);expect(spies[5]).toHaveBeenCalledTimes(1);expect(spies[4]).toHaveBeenCalledTimes(1);expect(spies[6]).toHaveBeenCalledTimes(1);
   // Card f3322b25 (E767, design section 2.1 W7): the Blueprint Report on this Task now has its live report row (I2), written by the caller.
   const firstRefs=(await pool.query('SELECT target_id,created_by_principal_id FROM task_references WHERE task_id=$1',[result.tasks.first])).rows;
@@ -297,7 +297,7 @@ describe('Blueprint live creation, visibility and retry boundaries',()=>{
   const limited:Caller={id:cid,accountId:sponsor.id,headers:{Authorization:`Bearer ${ckey.fullKey}`}};
   await grant(limited,'blueprint',id,['use']);await grant(limited,'project',null,['read']);
   const key=tag();const body=request();const created=ok(await call(limited,'POST',`/blueprints/${id}/instantiations`,body,key),201);
-  await pool.query("DELETE FROM grants WHERE resource_type='project' AND grantee_id=ANY($1::uuid[])",[[limited.id,limited.accountId]]);await pool.query('UPDATE projects SET owner_principal_id=NULL WHERE id=$1',[created.projectId]);
+  await pool.query("DELETE FROM grants WHERE resource_type='project' AND grantee_id=ANY($1::uuid[])",[[limited.id,limited.accountId]]);await pool.query('UPDATE projects SET owner_principal_id=$2 WHERE id=$1',[created.projectId,author.id]);
   expect(await call(limited,'POST',`/blueprints/${id}/instantiations`,body,key)).toMatchObject({status:404,body:{code:'PROJECT_NOT_FOUND'}});ok(await call(limited,'GET',`/tasks/${created.tasks.first}`));
   // Owner ruling E679 / E744: the sponsor Account's creator row went with the revocation, and neither the read nor the replay wrote it back.
   expect((await pool.query("SELECT id FROM grants WHERE resource_type='project' AND resource_id=$1",[created.projectId])).rows).toEqual([]);
@@ -307,7 +307,7 @@ describe('Blueprint live creation, visibility and retry boundaries',()=>{
  });
  test('D-23 nonroot author and a separate root read raw unused/bound values; another visible reader receives neither literal',async()=>{
   const doc=document(true);doc.parameters.push({key:'verifier',label:'Verifier',promptText:'Who verifies?',type:'principal-ref',required:true});doc.tasks[1].roles={verifier:'{{verifier}}'};
-  const id=await publish(doc);const project=await target();const limited=await narrow(['blueprints:use','blueprints:read','projects:write','phases:write','tasks:write','reports:write','principals:read']);await grant(limited,'blueprint',id,['use','read']);await grant(limited,'project',project,['read','write']);
+  const id=await publish(doc);const project=await target();await pool.query('UPDATE projects SET default_verifier_principal_id=$2 WHERE id=$1',[project,reviewer.id]);const limited=await narrow(['blueprints:use','blueprints:read','projects:write','phases:write','tasks:write','reports:write','principals:read']);await grant(limited,'blueprint',id,['use','read']);await grant(limited,'project',project,['read','write']);
   const raw='Unused '+tag();const created=ok(await call(limited,'POST',`/blueprints/${id}/instantiations`,request(project,{unused:raw,verifier:reviewer.id}),tag()),201);
   const read=async(who:Caller)=>ok(await call(who,'GET',`/instantiations/${created.instantiationId}`)).instantiation;
   for(const who of [limited,author]){const ledger=await read(who);expect(ledger.parameter_values.unused).toBe(raw);expect(ledger.parameter_values.verifier).toBe(reviewer.id)}
@@ -342,10 +342,11 @@ describe('Blueprint live creation, visibility and retry boundaries',()=>{
   // exactly one shepherd role row (read on that Task). Card f3322b25 (E767, W7): each Blueprint Report now has its live
   // report rows, and the link's access-vehicle recompute gives the Task role holder read on it (one role row per Report,
   // the class R read of section 3). Those rows are the whole Grant delta: no creator or Project Grant.
-  const expectedDelta={projects:0,phases:preview.plan.counts.phases,tasks:preview.plan.counts.tasks,subtasks:preview.plan.counts.subtasks,task_dependencies:preview.plan.counts.dependencies,reports:preview.plan.counts.reports,blueprint_instantiations:1,blueprint_instantiation_requests:1,grants:preview.plan.counts.tasks+preview.plan.counts.reports};
+  // Task Role Model v1.4 (E977): creator is NOT stamped Shepherd and Project creator grants none -> 0 task role grants created.
+  const expectedDelta={projects:0,phases:preview.plan.counts.phases,tasks:preview.plan.counts.tasks,subtasks:preview.plan.counts.subtasks,task_dependencies:preview.plan.counts.dependencies,reports:preview.plan.counts.reports,blueprint_instantiations:1,blueprint_instantiation_requests:1,grants:0};
   expect([difference(after,before),difference(afterCli,after),difference(afterMcp,afterCli)]).toEqual([expectedDelta,expectedDelta,expectedDelta]);
   const shepherdRows=async(value:any)=>(await pool.query("SELECT g.resource_id FROM grants g WHERE g.grantee_type='principal' AND g.grantee_id=$1 AND g.resource_type='task' AND g.verb='read' AND g.provenance='assignment:grant' AND g.resource_id=ANY($2::uuid[]) AND EXISTS(SELECT 1 FROM access_vehicle_links l WHERE l.target_kind='grant' AND l.target_id=g.id AND l.vehicle_kind='role' AND l.role='shepherd' AND l.task_id=g.resource_id) ORDER BY g.resource_id",[limited.id,Object.values(value.tasks)])).rows.map((row:any)=>row.resource_id);
-  for(const value of [receipt,cliFresh.body,mcpFresh])expect(await shepherdRows(value)).toEqual([...Object.values(value.tasks)].sort());
+  for(const value of [receipt,cliFresh.body,mcpFresh])expect(await shepherdRows(value)).toEqual([]);
   expect(new Set([receipt,cliFresh.body,mcpFresh].map(value=>value.instantiationId)).size).toBe(3);
   for(const value of [receipt,cliFresh.body,mcpFresh]){expect(Object.keys(value.tasks)).toEqual(preview.plan.tasks.map((task:any)=>task.key));expect(value.blueprint).toEqual(receipt.blueprint)}
   expect(new Set([receipt,cliFresh.body,mcpFresh].flatMap(value=>Object.values(value.tasks))).size).toBe(3*preview.plan.counts.tasks);
@@ -375,8 +376,12 @@ describe('Blueprint live creation, visibility and retry boundaries',()=>{
  });
 
  test('D-21 bound Principal is written only to its typed slot, absent from every created user-text column',async()=>{
-  const doc=document();doc.parameters.push({key:'verifier',label:'Verifier',promptText:'Who verifies?',type:'principal-ref',required:true});doc.tasks[1].roles={verifier:'{{verifier}}'};
-  const id=await publish(doc);const created=ok(await call(user,'POST',`/blueprints/${id}/instantiations`,request(undefined,{verifier:reviewer.id}),tag()),201);
+  const disallowedDoc=document();disallowedDoc.parameters.push({key:'verifier',label:'Verifier',promptText:'Who verifies?',type:'principal-ref',required:true});disallowedDoc.tasks[1].roles={verifier:'{{verifier}}'};
+  const disallowedId=await publish(disallowedDoc);const refused=await call(user,'POST',`/blueprints/${disallowedId}/instantiations`,request(undefined,{verifier:reviewer.id}),tag());
+  expect(refused).toMatchObject({status:422,body:{code:'VERIFIER_NOT_ALLOWED'}});
+  const existingId=await target();await pool.query('UPDATE projects SET default_verifier_principal_id=$2 WHERE id=$1',[existingId,reviewer.id]);
+  const doc=document(true);doc.parameters.push({key:'verifier',label:'Verifier',promptText:'Who verifies?',type:'principal-ref',required:true});doc.tasks[1].roles={verifier:'{{verifier}}'};
+  const id=await publish(doc);const created=ok(await call(user,'POST',`/blueprints/${id}/instantiations`,request(existingId,{verifier:reviewer.id}),tag()),201);
   expect((await pool.query('SELECT verifier_principal_id FROM tasks WHERE id=$1',[created.tasks.second])).rows[0].verifier_principal_id).toBe(reviewer.id);
   const textRows=[
    ...(await pool.query('SELECT name,description,goal FROM projects WHERE id=$1',[created.projectId])).rows,
@@ -469,6 +474,16 @@ describe('Phase capture owner contract', () => {
  test('CAPTURE-5 missing Blueprint write scope refuses capture',async()=>{
    const sourceWork=await source();const caller=await narrow(['projects:read','phases:read','tasks:read']);
    expect((await call(caller,'POST','/blueprints/capture',{phaseId:sourceWork.phaseId})).status).toBe(403);
+ });
+ test('CAPTURE-6 invalid input and missing principalId refuse cleanly without leaking internal errors',async()=>{
+   const sourceWork=await source();
+   const badPhase=await call(author,'POST','/blueprints/capture',{phaseId:['not-a-uuid'] as unknown as string});
+   expect(badPhase).toMatchObject({status:422,body:{success:false,code:'BLUEPRINT_CAPTURE_INPUT_INVALID'}});
+   const captureService = new (require('../services/BlueprintCaptureService').BlueprintCaptureService)(require('../routes/blueprints').blueprintRegistry);
+   await expect(captureService.capture(
+     { actor: { authenticated: true, principalId: null, role: 'user', scopes: ['blueprints:write'] }, audit: { principalId: null, handle: 'anon', authMethod: 'session' }, rootSession: false },
+     { phaseId: sourceWork.phaseId },
+   )).rejects.toMatchObject({ status: 403, code: 'PRINCIPAL_REQUIRED' });
  });
 });
 
@@ -839,9 +854,16 @@ describe('BP-DELETE live DELETE /blueprints/:id safety, atomicity, audit, and au
     const inst = ok(await call(user, 'POST', `/blueprints/${id}/instantiations`, request(), tag()), 201);
     ok(await call(reviewer, 'POST', `/blueprints/${id}/versions/1/retire`, {}));
 
+    // Card 1528ae7b: the instantiation's root Project belongs to `user`, and the
+    // owner cannot read it, so for the OWNER it is absent from the detail read:
+    // no count, no 'instantiated' reason, and `delete` is offered. The delete
+    // below is still refused. An operator, who reads every Project, still sees it.
     const detail = ok(await call(owner, 'GET', `/blueprints/${id}?version=1`)).blueprint;
-    expect(detail).toMatchObject({ canDelete: false, deleteBlockedReason: 'instantiated', instantiationCount: 1 });
-    expect(detail.availableActions).not.toContain('delete');
+    expect(detail).toMatchObject({ canDelete: true, deleteBlockedReason: null, instantiationCount: 0 });
+    expect(detail.availableActions).toContain('delete');
+    const operatorDetail = ok(await call(op, 'GET', `/blueprints/${id}?version=1`)).blueprint;
+    expect(operatorDetail).toMatchObject({ canDelete: false, deleteBlockedReason: 'instantiated', instantiationCount: 1 });
+    expect(operatorDetail.availableActions).not.toContain('delete');
 
     const ownerRefusal = await call(owner, 'DELETE', `/blueprints/${id}`);
     expect(ownerRefusal.status).toBe(409);

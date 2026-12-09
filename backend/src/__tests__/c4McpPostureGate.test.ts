@@ -60,6 +60,7 @@
  * `require.cache` are censused here even though their storage is elsewhere.
  */
 import crypto from 'crypto';
+import { undoQ3cOptionC } from './support/q3cOptionCSentences';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -632,12 +633,21 @@ const EXPECTED_STATE: StateBinding[] = [
   // contract is described once. Same shape as every other schema constant
   // here — a `const` object literal with no caller input near it.
   { file: 'registry.ts', name: 'EXECUTION_PROFILE_SCHEMA', kind: 'const', shape: '{}' },
+  // Card 2686b928 (E1190 S2, TRM v1.4 section 6): the per-Task role-profile
+  // schema fragments, shared by `relayhall_task_create` and
+  // `relayhall_task_update`. `const` object literals with no caller input near them.
+  { file: 'registry.ts', name: 'ROLE_PROFILE_ENTRY_SCHEMA', kind: 'const', shape: '{}' },
+  { file: 'registry.ts', name: 'ROLE_PROFILES_SCHEMA', kind: 'const', shape: '{}' },
   { file: 'registry.ts', name: 'EXECUTION_WARRANT_SCHEMA', kind: 'const', shape: '{}' },
   // Card 785e1eed P2-B (AZ-A10 clause 6): the assigning act's date, shared by
   // the same two tools. A `const` object literal with no caller input near it.
   { file: 'registry.ts', name: 'ROLE_GRANT_EXPIRY_SCHEMA', kind: 'const', shape: '{}' },
+  // TRM delta SD-A1: optional non-Shepherd override acknowledgement forwarded cleanly on triggering Task/setup writes.
+  { file: 'registry.ts', name: 'ACKNOWLEDGE_SHEPHERD_SCHEMA', kind: 'const', shape: '{}' },
   { file: 'registry.ts', name: 'TASK_DEPENDENCY_UUID_PATTERN', kind: 'const', shape: 'new RegExp()' },
   { file: 'registry.ts', name: 'TASK_DEPENDENCY_UUID_SCHEMA', kind: 'const', shape: '{}' },
+  // Card 89796bca: the whose property (mine | all) shared by the presence and sessions list tools. A `const` object literal.
+  { file: 'registry.ts', name: 'TELEMETRY_WHOSE_PROPERTY', kind: 'const', shape: '{}' },
   { file: 'registry.ts', name: 'BLUEPRINT_TARGET_SCHEMA', kind: 'const', shape: '{}' },
   { file: 'registry.ts', name: 'BLUEPRINT_REQUEST_PROPERTIES', kind: 'const', shape: '{}' },
   { file: 'registry.ts', name: 'BLUEPRINT_UUID_SCHEMA', kind: 'const', shape: '{}' },
@@ -652,6 +662,9 @@ const EXPECTED_STATE: StateBinding[] = [
   { file: 'server.ts', name: 'INSTRUCTIONS', kind: 'const', shape: '[].join()' },
   { file: 'shape.ts', name: 'READ_TOOL_PROPERTIES', kind: 'const', shape: '{}' },
   { file: 'shape.ts', name: 'CONTINUE_FROM_PROPERTY', kind: 'const', shape: '{}' },
+  // Tools Page v1.6 (E1129): frozen human-facing manual metadata, never fed to tools/list or caller state.
+  { file: 'toolHumanMetadata.ts', name: 'BUILTIN_TOOL_HUMAN_METADATA', kind: 'const', shape: 'Object.freeze()' },
+  { file: 'toolHumanMetadata.ts', name: 'TOOL_AREA_BY_NAME', kind: 'const', shape: 'Object.freeze()' },
   // Card 233d8959: fixed response marker, no caller-derived process state.
   { file: 'toolResultBoundary.ts', name: 'UNTRUSTED_FIELDS_MARKER', kind: 'const', shape: '{}' },
 ];
@@ -796,7 +809,9 @@ const BOOTSTRAP_GATED_CONTENT_TOOLS = ['relayhall_knowledge_source_search', 'rel
   // Backlinks and graph design v1 section 3.5 (slice G3): the edges read among held notes, a content read like the two above.
   'relayhall_knowledge_note_edges',
   // DD-5 (card c69cf981, §9.3, §12.3): the document digestion status read, under knowledge-contents:read.
-  'relayhall_knowledge_document_status'];
+  'relayhall_knowledge_document_status',
+  // ATT-B3: resolve a sha256 content hash into a sealed document handle, under knowledge-contents:read.
+  'relayhall_knowledge_document_resolve'];
 // Owner ruling E612 (slice KA-1, names K-C9): the five administrator reads of
 // knowledge sources sit with their compound's contents reads on the
 // bootstrap-gated work plane, read-only. Their route ceiling is services:read
@@ -835,12 +850,29 @@ const READ_PLANE_TOOLS = [
   // any pool access; relayhall_telemetry_session_get, called with no
   // sessionRef, is refused by its own handler first. Both symmetric per caller.
   'relayhall_telemetry_presence_list', 'relayhall_telemetry_sessions_list',
-  'relayhall_telemetry_session_get', 'relayhall_telemetry_stats_get',
+  'relayhall_telemetry_session_get', 'relayhall_telemetry_stats_get', 'relayhall_telemetry_series_get', 'relayhall_connector_client_get',
+  // Stats & Analytics v2 S1/S4 (card 529a9c61): pure GET /stats/{subjects,work,compare} under
+  // services:read, refused 403 at the ceiling before any pool access.
+  'relayhall_stats_subjects_list',
+  'relayhall_stats_work_get',
+  'relayhall_stats_compare_get',
+  // F7-QUOTA S1 (design v1.1 section 6): the read-only usage-quota list, a pure
+  // GET /telemetry/quotas under services:read (the route's ceiling in the scope
+  // map), refused 403 at the ceiling before any pool access, symmetrically per
+  // caller. Its sibling relayhall_usage_quota_report is work plane (gated).
+  'relayhall_usage_quota_list',
+  // F7-QUOTA S2 (design v1.1 section 6): the read-only limits read, a pure GET
+  // /principals/me/quotas on the introspection plane with no scope of its own
+  // (any credential reads its own principal), answered the same way for each
+  // caller of identical scopes; it writes nothing (no limit is set over MCP).
+  'relayhall_quota_get',
   // The Map's scoped bulk read: a pure GET /tasks/graph composition on the
   // introspection plane. Under the probe's principals:read-only credentials
   // the route refuses it 403 before any pool access, symmetrically per caller.
   'relayhall_task_graph',
-  'relayhall_task_stream_list', 'relayhall_task_timeline_get',
+  'relayhall_task_content_consent_get', 'relayhall_task_stream_list', 'relayhall_task_timeline_get',
+  // Runner identity S2 (94da35d1 / 7ad3f3f0): read-only pull of signed invoker statement via POST /tasks/:id/invoker-assertion (tasks:read).
+  'relayhall_task_invoker_assertion_get',
   // Card 62fc7bef (task-activity contract v2): the agent-writes read, a pure
   // GET /tasks/agent-writes composition on the introspection plane. Under the
   // probe's principals:read-only credentials the route refuses it 403 at the
@@ -853,9 +885,20 @@ const READ_PLANE_TOOLS = [
   'relayhall_report_get', 'relayhall_reports_access_dry_run', 'relayhall_project_list', 'relayhall_project_get',
   'relayhall_project_resource_list', 'relayhall_project_resource_get',
   'relayhall_project_context_get', 'relayhall_charter_get', 'relayhall_phase_list',
-  'relayhall_phase_get', 'relayhall_skill_list', 'relayhall_skill_get',
+  'relayhall_phase_get', 'relayhall_skill_list', 'relayhall_skill_get', 'relayhall_skill_file_get',
   'relayhall_identity_links_list',
-  'relayhall_personality_list', 'relayhall_service_list', 'relayhall_service_get',
+  'relayhall_personality_list', 'relayhall_tool_list', 'relayhall_tool_get', 'relayhall_service_list', 'relayhall_service_get', 'relayhall_service_descriptor_get',
+  // Card e8abb985 OL-1: the option history and version diff reads, pure GETs under services:read.
+  'relayhall_service_descriptor_history', 'relayhall_service_descriptor_diff',
+  // Card e8abb985 OL-3: the Affected assignments queue, a pure GET under services:read.
+  'relayhall_connector_drift_list',
+  // Card e8abb985 OL-4: the bulk remap's dry run, services:read; it writes nothing (the apply stays off MCP).
+  'relayhall_connector_drift_remap_preview',
+  // SD-C3 & X3: pure GET settings reads under services:read; switch controls stay REST/CLI/dashboard-only behind admin session + step-up.
+  'relayhall_service_selectability_settings_get',
+  'relayhall_service_execution_choices_settings_get',
+  // Runner identity S2 / V-219 R5: pure GET /services/:id/invoker-disclosure under services:read (Connector, owner or admin).
+  'relayhall_service_invoker_disclosure_get',
   // Card 549cc51f (E298 section 4, E310): the shared-area writer list, a pure
   // GET /knowledge-shared-writers composition on the introspection plane. Under
   // the probe's principals:read-only credentials the route refuses it 403
@@ -880,9 +923,13 @@ const READ_PLANE_TOOLS = [
   // introspection plane under services:read.
   'relayhall_knowledge_content_statistics_get',
   // Permission Map v1.4 (E1084): read-only map expansion, why explanation, and root-session-only simulation.
+  'relayhall_access_map_categories',
   'relayhall_access_map_neighbours',
   'relayhall_access_map_why',
+  'relayhall_access_map_path',
+  'relayhall_access_map_requirements',
   'relayhall_access_map_simulate',
+  'relayhall_access_map_search',
 ];
 
 /**
@@ -891,6 +938,7 @@ const READ_PLANE_TOOLS = [
  * that reason and no other, and listed so the exclusion is reviewable and the
  * partition above is exhaustive.
  */
+const CODEMAP_RM5_TOOLS: readonly string[] = ['relayhall_knowledge_repository_list', 'relayhall_knowledge_repository_get', 'relayhall_knowledge_forge_list', 'relayhall_knowledge_forge_discover', 'relayhall_knowledge_repository_register', 'relayhall_knowledge_repository_update', 'relayhall_knowledge_repository_attach', 'relayhall_knowledge_repository_detach', 'relayhall_knowledge_repository_rebuild', 'relayhall_knowledge_repository_unregister', 'relayhall_knowledge_repository_erase', 'relayhall_codemap_status', 'relayhall_codemap_search', 'relayhall_codemap_neighborhood', 'relayhall_codemap_path', 'relayhall_codemap_file'];
 const MUTATING_TOOLS_NOT_PROBED = [
   'relayhall_task_account_owner_change',
   // Ratified companion5.3 classifies all four Blueprint tools as work.
@@ -908,13 +956,14 @@ const MUTATING_TOOLS_NOT_PROBED = [
   'relayhall_task_create', 'relayhall_task_update',
   'relayhall_task_success_criteria_set',
   'relayhall_task_dependency_add', 'relayhall_task_dependency_remove', 'relayhall_task_move',
-  'relayhall_task_archive', 'relayhall_task_archive_bulk', 'relayhall_task_restore',
+  'relayhall_task_archive', 'relayhall_task_archive_bulk', 'relayhall_task_restore', 'relayhall_task_unarchive_bulk',
   'relayhall_subtask_set', 'relayhall_task_stream_append', 'relayhall_task_finish',
   'relayhall_task_reference_create', 'relayhall_task_report_link', 'relayhall_task_report_unlink',
   // Card f3322b25 (E767, design section 2.9 puts all three on the work plane): the links read is
   // bootstrap-gated like the writes; its catalogue effect is `read` (readOnly), measured by toolCatalogueEffects.
   'relayhall_task_report_links_list',
   'relayhall_review_run', 'relayhall_review_reject',
+  'relayhall_review_escalate', 'relayhall_subtask_escalate', 'relayhall_task_roles_set', 'relayhall_task_rearm', 'relayhall_task_guide',
   'relayhall_task_arm', 'relayhall_task_park',
   'relayhall_task_claim', 'relayhall_task_release', 'relayhall_task_recover',
   // Native review GET/POST and service request GET remain on the work plane;
@@ -924,7 +973,7 @@ const MUTATING_TOOLS_NOT_PROBED = [
   // mcpNativeExecution verifies canonical routes and unchanged caller forwarding.
   'relayhall_task_native_execution', 'relayhall_task_native_generation', 'relayhall_task_report_save',
   'relayhall_lease_claim', 'relayhall_lease_renew', 'relayhall_lease_release',
-  'relayhall_report_create', 'relayhall_report_update', 'relayhall_project_create',
+  'relayhall_report_create', 'relayhall_report_update', 'relayhall_report_restore', 'relayhall_project_create',
   'relayhall_project_update', 'relayhall_project_archive', 'relayhall_project_restore',
   'relayhall_project_resource_create', 'relayhall_project_resource_update',
   'relayhall_project_resource_archive', 'relayhall_project_resource_restore',
@@ -935,6 +984,10 @@ const MUTATING_TOOLS_NOT_PROBED = [
   // does not drive it; its forwarding and refusals are asserted through the
   // MCP ingress against a real PostgreSQL in accessRequestsGrantLive.
   'relayhall_access_request',
+  // F7-QUOTA S1 (card 5908f92c): the usage-quota report writes a quota snapshot row, so the read probe
+  // does not drive it; its forwarding, outcomes, refusals and concealment are asserted through the MCP
+  // ingress against a real PostgreSQL in usageQuotaPlanesLive.
+  'relayhall_usage_quota_report',
   // Planning slice: the four Phase content writers over the phases:write
   // routes. Their forwarding and refusals are asserted in c4McpDispatchMapping
   // (mocked dispatcher) and their retry/revision contracts against a real
@@ -948,7 +1001,7 @@ const MUTATING_TOOLS_NOT_PROBED = [
   // source in knowledgeWriteDoorLive.
   'relayhall_knowledge_note_propose', 'relayhall_knowledge_note_preview', 'relayhall_knowledge_note_commit',
   // DD-5 (card c69cf981, §12.3): the three document write relays under knowledge-documents:write.
-  'relayhall_knowledge_document_preview', 'relayhall_knowledge_document_commit', 'relayhall_knowledge_document_retire',
+  'relayhall_knowledge_document_upload', 'relayhall_knowledge_document_preview', 'relayhall_knowledge_document_commit', 'relayhall_knowledge_document_retire',
   // Card 2bc7b303 (owner ruling E374): the three Subtask structure writers.
   // Each writes Subtask rows, so the read probe does not drive them; their
   // forwarding, retry receipts and refusals are asserted through the MCP
@@ -961,6 +1014,8 @@ const MUTATING_TOOLS_NOT_PROBED = [
   'relayhall_phase_reorder',
   // F8 (E944): stateless Messaging Gateway control & execution tools.
   'relayhall_gateway_verify_identity', 'relayhall_gateway_confirm_link', 'relayhall_gateway_execute',
+  // CodeMap RM-5 (E1175): 16 repository/forge/codemap tools (unit-scope read isolation tested in knowledgeRepositoriesPlanes.test.ts).
+  ...CODEMAP_RM5_TOOLS,
 ];
 
 /**
@@ -1505,7 +1560,7 @@ const MUTATING_TOOLS_NOT_PROBED = [
 // sealed {handle}, never a raw ref), who files it, that only the note's owner Account decides it on the
 // signed-in board, and that neither the signed order nor the receipt is read or recorded over MCP.
 // Re-recorded by cards c69cf981 (DD-5, document door §12.3): the four metadata-only document tools
-// relayhall_knowledge_document_preview, _commit, _retire and _status are added; bytes never travel over MCP.
+// relayhall_knowledge_document_preview, _commit, _retire and _status are added; uploads never travel over MCP (card 53e5e0ce, E1236: reads of byte windows do).
 // The value is taken from a run of this suite on the DD-5 candidate (st-coredocs lane).
 // Re-recorded by card c69cf981 round 2 (DD-5 review N1, design 9.3): ONE changed description and nothing
 // else — relayhall_knowledge_document_status names digestion_state queued, done or absent:<reason>
@@ -1661,9 +1716,13 @@ const BP_VALIDATE_TOOLS: readonly string[] = [
   'relayhall_blueprint_ledger',
 ];
 const PM_MAP_TOOLS: readonly string[] = [
+  'relayhall_access_map_categories',
   'relayhall_access_map_neighbours',
   'relayhall_access_map_why',
+  'relayhall_access_map_path',
+  'relayhall_access_map_requirements',
   'relayhall_access_map_simulate',
+  'relayhall_access_map_search',
 ];
 const TEL1_TOOLS: readonly string[] = ['relayhall_task_session_activity_list', 'relayhall_task_sessions_get'];
 const PRE_TEL1_MODEL_FACING_TEXT_DIGEST = 'sha256-8dd28093576985a65eb62eada8ec058cbaee110cd6e5b1a792fd3f718ac3ca27';
@@ -1686,7 +1745,163 @@ const PRE_TEL1_MODEL_FACING_TEXT_DIGEST = 'sha256-8dd28093576985a65eb62eada8ec05
 const PRE_KEYED_BULK_ARCHIVE_MODEL_FACING_TEXT_DIGEST = 'sha256-16884bcafbfef2c63e3101f21bf77d8585d1bc131894516652f56144bb536c3c';
 // BP-VALIDATE (E1017): adds 10 work-plane Blueprint validation, authoring, draft-transition and ledger tools.
 // Excluding BP_VALIDATE_TOOLS digests back to sha256-7b7f338fc9106d37641959282fbdae7cd98579d77caf54e75d137d6ae5c5b7ee.
-const MODEL_FACING_TEXT_DIGEST = 'sha256-3c4f41043c66e571d89c573ff4e928288a39ab3c65a7bb6ac0a0c17a5e005973';
+const F9_TOOLS: readonly string[] = ['relayhall_tool_list', 'relayhall_tool_get'];
+const PRE_F9_MODEL_FACING_TEXT_DIGEST = 'sha256-3c4f41043c66e571d89c573ff4e928288a39ab3c65a7bb6ac0a0c17a5e005973';
+// F9 Tool Registry Slice 1 (E1053): adds 2 read-only introspection tools (relayhall_tool_list, relayhall_tool_get).
+// Excluding F9_TOOLS (and Bulk S2 clause) digests back to PRE_F9_MODEL_FACING_TEXT_DIGEST.
+const PRE_BULK_S2_MODEL_FACING_TEXT_DIGEST = 'sha256-8a39065ecb068d0f6868a701aaf53475bee2efe9f9b7ecd9ade4b5bb7ffa60d2';
+const BULK_S2_ACCESS_REQUEST_CLAUSE = " For multi-object bulk changes (task.roles, task.access, phase.access, task.account_owner): action 'preview_bulk' previews and writes nothing, and action 'file_bulk' files ONE bulk request over up to 500 explicit targetIds or a typed selector matching up to 5,000 objects (task.roles excludes completed and archived Tasks and enforces G(Task) per Task; already-at-target items skip at filing; onIneligible defaults to skip for selector and reject for targetIds). On a bulk request, action 'status' returns summary counts and bulkRun progress without dumping all IDs, and action 'bulk_items' pages items filtered by your live read access.";
+const PRE_TRM_MODEL_FACING_TEXT_DIGEST = 'sha256-866aea3bb72995179ede929e283764874cd4b9eca982ac2175d453be314ef58c';
+const TRM_V14_TOOLS = [
+  'relayhall_review_escalate',
+  'relayhall_subtask_escalate',
+  'relayhall_task_roles_set',
+  'relayhall_task_rearm',
+  'relayhall_task_guide',
+];
+const PRE_TRM_STREAM_APPEND_DESCRIPTION = 'Append an attributed Task stream entry. Oversized entries auto-promote without failing. Reported provenance requires Service authority.';
+// V-57 C2 (card 754c6f9f): the Shepherd sentence says what the server does - it may CHANGE the implementer
+// model or effort (the direction is not checked); it read "escalate effort" before. The sentence is stripped
+// whole below, so only MODEL_FACING_TEXT_DIGEST moves.
+const TRM_SHEPHERD_INSTRUCTION = '\n\nShepherd: arm, park, re-arm (within run retries), change the implementer model or effort, or post guidance without implementing or approving.';
+// Combined Stage 2b RC digest (F9 + Bulk S2 + TRM v1.4); stripping TRM returns PRE_TRM_MODEL_FACING_TEXT_DIGEST.
+// Re-pinned by V-57 C2: the Shepherd sentence now reads "change the implementer model or effort".
+// Re-recorded by card 53e5e0ce item 4 (owner ruling E1236 track A; documentation only, no behaviour change): ONE
+// description changes and nothing else. relayhall_knowledge_document_retire's sentence "Bytes never travel over MCP,
+// and review-release of a paused document is an owner login-session step-up act not offered over MCP." becomes
+// "Document uploads never travel over MCP (the CLI or the streaming REST door only); reads may:
+// relayhall_knowledge_source_get returns authorized byte windows of 256 KiB. Review-release of a paused document is
+// an owner login-session step-up act not offered over MCP." No tool is added or renamed; server instructions and the
+// bootstrap packs are unchanged. Restoring PRE_E1236_DOCUMENT_RETIRE_DESCRIPTION digests back to
+// sha256-ca8d00fa75c6b564b6a176dbd286c34ca5ef7733364ee9afb3b444871179391a (asserted below), and every back-digest
+// below restores it too. The value is taken from a run of this suite on the candidate.
+// Integration of beta.194 (S5 card 754c6f9f + E1236 card 53e5e0ce, both re-pinned from ca8d00fa): the value
+// below is recomputed from the merged text. The restore paths chain: undoing E1236 (the retire description)
+// gives the S5-only digest PRE_E1236_MODEL_FACING_TEXT_DIGEST; undoing S5 as well (the Shepherd sentence back
+// to "escalate effort") gives PRE_S5_MODEL_FACING_TEXT_DIGEST, the ca8d00fa value both started from.
+const PRE_E1236_DOCUMENT_RETIRE_DESCRIPTION = 'Propose retiring a document you authored from its sealed handle (action "retire" on kind "document"). Returns a retire proposal and previewDigest; nothing is retired until you commit that proposal with relayhall_knowledge_document_commit. Bytes never travel over MCP, and review-release of a paused document is an owner login-session step-up act not offered over MCP.';
+const PRE_S5_SHEPHERD_INSTRUCTION = '\n\nShepherd: arm, park, re-arm (within run retries), escalate effort, or post guidance without implementing or approving.';
+const PRE_S5_MODEL_FACING_TEXT_DIGEST = 'sha256-ca8d00fa75c6b564b6a176dbd286c34ca5ef7733364ee9afb3b444871179391a';
+const PRE_E1236_MODEL_FACING_TEXT_DIGEST = 'sha256-163bb012654cea7a605a73cc583843281f4f4d48ba6424f7420ccc0bd64f2da9';
+// Cards f61b7d64 (E1375), 5fb0a159 (AM2-1), ed10ef32 (AM2-0), and 9ca10bbd (SD-L1) chained back-digests:
+// undoF61b7d64 -> beta.203 (f36b355f); undoAm21 -> beta.201 (082a77f5); undoAm20 -> SD-L1 (30670e64); undoSdL1 -> 1c2d9e6f.
+const PRE_AM21_NEIGHBOURS_DESCRIPTION = 'Read-only 1-hop active-only Permission Map expansion via GET /access-map/neighbours (principals:read). Every object endpoint requires its own page read scope plus read authority. On bearer credentials returns self authority, directory nodes, and zero warrants, descendants, directory-group-refs, identity-providers, or group authority edges.';
+const PRE_SD_L1_MODEL_FACING_TEXT_DIGEST = 'sha256-1c2d9e6fa1f0c6138dd15d607d4aca3a3c27d1d3be17f6d9ea80bdd96c91acea';
+const PRE_AM20_MODEL_FACING_TEXT_DIGEST = 'sha256-30670e64db3e11b5d3bdad0d851cdab6bac0461e20a85874a34412711445fa61';
+const PRE_AM21_MODEL_FACING_TEXT_DIGEST = 'sha256-082a77f58e3101203191d48e3dea123ef118253eab27a9c49500f9317bc0d1e9';
+const PRE_F61B7D64_MODEL_FACING_TEXT_DIGEST = 'sha256-f36b355fba7df9e19735979f7cdf2fe6d05fe451cb3f6d95950dd3713a9ce7dc';
+const PRE_LCL2A_MODEL_FACING_TEXT_DIGEST = 'sha256-8085d7c69153aa7944eef2004d4254c16a504d6aac1b92cc36dc33d2a02cbfd5';
+// ATT-B11 (card 2ec4a12b, E1262 §10): adds relayhall_knowledge_document_upload and updates _commit / _retire wordings.
+const PRE_ATT_B11_MODEL_FACING_TEXT_DIGEST = 'sha256-4c7eaf035c2574e4a8155512daeeb238f32992fc456b0df14e65f22cc29dcf58';
+const PRE_SD_C3_MODEL_FACING_TEXT_DIGEST = 'sha256-0c2f889d6c4ac0c1e94a458067e52e7c3c6bea0df5379cdb7e8e9331d12a4676';
+const PRE_AM27_SIMULATE_DESCRIPTION = 'Simulate joining a Group via GET /access-map/simulate (principals:read). Login-session-only (root login session required, E537 exemption PM-PLANES A): calls over MCP bearer credentials are always refused 403 LOGIN_SESSION_REQUIRED by the server.';
+const PRE_AM29_MODEL_FACING_TEXT_DIGEST = 'sha256-f4f55ba8df632dac963879c84043294ecb9ab636cae851a8a84ac75fe35c9960';
+const PRE_ATT_B3_TASK_REFERENCE_DESCRIPTION = 'Add a typed Task Reference. Unknown plugin kinds are preserved as inert namespaced rows.';
+const PRE_ATT_B3_MODEL_FACING_TEXT_DIGEST = 'sha256-e1211de4a93844ea2a8e8aeeb4c52898f0988293274ba2e60e12636dd7a547df';
+// E1202 S2 (card 88101508): adds relayhall_telemetry_series_get (read only, introspection plane, services:read,
+// placed after relayhall_telemetry_stats_get) reading GET /telemetry/stats/series. No retry claim.
+const PRE_E1202_S2_MODEL_FACING_TEXT_DIGEST = 'sha256-152c04a83431abd8e8383099218dfac06400cb1d2aa9f583aa4ee680055c8920';
+const PRE_X2_MODEL_FACING_TEXT_DIGEST = 'sha256-f5ecfebe32fa370947e13c8c08c82934a8307a0479ba8efb8eca9d54ae3e29f3';
+const PRE_X3_MODEL_FACING_TEXT_DIGEST = 'sha256-8308bc1aca0310f42d19b379f40da0e19924eb7062c31ee3e68f3fce8fa95f53';
+// Card e8abb985 slice OL-1: adds relayhall_service_descriptor_history and relayhall_service_descriptor_diff
+// (read only, introspection plane, services:read, placed after relayhall_service_descriptor_get). No retry claim.
+const PRE_OL1_MODEL_FACING_TEXT_DIGEST = 'sha256-4242b5f9b8cb41014558a2b73afb48141b46bf8dd520b3b1fedeed273e2ac958';
+// Q3c option C (owner ruling E1417, card 01703f1f; a declared review event): THREE tool descriptions change and no
+// tool is added or renamed. relayhall_task_move and relayhall_subtask_set now say a human Account Owner completes
+// directly while a Connector or Agent (an appointed Main included) completes only as the assigned Verifier that
+// neither claimed nor moved the Task to review, and that completionMode=owner is refused for a Connector or Agent;
+// relayhall_subtask_create says a completed Subtask is a direct act of the human Account Owner. Server instructions,
+// every other description and the bootstrap packs are unchanged. Restoring those three sentences (Q3C_OPTION_C_SENTENCES)
+// digests back to PRE_Q3C_OPTION_C_MODEL_FACING_TEXT_DIGEST, asserted below, and every historical back-digest is taken
+// from that restored list. Behaviour measured in accountControlLive and taskCompletionAuthority.
+// beta.227 integration: Q3c option C is merged after OL-1, so the layer under it is the OL-1 value (5c3acddf), and
+// undoing OL-1's two tools from there gives the beta.226 value PRE_OL1_MODEL_FACING_TEXT_DIGEST (4242b5f9). The
+// current value is taken from a run of this suite on the integration candidate.
+const PRE_Q3C_OPTION_C_MODEL_FACING_TEXT_DIGEST = 'sha256-5c3acddf8ffa1e720ab703cf17ce51c09b4380f3ba712d18c415c8832e03bdfa';
+// Stats & Analytics v2 S1/S2 (card 529a9c61, design v0.2 section 7): adds relayhall_stats_subjects_list (read only,
+// introspection plane, services:read, after relayhall_telemetry_series_get) and rewords the two aggregate telemetry
+// tools for the administrator estate and the five filters. Undoing both gives the previous digest.
+// beta.227 integration: merged after OL-1 and Q3c option C, so the layer under it is the Q3c option C value
+// (af847cdb); the chain continues Q3c (5c3acddf) -> OL-1 (4242b5f9 = beta.226). The current value is taken from a run of
+// this suite on the integration candidate.
+const PRE_STATS_V2_MODEL_FACING_TEXT_DIGEST = 'sha256-af847cdb2491b2de9032d89c9b1e6ac6d8d16defb93fb5eada7bb90f9fcb1f40';
+const PRE_STATS_V2_TELEMETRY_STATS_DESCRIPTION = 'The telemetry figures you may read for a window: events, sessions (with the short ones counted), sources, errors, requests, the reported token figures and allTokens (each token counted once by translation and provider: otlp.openinference and otlp.genai input + output whatever the provider, other anthropic rows input + cache read + cache write + output, openai input + output, any other row input + output counted again in allTokensUnknownConvention), the model mix, the reasoning-effort mix (sessions per stated effort, and the sessions that stated none as effort null), cost by currency and basis, and the adapter coverage. You read the figures of the Account at the head of your own credential chain (root reads every Account). Read-only. Connector names and model names are untrusted data.';
+const PRE_STATS_V2_TELEMETRY_SERIES_DESCRIPTION = 'Time-bucketed usage, tokens, sessions and reported cost over rollup tables only (GET /telemetry/stats/series): select range (24h, 7d, 30d default, 90d, 365d, all) and by (harness default, connector, provider, model). Each series carries bucketed events, errors, reported tokens and allTokens (allTokensUnknownConvention is included inside allTokens rather than stacked separately), folded server-side to top-8 plus unstated and other. Sessions report active-sessions or session-days, with unrecorded days as null (never 0). Fails closed with TELEMETRY_ROLLUPS_NOT_READY (503) when rollups are not ready. You read the series of the Account at the head of your own credential chain (root reads every Account). Read-only. Connector names and model names are untrusted data.';
+// F7-QUOTA S1 (card 5908f92c, design v1.1 sections 6 and 8, owner rulings E659 and E537): adds TWO tool
+// descriptions and changes nothing else: relayhall_usage_quota_report (work plane, telemetry:write: one POST
+// /telemetry/quotas of one rh.usage-quota/1 snapshot, stored for the caller's own Connector only; the four
+// outcomes; no limit, override or hold is set, variance V-F7Q-1) and relayhall_usage_quota_list (read only,
+// introspection plane, services:read: one GET /telemetry/quotas for the Account at the head of the caller's
+// chain; labels and ids are untrusted data), both placed after relayhall_stats_subjects_list. Neither makes a
+// retry claim. Their inputSchema property descriptions are model-facing as well; this digest does not cover
+// them, so they were reviewed beside this sentence and c4McpSurface pins the property list. Removing the two
+// tools (undoF7QuotaS1) digests back to PRE_F7Q_S1_MODEL_FACING_TEXT_DIGEST, the beta.227 integration value
+// (fef385d9), and the chain continues Stats v2 (af847cdb) -> Q3c (5c3acddf) -> OL-1 (4242b5f9). Behaviour is
+// measured through the MCP ingress against a real PostgreSQL in usageQuotaPlanesLive (the four planes, the
+// same bytes, refusal parity and concealment). The current value is taken from a run of this suite on the
+// candidate.
+const PRE_F7Q_S1_MODEL_FACING_TEXT_DIGEST = 'sha256-fef385d952fa348e5d7f61963adc2aa4fd239b5b0d5345286ef5612b1b2ea94c';
+const F7Q_S1_TOOLS = new Set(['relayhall_usage_quota_report', 'relayhall_usage_quota_list']);
+// F7-QUOTA S2 (card 5908f92c, design v1.1 sections 4-6, owner ruling E537, variance V-F7Q-1): adds ONE tool
+// description and changes nothing else: relayhall_quota_get (introspection plane, no scope of its own, read
+// only: one GET /principals/me/quotas or /principals/{principalId}/quotas; the limits in force, their source,
+// window, use and headroom; another principal answered as not found; it cannot set or clear a limit, names
+// the principal.quota request as the way to ask, and fences override reasons as untrusted data), placed
+// after relayhall_usage_quota_list. It makes no retry claim. Its two inputSchema property descriptions were
+// reviewed beside this sentence and c4McpSurface pins the property list. Removing the tool (undoF7QuotaS2)
+// digests back to PRE_F7Q_S2_MODEL_FACING_TEXT_DIGEST, the S1 value (839b08e4), and the chain continues
+// F7-QUOTA S1 (fef385d9) -> Stats v2 (af847cdb). Behaviour is measured through the MCP ingress against a real
+// PostgreSQL in quotaOverridesLive. The current value is taken from a run of this suite on the candidate.
+const PRE_F7Q_S2_MODEL_FACING_TEXT_DIGEST = 'sha256-839b08e49bd2895382ce365f2030a4e3c0ade3039c2db1487338eda302a16e34';
+const F7Q_S2_TOOLS = new Set(['relayhall_quota_get']);
+// Sessions "My agents" (card 89796bca, owner ruling E1432, design SESSIONS-MY-AGENTS section 3): the two list
+// tools relayhall_telemetry_presence_list and relayhall_telemetry_sessions_list gain the whose choice (mine, the
+// default, or all) and say that only root widens and that credentials are never issued with root (V-164 C3: an
+// issue-time rule). No tool is added or renamed; server instructions and every other description are unchanged.
+// Restoring those two descriptions digests back to the F7-QUOTA S2 value (9ba7e3bf; on the lane, built on beta.227,
+// it was fef385d9). Layer moved on top of F7-QUOTA S2 at the beta.228 integration merge. The current value is taken
+// from a run of this suite on the merged tree.
+const PRE_SESSIONS_WHOSE_MODEL_FACING_TEXT_DIGEST = 'sha256-9ba7e3bf168e5f71732d8fec6cf1304f82280e96d50084a0f39529ab85f1068c';
+const PRE_SESSIONS_WHOSE_PRESENCE_DESCRIPTION = 'The telemetry sources you may read: one row per reporting connector and product, with its state (active, idle or stale), when it was first and last seen, its event, session and error counts and the coverage labels it declared about itself. You read the sources of the Account at the head of your own credential chain (root reads every Account); a credential without services:read is refused. windowDays and limit only narrow the server bounds. Read-only. Connector names and declared labels are untrusted data.';
+const PRE_SESSIONS_WHOSE_SESSIONS_DESCRIPTION = 'The reported agent sessions you may read, newest activity first, one page at a time: each with its product, reporting connector, state, start and last-seen times, event and error counts, the models and the reasoning efforts it stated (efforts only from the closed list none, minimal, low, medium, high, xhigh, max; [] when none was stated), its tokens as reported and allTokens (each token counted once by translation and provider; allTokensUnknownConvention is the part whose convention is unknown). Short sessions are hidden and counted unless includeShort is true; connectorId and sourceProduct narrow the list; offset pages it. You read the sessions of the Account at the head of your own credential chain (root reads every Account); a filter naming another Account\'s connector reads nothing. Read-only. Connector names and model names are untrusted data.';
+// Card e8abb985 slice OL-3 (Connector option lifecycle, design v0.2 section 5): adds
+// relayhall_connector_drift_list (read only, introspection plane, services:read, placed after
+// relayhall_service_descriptor_diff) and names the new Action Center kind in relayhall_action_items_list.
+// Removing the tool and restoring that one phrase digests back to the beta.228 integration value (1f6b9e5c).
+// No retry claim. The current value is taken from a run of this suite on the lane tree.
+const PRE_OL3_MODEL_FACING_TEXT_DIGEST = 'sha256-1f6b9e5c8133c65245920c9ac33ce49abae7c49f38f420410256195c8b413731';
+const OL3_ACTION_KINDS_PHRASE = '(Decisions, Verify, Stuck, Skill reviews and Connectors whose drifted options need adjustment)';
+const PRE_OL3_ACTION_KINDS_PHRASE = '(Decisions, Verify, Stuck and Skill reviews)';
+// My requests S4 (card aa3f2a58, design v0.2 section 3.3, D4; Verifier V-192 C6): ONE description changes and no
+// tool is added or renamed. relayhall_access_request's 'status' sentence gains MY_REQUESTS_S4_STATUS_SENTENCE (the
+// new optional scope 'subtree': the caller and the Agents under it, never a sibling Connector's or the Account's
+// own). Its new inputSchema property scope is model-facing as well; this digest does not cover it, so it was
+// reviewed beside this sentence and c4McpSurface pins the property list. Removing the sentence (undoMyRequestsS4)
+// digests back to PRE_MY_REQUESTS_S4_MODEL_FACING_TEXT_DIGEST, the OL-3 value (4a9b0fdf; on the lane, built on the
+// round-1 beta.228 integration, it was 839b08e4), and the chain continues OL-3 (1f6b9e5c) -> Sessions "My agents"
+// (9ba7e3bf) -> F7-QUOTA S2 (839b08e4) -> F7-QUOTA S1 (fef385d9). Layer moved on top of OL-3 at the beta.229
+// integration merge. Behaviour is measured through the MCP ingress against a real PostgreSQL in myRequestsChainLive
+// (G). The current value is taken from a run of this suite on the merged tree.
+const MY_REQUESTS_S4_STATUS_SENTENCE = " With scope 'subtree' (default 'own') it lists your own requests and those of the Agents under you, newest 200, each as one row (who filed it, what it asks, for whom, its state and reason, when it lapses, the collect deadline, whether you may withdraw it), never a sibling Connector's or your Account's own.";
+const PRE_MY_REQUESTS_S4_MODEL_FACING_TEXT_DIGEST = 'sha256-4a9b0fdfd6233065175dc23289541e65b68a515057778f1711a9d017c110ab97';
+// Card e8abb985 slice OL-4 (Connector option lifecycle, design v0.2 sections 6 and 7, Amendment 1): adds ONE tool,
+// relayhall_connector_drift_remap_preview (read only, introspection plane, services:read, placed after
+// relayhall_connector_drift_list), the bulk remap's dry run; its apply is omitted from MCP (section 11 Q3). No other
+// text changes and no retry claim. Removing the tool digests back to PRE_OL4_MODEL_FACING_TEXT_DIGEST, the beta.229
+// integration value (c51d59b8). The current value is taken from a run of this suite on the lane tree.
+const PRE_OL4_MODEL_FACING_TEXT_DIGEST = 'sha256-c51d59b878629a6703683237bcb554c591648bfbf4379c60048acb6dec6bf99d';
+// Card 529a9c61 slice S4 (Stats & Analytics v2, design v0.2 section 10): adds TWO read-only
+// introspection tools (relayhall_stats_work_get, relayhall_stats_compare_get) under services:read.
+const PRE_STATS_S4_MODEL_FACING_TEXT_DIGEST = 'sha256-e49e14f7a20ff186770162c498fccb4e095e15c9a751b549adb219379266f4bc';
+const PRE_INVOKER_S2_MODEL_FACING_TEXT_DIGEST = 'sha256-2165824446aeeef2fed2894b3ef8a3b72500fc93357f68a6601b6e8ab95b912c';
+// E1514 (card 423a35d2): adds one read-only introspection tool, relayhall_skill_file_get (skills:use,
+// placed after relayhall_skill_get). No retry claim and no existing tool description changed.
+const PRE_E1514_SKILL_FILES_MODEL_FACING_TEXT_DIGEST = 'sha256-93105829785c98f72b69e7e51a2eeb4339649878c99563efa050104ad80c4910';
+// CodeMap RM-5 (card e0a8eec2): adds 16 read/governance tools (CODEMAP_RM5_TOOLS); undoing them digests back to origin/main HEAD (E1514).
+const PRE_CODEMAP_RM5_MODEL_FACING_TEXT_DIGEST = 'sha256-19c6e78b2e65cd138b59630b51ea91b5ab84206d236dd3a6cc5b7d3e3f52f276';
+// Card 2bc7b303 Gap C: adds relayhall_task_unarchive_bulk (work plane, tasks:write, placed after relayhall_task_restore); undoing it digests back to CodeMap RM-5 HEAD.
+const PRE_BULK_UNARCHIVE_MCP_MODEL_FACING_TEXT_DIGEST = 'sha256-f81d5bedd6c9b26947b35e3ff1c76a6a62ef70a3a3d85bbdd552c7046e97e804';
+const MODEL_FACING_TEXT_DIGEST = 'sha256-89c85282f4d6138330317bd2f26b26a93b51a11330015f1d79314d92c976d19b';
 /** relayhall_principal_list as it read before card 419b1909 moved its paging to the board; the back-digests
  * below are taken with it restored. */
 const PRE_PRINCIPAL_PAGING_DESCRIPTION = 'List configured human, service and agent principals. Read-only: principal creation and update are owner-plane and have no MCP surface (design 4d961e37 §9.3).';
@@ -1840,7 +2055,7 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
     expect(sources.map((entry) => entry.file)).toEqual([
       'bootstrapGate.ts', 'contract/protocolRevision.ts', 'gatewayExecute.ts', 'httpRoute.ts', 'inProcess.ts',
       'provenance.ts', 'registry.ts', 'rest.ts', 'server.ts', 'shape.ts', 'stdio.ts', 'taskHistoryRead.ts',
-      'toolResultBoundary.ts', 'webBridge.ts',
+      'toolHumanMetadata.ts', 'toolResultBoundary.ts', 'webBridge.ts',
     ]);
     expect(census.state.length).toBeGreaterThanOrEqual(10);
   });
@@ -2033,57 +2248,367 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
       ].join('\n---\n');
       const digest = `sha256-${crypto.createHash('sha256').update(manifest, 'utf8').digest('hex')}`;
       expect(digest).toBe(MODEL_FACING_TEXT_DIGEST);
-      // Integration beta.167: restoring only the pre-2bc7b303 bulk-archive description digests back to the TEL-1 merge.
-      const preBpValidateManifest = [
+      const undoBulkUnarchiveMcp = (list: Array<{ name: string; description: string }>) => list
+        .filter((tool) => tool.name !== 'relayhall_task_unarchive_bulk');
+      const preBulkUnarchiveMcpManifest = [
         `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
-        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
-          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name))
+        ...undoBulkUnarchiveMcp(MCP_TOOLS as Array<{ name: string; description: string }>)
           .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preBulkUnarchiveMcpManifest, 'utf8').digest('hex')}`).toBe(PRE_BULK_UNARCHIVE_MCP_MODEL_FACING_TEXT_DIGEST);
+      const undoCodemapRm5 = (list: Array<{ name: string; description: string }>) => undoBulkUnarchiveMcp(list)
+        .filter((tool) => !CODEMAP_RM5_TOOLS.includes(tool.name));
+      const preCodemapRm5Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoCodemapRm5(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preCodemapRm5Manifest, 'utf8').digest('hex')}`).toBe(PRE_CODEMAP_RM5_MODEL_FACING_TEXT_DIGEST);
+      const undoE1514SkillFiles = (list: Array<{ name: string; description: string }>) => undoCodemapRm5(list)
+        .filter((tool) => tool.name !== 'relayhall_skill_file_get');
+      const preE1514Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoE1514SkillFiles(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preE1514Manifest, 'utf8').digest('hex')}`).toBe(PRE_E1514_SKILL_FILES_MODEL_FACING_TEXT_DIGEST);
+      const undoInvokerS2 = (list: Array<{ name: string; description: string }>) => undoE1514SkillFiles(list)
+        .filter((tool) => tool.name !== 'relayhall_task_invoker_assertion_get' && tool.name !== 'relayhall_service_invoker_disclosure_get');
+      const preInvokerS2Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoInvokerS2(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preInvokerS2Manifest, 'utf8').digest('hex')}`).toBe(PRE_INVOKER_S2_MODEL_FACING_TEXT_DIGEST);
+      const undoStatsS4 = (list: Array<{ name: string; description: string }>) => undoInvokerS2(list)
+        .filter((tool) => tool.name !== 'relayhall_stats_work_get' && tool.name !== 'relayhall_stats_compare_get');
+      const preStatsS4Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoStatsS4(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preStatsS4Manifest, 'utf8').digest('hex')}`).toBe(PRE_STATS_S4_MODEL_FACING_TEXT_DIGEST);
+      const undoOl4 = (list: Array<{ name: string; description: string }>) => undoStatsS4(list)
+        .filter((tool) => tool.name !== 'relayhall_connector_drift_remap_preview');
+      const preOl4Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoOl4(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preOl4Manifest, 'utf8').digest('hex')}`).toBe(PRE_OL4_MODEL_FACING_TEXT_DIGEST);
+      const undoMyRequestsS4 = (list: Array<{ name: string; description: string }>) => undoOl4(list)
+        .map((tool) => (tool.name === 'relayhall_access_request'
+          ? { ...tool, description: tool.description.replace(MY_REQUESTS_S4_STATUS_SENTENCE, '') } : tool));
+      expect((MCP_TOOLS as Array<{ name: string; description: string }>)
+        .filter((tool) => tool.description.includes(MY_REQUESTS_S4_STATUS_SENTENCE)).map((tool) => tool.name)).toEqual(['relayhall_access_request']);
+      const preMyRequestsS4Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoMyRequestsS4(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preMyRequestsS4Manifest, 'utf8').digest('hex')}`).toBe(PRE_MY_REQUESTS_S4_MODEL_FACING_TEXT_DIGEST);
+      const undoOl3 = (list: Array<{ name: string; description: string }>) => undoMyRequestsS4(list)
+        .filter((tool) => tool.name !== 'relayhall_connector_drift_list')
+        .map((tool) => (tool.name === 'relayhall_action_items_list'
+          ? { ...tool, description: tool.description.replace(OL3_ACTION_KINDS_PHRASE, PRE_OL3_ACTION_KINDS_PHRASE) }
+          : tool));
+      const preOl3Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoOl3(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preOl3Manifest, 'utf8').digest('hex')}`).toBe(PRE_OL3_MODEL_FACING_TEXT_DIGEST);
+      const undoSessionsWhose = (list: Array<{ name: string; description: string }>) => undoOl3(list)
+        .map((tool) => (tool.name === 'relayhall_telemetry_presence_list'
+          ? { ...tool, description: PRE_SESSIONS_WHOSE_PRESENCE_DESCRIPTION }
+          : tool.name === 'relayhall_telemetry_sessions_list'
+            ? { ...tool, description: PRE_SESSIONS_WHOSE_SESSIONS_DESCRIPTION }
+            : tool));
+      const preSessionsWhoseManifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoSessionsWhose(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preSessionsWhoseManifest, 'utf8').digest('hex')}`).toBe(PRE_SESSIONS_WHOSE_MODEL_FACING_TEXT_DIGEST);
+      const undoF7QuotaS2 = (list: Array<{ name: string; description: string }>) => undoSessionsWhose(list)
+        .filter((tool) => !F7Q_S2_TOOLS.has(tool.name));
+      const preF7QuotaS2Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoF7QuotaS2(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preF7QuotaS2Manifest, 'utf8').digest('hex')}`).toBe(PRE_F7Q_S2_MODEL_FACING_TEXT_DIGEST);
+      const undoF7QuotaS1 = (list: Array<{ name: string; description: string }>) => undoF7QuotaS2(list)
+        .filter((tool) => !F7Q_S1_TOOLS.has(tool.name));
+      const preF7QuotaS1Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoF7QuotaS1(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preF7QuotaS1Manifest, 'utf8').digest('hex')}`).toBe(PRE_F7Q_S1_MODEL_FACING_TEXT_DIGEST);
+      const undoStatsV2 = (list: Array<{ name: string; description: string }>) => undoF7QuotaS1(list)
+        .filter((tool) => tool.name !== 'relayhall_stats_subjects_list')
+        .map((tool) => (tool.name === 'relayhall_telemetry_stats_get'
+          ? { ...tool, description: PRE_STATS_V2_TELEMETRY_STATS_DESCRIPTION }
+          : tool.name === 'relayhall_telemetry_series_get'
+            ? { ...tool, description: PRE_STATS_V2_TELEMETRY_SERIES_DESCRIPTION }
+            : tool));
+      const preStatsV2Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoStatsV2(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preStatsV2Manifest, 'utf8').digest('hex')}`).toBe(PRE_STATS_V2_MODEL_FACING_TEXT_DIGEST);
+      const preQ3cOptionCManifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoQ3cOptionC(undoStatsV2(MCP_TOOLS as Array<{ name: string; description: string }>))
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preQ3cOptionCManifest, 'utf8').digest('hex')}`).toBe(PRE_Q3C_OPTION_C_MODEL_FACING_TEXT_DIGEST);
+      const undoOl1 = (list: Array<{ name: string; description: string }>) => undoQ3cOptionC(undoStatsV2(list))
+        .filter((tool) => tool.name !== 'relayhall_service_descriptor_history' && tool.name !== 'relayhall_service_descriptor_diff');
+      const preOl1Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoOl1(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preOl1Manifest, 'utf8').digest('hex')}`).toBe(PRE_OL1_MODEL_FACING_TEXT_DIGEST);
+      const undoX3 = (list: Array<{ name: string; description: string }>) => undoOl1(list)
+        .filter((tool) => tool.name !== 'relayhall_service_execution_choices_settings_get');
+      const preX3Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoX3(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preX3Manifest, 'utf8').digest('hex')}`).toBe(PRE_X3_MODEL_FACING_TEXT_DIGEST);
+      const undoX2 = (list: Array<{ name: string; description: string }>) => undoX3(list)
+        .filter((tool) => tool.name !== 'relayhall_service_descriptor_get');
+      const preX2Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoX2(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preX2Manifest, 'utf8').digest('hex')}`).toBe(PRE_X2_MODEL_FACING_TEXT_DIGEST);
+      const undoE1202S2 = (list: Array<{ name: string; description: string }>) => undoX2(list)
+        .filter((tool) => tool.name !== 'relayhall_telemetry_series_get');
+      const preE1202S2Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoE1202S2(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preE1202S2Manifest, 'utf8').digest('hex')}`).toBe(PRE_E1202_S2_MODEL_FACING_TEXT_DIGEST);
+      const undoAttB3 = (list: Array<{ name: string; description: string }>) => undoE1202S2(list)
+        .filter((tool) => tool.name !== 'relayhall_knowledge_document_resolve')
+        .map((tool) => (tool.name === 'relayhall_task_reference_create'
+          ? { ...tool, description: PRE_ATT_B3_TASK_REFERENCE_DESCRIPTION }
+          : tool));
+      const preAttB3Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoAttB3(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preAttB3Manifest, 'utf8').digest('hex')}`).toBe(PRE_ATT_B3_MODEL_FACING_TEXT_DIGEST);
+      const undoAm29 = (list: Array<{ name: string; description: string }>) => undoAttB3(list)
+        .filter((tool) => tool.name !== 'relayhall_access_map_requirements');
+      const preAm29Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoAm29(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preAm29Manifest, 'utf8').digest('hex')}`).toBe(PRE_AM29_MODEL_FACING_TEXT_DIGEST);
+      const undoAm26AndAm27 = (list: Array<{ name: string; description: string }>) => undoAm29(list)
+        .filter((tool) => tool.name !== 'relayhall_access_map_path')
+        .map((tool) => (tool.name === 'relayhall_access_map_simulate'
+          ? { ...tool, description: PRE_AM27_SIMULATE_DESCRIPTION }
+          : tool));
+      const undoCc1 = (list: Array<{ name: string; description: string }>) => undoAm26AndAm27(list)
+        .filter((tool) => tool.name !== 'relayhall_task_content_consent_get');
+      const undoSdC3 = (list: Array<{ name: string; description: string }>) => undoCc1(list)
+        .filter((tool) => tool.name !== 'relayhall_service_selectability_settings_get');
+      const preSdC3Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoSdC3(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preSdC3Manifest, 'utf8').digest('hex')}`).toBe(PRE_SD_C3_MODEL_FACING_TEXT_DIGEST);
+      const undoAttB11 = (list: Array<{ name: string; description: string }>) => undoSdC3(list)
+        .filter((tool) => tool.name !== 'relayhall_knowledge_document_upload')
+        .map((tool) => {
+          if (tool.name === 'relayhall_knowledge_document_commit') {
+            return {
+              ...tool,
+              description: tool.description.replace(
+                'created via CLI, REST streaming upload, relayhall_knowledge_document_upload, or by relayhall_knowledge_document_retire',
+                'created via CLI or REST streaming upload, or by relayhall_knowledge_document_retire',
+              ),
+            };
+          }
+          if (tool.name === 'relayhall_knowledge_document_retire') {
+            return {
+              ...tool,
+              description: tool.description.replace(
+                'Small document uploads (up to 4 MiB decoded) may use relayhall_knowledge_document_upload, and larger uploads travel via the CLI or the streaming REST door;',
+                'Document uploads never travel over MCP (the CLI or the streaming REST door only);',
+              ),
+            };
+          }
+          return tool;
+        });
+      const preAttB11Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoAttB11(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preAttB11Manifest, 'utf8').digest('hex')}`).toBe(PRE_ATT_B11_MODEL_FACING_TEXT_DIGEST);
+      const undoLcL2a = (list: Array<{ name: string; description: string }>) => undoAttB11(list)
+        .filter((tool) => tool.name !== 'relayhall_connector_client_get');
+      const preLcL2aManifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoLcL2a(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preLcL2aManifest, 'utf8').digest('hex')}`).toBe(PRE_LCL2A_MODEL_FACING_TEXT_DIGEST);
+      const undoF61b7d64 = (list: Array<{ name: string; description: string }>) => undoLcL2a(list)
+        .filter((tool) => tool.name !== 'relayhall_report_restore');
+      const preF61b7d64Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoF61b7d64(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preF61b7d64Manifest, 'utf8').digest('hex')}`).toBe(PRE_F61B7D64_MODEL_FACING_TEXT_DIGEST);
+      const undoAm21 = (list: Array<{ name: string; description: string }>) => undoF61b7d64(list)
+        .filter((tool) => tool.name !== 'relayhall_access_map_categories')
+        .map((tool) => (tool.name === 'relayhall_access_map_neighbours'
+          ? { ...tool, description: PRE_AM21_NEIGHBOURS_DESCRIPTION }
+          : tool));
+      const preAm21Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoAm21(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preAm21Manifest, 'utf8').digest('hex')}`).toBe(PRE_AM21_MODEL_FACING_TEXT_DIGEST);
+      const undoAm20 = (list: Array<{ name: string; description: string }>) => undoAm21(list)
+        .filter((tool) => tool.name !== 'relayhall_access_map_search');
+      const preAm20Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoAm20(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preAm20Manifest, 'utf8').digest('hex')}`).toBe(PRE_AM20_MODEL_FACING_TEXT_DIGEST);
+      // SD-L1 (9ca10bbd): relayhall_task_roles_set also notes clearing shepherdPrincipalId to null.
+      const undoSdL1 = (list: Array<{ name: string; description: string }>) => undoAm20(list)
+        .map((tool) => (tool.name === 'relayhall_task_roles_set'
+          ? { ...tool, description: tool.description.replace('Setting or clearing shepherdPrincipalId to null,', 'Setting shepherdPrincipalId,') }
+          : tool));
+      const preSdL1Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoSdL1(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preSdL1Manifest, 'utf8').digest('hex')}`).toBe(PRE_SD_L1_MODEL_FACING_TEXT_DIGEST);
+      // Card 53e5e0ce (E1236): every back-manifest below predates the retire wording fix, so restore it first.
+      const undoE1236 = (list: Array<{ name: string; description: string }>) => undoSdL1(list)
+        .map((tool) => (tool.name === 'relayhall_knowledge_document_retire'
+          ? { ...tool, description: PRE_E1236_DOCUMENT_RETIRE_DESCRIPTION }
+          : tool));
+      const preE1236Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoE1236(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preE1236Manifest, 'utf8').digest('hex')}`).toBe(PRE_E1236_MODEL_FACING_TEXT_DIGEST);
+      // V-57 C2 (card 754c6f9f): undo S5 too - the Shepherd sentence read "escalate effort" before.
+      const preS5Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS.replace(TRM_SHEPHERD_INSTRUCTION, PRE_S5_SHEPHERD_INSTRUCTION)}`,
+        ...undoE1236(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(serverModule.INSTRUCTIONS.includes(TRM_SHEPHERD_INSTRUCTION)).toBe(true);
+      expect(`sha256-${crypto.createHash('sha256').update(preS5Manifest, 'utf8').digest('hex')}`).toBe(PRE_S5_MODEL_FACING_TEXT_DIGEST);
+      const undoTrm = (list: Array<{ name: string; description: string }>) => undoE1236(list)
+        .filter((tool) => !TRM_V14_TOOLS.includes(tool.name))
+        .map((tool) => (tool.name === 'relayhall_task_stream_append'
+          ? { ...tool, description: PRE_TRM_STREAM_APPEND_DESCRIPTION }
+          : tool));
+      const preTrmManifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS.replace(TRM_SHEPHERD_INSTRUCTION, '')}`,
+        ...undoTrm(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preTrmManifest, 'utf8').digest('hex')}`).toBe(PRE_TRM_MODEL_FACING_TEXT_DIGEST);
+      const preBulkS2Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS.replace(TRM_SHEPHERD_INSTRUCTION, '')}`,
+        ...undoTrm(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_access_request' ? tool.description.replace(BULK_S2_ACCESS_REQUEST_CLAUSE, '') : tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preBulkS2Manifest, 'utf8').digest('hex')}`).toBe(PRE_BULK_S2_MODEL_FACING_TEXT_DIGEST);
+      // Integration beta.167: restoring only the pre-2bc7b303 bulk-archive description digests back to the TEL-1 merge.
+      const preF9Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS.replace(TRM_SHEPHERD_INSTRUCTION, '')}`,
+        ...undoTrm(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => !F9_TOOLS.includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_access_request' ? tool.description.replace(BULK_S2_ACCESS_REQUEST_CLAUSE, '') : tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preF9Manifest, 'utf8').digest('hex')}`).toBe(PRE_F9_MODEL_FACING_TEXT_DIGEST);
+      const preBpValidateManifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS.replace(TRM_SHEPHERD_INSTRUCTION, '')}`,
+        ...undoTrm(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name) && !F9_TOOLS.includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_access_request' ? tool.description.replace(BULK_S2_ACCESS_REQUEST_CLAUSE, '') : tool.description}`),
       ].join('\n---\n');
       expect(`sha256-${crypto.createHash('sha256').update(preBpValidateManifest, 'utf8').digest('hex')}`).toBe('sha256-7b7f338fc9106d37641959282fbdae7cd98579d77caf54e75d137d6ae5c5b7ee');
       const preKeyedManifest = [
-        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
-        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
-          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name))
-          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.description}`),
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS.replace(TRM_SHEPHERD_INSTRUCTION, '')}`,
+        ...undoTrm(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name) && !F9_TOOLS.includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.name === 'relayhall_access_request' ? tool.description.replace(BULK_S2_ACCESS_REQUEST_CLAUSE, '') : tool.description}`),
       ].join('\n---\n');
       expect(`sha256-${crypto.createHash('sha256').update(preKeyedManifest, 'utf8').digest('hex')}`).toBe(PRE_KEYED_BULK_ARCHIVE_MODEL_FACING_TEXT_DIGEST);
       const preTel1Manifest = [
-        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
-        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
-          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !TEL1_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name))
-          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.description}`),
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS.replace(TRM_SHEPHERD_INSTRUCTION, '')}`,
+        ...undoTrm(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !TEL1_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name) && !F9_TOOLS.includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.name === 'relayhall_access_request' ? tool.description.replace(BULK_S2_ACCESS_REQUEST_CLAUSE, '') : tool.description}`),
       ].join('\n---\n');
       expect(`sha256-${crypto.createHash('sha256').update(preTel1Manifest, 'utf8').digest('hex')}`).toBe(PRE_TEL1_MODEL_FACING_TEXT_DIGEST);
-      // F8 forward (card 86508d90): the two moves since beta.162 are independent. Without the 5 F8 tools the
+      // Integration beta.165: removing only the three Permission Map tools restores the TEL-1 merge digest.
+      const preMapManifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS.replace(TRM_SHEPHERD_INSTRUCTION, '')}`,
+        ...undoTrm(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name) && !F9_TOOLS.includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.name === 'relayhall_access_request' ? tool.description.replace(BULK_S2_ACCESS_REQUEST_CLAUSE, '') : tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preMapManifest, 'utf8').digest('hex')}`).toBe(PRE_KEYED_BULK_ARCHIVE_MODEL_FACING_TEXT_DIGEST);
+      // Integration beta.163: removing only the TEL-1 additions restores the beta.162 manifest digest.
+      // Card 419b1909 (PAGING-ONLY): it changed ONLY relayhall_principal_list's description, so its pre-paging
       // manifest is card 419b1909's; with the pre-paging principal description it is F8's own beta.162 digest.
       const F8_GATEWAY_TOOLS = ['relayhall_gateway_verify_identity', 'relayhall_gateway_confirm_link', 'relayhall_gateway_access_check', 'relayhall_gateway_execute', 'relayhall_identity_links_list'];
       const preF8Manifest = [
-        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
-        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
-          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !F8_GATEWAY_TOOLS.includes(tool.name) && !TEL1_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name))
-          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.description}`),
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS.replace(TRM_SHEPHERD_INSTRUCTION, '')}`,
+        ...undoTrm(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !F8_GATEWAY_TOOLS.includes(tool.name) && !TEL1_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name) && !F9_TOOLS.includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.name === 'relayhall_access_request' ? tool.description.replace(BULK_S2_ACCESS_REQUEST_CLAUSE, '') : tool.description}`),
       ].join('\n---\n');
       expect(`sha256-${crypto.createHash('sha256').update(preF8Manifest, 'utf8').digest('hex')}`).toBe('sha256-4c74366db8c87dd8ecf748ed5221d2af65fac9b81108765b3701bcbd0cf8569b');
       const prePagingManifest = [
-        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
-        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
-          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !TEL1_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name))
-          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_principal_list' ? PRE_PRINCIPAL_PAGING_DESCRIPTION : tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.description}`),
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS.replace(TRM_SHEPHERD_INSTRUCTION, '')}`,
+        ...undoTrm(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !TEL1_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name) && !F9_TOOLS.includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_principal_list' ? PRE_PRINCIPAL_PAGING_DESCRIPTION : tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.name === 'relayhall_access_request' ? tool.description.replace(BULK_S2_ACCESS_REQUEST_CLAUSE, '') : tool.description}`),
       ].join('\n---\n');
       expect(`sha256-${crypto.createHash('sha256').update(prePagingManifest, 'utf8').digest('hex')}`).toBe('sha256-eb89645c3d9252da4de8819906364e7a42ecba64f62a9bc951aa9e6a71e3959c');
       const prePakR1Manifest = [
-        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
-        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
-          .filter((tool) => ![...PM_MAP_TOOLS, 'relayhall_reports_access_dry_run', 'relayhall_knowledge_content_statistics_get', 'relayhall_access_object_get', 'relayhall_gateway_verify_identity', 'relayhall_gateway_confirm_link', 'relayhall_gateway_access_check', 'relayhall_gateway_execute', 'relayhall_identity_links_list', ...TEL1_TOOLS, ...BP_VALIDATE_TOOLS].includes(tool.name))
-          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_principal_list' ? PRE_PRINCIPAL_PAGING_DESCRIPTION : tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.description}`),
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS.replace(TRM_SHEPHERD_INSTRUCTION, '')}`,
+        ...undoTrm(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => ![...PM_MAP_TOOLS, 'relayhall_reports_access_dry_run', 'relayhall_knowledge_content_statistics_get', 'relayhall_access_object_get', 'relayhall_gateway_verify_identity', 'relayhall_gateway_confirm_link', 'relayhall_gateway_access_check', 'relayhall_gateway_execute', 'relayhall_identity_links_list', ...TEL1_TOOLS, ...BP_VALIDATE_TOOLS, ...F9_TOOLS].includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_principal_list' ? PRE_PRINCIPAL_PAGING_DESCRIPTION : tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.name === 'relayhall_access_request' ? tool.description.replace(BULK_S2_ACCESS_REQUEST_CLAUSE, '') : tool.description}`),
       ].join('\n---\n');
       expect(`sha256-${crypto.createHash('sha256').update(prePakR1Manifest, 'utf8').digest('hex')}`).toBe('sha256-08cb81c76470fea757b9a95e667974ca46c855afb462a086421e6bd4c0922ede');
       const preSrManifest = [
-        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
-        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
-          .filter((tool) => ![...PM_MAP_TOOLS, 'relayhall_reports_access_dry_run', 'relayhall_knowledge_content_statistics_get', 'relayhall_access_object_get', 'relayhall_gateway_verify_identity', 'relayhall_gateway_confirm_link', 'relayhall_gateway_access_check', 'relayhall_gateway_execute', 'relayhall_identity_links_list', ...TEL1_TOOLS, ...BP_VALIDATE_TOOLS].includes(tool.name))
-          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_knowledge_source_search' ? tool.description.replace(SR_S1_S2_SEARCH_CLAUSE, '') : tool.name === 'relayhall_principal_list' ? PRE_PRINCIPAL_PAGING_DESCRIPTION : tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.description}`),
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS.replace(TRM_SHEPHERD_INSTRUCTION, '')}`,
+        ...undoTrm(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => ![...PM_MAP_TOOLS, 'relayhall_reports_access_dry_run', 'relayhall_knowledge_content_statistics_get', 'relayhall_access_object_get', 'relayhall_gateway_verify_identity', 'relayhall_gateway_confirm_link', 'relayhall_gateway_access_check', 'relayhall_gateway_execute', 'relayhall_identity_links_list', ...TEL1_TOOLS, ...BP_VALIDATE_TOOLS, ...F9_TOOLS].includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_knowledge_source_search' ? tool.description.replace(SR_S1_S2_SEARCH_CLAUSE, '') : tool.name === 'relayhall_principal_list' ? PRE_PRINCIPAL_PAGING_DESCRIPTION : tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.name === 'relayhall_access_request' ? tool.description.replace(BULK_S2_ACCESS_REQUEST_CLAUSE, '') : tool.description}`),
       ].join('\n---\n');
       expect(`sha256-${crypto.createHash('sha256').update(preSrManifest, 'utf8').digest('hex')}`).toBe('sha256-cd1f5048c4c22429cefe40f31b3867912c8253245280e8f7c249e2520e01321f');
       // Card 419b1909: the digest moved because the principal list now says the board pages it, by value.
@@ -2454,8 +2979,19 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
       // persisted live-record lookup is supplied. Native route/crypto semantics
       // are covered by the knowledge contract suites, not invented by this double.
       jest.spyOn(bootstrapService, 'isBootstrapLive').mockResolvedValue(true);
+      const { toolRegistryService, ToolRegistryError } = require('../services/ToolRegistryService');
+      jest.spyOn(toolRegistryService, 'listTools').mockImplementation(async (actor: any) => ({
+        tools: [],
+        connectors: [],
+        callerPrincipalId: actor.principalId ?? null,
+      }));
+      jest.spyOn(toolRegistryService, 'getTool').mockImplementation(async () => {
+        throw new ToolRegistryError(404, 'TOOL_NOT_FOUND', 'Tool not found');
+      });
+      jest.spyOn(toolRegistryService, 'isAreaAllowedForActor').mockResolvedValue(true);
       const sourceId = '55555555-5555-4555-8555-555555555555';
       const nativeArgs: Record<string, Record<string, unknown>> = {
+        relayhall_tool_get: {idOrSlug:'fixture-tool'},
         relayhall_task_account_owner_get: {task:sourceId},
         relayhall_task_report_list: {task:sourceId},
         relayhall_task_report_get: {task:sourceId,reportId:sourceId},
@@ -2466,6 +3002,7 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
         relayhall_knowledge_note_list: {source:sourceId,type:'moc',group:'moc',order:'path',after:'fixture.sealed.next'},
         relayhall_knowledge_note_edges: {handles:['fixture.sealed.address','fixture.sealed.other']},
         relayhall_knowledge_document_status: {handle:'fixture.sealed.address',source:sourceId},
+        relayhall_knowledge_document_resolve: {sha256:'a'.repeat(64),source:sourceId},
         relayhall_knowledge_source_registration_get: {source:sourceId},
         relayhall_knowledge_source_return_bundle_get: {source:sourceId},
         relayhall_knowledge_source_status_get: {source:sourceId},
@@ -2497,6 +3034,10 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
         if (ctx.toolName==='relayhall_knowledge_document_status') {
           expect(call).toMatchObject({method:'POST',path:`/knowledge-sources/${sourceId}/documents/status`,body:{handle:'fixture.sealed.address'}});
           return {source:{id:sourceId,slug:'fixture',name:caller!.handle},status:'published',ref_id:'fixture-doc',media_type:'application/pdf',byte_length:1024,sha256:'a'.repeat(64)};
+        }
+        if (ctx.toolName==='relayhall_knowledge_document_resolve') {
+          expect(call).toMatchObject({method:'POST',path:`/knowledge-sources/${sourceId}/documents/resolve`,body:{sha256:'a'.repeat(64)}});
+          return {protocol_version:2,status:'resolved',sourceId,handle:'fixture.sealed.address',compartment:{id:sourceId},sha256:'a'.repeat(64),byte_length:1024,media_type:'application/pdf',original_filename:caller!.handle};
         }
         expect(call).toMatchObject({method:'GET',path:'/knowledge-contents',query:nativeArgs[ctx.toolName]});
         return {status:'content',content_base64:Buffer.from(caller!.handle).toString('base64')};

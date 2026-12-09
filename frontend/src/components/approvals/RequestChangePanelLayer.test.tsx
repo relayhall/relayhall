@@ -102,7 +102,8 @@ function resolve(value: string, tokens: Map<string, string>): number {
  * except the other sheet-level layers on the same token: the Share dialog's backdrop (card 5ff1b997,
  * ShareDialogLayer.test.tsx) is a dialog opened from inside a window too, not a window.
  */
-const PAGE_LEVEL_SHEETS = ['.change-request-scrim', '.share-dialog-backdrop'];
+// E1185 V-10 B1: the full-screen table opens from inside windows too, on the sheet layer.
+const PAGE_LEVEL_SHEETS = ['.change-request-scrim', '.share-dialog-backdrop', '.table-expand-dialog-backdrop'];
 const OVERLAY_SELECTOR = /overlay|modal|scrim|backdrop/i;
 
 describe('the Request a change panel layer', () => {

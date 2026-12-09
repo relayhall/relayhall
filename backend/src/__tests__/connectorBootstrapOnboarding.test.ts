@@ -27,7 +27,10 @@ import { toolByName } from '../mcp/registry';
 import { MAX_SKILL_MD_BYTES, parseSkillDocument } from '../utils/skillDocument';
 import {
   CONNECTOR_BOOTSTRAP_SKILL, CONNECTOR_READ_BOUNDARY, MCP_SERVER_ALIAS, TOKEN_ENV_VAR,
-  composeBootstrapPrompt, composeConfigurationGuidance, composeOnboardingPack,
+  NO_WARNING_DOES_NOT_MEAN_SAFE,
+  type ComposePairingBootstrapPromptInput,
+  composeBootstrapPrompt, composeBrowserDownloadGuide, composeConfigurationGuidance,
+  composeOnboardingPack, composePairingBootstrapPrompt, composePairingTechnicalDetails,
 } from '../utils/onboardingPack';
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
@@ -276,5 +279,218 @@ describe('the registry Skill source (card 94e8bb0b item 2)', () => {
     expect(section).toContain('400/day');
     // CONTROL: removing the section turns the slice check empty.
     expect(body.replace(section, '')).not.toContain('One `session` note per `(account, project, bound Task or connector)`');
+  });
+});
+
+describe('E1324 §3.4 pairing bootstrap prompt and E1317 browser guide (LC-L4)', () => {
+  const SHA = '1234abcd'.repeat(8);
+  const FP = 'abcd1234'.repeat(8);
+
+  it('builds Windows and POSIX pairing prompts with SHA-256 verification, --pair-stdin, --instance-key, and zero secret token', () => {
+    const win = composePairingBootstrapPrompt({
+      origin: 'https://board.example',
+      harness: 'claude-code',
+      harnessLabel: 'Claude Code',
+      platform: 'windows-x64',
+      archiveFilename: 'relayhall-connector-1.9.0-windows-x64.zip',
+      archiveSha256: SHA,
+      sourceDigest: SHA,
+      instanceKeyFingerprint: FP,
+      pairingCode: 'RH-AB12-CD34-EF56',
+      connectorName: 'my-laptop',
+    });
+    expect(win).toContain(CONNECTOR_READ_BOUNDARY);
+    expect(win).toContain(`https://board.example/connectors/client/windows-x64/relayhall-connector-1.9.0-windows-x64.zip`);
+    expect(win).toContain(`Get-FileHash -Algorithm SHA256 equals ${SHA}`);
+    expect(win).toContain('Expand-Archive');
+    expect(win).toContain(`'RH-AB12-CD34-EF56' | & '<folder>\\relayhall.cmd' connector install --harness claude-code --board https://board.example --pair-stdin --instance-key ${FP} --name "my-laptop"`);
+    expect(win).toContain('relayhall connector check');
+    expect(win).toContain('relayhall_brief_compile with {"session": true}');
+    expect(win).not.toMatch(TOKEN);
+
+    const mac = composePairingBootstrapPrompt({
+      origin: 'https://board.example',
+      harness: 'codex',
+      harnessLabel: 'Codex',
+      platform: 'darwin-arm64',
+      archiveFilename: 'relayhall-connector-1.9.0-darwin-arm64.tar.gz',
+      archiveSha256: SHA,
+      sourceDigest: SHA,
+      instanceKeyFingerprint: FP,
+      pairingCode: 'RH-1122-3344-5566',
+    });
+    expect(mac).toContain(`shasum -a 256 equals ${SHA}`);
+    expect(mac).toContain("printf '%s\\n' 'RH-1122-3344-5566' | <folder>/relayhall connector install --harness codex");
+
+    const guide = composeBrowserDownloadGuide({
+      origin: 'https://board.example',
+      platform: 'windows-x64',
+      archiveFilename: 'relayhall-connector-1.9.0-windows-x64.zip',
+      archiveSha256: SHA,
+    });
+    expect(guide.steps[0]).toContain('Get-FileHash -Algorithm SHA256');
+    expect(guide.steps[1]).toContain(SHA);
+    expect(guide.noWarningStatement).toContain(NO_WARNING_DOES_NOT_MEAN_SAFE);
+
+    const details = composePairingTechnicalDetails({
+      origin: 'https://board.example',
+      harness: 'claude-code',
+      platform: 'windows-x64',
+      archiveFilename: 'relayhall-connector-1.9.0-windows-x64.zip',
+      archiveSha256: SHA,
+      sourceDigest: SHA,
+      instanceKeyFingerprint: FP,
+      reservationId: 'res-1',
+      connectorPrincipalId: 'conn-1',
+    });
+    expect(JSON.stringify(details)).not.toMatch(TOKEN);
+    expect(details.instanceKeyFingerprint).toBe(FP);
+  });
+
+  it('frontend prompt/guide builders stay in lockstep with backend outputs (anti-drift pin)', () => {
+    const feConnectionsPath = path.join(REPO_ROOT, 'frontend', 'src', 'types', 'connections.ts');
+    const feSource = fs.readFileSync(feConnectionsPath, 'utf8');
+    expect(feSource).toContain(`export const NO_WARNING_DOES_NOT_MEAN_SAFE = '${NO_WARNING_DOES_NOT_MEAN_SAFE}';`);
+    expect(feSource).toContain(`export const CONNECTOR_READ_BOUNDARY =\n  "${CONNECTOR_READ_BOUNDARY}";`);
+    expect(feSource).toContain('export function composePairingBootstrapPrompt(');
+    expect(feSource).toContain('export function composeBrowserDownloadGuide(');
+    expect(feSource).toContain('--pair-stdin --instance-key ${input.instanceKeyFingerprint}');
+    expect(feSource).toContain('relayhall_brief_compile with {"session": true}');
+  });
+});
+
+/**
+ * Card 008d6ef1 slice B (design CONNECT-AGENT-WIZARD §2 "step 0", §8 T5-T6).
+ *
+ * T5 (byte equality of the backend, frontend and CLI copies against the shared
+ * fixture) lives in pairingPromptPersonApproves.test.ts, pairingPromptFixture.test.ts
+ * and cli/test_pairing_verbs.py; this block adds T5's negative control and T6:
+ * the `connector status` stop comes after the download and before `install`, and
+ * the pairing code travels only on stdin (between quotes, then a pipe), never
+ * after `install`.
+ */
+describe('card 008d6ef1 slice B: pairing prompt step 0 (T5 control, T6)', () => {
+  const FIXTURE_DIR = path.join(__dirname, 'fixtures', 'pairing-bootstrap-prompt');
+  type Case = Omit<ComposePairingBootstrapPromptInput, 'sourceDigest'>;
+  const cases = Object.entries((JSON.parse(fs.readFileSync(path.join(FIXTURE_DIR, 'inputs.json'), 'utf8')) as {
+    cases: Record<string, Case>;
+  }).cases);
+  const render = (input: Case) => composePairingBootstrapPrompt({ ...input, sourceDigest: input.archiveSha256 });
+
+  it('T5 control: a one-byte drift of the fixture text fails the same byte comparison', () => {
+    const [name, input] = cases[0];
+    const expected = fs.readFileSync(path.join(FIXTURE_DIR, `${name}.txt`), 'utf8');
+    expect(render(input)).toBe(expected);
+    const drifted = expected.replace('stop here,', 'stop here ,');
+    expect(drifted).not.toBe(expected);
+    expect(render(input)).not.toBe(drifted);
+  });
+
+  it.each(cases)('T6 %s: step 0 runs `connector status` from the downloaded client before `install`, and stops on an existing connector', (_name, input) => {
+    const prompt = render(input);
+    const origin = input.origin.replace(/\/+$/, '');
+    const lines = prompt.split('\n');
+    const download = lines.findIndex((l) => l.startsWith('1. Download the RelayHall client'));
+    const status = lines.findIndex((l) => l.startsWith('2. Before installing, run: '));
+    const install = lines.findIndex((l) => l.includes('connector install'));
+    expect(download).toBeGreaterThan(-1);
+    expect(status).toBe(download + 1);
+    expect(install).toBe(status + 1);
+    expect(prompt.indexOf('connector status')).toBeLessThan(prompt.indexOf('connector install'));
+    expect(lines[status]).toContain(input.platform.startsWith('windows')
+      ? `& '<folder>\\relayhall.cmd' connector status`
+      : '<folder>/relayhall connector status');
+    expect(lines[status]).toContain(`harness ${input.harness} and board ${origin}`);
+    expect(lines[status]).toContain('stop here, change nothing, and ask me what to do');
+    expect(lines[status]).not.toContain(input.pairingCode);
+  });
+
+  it.each(cases)('T6 %s: the pairing code appears once, quoted, before the pipe, and never after `install`', (_name, input) => {
+    const prompt = render(input);
+    const code = input.pairingCode;
+    expect(prompt.split(code).length - 1).toBe(1);
+    const at = prompt.indexOf(code);
+    expect(prompt[at - 1]).toBe("'");
+    expect(prompt.slice(at + code.length)).toMatch(/^' \| /);
+    expect(at).toBeLessThan(prompt.indexOf('connector install'));
+    expect(prompt.slice(prompt.indexOf('connector install'))).not.toContain(code);
+    expect(prompt).not.toMatch(TOKEN);
+  });
+});
+
+/**
+ * Card 008d6ef1 slice D (design CONNECT-AGENT-WIZARD §8 T11): the agent-first
+ * section of docs/connector-onboarding.md publishes the pairing setup prompt,
+ * and that block is the shared fixture's Windows case, which the backend
+ * composer renders byte for byte. Same mechanism as the token-path prompt
+ * above (the doc must contain the fenced rendering), plus the lines the doc
+ * quotes from the page and the installer, read from their sources.
+ */
+describe('card 008d6ef1 slice D: the agent-first doc section (T11)', () => {
+  const FIXTURE_DIR = path.join(__dirname, 'fixtures', 'pairing-bootstrap-prompt');
+  type Case = Omit<ComposePairingBootstrapPromptInput, 'sourceDigest'>;
+  const inputs = (JSON.parse(fs.readFileSync(path.join(FIXTURE_DIR, 'inputs.json'), 'utf8')) as {
+    cases: Record<string, Case>;
+  }).cases;
+  const doc = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'connector-onboarding.md'), 'utf8');
+  const start = doc.indexOf('\n## Agent-first setup (pairing)\n');
+  const end = doc.indexOf('\n## ', start + 1);
+  const section = doc.slice(start, end);
+  /** The section as running text: line breaks inside a sentence are not the contract. */
+  const prose = section.replace(/\s+/g, ' ');
+  const fixture = fs.readFileSync(path.join(FIXTURE_DIR, 'windows-x64.txt'), 'utf8');
+  const rendered = composePairingBootstrapPrompt({ ...inputs['windows-x64'], sourceDigest: inputs['windows-x64'].archiveSha256 });
+
+  it('the section exists, once, before the local connector section', () => {
+    expect(start).toBeGreaterThan(-1);
+    expect(doc.indexOf('\n## Agent-first setup (pairing)\n', start + 1)).toBe(-1);
+    expect(end).toBe(doc.indexOf('\n## The local connector\n'));
+  });
+
+  it('publishes the fixture\'s Windows prompt as one fenced block, and the backend composer renders exactly that text', () => {
+    expect(rendered).toBe(fixture);
+    expect(section).toContain('```text\n' + rendered + '\n```');
+    // CONTROL: a one-word drift in the published copy is caught by the same comparison.
+    const drifted = rendered.replace('never approve it yourself', 'approve it yourself');
+    expect(drifted).not.toBe(rendered);
+    expect(section).not.toContain('```text\n' + drifted + '\n```');
+  });
+
+  it('the block is in this section, not only somewhere in the file', () => {
+    expect(doc.split('```text\n' + rendered + '\n```').length).toBe(2);
+    expect(doc.indexOf('```text\n' + rendered)).toBeGreaterThan(start);
+    expect(doc.indexOf('```text\n' + rendered)).toBeLessThan(end);
+  });
+
+  it('quotes the page\'s path line and its existing-connector line from the frontend copy module', () => {
+    const steps = fs.readFileSync(path.join(REPO_ROOT, 'frontend', 'src', 'types', 'connectionSteps.ts'), 'utf8');
+    const constant = (name: string): string => {
+      const match = steps.match(new RegExp(`export const ${name} =\\s*'([^']+)';`));
+      expect(match).not.toBeNull();
+      return match![1];
+    };
+    const header = constant('AGENT_FIRST_HEADER');
+    const existing = constant('EXISTING_CONNECTOR_NOTE');
+    expect(prose).toContain(`"${header}"`);
+    expect(prose).toContain(`"${existing}"`);
+    // CONTROL: the comparison reads the section, so a changed page line fails it.
+    expect(prose).not.toContain(`"${existing.replace('changes nothing', 'continues')}"`);
+  });
+
+  it('quotes the installer\'s waiting line from the installer itself', () => {
+    const installer = fs.readFileSync(path.join(REPO_ROOT, 'cli', 'relayhall_connector.py'), 'utf8');
+    const waiting = 'Confirm on your RelayHall page that the words match:';
+    expect(installer).toContain(`say(rt, f"${waiting} {phrase}")`);
+    expect(prose).toContain(`"${waiting}"`);
+  });
+
+  it('says the person approves, that a connector credential cannot, and names no agent-run approval', () => {
+    expect(prose).toContain('a connector credential cannot do either');
+    expect(prose).toContain('never to approve the device itself');
+    // The only approve command named is the person's own terminal verb.
+    const commands = prose.match(/relayhall connectors pairing approve/g) ?? [];
+    expect(commands.length).toBe(1);
+    expect(prose).toContain('`relayhall connectors pairing approve` in your own terminal');
+    expect(section).not.toMatch(TOKEN);
   });
 });

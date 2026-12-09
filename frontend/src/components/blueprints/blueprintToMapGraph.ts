@@ -7,8 +7,8 @@ import {
   type MapTaskNode,
 } from '../map/mapGraphModel';
 import type { BlueprintDocument } from '../../types/blueprint';
-import type { TaskFormValue } from '../tasks/TaskForm';
-import type { TaskPriority, TaskStatus } from '../../types/task';
+import type { BlueprintRoleProfileFormValue, TaskFormValue } from '../tasks/TaskForm';
+import type { TaskExecutionProfile, TaskPriority, TaskStatus } from '../../types/task';
 import {
   isPlaceholderString,
   pruneOrphanedParameters,
@@ -513,16 +513,102 @@ export function deletePhaseFromDocument(
   };
 }
 
+export function emptyBlueprintRoleProfile(): BlueprintRoleProfileFormValue {
+  return {
+    serviceName: '',
+    unitRef: '',
+    personality: '',
+    model: '',
+    effort: '',
+    executionProfile: null,
+  };
+}
+
+function readBlueprintRoleProfile(
+  raw: unknown,
+): BlueprintRoleProfileFormValue {
+  const rp = (raw && typeof raw === 'object' ? raw : null) as Record<string, unknown> | null;
+  if (!rp) return emptyBlueprintRoleProfile();
+  const rpExec = (rp.executionProfile && typeof rp.executionProfile === 'object'
+    ? rp.executionProfile
+    : null) as Record<string, unknown> | null;
+  const serviceName =
+    (typeof rpExec?.service === 'string' && rpExec.service) ||
+    (typeof rp.service === 'string' && rp.service) ||
+    '';
+  const unitRef =
+    (typeof rp.unitRef === 'string' && rp.unitRef) ||
+    (typeof rpExec?.unitRef === 'string' && rpExec.unitRef) ||
+    '';
+  const rawUnitInputs =
+    (rpExec?.unitInputs && typeof rpExec.unitInputs === 'object' && !Array.isArray(rpExec.unitInputs)
+      ? rpExec.unitInputs
+      : rp.unitInputs && typeof rp.unitInputs === 'object' && !Array.isArray(rp.unitInputs)
+        ? rp.unitInputs
+        : null) as Record<string, string | number | boolean> | null;
+  const hasUnitInputs = Boolean(rawUnitInputs && Object.keys(rawUnitInputs).length > 0);
+  return {
+    serviceName,
+    unitRef,
+    personality: typeof rp.personality === 'string' ? rp.personality : '',
+    model: typeof rp.model === 'string' ? rp.model : '',
+    effort: typeof rp.effort === 'string' ? rp.effort : '',
+    executionProfile: rpExec
+      ? {
+          serviceId: serviceName,
+          ...(unitRef ? { unitRef } : {}),
+          options:
+            rpExec.options && typeof rpExec.options === 'object' && !Array.isArray(rpExec.options)
+              ? (rpExec.options as Record<string, string | number | boolean>)
+              : {},
+          ...(rpExec.parameters && typeof rpExec.parameters === 'object' && !Array.isArray(rpExec.parameters)
+            ? { parameters: rpExec.parameters as Record<string, Record<string, string>> }
+            : {}),
+          ...(hasUnitInputs ? { unitInputs: rawUnitInputs! } : {}),
+        }
+      : serviceName && !isPlaceholderString(serviceName)
+        ? { serviceId: serviceName, ...(unitRef ? { unitRef } : {}), options: {}, ...(hasUnitInputs ? { unitInputs: rawUnitInputs! } : {}) }
+        : null,
+  };
+}
+
 export function taskToFormValue(
   task: Record<string, unknown>,
   document: BlueprintDocument,
 ): TaskFormValue {
   const roles = (task.roles && typeof task.roles === 'object' ? task.roles : {}) as Record<string, unknown>;
   const defaults = (task.defaults && typeof task.defaults === 'object' ? task.defaults : {}) as Record<string, unknown>;
+  const roleProfiles = (task.roleProfiles && typeof task.roleProfiles === 'object'
+    ? task.roleProfiles
+    : {}) as Record<string, unknown>;
+  const implRp = readBlueprintRoleProfile(roleProfiles.implementer);
   const exec = (defaults.executionProfile && typeof defaults.executionProfile === 'object'
     ? defaults.executionProfile
     : null) as Record<string, unknown> | null;
-  const serviceName = typeof exec?.service === 'string' ? exec.service : '';
+  const serviceName =
+    (typeof exec?.service === 'string' ? exec.service : '') ||
+    implRp.serviceName;
+  const unitRef =
+    (typeof exec?.unitRef === 'string' ? exec.unitRef : '') ||
+    implRp.unitRef;
+  const execUnitInputs =
+    exec?.unitInputs && typeof exec.unitInputs === 'object' && !Array.isArray(exec.unitInputs)
+      ? (exec.unitInputs as Record<string, string | number | boolean>)
+      : undefined;
+  const effectiveExec: TaskExecutionProfile | null = exec
+    ? {
+        serviceId: serviceName,
+        ...(unitRef ? { unitRef } : {}),
+        options:
+          exec.options && typeof exec.options === 'object' && !Array.isArray(exec.options)
+            ? (exec.options as Record<string, string | number | boolean>)
+            : {},
+        ...(exec.parameters && typeof exec.parameters === 'object' && !Array.isArray(exec.parameters)
+          ? { parameters: exec.parameters as Record<string, Record<string, string>> }
+          : {}),
+        ...(execUnitInputs && Object.keys(execUnitInputs).length > 0 ? { unitInputs: execUnitInputs } : {}),
+      }
+    : implRp.executionProfile;
   const projectName =
     document.target?.mode === 'new-project' &&
     document.target.project &&
@@ -555,22 +641,18 @@ export function taskToFormValue(
     phaseId: typeof task.phase === 'string' ? task.phase : '',
     tags: Array.isArray(task.tags) ? task.tags.map(String).join(', ') : '',
     dueAt: null,
-    personalityId: typeof defaults.personality === 'string' ? defaults.personality : '',
-    model: typeof defaults.model === 'string' ? defaults.model : '',
-    thinking: typeof task.thinking === 'string' ? task.thinking : '',
+    personalityId:
+      (typeof defaults.personality === 'string' ? defaults.personality : '') ||
+      implRp.personality,
+    model:
+      (typeof defaults.model === 'string' ? defaults.model : '') ||
+      implRp.model,
+    thinking:
+      (typeof task.thinking === 'string' ? task.thinking : '') ||
+      (typeof defaults.effort === 'string' ? defaults.effort : '') ||
+      implRp.effort,
     maxRetries: defaults.maxRetries !== undefined ? (defaults.maxRetries as number | string) : undefined,
-    executionProfile: exec
-      ? {
-          serviceId: serviceName,
-          options:
-            exec.options && typeof exec.options === 'object' && !Array.isArray(exec.options)
-              ? (exec.options as Record<string, string | number | boolean>)
-              : {},
-          ...(exec.parameters && typeof exec.parameters === 'object' && !Array.isArray(exec.parameters)
-            ? { parameters: exec.parameters as Record<string, Record<string, string>> }
-            : {}),
-        }
-      : null,
+    executionProfile: effectiveExec,
     executionWarrantId: null,
     subtasks: Array.isArray(task.subtasks)
       ? task.subtasks.map((sub, idx) => ({
@@ -586,8 +668,48 @@ export function taskToFormValue(
     verificationNone: task.verification === 'none',
     shepherdHandle: typeof roles.shepherd === 'string' ? roles.shepherd : '',
     verifierHandle: typeof roles.verifier === 'string' ? roles.verifier : '',
+    intendedAssigneeHandle: typeof roles.intendedAssignee === 'string' ? roles.intendedAssignee : '',
     implementerServiceName: serviceName,
+    implementerUnitRef: unitRef,
+    shepherdProfile: readBlueprintRoleProfile(roleProfiles.shepherd),
+    verifierProfile: readBlueprintRoleProfile(roleProfiles.verifier),
   };
+}
+
+function serializeBlueprintRoleProfile(
+  profile: BlueprintRoleProfileFormValue | undefined,
+): Record<string, unknown> | null {
+  if (!profile) return null;
+  const out: Record<string, unknown> = {};
+  const serviceName = profile.serviceName.trim();
+  const unitRef = profile.unitRef.trim();
+  const personality = profile.personality.trim();
+  const model = profile.model.trim();
+  const effort = profile.effort.trim();
+
+  if (serviceName) {
+    out.service = serviceName;
+    if (!isPlaceholderString(serviceName)) {
+      const unitInputs = profile.executionProfile?.unitInputs;
+      const hasUnitInputs = Boolean(unitInputs && Object.keys(unitInputs).length > 0);
+      out.executionProfile = {
+        service: serviceName,
+        ...(unitRef ? { unitRef } : {}),
+        options: profile.executionProfile?.options ?? {},
+        ...(profile.executionProfile?.parameters && Object.keys(profile.executionProfile.parameters).length > 0
+          ? { parameters: profile.executionProfile.parameters }
+          : {}),
+        ...(hasUnitInputs ? { unitInputs } : {}),
+      };
+      if (unitRef) out.unitRef = unitRef;
+      if (hasUnitInputs) out.unitInputs = unitInputs;
+    }
+  }
+  if (personality) out.personality = personality;
+  if (model) out.model = model;
+  if (effort) out.effort = effort;
+
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 export function applyFormValueToTask(
@@ -604,7 +726,16 @@ export function applyFormValueToTask(
   const parseTags = (text: string) =>
     text.split(',').map(tag => tag.trim()).filter(Boolean);
 
+  const existingRoles = (existingTask.roles && typeof existingTask.roles === 'object'
+    ? existingTask.roles
+    : {}) as Record<string, unknown>;
   const roles: Record<string, string> = {};
+  if (typeof existingRoles.accountOwner === 'string' && existingRoles.accountOwner.trim()) {
+    roles.accountOwner = existingRoles.accountOwner.trim();
+  }
+  if (value.intendedAssigneeHandle?.trim()) {
+    roles.intendedAssignee = value.intendedAssigneeHandle.trim();
+  }
   if (value.shepherdHandle.trim()) roles.shepherd = value.shepherdHandle.trim();
   if (!value.verificationNone && value.verifierHandle.trim()) roles.verifier = value.verifierHandle.trim();
 
@@ -619,16 +750,64 @@ export function applyFormValueToTask(
       }
     }
   }
-  if (value.implementerServiceName.trim()) {
+  const implementerService = value.implementerServiceName.trim();
+  const implementerUnit = (value.implementerUnitRef ?? '').trim();
+  const implementerUnitInputs =
+    value.executionProfile?.unitInputs && Object.keys(value.executionProfile.unitInputs).length > 0
+      ? value.executionProfile.unitInputs
+      : undefined;
+  if (implementerService) {
     defaults.executionProfile = {
-      service: value.implementerServiceName.trim(),
+      service: implementerService,
+      ...(implementerUnit && !isPlaceholderString(implementerService) ? { unitRef: implementerUnit } : {}),
       options: value.executionProfile?.options ?? {},
       ...(value.executionProfile?.parameters ? { parameters: value.executionProfile.parameters } : {}),
+      ...(implementerUnitInputs ? { unitInputs: implementerUnitInputs } : {}),
     };
-  } else {
-    if (value.personalityId.trim()) defaults.personality = value.personalityId.trim();
-    if (value.model.trim()) defaults.model = value.model.trim();
   }
+  if (value.personalityId.trim()) defaults.personality = value.personalityId.trim();
+  if (value.model.trim()) defaults.model = value.model.trim();
+  if (value.thinking.trim()) defaults.effort = value.thinking.trim();
+
+  const existingRoleProfiles = (existingTask.roleProfiles && typeof existingTask.roleProfiles === 'object'
+    ? existingTask.roleProfiles
+    : {}) as Record<string, unknown>;
+  const existingImplRp = (existingRoleProfiles.implementer && typeof existingRoleProfiles.implementer === 'object'
+    ? existingRoleProfiles.implementer
+    : null) as Record<string, unknown> | null;
+
+  const roleProfiles: Record<string, unknown> = {};
+  const implProfile: Record<string, unknown> = {};
+  // Preserve explicit roleProfiles.implementer service/executionProfile if an imported doc set them directly
+  // without defaults.executionProfile, while writing model/effort/personality to Kanban Task roleProfiles.implementer.
+  if (existingImplRp && !(existingTask.defaults as Record<string, unknown> | undefined)?.executionProfile) {
+    if (typeof existingImplRp.service === 'string' && existingImplRp.service) {
+      implProfile.service = implementerService || existingImplRp.service;
+    }
+    if (existingImplRp.executionProfile && implementerService) {
+      implProfile.executionProfile = {
+        service: implementerService,
+        ...(implementerUnit ? { unitRef: implementerUnit } : {}),
+        options: value.executionProfile?.options ?? {},
+        ...(value.executionProfile?.parameters ? { parameters: value.executionProfile.parameters } : {}),
+        ...(implementerUnitInputs ? { unitInputs: implementerUnitInputs } : {}),
+      };
+      if (implementerUnit) implProfile.unitRef = implementerUnit;
+      if (implementerUnitInputs) implProfile.unitInputs = implementerUnitInputs;
+    }
+  }
+  if (value.personalityId.trim()) implProfile.personality = value.personalityId.trim();
+  if (value.model.trim()) implProfile.model = value.model.trim();
+  if (value.thinking.trim()) implProfile.effort = value.thinking.trim();
+  if (Object.keys(implProfile).length > 0) roleProfiles.implementer = implProfile;
+
+  const shepherdSerialized = serializeBlueprintRoleProfile(value.shepherdProfile);
+  if (shepherdSerialized) roleProfiles.shepherd = shepherdSerialized;
+
+  const verifierSerialized = value.verificationNone
+    ? null
+    : serializeBlueprintRoleProfile(value.verifierProfile);
+  if (verifierSerialized) roleProfiles.verifier = verifierSerialized;
 
   const nextStatus: TaskStatus = value.verificationNone ? 'todo' : (value.status === 'todo' ? 'todo' : 'ideas');
   const nextTask: Record<string, unknown> = {
@@ -643,6 +822,9 @@ export function applyFormValueToTask(
     roles,
     defaults,
   };
+  if (Object.keys(roleProfiles).length > 0) nextTask.roleProfiles = roleProfiles;
+  else delete nextTask.roleProfiles;
+
   if (value.phaseId) nextTask.phase = value.phaseId;
   else delete nextTask.phase;
 

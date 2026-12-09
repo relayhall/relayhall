@@ -22,6 +22,7 @@ import express from 'express';
 import { pool } from '../db/connection';
 import { sharedAuthorizationMiddleware } from '../middleware/sharedAuthorization';
 import { authorizationRepository } from '../services/AuthorizationRepository';
+import { toolRegistryService } from '../services/ToolRegistryService';
 import { projectOwnershipService } from '../services/ProjectOwnershipService';
 import { accessSurfaceService } from '../services/AccessSurfaceService';
 import { scopesForRole } from '../utils/identityScopes';
@@ -51,6 +52,7 @@ beforeEach(() => {
   jest.restoreAllMocks();
   // Refused Skill writes now emit an audit row; business reads remain unreachable.
   jest.spyOn(auditService, 'record').mockResolvedValue({} as never);
+  jest.spyOn(toolRegistryService, 'isAreaAllowedForActor').mockResolvedValue(true);
   const unreachable = (name: string) => () => { throw Object.assign(new Error(`${name}: the database is unreachable`), { code: 'ECONNREFUSED' }); };
   reads = {
     authorizePoint: jest.spyOn(authorizationRepository, 'authorizePoint').mockImplementation(async () => ({ exists: true, allowed: true, concealed: false } as never)),

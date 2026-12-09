@@ -43,7 +43,7 @@ interface SelectSite {
 /** Every <select ...> / <Select ...> element with its full attribute region. */
 function selectSites(source: string): SelectSite[] {
   const sites: SelectSite[] = [];
-  const pattern = /<(select|Select|SearchableSelect)\b/g;
+  const pattern = /<(select|Select|SearchableSelect|IdentityPicker)\b/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(source)) !== null) {
     // The element's own closing '>' — brace-aware so `onChange={(e) => ...}`

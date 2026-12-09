@@ -154,9 +154,16 @@ function makeWorker(pool: any, events: any[], opts: {
     actorForConnector: jest.fn(async () => actorResult()),
     causalSubtree: jest.fn(async () => new Set<string>(opts.causal ?? [SUBSCRIBER])),
   } as any;
+  const testDeliver = async (req: any) => {
+    const fetchFn = (global as any).fetch;
+    const res = await fetchFn(req.url, { method: req.method, headers: req.headers, body: req.body });
+    const status = res?.status ?? 200;
+    const ok = Boolean(res?.ok);
+    return { ok, status, errorCode: ok ? null : `HTTP_${status}`, error: ok ? null : `HTTP ${status}` };
+  };
   const worker = new WebhookDeliveryWorker(
     pool, { ...DEFAULT_DELIVERY_CONFIG, ...(opts.config ?? {}) },
-    { feed, subscribers, webhooks: new WebhookService() },
+    { feed, subscribers, webhooks: new WebhookService(testDeliver) },
   );
   return { worker, feed, subscribers };
 }

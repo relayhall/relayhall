@@ -42,7 +42,7 @@ async function fixture() {
   const issued=await principalService.issueCredential({principalId:owner,scopes,transport:'any'},{handle:'native-execution-fixture',authMethod:'system'});
   const caller:Caller={id:owner,headers:{Authorization:`Bearer ${issued.fullKey}`}};
   const taskId=(await pool.query(`INSERT INTO tasks(title,description,status,visibility,creator_principal_id,owner_principal_id,verifier_principal_id,shepherd_principal_id,execution_service_id,execution_descriptor_version,execution_profile)
-    VALUES($1,'Ordinary implementation fixture','in-progress','shared',$2,$3,$4,$2,$5,1,$6) RETURNING id`,[tag(),parent.id,owner,verifier.id,serviceId,JSON.stringify({options:{}})])).rows[0].id;
+    VALUES($1,'Ordinary implementation fixture','in-progress','shared',$2,$3,$4,NULL,$5,1,$6) RETURNING id`,[tag(),parent.id,owner,verifier.id,serviceId,JSON.stringify({options:{}})])).rows[0].id;
   return {parent,outsider,verifier,caller,serviceId,taskId,issued,scopes};
 }
 type Fixture=Awaited<ReturnType<typeof fixture>>;
@@ -720,4 +720,53 @@ test.each(['expires_at','grace_until','scope','cap'])('native preclaim descripto
  if(change==='cap')await narrowNativeTask(f);
  await lock.query('COMMIT');expect([403,409]).toContain((await pending).status);expect(await nativeLedger(f)).toEqual(before);
  }finally{await lock.query('ROLLBACK');lock.release();await pending;}
+});
+
+// Card e8abb985 OL-2 (design §4.1, new coverage): native execution is a run-start
+// path. Native execution needs the pin to be the current version, so the drift a
+// native run can meet is NEVER_OFFERED (with the owner's switch ON) or an
+// unavailable choice; the withdrawn-model cases are in optionLifecycleLive.
+async function driftFixture() {
+ const f=await fixture();
+ const descriptor={options:[{key:'model',label:'Model',type:'enum',values:[{value:'m-offered',label:'Offered'}]}],telemetry:{tier:'presence',products:['claude-code']},nativeExecution:{protocolVersion:1,sourceProduct:'claude-code'}};
+ // Version 2 of the same Connector declares a model convention; the Task is pinned to it (pin = current).
+ await pool.query('INSERT INTO service_descriptor_versions(service_id,version,descriptor,content_hash) VALUES($1,2,$2,$3)',[f.serviceId,JSON.stringify(descriptor),reviewDigest(descriptor)]);
+ await pool.query('UPDATE services SET current_descriptor_version=2 WHERE id=$1',[f.serviceId]);
+ await pool.query("UPDATE tasks SET execution_descriptor_version=2,model='m-never' WHERE id=$1",[f.taskId]);
+ return f;
+}
+const setChoicesSwitch=(on:boolean)=>pool.query('UPDATE execution_choices_settings SET execution_choices_enforced=$1 WHERE id=TRUE',[on]);
+test('OL-2: a never-offered worker model holds native open and launch only while the owner switch is ON',async()=>{
+ const f=await driftFixture();
+ try{
+  await setChoicesSwitch(true);
+  const path=`/tasks/${f.taskId}/native-executions`;
+  const input=await call(f.caller,'GET',path);expect(input.status).toBe(200);
+  const body={dispatchKey:crypto.randomUUID(),assignmentEpoch:input.body.result.assignmentEpoch,serviceId:f.serviceId,descriptorVersion:2,leaseToken:crypto.randomBytes(32).toString('hex'),budgetSeconds:540};
+  const refused=await call(f.caller,'POST',path,body);
+  expect(refused.status).toBe(409);expect(refused.body.code).toBe('ROLE_NEEDS_ADJUSTMENT');
+  expect((await pool.query('SELECT id FROM task_native_executions WHERE task_id=$1',[f.taskId])).rowCount).toBe(0);
+  await setChoicesSwitch(false);
+  const ok=await call(f.caller,'POST',path,body);expect(ok.status).toBe(200);
+  const r={path,row:ok.body.result,leaseToken:body.leaseToken,launchKey:crypto.randomUUID()};
+  await setChoicesSwitch(true);
+  const launchRefused=await call(f.caller,'POST',`${r.path}/${r.row.id}/authorize-launch`,{leaseToken:r.leaseToken,launchKey:r.launchKey});
+  expect(launchRefused.status).toBe(409);expect(launchRefused.body.code).toBe('ROLE_NEEDS_ADJUSTMENT');
+  expect((await pool.query('SELECT launch_key FROM task_native_executions WHERE id=$1',[r.row.id])).rows[0].launch_key).toBeNull();
+  await setChoicesSwitch(false);
+  await launch(f,r as any);
+ }finally{await setChoicesSwitch(false);}
+});
+test('OL-2: a never-offered worker model holds the versioned reservation while the owner switch is ON',async()=>{
+ const f=await driftFixture();await pool.query("UPDATE tasks SET status='todo',owner_principal_id=NULL,auto_start=true WHERE id=$1",[f.taskId]);
+ const epoch=(await pool.query('SELECT epoch FROM task_native_assignment_epochs WHERE task_id=$1',[f.taskId])).rows[0].epoch;
+ const input={schemaVersion:2,deploymentId:process.env.RELAYHALL_DEPLOYMENT_ID,requestKey:crypto.randomUUID(),assignmentEpoch:String(epoch),serviceId:f.serviceId,descriptorVersion:2,workerInstanceId:crypto.randomUUID(),workerToken:crypto.randomBytes(32).toString('hex'),sourceSha256:'a'.repeat(64),inputSha256:'b'.repeat(64),budgetSeconds:540,predecessorExecutionId:null,reviewAttemptId:null};
+ try{
+  await setChoicesSwitch(true);
+  const refused=await call(f.caller,'POST',`/tasks/${f.taskId}/native-executions/generations`,input);
+  expect(refused.status).toBe(409);expect(refused.body.code).toBe('ROLE_NEEDS_ADJUSTMENT');
+  expect((await pool.query('SELECT id FROM task_native_generations WHERE task_id=$1',[f.taskId])).rowCount).toBe(0);
+  await setChoicesSwitch(false);
+  expect((await call(f.caller,'POST',`/tasks/${f.taskId}/native-executions/generations`,input)).status).toBe(200);
+ }finally{await setChoicesSwitch(false);}
 });

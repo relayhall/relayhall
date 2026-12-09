@@ -195,6 +195,21 @@ export const IDEMPOTENT_OPERATIONS = {
   // applies only those Tasks. Forward migration 203 extends the closed SQL
   // operation/policy/scope set.
   'task.bulk.archive':              { scope: 'credential', replay: 'return' },
+  'task.bulk.unarchive':            { scope: 'credential', replay: 'return' },
+  // E1546 Migration 2 (`242_task_batch_idempotency.sql`): keyed partial-retry
+  // for `PATCH /tasks/batch`. Credential-scoped because the handler enforces
+  // per-Task read/write/shepherd checks; resumable when any row failed.
+  'task.batch.patch':               { scope: 'credential', replay: 'return' },
+  // Card e8abb985 slice OL-4 (Connector option lifecycle design v0.2 section
+  // 6.2, Amendment 1 A1): `POST /services/:id/drift/remap`, the bulk remap's
+  // apply. CREDENTIAL-scoped (a login session scopes as `user:<handle>`):
+  // the handler decides every item by the caller's own single-edit authority,
+  // which the guard chain does not. Replay `return`: the stored answer is the
+  // per-item result list of the one all-or-nothing transaction, so a same-key
+  // retry returns it and writes nothing. Not resumable: an apply either wrote
+  // every actionable item or none. Forward migration 235 extends the closed
+  // SQL operation/policy/scope set.
+  'connector.drift.remap':          { scope: 'credential', replay: 'return' },
 } as const satisfies Record<string, IdempotentOperationDeclaration>;
 
 export type IdempotentOperation = keyof typeof IDEMPOTENT_OPERATIONS;
@@ -220,6 +235,24 @@ export const RESUMABLE_OPERATIONS: Partial<Record<IdempotentOperation, (storedBo
       const answer = JSON.parse(storedBody) as { results?: unknown };
       return Array.isArray(answer.results) && answer.results.some(
         (row) => !row || typeof row !== 'object' || (row as { archived?: unknown }).archived !== true);
+    } catch {
+      return false;
+    }
+  },
+  'task.bulk.unarchive': (storedBody) => {
+    try {
+      const answer = JSON.parse(storedBody) as { results?: unknown };
+      return Array.isArray(answer.results) && answer.results.some(
+        (row) => !row || typeof row !== 'object' || (row as { restored?: unknown }).restored !== true);
+    } catch {
+      return false;
+    }
+  },
+  'task.batch.patch': (storedBody) => {
+    try {
+      const answer = JSON.parse(storedBody) as { results?: unknown };
+      return Array.isArray(answer.results) && answer.results.some(
+        (row) => !row || typeof row !== 'object' || (row as { success?: unknown }).success !== true);
     } catch {
       return false;
     }

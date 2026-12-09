@@ -22,7 +22,7 @@ const props = () => ({ project, onChanged: vi.fn(), onReload: vi.fn(), onUnavail
 const rendered = (tree: ReactTestRenderer) => JSON.stringify(tree.toJSON());
 
 const ownerSelectors = (tree: ReactTestRenderer) =>
-  tree.root.findAll(node => node.type === 'button' && node.props['aria-haspopup'] === 'listbox');
+  tree.root.findAll(node => node.type === 'button' && node.props['aria-haspopup'] === 'tree');
 
 const ownerSelector = (tree: ReactTestRenderer): ReactTestInstance => {
   const found = ownerSelectors(tree);
@@ -34,10 +34,10 @@ const filterAndPickOwner = async (tree: ReactTestRenderer, searchQuery: string, 
   await act(async () => { ownerSelector(tree).props.onClick(); });
   const search = tree.root.find(node => node.type === 'input' && node.props.type === 'search');
   await act(async () => { search.props.onChange({ target: { value: searchQuery } }); });
-  const options = tree.root.findAll(node => node.type === 'li' && node.props.role === 'option');
-  const picked = options.find(opt => opt.findByProps({ className: 'form-searchable-select-option-label' }).children.join('').includes(matchLabel));
+  const options = tree.root.findAll(node => node.type === 'li' && node.props.role === 'treeitem');
+  const picked = options.find(opt => String(opt.findByProps({ className: 'identity-picker-row-label' }).children[0]).includes(matchLabel));
   expect(picked, `expected filtered option containing "${matchLabel}"`).toBeDefined();
-  await act(async () => { picked!.props.onClick(); });
+  await act(async () => { picked!.props.onClick({ stopPropagation: () => {} }); });
 };
 
 beforeEach(() => { vi.resetAllMocks(); });
@@ -309,12 +309,15 @@ test('the selector offers searchable Accounts & Groups; a Group target asks for 
   let tree!: ReactTestRenderer;
   await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...input} />); await settle(); });
   await act(async () => { ownerSelector(tree).props.onClick(); });
-  const groupHeadings = tree.root
-    .findAll(node => node.type === 'div' && node.props.className === 'form-searchable-select-group-label')
-    .map(node => node.children.join(''));
-  expect(groupHeadings).toEqual(['Accounts', 'Groups']);
+  // One shared identity picker (card c081e504): Accounts first, then Groups,
+  // each row naming its layer.
+  const rows = tree.root
+    .findAll(node => node.type === 'li' && node.props.role === 'treeitem')
+    .map(node => node.props['data-value']);
+  expect(rows).toEqual(['', owner, group]);
   expect(rendered(tree)).toContain('Unassigned — clear owner');
   expect(rendered(tree)).toContain('Platform team (featured)');
+  expect(rendered(tree)).toContain('"Group"');
   await act(async () => { ownerSelector(tree).props.onClick(); });
 
   await filterAndPickOwner(tree, 'plat', 'Platform team (featured)');
@@ -352,9 +355,10 @@ test('with no groups listed the selector renders flat searchable options and a p
   act(() => tree.unmount());
 });
 
-// E802 item 4 + E939: the owner selector uses the control kit's SearchableSelect
-// at standard size, themed by .form-searchable-select-trigger with zero raw native select.
-test('the owner selector is the control kit SearchableSelect at standard size', async () => {
+// E802 item 4 + E939: the owner selector wears the control kit's searchable
+// trigger at standard size (now through the shared identity picker, card
+// c081e504), themed by .form-searchable-select-trigger with zero raw native select.
+test('the owner selector is the control kit searchable trigger at standard size', async () => {
   vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
     if (String(url).endsWith('/owner-candidates')) return json({ success: true, candidates: [{ id: owner, handle: 'owner', displayName: 'Owner' }] });
     return json(access(true));

@@ -16,7 +16,7 @@ import './GatewayVerifyPage.css';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 
-export const GATEWAY_VERIFY_ROUTE = { path: '/gateway-verify/:id', caseSensitive: true } as const;
+export { GATEWAY_VERIFY_ROUTE } from '../config/linkOnlyRoutes';
 
 interface InspectedChallenge {
   challengeId: string;

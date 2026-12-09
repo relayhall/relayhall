@@ -85,6 +85,12 @@
   position: relative;
 }
 
+.activity-feed-item a.activity-feed-task::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
 .activity-feed-dot {
   display: flex;
   align-items: center;

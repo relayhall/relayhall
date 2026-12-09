@@ -289,3 +289,63 @@ describe('the hub\'s status filter is URL state', () => {
     expect(screen.getByText('conn-alpha')).toBeInTheDocument();
   });
 });
+
+describe('Access manager mount honors typedRequired on knowledge-source requests (da3419ee #64)', () => {
+  test('access-manager queue expands knowledge.source_register with typedRequired: true and omits the tick box', async () => {
+    const SHA = 'ab'.repeat(32);
+    listReply = () => ({
+      status: 200,
+      body: {
+        success: true,
+        approvals: [
+          {
+            ...approval(PENDING_ID, 'pending', 'conn-own', 'Register wiki'),
+            kind: 'change',
+            decidable: true,
+            requestedScopes: [],
+            change: {
+              targetType: 'knowledge.source_register',
+              targetId: SHA,
+              granteeType: null,
+              granteePrincipalId: null,
+              granteeHandle: null,
+              spec: {
+                requested: { bundle: { certificateSha256: SHA }, allowedNetworks: ['192.0.2.0/24'], slug: 'wiki' },
+                targetType: 'knowledge.source_register',
+                title: 'Register wiki',
+                summary: 'Register team wiki knowledge source',
+                before: { registered: false },
+                facts: {
+                  name: 'Team wiki',
+                  slug: 'wiki',
+                  endpoint: 'https://wiki.example.test/search',
+                  allowedNetworks: ['192.0.2.0/24'],
+                  certificateSha256: SHA,
+                  bundleSha256: 'cd'.repeat(32),
+                  endpointTrust: 'pinned',
+                  credentialReference: 'knowledge-source/wiki',
+                  certificate: {
+                    sha256: SHA,
+                    subject: 'CN=wiki.example.test',
+                    subjectAltName: 'DNS:wiki.example.test',
+                    notBefore: '2026-10-01T00:00:00.000Z',
+                    notAfter: '2027-10-01T00:00:00.000Z',
+                  },
+                },
+                editableFields: [],
+                narrowing: '',
+              },
+            },
+            fingerprintConfirmation: { required: true, typedRequired: true },
+            fieldDiff: [],
+          },
+        ],
+      },
+    });
+
+    renderAt(`/settings/access-manager?approval=${PENDING_ID}`, 'access-manager');
+    expect(await screen.findByText(/filed under your own Account: type the fingerprint/)).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: /matches the one on the host/ })).not.toBeInTheDocument();
+    expect(calls).toContain('GET /api/approvals?status=pending');
+  });
+});

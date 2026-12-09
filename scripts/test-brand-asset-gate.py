@@ -138,6 +138,7 @@ def case(name: str, mutate, expect: str) -> None:
 # backed ones quietly rotting, which is how three of the four rounds happened.
 DOCSTRING_CLAIMS = {
     "1 SVG viewBox compared to a declared value": r"SVG_VIEW_BOXES\.get\(relative\)",
+    "1 SVG accessible name parsed from root XML": r"svg_accessible_title_error\(text\)",
     "1 PNG dimensions from IHDR": r"png_header\(path\.read_bytes\(\)\)",
     "1 ICO member sizes from the directory": r"ico_sizes\(path\.read_bytes\(\)\)",
     "2 retired mark by basename": r"RETIRED_BASENAMES",
@@ -396,6 +397,45 @@ def main() -> int:
              (tree / "frontend/src/brand/wordmarkPaths.ts").read_text()
              + "\nexport const INK = '#f2f4f7';\n"),
          "carries colour literals")
+
+    # ---- accessible SVG name (a7923589) ----------------------------------
+    case("a commented-out <title> cannot spoof the accessible-name rule",
+         lambda tree: (tree / "frontend/public/brand/wordmark.svg").write_text(
+             (tree / "frontend/public/brand/wordmark.svg").read_text()
+             .replace("<title>RelayHall</title>", "<!-- <title>RelayHall</title> -->")),
+         "no accessible <title>")
+
+    case("a nested <defs><title> cannot pass as the root SVG accessible name",
+         lambda tree: (tree / "frontend/public/brand/wordmark.svg").write_text(
+             (tree / "frontend/public/brand/wordmark.svg").read_text()
+             .replace("<title>RelayHall</title>", "<defs><title>RelayHall</title></defs>")),
+         "no accessible <title>")
+
+    case("aria-hidden='true' on root <svg> is caught even when <title> is present",
+         lambda tree: (tree / "frontend/public/brand/wordmark.svg").write_text(
+             (tree / "frontend/public/brand/wordmark.svg").read_text()
+             .replace('role="img"', 'role="img" aria-hidden="true"')),
+         "suppresses accessible <title>")
+
+    case("a conflicting aria-label on root <svg> is caught",
+         lambda tree: (tree / "frontend/public/brand/wordmark.svg").write_text(
+             (tree / "frontend/public/brand/wordmark.svg").read_text()
+             .replace('aria-label="RelayHall"', 'aria-label="SomethingElse"')),
+         "aria-label overrides accessible name")
+
+    with tempfile.TemporaryDirectory(prefix="brand-gate-title-ok-") as temporary:
+        tree = Path(temporary)
+        build_fixture(tree)
+        wordmark = tree / "frontend/public/brand/wordmark.svg"
+        wordmark.write_text(
+            wordmark.read_text().replace("<title>RelayHall</title>", '<title id="t">  RelayHall  </title>')
+        )
+        code, output = run(tree)
+        if code != 0:
+            FAILURES.append(f"attributed whitespace <title> should pass accessible-name gate:\n{output}")
+        else:
+            PASSES += 1
+            print("  ok   legitimate XML <title id=...> with whitespace variation passes")
 
     print()
     if FAILURES:

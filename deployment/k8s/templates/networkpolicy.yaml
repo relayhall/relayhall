@@ -1,0 +1,74 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "relayhall.fullname" . }}
+  labels:
+    app.kubernetes.io/name: relayhall-backend
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: relayhall-backend
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - {{- if .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml .Values.networkPolicy.ingressFrom | nindent 8 }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.port }}
+  egress:
+    # CoreDNS / cluster DNS lookup
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # PostgreSQL pooled + direct LISTEN/NOTIFY channels
+    - {{- if .Values.networkPolicy.postgresCidrs }}
+      to:
+        {{- range .Values.networkPolicy.postgresCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.database.directPort }}
+        {{- if ne (int .Values.database.pooledPort) (int .Values.database.directPort) }}
+        - protocol: TCP
+          port: {{ .Values.database.pooledPort }}
+        {{- end }}
+    {{- if .Values.relaybrainRemote.enabled }}
+    # [C11] Remote RelayBrain API egress
+    - {{- if or .Values.relaybrainRemote.podSelectorLabels .Values.relaybrainRemote.egressCidrs }}
+      to:
+        {{- if .Values.relaybrainRemote.podSelectorLabels }}
+        - podSelector:
+            matchLabels:
+              {{- toYaml .Values.relaybrainRemote.podSelectorLabels | nindent 14 }}
+        {{- end }}
+        {{- range .Values.relaybrainRemote.egressCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.relaybrainRemote.port }}
+    {{- end }}
+    # Outbound HTTPS (OIDC, Knowledge Sources, OTLP)
+    - {{- if .Values.networkPolicy.egressHttpsCidrs }}
+      to:
+        {{- range .Values.networkPolicy.egressHttpsCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: 443
+{{- end }}

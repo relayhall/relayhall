@@ -5,7 +5,8 @@ import { Button } from '../components/Button';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { TEXT_VIEW_OPTIONS, type KnowledgeTextView } from '../components/knowledge/KnowledgeReader';
 import { authenticatedFetch } from '../utils/auth';
-import { LINK_INDEX_PENDING_TEXT, compartmentText, unescapeKnowledgeTitle, type KnowledgeContent, type KnowledgeSource } from '../components/knowledge/knowledgeModel';
+import { LINK_INDEX_PENDING_TEXT, compartmentText, type KnowledgeContent, type KnowledgeSource } from '../components/knowledge/knowledgeModel';
+import { cleanKnowledgeTitle, unwrapKnowledgeSentinels } from '../components/knowledge/knowledgeSentinels';
 import {
   MOC_PLAIN_LIST_TITLE, PAGE_REFUSED_TEXT, appendLinksPage, decodeJoined, knowledgeReadPath, loadNoteLinks, nextTrail,
   readKnowledgeWindows, sourceDeclaresLinks, sourceDeclaresNeighbourhood, sourceDeclaresOutgoingLinks, trailFromState,
@@ -15,6 +16,8 @@ import {
 } from '../components/knowledge/knowledgeRead';
 import { frontMatterTitle, splitFrontMatter, type FrontMatterSplit } from '../components/knowledge/markdown/knowledgeFrontMatter';
 import { KnowledgeNoteProperties, PROPERTIES_UNREAD } from '../components/knowledge/KnowledgeNoteProperties';
+import { KnowledgeAttachmentPreview } from '../components/knowledge/KnowledgeAttachmentPreview';
+import { resolveDocumentBySha256, type ResolvedDocumentPreview } from '../components/knowledge/KnowledgeDocumentLinkDialog';
 import { OpenInGraphLink } from '../components/knowledge/OpenInGraphLink';
 import { sourceDeclaresGraph } from '../components/knowledge/knowledgeGraph';
 import {
@@ -205,6 +208,19 @@ export default function KnowledgeReadPage() {
   // Next-page reads of the neighbourhood and the map of content, cancelled on navigation and unmount.
   const pagingRef = useRef<Set<AbortController>>(new Set());
   const [linkHint, setLinkHint] = useState('');
+  const [resolvedDoc, setResolvedDoc] = useState<ResolvedDocumentPreview | null>(null);
+  const [resolveNote, setResolveNote] = useState('');
+  useEffect(() => {
+    setResolvedDoc(null);
+    setResolveNote('');
+  }, [handle]);
+  const handleResolveDocument = useCallback(async (sha256: string) => {
+    setResolveNote('');
+    setResolvedDoc(null);
+    const outcome = await resolveDocumentBySha256({ sourceId: sourceId || null, sha256 });
+    if (outcome.ok) setResolvedDoc(outcome.doc);
+    else setResolveNote(outcome.message);
+  }, [sourceId]);
   useEffect(() => {
     const paging = pagingRef.current;
     return () => {
@@ -456,7 +472,11 @@ export default function KnowledgeReadPage() {
     try { await navigator.clipboard.writeText(window.location.href); setCopied('Link copied.'); } catch { setCopied('The link could not be copied; copy it from the address bar.'); }
   }, []);
 
-  const text = useMemo(() => (doc.status === 'ready' ? decodeJoined(doc.bytes, !doc.continuation) : null), [doc]);
+  const text = useMemo(() => {
+    if (doc.status !== 'ready') return null;
+    const raw = decodeJoined(doc.bytes, !doc.continuation);
+    return raw === null ? null : unwrapKnowledgeSentinels(raw);
+  }, [doc]);
   // KV-8: the leading metadata block is split off before rendering (the Raw view still shows the exact text).
   const frontMatter = useMemo<FrontMatterSplit | null>(() => (text === null ? null : splitFrontMatter(text)), [text]);
   const body = frontMatter?.body ?? text;
@@ -467,7 +487,7 @@ export default function KnowledgeReadPage() {
   const sourceName = source?.name ?? 'Knowledge';
   const noteHeading = headings.find((heading) => heading.level === 1);
   // The body's level-1 heading, then the metadata title, then the first heading, then the plain fallback.
-  const title = mapOfContent.status === 'ready' ? MOC_PLAIN_LIST_TITLE : unescapeKnowledgeTitle(noteHeading?.text ?? metadataTitle ?? headings[0]?.text ?? 'Knowledge note');
+  const title = mapOfContent.status === 'ready' ? MOC_PLAIN_LIST_TITLE : cleanKnowledgeTitle(noteHeading?.text ?? metadataTitle ?? headings[0]?.text ?? 'Knowledge note');
   const toc = headings.filter((heading) => heading.level <= 3);
   const ownHeading = view === 'rendered' && text !== null && noteHeading !== undefined;
   useEffect(() => { document.title = `${title} · Knowledge`; }, [title]);
@@ -549,7 +569,7 @@ export default function KnowledgeReadPage() {
         <nav className="knowledge-read-trail" aria-label="Link trail">
           <ol>
             {trail.map((step, index) => (
-              <li key={`${step.path}-${index}`}><Link to={step.path} state={{ knReadTrail: trail.slice(0, index), ...originState(origin) }}>{unescapeKnowledgeTitle(step.title)}</Link></li>
+              <li key={`${step.path}-${index}`}><Link to={step.path} state={{ knReadTrail: trail.slice(0, index), ...originState(origin) }}>{cleanKnowledgeTitle(step.title)}</Link></li>
             ))}
             <li aria-current="page">{title}</li>
           </ol>
@@ -579,7 +599,7 @@ export default function KnowledgeReadPage() {
               <ol>
                 {toc.map((heading) => (
                   <li key={heading.id} className={`knowledge-read-toc-level-${heading.level}`}>
-                    <Link to={{ search: location.search, hash: heading.id }} state={anchorState}>{unescapeKnowledgeTitle(heading.text)}</Link>
+                    <Link to={{ search: location.search, hash: heading.id }} state={anchorState}>{cleanKnowledgeTitle(heading.text)}</Link>
                   </li>
                 ))}
               </ol>
@@ -610,10 +630,18 @@ export default function KnowledgeReadPage() {
               <pre className="knowledge-read-raw">{text}</pre>
             ) : (
               <Suspense fallback={<pre className="knowledge-read-raw">{text}</pre>}>
-                <KnowledgeMarkdownView text={body ?? text} onHeadings={setHeadings} onAnchor={goToAnchor} wikilinks={wikilinks} onNoteLink={followNoteLink} onUnresolvedLink={greyLink} />
+                <KnowledgeMarkdownView text={body ?? text} onHeadings={setHeadings} onAnchor={goToAnchor} wikilinks={wikilinks} onNoteLink={followNoteLink} onUnresolvedLink={greyLink} onResolveDocument={(sha) => void handleResolveDocument(sha)} />
               </Suspense>
             )}
             {linkHint && <p className="knowledge-read-state" role="status">{linkHint}</p>}
+            {resolveNote && <p className="knowledge-read-state" role="status">{resolveNote}</p>}
+            {resolvedDoc && (
+              <KnowledgeAttachmentPreview
+                originalHandle={resolvedDoc.handle}
+                filename={resolvedDoc.filename}
+                autoLoad
+              />
+            )}
             <div ref={endRef} className="knowledge-read-end" aria-hidden="true" />
             {doc.continuation && (
               <p className="knowledge-read-more">
@@ -679,7 +707,7 @@ function OutgoingLinks({ page, sourceId, hopState, loadingMore, onMore, empty, m
         <ul className="knowledge-read-link-list">
           {page.links.map((entry) => (
             <li key={entry.handle}>
-              <Link state={hopState} to={knowledgeReadPath(sourceId, entry.handle)}>{unescapeKnowledgeTitle(entry.title)}</Link>
+              <Link state={hopState} to={knowledgeReadPath(sourceId, entry.handle)}>{cleanKnowledgeTitle(entry.title)}</Link>
               {!titlesOnly && <span className="knowledge-read-link-meta">{compartmentText(entry.compartment)}</span>}
             </li>
           ))}
@@ -721,7 +749,7 @@ function BacklinksPanel({ state, sourceId, hopState, onMore, onRetry, endRef }: 
         <ul className="knowledge-read-link-list">
           {page.backlinks.map((backlink) => (
             <li key={backlink.handle}>
-              <Link state={hopState} to={knowledgeReadPath(sourceId, backlink.handle)}>{unescapeKnowledgeTitle(backlink.title)}</Link>
+              <Link state={hopState} to={knowledgeReadPath(sourceId, backlink.handle)}>{cleanKnowledgeTitle(backlink.title)}</Link>
               <span className="knowledge-read-link-meta">{backlink.category} · {compartmentText(backlink.compartment)}</span>
             </li>
           ))}
@@ -754,7 +782,7 @@ function LinksPanel({ page, sourceId, hopState, loadingMore, onMore, moreFailed 
     <ul className="knowledge-read-link-list">
       {nodes.map((node) => (
         <li key={node.handle}>
-          <Link state={hopState} to={knowledgeReadPath(sourceId, node.handle)}>{unescapeKnowledgeTitle(node.title)}</Link>
+          <Link state={hopState} to={knowledgeReadPath(sourceId, node.handle)}>{cleanKnowledgeTitle(node.title)}</Link>
           <span className="knowledge-read-link-meta">{directionLabel(node)} · {compartmentText(node.compartment)}</span>
         </li>
       ))}

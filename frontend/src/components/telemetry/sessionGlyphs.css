@@ -1,0 +1,65 @@
+/* Session State and Product glyphs (sessionGlyphs.tsx, card 3e6f46b8). The
+   shape carries the state; the tone repeats it. Tones are the same tokens the
+   state chip uses (styles/telemetry-projection.css). */
+
+/* Positioned, so the visually hidden word is placed inside the glyph: an
+   absolutely placed word with no positioned ancestor in the cell would be laid
+   out past the table's scrolling frame and widen the page. */
+.session-glyph {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  color: var(--text-secondary);
+}
+
+.session-glyph--active { color: var(--text-success); }
+.session-glyph--idle { color: var(--text-info); }
+.session-glyph--stale { color: var(--text-warning); }
+.session-glyph--finished { color: var(--text-tertiary); }
+.session-glyph--product { color: var(--text-secondary); }
+
+/* An unknown product is shown by its own name, never hidden; long names end
+   in an ellipsis and keep the full name in the text node and the title. */
+.session-glyph-product-text {
+  display: inline-block;
+  max-inline-size: 6rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+/* The key (Verifier C3): visible at every width, so the icons' words are
+   reachable by touch where a title is not. */
+.session-glyph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-4);
+  margin-block: var(--space-2) var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.session-glyph-legend-title {
+  color: var(--text-tertiary);
+  font-weight: var(--font-semibold);
+  text-transform: uppercase;
+}
+
+.session-glyph-legend-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  margin: var(--space-0);
+  padding: var(--space-0);
+  list-style: none;
+}
+
+.session-glyph-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}

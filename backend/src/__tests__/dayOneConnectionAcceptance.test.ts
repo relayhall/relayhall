@@ -1069,7 +1069,7 @@ describe('the harness wizard: one registration, one descriptor, one token (E462 
   }
 
   const existingProject = async (): Promise<string> => String((await pool.query(
-    "INSERT INTO projects (name, status, visibility) VALUES ($1, 'active', 'private') RETURNING id", [`E475 target ${tag()}`])).rows[0].id);
+    "INSERT INTO projects (name, status, visibility, owner_principal_id) VALUES ($1, 'active', 'private', $2) RETURNING id", [`E475 target ${tag()}`, SESSIONS.admin.principalId])).rows[0].id);
 
   async function instantiate(who: Caller, blueprintId: string, body: unknown): Promise<Answer & { text: string }> {
     const response = await fetch(`${origin}/blueprints/${blueprintId}/instantiations`, {
@@ -1199,5 +1199,98 @@ describe('the harness wizard: one registration, one descriptor, one token (E462 
       { target: { mode: 'existing-project', project }, parameterValues: { project } });
     expect(refused.status).toBe(403);
     expect(JSON.stringify(refused.json)).toContain('blueprints:use');
+  });
+});
+
+/**
+ * CLEAN-INSTALL REHEARSAL, 5 DEC 2026, GAP G5.
+ *
+ * A new operator followed the obvious CLI path, `principal create --kind
+ * service` then `credential issue`, met ACCOUNTS_ARE_KEYLESS, and could not
+ * tell what the refusal had left behind. The CLI now refuses that issue before
+ * sending and offers `connectors create`, which sends the wizard's request.
+ * Two statements about stored rows are measured here, because only a real
+ * database can answer them:
+ *
+ *   - the refused issue writes NO credential and NO principal;
+ *   - the CLI's `connectors create` request (the body `cli/relayhall` builds,
+ *     scopes read from the CLI's own harness set) registers a Connector whose
+ *     credential authenticates, and the same request refused leaves NOTHING.
+ */
+describe('the CLI connection path, measured on stored rows (clean-install G5)', () => {
+  /** The CLI's harness set, read out of the one CLI definition so this cannot drift from it. */
+  function cliHarnessScopes(): string[] {
+    const fs = require('fs');
+    const path = require('path');
+    const source: string = fs.readFileSync(path.resolve(__dirname, '../../../cli/relayhall_connector.py'), 'utf8');
+    const list = (name: string): string[] => {
+      const match = source.match(new RegExp(String.raw`^${name} = (?:AGENT_WORKING_SCOPES \+ )?\[([^\]]*)\]`, 'm'));
+      if (!match) throw new Error(`${name} not found in cli/relayhall_connector.py`);
+      return [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    };
+    return [...list('AGENT_WORKING_SCOPES'), ...list('HARNESS_SCOPES')];
+  }
+
+  /** What `relayhall connectors create --name <name> [--owner <id>]` sends. */
+  function cliConnectBody(name: string, slug: string, scopes: string[], owner?: string) {
+    return {
+      slug, name, description: `${name}, connected from the RelayHall CLI.`, kind: 'connector', creationFlow: 'token',
+      issueCredential: { scopes, label: name, transport: 'any' },
+      ...(owner ? { ownerAccountId: owner } : {}),
+    };
+  }
+
+  it('a refused credential issue on a service Account writes no credential and no principal', async () => {
+    const handle = `cli-g5-${tag()}`;
+    const created = await call(SESSIONS.admin, 'POST', '/principals', {
+      handle, kind: 'service', role: 'agent', purpose: 'The connection a clean install tried to make from the CLI.',
+    });
+    expect(created.status).toBe(201);
+    const accountId = String(created.json?.principal?.id);
+    const principalsBefore = Number((await pool.query('SELECT count(*)::int AS n FROM principals')).rows[0].n);
+
+    const refusal = await call(SESSIONS.admin, 'POST', `/principals/${accountId}/credentials`, {
+      scopes: ['tasks:read'], label: handle,
+    });
+    expect(refusal.status).toBe(422);
+    expect(refusal.json?.code).toBe('ACCOUNTS_ARE_KEYLESS');
+
+    const credentials = await pool.query('SELECT 1 FROM principal_credentials WHERE principal_id = $1', [accountId]);
+    expect(credentials.rows).toHaveLength(0);
+    const children = await pool.query('SELECT 1 FROM principals WHERE parent_principal_id = $1', [accountId]);
+    expect(children.rows).toHaveLength(0);
+    expect(Number((await pool.query('SELECT count(*)::int AS n FROM principals')).rows[0].n)).toBe(principalsBefore);
+  });
+
+  it('the CLI request registers a Connector under the service Account whose credential authenticates', async () => {
+    const scopes = cliHarnessScopes();
+    expect(scopes).toContain('tasks:read');
+    expect(scopes).not.toContain('root');
+    const handle = `cli-g5-own-${tag()}`;
+    const created = await call(SESSIONS.admin, 'POST', '/principals', {
+      handle, kind: 'service', role: 'agent', purpose: 'Owns the CLI connection of a clean install.',
+    });
+    const accountId = String(created.json?.principal?.id);
+
+    const answer = await call(SESSIONS.admin, 'POST', '/services', cliConnectBody('CLI G5', handle, scopes, accountId));
+    expect(answer.status).toBe(201);
+    expect(answer.json?.onboarding?.bootstrapPrompt).toEqual(expect.any(String));
+    const secret = answer.json?.onboarding?.credential?.secretOnce;
+    expect(secret).toMatch(TOKEN);
+    const parentage = await pool.query(
+      `SELECT p.parent_principal_id FROM services s JOIN principals p ON p.id = s.principal_id WHERE s.slug = $1`, [handle]);
+    expect(String(parentage.rows[0]?.parent_principal_id)).toBe(accountId);
+    const whoami = await call(bearer('cli connector', 'unknown', secret), 'GET', '/principals/me');
+    expect(whoami.status).toBe(200);
+  });
+
+  it('the same CLI request refused (root asked for) leaves no service, no Connector and no credential', async () => {
+    const slug = `cli-g5-refused-${tag()}`;
+    const answer = await call(SESSIONS.admin, 'POST', '/services', cliConnectBody('CLI G5 refused', slug, [...cliHarnessScopes(), ROOT_SCOPE]));
+    expect(answer.status).toBeGreaterThanOrEqual(400);
+    expect(answer.status).toBeLessThan(500);
+    expect(await serviceRowsFor(slug)).toBe(0);
+    expect(await connectorPrincipalsFor(slug)).toBe(0);
+    expect(JSON.stringify(answer.json)).not.toMatch(/rh_(live|dev)_/);
   });
 });

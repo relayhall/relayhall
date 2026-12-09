@@ -29,6 +29,19 @@ code {
   font-family: var(--font-mono);
 }
 
+/* Global themed links (zero-specificity :where so component classes win cleanly
+   even for :visited state, while bare anchors never fall back to browser blue/purple). */
+:where(a, a:visited) {
+  color: var(--text-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+:where(a):hover {
+  color: var(--text-accent);
+  text-decoration-thickness: 2px;
+}
+
 /* Unhighlighted code blocks render as styled <pre> via tokens (RH-DESIGN.6
    §4.2 — highlight.js was removed as an unused production dependency). */
 pre {
@@ -110,7 +123,7 @@ select:focus-visible {
   width: 32px;
   height: 32px;
   border: 3px solid var(--border-default);
-  border-top-color: var(--status-info);
+  border-top-color: var(--accent-color);
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
   margin: 0 auto var(--space-3);
@@ -139,18 +152,18 @@ select:focus-visible {
 
 .retry-button {
   padding: var(--space-2) var(--space-5);
-  background: var(--status-info-soft);
-  color: var(--text-info);
-  border: 1px solid var(--status-info);
+  background: var(--accent-soft);
+  color: var(--text-accent);
+  border: 1px solid var(--border-accent);
   border-radius: 8px;
   cursor: pointer;
   font-size: var(--text-sm);
   font-weight: 500;
-  transition: background 0.2s;
+  transition: background 0.2s, color 0.2s;
 }
 
 .retry-button:hover {
-  background: var(--status-info-soft);
+  background: var(--accent-color);
   color: var(--text-on-fill);
 }
 

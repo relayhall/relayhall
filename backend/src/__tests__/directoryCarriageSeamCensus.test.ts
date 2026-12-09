@@ -160,6 +160,11 @@ const MEMBER_REGISTER: RegisterEntry[] = [
       + 'nobody to anything by itself.',
   },
   {
+    file: 'services/gateway/GatewayOboService.ts',
+    classes: ['disclosure'],
+    why: 'F8 v1.1 (E1116, NC-7): minimized RFC 7662 /gateway/introspect filters the subject Account active membership across the bound Broker Audience relevant_group_ids for disclosure only; confers zero RelayHall authorization.',
+  },
+  {
     file: 'services/GroupChangeTargets.ts',
     classes: ['authorization'],
     why: 'card a09cc8e7 (E325 T3 S7): the membership row a group.member change is filed against, compared at decide and '
@@ -259,7 +264,7 @@ const MEMBER_REGISTER: RegisterEntry[] = [
       + 'transition event is shown',
   },
   {
-    file: 'routes/knowledge.ts',
+    file: 'services/KnowledgeChannelContext.ts',
     classes: ['disclosure'],
     why: "RH-KW1: callerGroupIds, intersected by the signer with knowledge_relevant_groups under the "
       + "§5.3 minimization rule, so a source never learns a group its owner did not declare relevant",
@@ -310,6 +315,20 @@ const MEMBER_REGISTER: RegisterEntry[] = [
       + 'members when a steward adds or removes a writer. They write nothing to group_members and name no carriage table.',
   },
   {
+    file: 'services/StatsAudience.ts',
+    classes: ['disclosure'],
+    why: 'Stats & Analytics v2 S1/S2 (card 529a9c61, design v0.2 sections 2.3 and 3): for an ESTATE reader only, a '
+      + 'group= filter counts the CURRENT members of the named Groups (membership by any source), and the subjects '
+      + 'list shows each Group with its member count. Aggregates only; it writes nothing and names no carriage table.',
+  },
+  {
+    file: 'services/WorkStatsService.ts',
+    classes: ['disclosure'],
+    why: 'Stats & Analytics v2 S4 (card 529a9c61, design v0.2 section 10): for an ESTATE reader only, GET /stats/compare '
+      + 'reads CURRENT members of each compared Group (membership by any source) to aggregate Work & AI stats and '
+      + 'report the shared-member overlap count. Aggregates only; it writes nothing and names no carriage table.',
+  },
+  {
     file: 'services/KnowledgeArmEvaluator.ts',
     classes: ['authorization'],
     why: 'PAK-K3 (card 83d4b807): the live Project, Group and Public knowledge write-tier predicates join active '
@@ -343,6 +362,40 @@ const MEMBER_REGISTER: RegisterEntry[] = [
     why: 'Wave 10 (E950, card fce79f19): THE shared SQL fragment for delegated object_role_grants. A Group grant confers tier '
       + 'only while the acting parentless human Account is an active member of the active Group via group_members by any source. '
       + 'It writes nothing and names no carriage table.',
+  },
+  {
+    file: 'utils/approvalSelfScope.ts',
+    classes: ['authorization'],
+    why: 'F9 Tool Registry v1.5 (E1053): checks group_members membership in the configured active local Tool Managers Group '
+      + 'for tool.connector.enable/disable approval visibility; reads no carriage table and writes nothing to group_members.',
+  },
+  {
+    file: 'services/ToolRegistryService.ts',
+    classes: ['authorization', 'disclosure'],
+    why: 'F9 Tool Registry v1.5 (E1053): checks active human membership in the configured active local Tool Managers Group '
+      + '(isToolManagerMember) for switch authority and manager-group configuration disclosure; reads no carriage table and writes nothing.',
+  },
+  {
+    file: 'migrations/221_access_map_authority_epoch.sql',
+    classes: ['schema'],
+    why: 'Access Map v2 (AM2-2, E1268): statement-level trigger on group_members bumps the single-row authority_epoch cache counter; reads or alters no carriage.',
+  },
+  {
+    file: 'services/KnowledgeProjectAccess.ts',
+    classes: ['authorization'],
+    why: 'PAK v3 K2 (E1155): readAccessibleKnowledgeProjects checks active human membership of active Groups owning a Project, '
+      + 'holding a Project grant (read/write/admin), or holding an active object_role_grants share for Project-derived source coverage. '
+      + 'It writes nothing to group_members and names no carriage table.',
+  },
+  {
+    file: 'utils/toolAudienceCondition.ts',
+    classes: ['authorization'],
+    why: 'Access Map v2 (AM2-7, E1299): the named tool-area audience simulation seam checks active Group membership for assumed or existing tool_area_audience_members; writes nothing and names no carriage table.',
+  },
+  {
+    file: 'services/InvokerAssertionService.ts',
+    classes: ['disclosure'],
+    why: 'Runner identity S2 (A-2, A-3, A-6; cards 94da35d1 / 7ad3f3f0): live active group_members + active Group intersection for the Connector invoker pull statement and introspection; writes nothing and names no carriage table.',
   },
 ];
 
@@ -417,6 +470,10 @@ describe('the group_members seam is ENUMERATED, not counted', () => {
 const CARRIAGE_PATTERN = /(account_)?directory_group_references/;
 
 const CARRIAGE_REGISTER: Array<{ file: string; why: string }> = [
+  {
+    file: 'migrations/221_access_map_authority_epoch.sql',
+    why: 'Access Map v2 (AM2-2, E1268): statement-level trigger attaches relayhall_bump_authority_epoch to directory_group_references and account_directory_group_references; reads no carriage data.',
+  },
   {
     file: 'services/DirectoryCarriageService.ts',
     why: 'THE SEAM. Every carriage write and every catalog read is here, and this is the ONE file in '

@@ -9,7 +9,7 @@ import { verifierStanding } from './VerificationModes';
 import { authorizationRepository } from './AuthorizationRepository';
 import { authorizationService } from './AuthorizationService';
 import { taskManagerDB } from './TaskManagerDB';
-import { TaskReviewAttemptService, hashReviewReports } from './TaskReviewAttemptService';
+import { TaskReviewAttemptService, hashReviewReports, retryOnReferenceBusy, type TaskReviewAttemptOptions } from './TaskReviewAttemptService';
 import { telemetryPrincipalService } from './TelemetryPrincipalService';
 import { productIsDeclared } from './TelemetryDescriptorPolicy';
 import { telemetryReadScopeFor } from './TelemetryReadScope';
@@ -18,8 +18,10 @@ import { activeTelemetryPepperId, telemetrySessionReference } from '../utils/tel
 import { telemetryEventExpiry } from '../utils/telemetryRetention';
 import { feedEventService, feedActorFields } from './FeedEventService';
 import { ConflictFault, ForbiddenFault, InvalidRequestFault, NotFoundFault } from '../utils/httpErrors';
+import { shepherdAcknowledgeService } from './ShepherdAcknowledgeService';
 import { TASK_REFERENCE_PUBLIC_COLUMNS } from '../utils/taskReferenceColumns';
 import { exactFields, NATIVE_REVIEW_INPUT_REPORTS_SQL, NATIVE_REVIEW_LEASE_SECONDS, nativeReviewScope, reviewDigest, validateNativeVerdict } from '../utils/nativeReview';
+import { admitThenPage } from '../utils/admitThenPage';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LEASE = /^[0-9a-f]{64}$/;
@@ -37,7 +39,10 @@ function uuid(value: unknown): string {
  * Authority is re-resolved at every decision; authority revocation is not a
  * globally serialized credential/grant transaction. Evidence IS serialized. */
 export class NativeReviewService {
-  constructor(private readonly pool: Pool = defaultPool) {}
+  constructor(
+    private readonly pool: Pool = defaultPool,
+    private readonly options: TaskReviewAttemptOptions = {},
+  ) {}
   private async transaction<T>(operation: (client: PoolClient, afterCommit: (effect:()=>void|Promise<void>)=>void) => Promise<T>, readOnly = false): Promise<T> {
     const client = await this.pool.connect();
     const effects:Array<()=>void|Promise<void>>=[];
@@ -110,7 +115,7 @@ export class NativeReviewService {
       || !(await verifierStanding(client, task, actor.principalId))) throw new ForbiddenFault('Only the requested Verifier may execute');
     await assertTaskCompletionAuthority(client, task, actor);
     const service = await this.capability(client, request.service_id, request.descriptor_version, task.verifier_principal_id);
-    const actors = await taskAuthoritySnapshot(client, actor, task.id);
+    const actors = await taskAuthoritySnapshot(client, actor, task.id, ['tasks:verify', 'tasks:write']);
     if (!actors) throw new ForbiddenFault('Current review authority is unavailable');
     for (const value of actors) {
       if (!authorizationService.authorizeRoute(value, 'reports:write').allowed
@@ -129,7 +134,7 @@ export class NativeReviewService {
     if (!Number.isInteger(body.descriptorVersion) || Number(body.descriptorVersion) < 1) throw new InvalidRequestFault('Descriptor version required');
     return this.transaction(async client => {
       const task = await this.task(client, taskId);
-      const actors = await taskAuthoritySnapshot(client, actor, taskId);
+      const actors = await taskAuthoritySnapshot(client, actor, taskId, ['tasks:verify', 'tasks:shepherd', 'tasks:write']);
       if (!actors || task.archived_at || !task.verifier_principal_id
         || task.verifier_principal_id === task.owner_principal_id) throw new ForbiddenFault('Task needs an independent assigned Verifier in Review');
       for (const value of actors) {
@@ -154,6 +159,11 @@ export class NativeReviewService {
         WHERE task_id=$1 AND ((state='pending' AND request_expires_at<=NOW()) OR (state IN ('leased','attested') AND lease_expires_at<=NOW()))`, [taskId]);
       // Unknown launch is not automatically eligible for another request.
       if ((await client.query("SELECT id FROM task_native_reviews WHERE task_id=$1 AND state IN ('pending','leased','attested','uncertain')", [taskId])).rowCount) throw new ConflictFault('Existing review requires reconciliation');
+      await shepherdAcknowledgeService.enforceInTransaction(client, task, actor, {
+        act: 'native_review',
+        category: 'shepherd_act',
+        verdictEligible: true,
+      });
       const result = await client.query(`INSERT INTO task_native_reviews(task_id,service_id,descriptor_version,verifier_principal_id,requested_by_principal_id,request_key,input_digest,criteria,report_ids,review_scope)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`, [taskId,serviceId,body.descriptorVersion,task.verifier_principal_id,actor.principalId,requestKey,input.inputDigest,JSON.stringify(input.criteria),input.reports.map(r => r.id),JSON.stringify(input.scope)]);
       await feedEventService.emit(client, { name:'task.review_requested',objectType:'task',objectId:taskId,...feedActorFields(actor),projectId:task.project_id,ownerPrincipalId:task.owner_principal_id,payload:{ reviewId:result.rows[0].id, serviceId } });
@@ -178,7 +188,7 @@ export class NativeReviewService {
   async inputs(taskId: string, actor: TaskActor) {
     return this.transaction(async client => {
       const task = await this.task(client, taskId, false);
-      const actors = await taskAuthoritySnapshot(client, actor, taskId);
+      const actors = await taskAuthoritySnapshot(client, actor, taskId, ['tasks:verify', 'tasks:shepherd', 'tasks:write']);
       if (!actors) throw new ForbiddenFault('Task review authority required');
       for (const value of actors) {
         const action = (await verifierStanding(client, task, actor.principalId)) ? 'verify' : 'shepherd';
@@ -194,17 +204,69 @@ export class NativeReviewService {
     }, true);
   }
   async pull(serviceId: string, actor: TaskActor) {
-    const rows = (await this.pool.query(`SELECT id,task_id FROM task_native_reviews WHERE service_id=$1 AND verifier_principal_id=$2
-      AND state='pending' AND request_expires_at>NOW() ORDER BY created_at LIMIT 50`, [uuid(serviceId),actor.principalId])).rows;
-    const result = [];
-    for (const row of rows) {
-      try { result.push(await this.transaction(async client => {
-        const task=await this.task(client,row.task_id);
-        const request=(await client.query('SELECT * FROM task_native_reviews WHERE id=$1', [row.id])).rows[0];
-        await this.current(client,task,request,actor); return this.publicRequest(request);
-      })); } catch (error) { if (!(error instanceof ForbiddenFault || error instanceof ConflictFault)) throw error; }
-    }
-    return result;
+    const id = uuid(serviceId);
+    type PullCandidate = {
+      id: string;
+      taskId: string;
+      createdKey: string;
+      request?: ReturnType<NativeReviewService['publicRequest']>;
+    };
+    const page = await admitThenPage<PullCandidate, { createdKey: string; id: string }>({
+      limit: 50,
+      batchSize: 50,
+      maxRows: 500,
+      after: null,
+      fetch: async (after, batchSize) => {
+        const params: unknown[] = [id, actor.principalId];
+        const cursor = after
+          ? (() => {
+            params.push(after.createdKey, after.id);
+            return 'AND (nr.created_at, nr.id) > ($3::timestamptz, $4::uuid)';
+          })()
+          : '';
+        params.push(batchSize);
+        const rows = (await this.pool.query(
+          `SELECT nr.id, nr.task_id,
+                  to_char(nr.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_key
+           FROM task_native_reviews nr
+           JOIN tasks t ON t.id = nr.task_id
+           WHERE nr.service_id = $1 AND nr.verifier_principal_id = $2
+             AND nr.state = 'pending' AND nr.request_expires_at > NOW()
+             AND t.verifier_principal_id = nr.verifier_principal_id
+             AND t.archived_at IS NULL
+             AND t.status = 'review'
+             ${cursor}
+           ORDER BY nr.created_at ASC, nr.id ASC
+           LIMIT $${params.length}`,
+          params,
+        )).rows;
+        return rows.map((row: any) => ({
+          id: row.id,
+          taskId: row.task_id,
+          createdKey: row.created_key ?? (row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at ?? '')),
+        }));
+      },
+      key: (row) => ({ createdKey: row.createdKey, id: row.id }),
+      admit: async (batch) => {
+        const kept: PullCandidate[] = [];
+        for (const row of batch) {
+          try {
+            const request = await this.transaction(async client => {
+              const task = await this.task(client, row.taskId);
+              const current = (await client.query('SELECT * FROM task_native_reviews WHERE id=$1', [row.id])).rows[0];
+              if (!current) throw new ConflictFault('Review request not found');
+              await this.current(client, task, current, actor);
+              return this.publicRequest(current);
+            });
+            kept.push({ ...row, request });
+          } catch (error) {
+            if (!(error instanceof ForbiddenFault || error instanceof ConflictFault)) throw error;
+          }
+        }
+        return kept;
+      },
+    });
+    return page.rows.map(row => row.request!);
   }
   /** Never-leased cancellation needs no claim about provider termination: the server
    * has never issued launch authority. Leased uncertainty uses authored reconciliation. */
@@ -214,7 +276,7 @@ export class NativeReviewService {
       const task=await this.task(client,taskId);
       const request=(await client.query('SELECT * FROM task_native_reviews WHERE id=$1 AND task_id=$2 FOR UPDATE',[uuid(reviewId),taskId])).rows[0];
       if(!request || request.input_digest!==body.inputDigest) throw new ConflictFault('Cancellation input mismatch');
-      const actors=await taskAuthoritySnapshot(client,actor,taskId);
+      const actors=await taskAuthoritySnapshot(client,actor,taskId,['tasks:verify','tasks:shepherd','tasks:write']);
       if(!actors) throw new ForbiddenFault('Current cancellation authority required');
       for(const value of actors) {
         const action=actor.principalId===task.verifier_principal_id?'verify':'shepherd';
@@ -236,7 +298,7 @@ export class NativeReviewService {
       const task=await this.task(client,taskId);
       const request=(await client.query('SELECT * FROM task_native_reviews WHERE id=$1 AND task_id=$2 FOR UPDATE',[uuid(reviewId),taskId])).rows[0];
       if(!request || request.input_digest!==body.inputDigest) throw new ConflictFault('Reconciliation input mismatch');
-      const actors=await taskAuthoritySnapshot(client,actor,taskId);
+      const actors=await taskAuthoritySnapshot(client,actor,taskId,['tasks:verify','tasks:shepherd','tasks:write']);
       if(!actors) throw new ForbiddenFault('Current reconciliation authority required');
       for(const value of actors) {
         const action=actor.principalId===task.verifier_principal_id?'verify':'shepherd';
@@ -257,13 +319,13 @@ export class NativeReviewService {
   async act(taskId:string, reviewId:string, action:'lease'|'attest'|'verdict'|'uncertain', body:unknown, actor:TaskActor) {
     exactFields(body, action==='attest' ? ['leaseToken','correlation'] : action==='verdict' ? ['leaseToken','inputDigest','verdict'] : ['leaseToken']);
     if (typeof body.leaseToken!=='string' || !LEASE.test(body.leaseToken)) throw new InvalidRequestFault('A 32-byte lease token is required');
-    return this.transaction(async (client,afterCommit) => {
+    const runOnce = () => this.transaction(async (client,afterCommit) => {
       const task=await this.task(client,taskId);
       const request=(await client.query('SELECT * FROM task_native_reviews WHERE id=$1 AND task_id=$2 FOR UPDATE', [uuid(reviewId),taskId])).rows[0];
       if (!request) throw new NotFoundFault('Review request not found');
       const leaseHash=reviewDigest(body.leaseToken);
       if (action==='verdict' && ['passed','rejected'].includes(request.state)) {
-        const actors=await taskAuthoritySnapshot(client,actor,taskId);
+        const actors=await taskAuthoritySnapshot(client,actor,taskId,['tasks:verify','tasks:write']);
         if(!actors || task.verifier_principal_id!==actor.principalId || task.owner_principal_id===actor.principalId) throw new ForbiddenFault('Current independent Verifier required');
         for(const value of actors) if(!(await authorizationRepository.authorizedIds(value,'task',[taskId],'verify',client)).has(taskId)) throw new ForbiddenFault('Current verification authority required');
         if (request.verifier_principal_id!==actor.principalId || request.lease_hash!==leaseHash || request.input_digest!==body.inputDigest
@@ -324,6 +386,9 @@ export class NativeReviewService {
       const updated=await client.query(`UPDATE task_native_reviews SET state=$2,review_attempt_id=$3,verdict=$4,finished_at=NOW() WHERE id=$1 RETURNING *`,[reviewId,verdict.decision==='pass'?'passed':'rejected',attempt.id,JSON.stringify({submission:body.verdict,actorPrincipalId:actor.principalId,reportId:report.id,result})]);
       return this.publicRequest(updated.rows[0]);
     });
+    return action === 'verdict'
+      ? retryOnReferenceBusy(runOnce, this.options.referenceBusyPause)
+      : runOnce();
   }
   async list(taskId:string, actor:TaskActor) {
     const rows=(await this.pool.query('SELECT * FROM task_native_reviews WHERE task_id=$1 ORDER BY created_at DESC LIMIT 50',[uuid(taskId)])).rows;

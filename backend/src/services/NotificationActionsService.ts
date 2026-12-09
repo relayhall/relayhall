@@ -25,9 +25,20 @@
  *   stuck     `tasks.status = 'stuck'`, OR in progress with a `task.stuck` row at
  *             or after the sweep's own activity clock (`stuckActivityAtSql`,
  *             exported from TelemetryService), addressed to the shepherd, else
- *             the creator, else the Assignee;
+ *             the effective Owner, else a Project admin or manager, else a
+ *             platform admin or operator; never a creator who is none of
+ *             these (TRM v1.4 Q6 B);
  *   skill     the hub's skill-review rule, unchanged (human, skills:admin,
- *             write on the Skill, not the version's creator).
+ *             write on the Skill, not the version's creator);
+ *   adjust    Connector option lifecycle (card e8abb985, design v0.2 §5,
+ *             slice OL-3; seen marks need migration 230): one item per
+ *             Connector the caller can read, counting the holders whose
+ *             drift HOLDS automatic runs and that the caller may change
+ *             (`ConnectorDriftQueueService.adjustSummaries`); it links to the
+ *             Connector's "Affected assignments" tab. Its `since` is the
+ *             Connector's current version's publish time. Any credential with
+ *             `services:read` gets it; a Connector the caller cannot read
+ *             gives no item (its id would be descriptor detail, C2).
  *
  * WHO SEES WHAT. Every task item rides the shared task predicate IN the query.
  * A login session gets every kind; any other credential (an Account's own
@@ -68,8 +79,10 @@ import {
 import { stuckActivityAtSql, stuckEpisodeAnnouncedSql } from './TelemetryService';
 import { usableVerifierPrincipalIds, verifierUnusableSql } from './VerifierUsability';
 import { draftVisibilitySql, type SkillViewer } from './SkillManager';
+import { connectorDriftQueueService } from './ConnectorDriftQueueService';
+import { canReadConnectorService } from './ConnectorSelectabilityService';
 
-export const ACTION_KINDS = ['decision', 'verify', 'stuck', 'skill'] as const;
+export const ACTION_KINDS = ['decision', 'verify', 'stuck', 'skill', 'adjust'] as const;
 export type ActionKind = (typeof ACTION_KINDS)[number];
 /** Each kind lists at most this many items (design section 3.3). */
 export const ACTIONS_KIND_CAP = 200;
@@ -102,7 +115,7 @@ export interface ActionItem {
   reasons: string[];
   /** Since when it has waited. */
   since: string;
-  object: { type: 'task' | 'approval' | 'skill'; id: string; title: string | null };
+  object: { type: 'task' | 'approval' | 'skill' | 'service'; id: string; title: string | null };
   project: { id: string; name: string | null } | null;
   /** Where the act is done (a dashboard path). */
   href: string;
@@ -116,8 +129,8 @@ export interface ActionsAnswer {
   capped: Record<ActionKind, boolean>;
 }
 
-/** An action item key as GET /notifications/actions writes it (and migration 169's CHECK admits). */
-export const ACTION_KEY = /^(decision|verify|stuck|skill):[0-9A-Za-z._-]{1,128}$/;
+/** An action item key as GET /notifications/actions writes it (and migration 169's CHECK, widened by 230 for `adjust`, admits). */
+export const ACTION_KEY = /^(decision|verify|stuck|skill|adjust):[0-9A-Za-z._-]{1,128}$/;
 /** The most keys one POST /notifications/actions/seen names (every kind at its cap). */
 export const ACTION_SEEN_MAX_KEYS = ACTIONS_KIND_CAP * ACTION_KINDS.length;
 
@@ -164,7 +177,7 @@ export interface OpenTaskItems {
 }
 
 /** The objects an item points at, for the owner-queue form's read check. */
-interface ReadTargets { task: string | null; project: string | null; skill: string | null }
+interface ReadTargets { task: string | null; project: string | null; skill: string | null; service?: string | null }
 
 /** One owner-queue item (E467): an action item plus whether the caller reads its object, who it waits on and for how long. */
 export interface OwnerActionItem extends ActionItem {
@@ -226,7 +239,10 @@ export class NotificationActionsService {
    * link step (`reviewLink`): one body. Its items are pre-merge, so the link
    * step never runs here.
    */
-  private async compile(viewer: ActionsViewer): Promise<{ answer: ActionsAnswer; targets: Map<string, ReadTargets>; order: Map<string, OrderKey> }> {
+  private async compile(
+    viewer: ActionsViewer,
+    opts?: { forOwnerBearer?: boolean },
+  ): Promise<{ answer: ActionsAnswer; targets: Map<string, ReadTargets>; order: Map<string, OrderKey> }> {
     // The hub, read once: a login session's whole pending list, a bearer only
     // its active native reviews (the Verify arm the hub serves to any reader).
     const hubItems: HubItem[] = await approvalHubService.list(
@@ -237,18 +253,30 @@ export class NotificationActionsService {
     const decisions = viewer.isSession
       ? hubItems.filter((item) => !NOT_DECISIONS.has(String(item.kind)) && item.status === 'pending' && item.decidable !== false)
       : [];
+    const ownerOnlyDecisions = opts?.forOwnerBearer
+      ? decisions.filter((item) => item.kind === CONNECTOR_HOLD_KIND || item.kind === LIFECYCLE_STALE_KIND)
+      : [];
+    const capDecisions = opts?.forOwnerBearer
+      ? decisions.filter((item) => item.kind !== CONNECTOR_HOLD_KIND && item.kind !== LIFECYCLE_STALE_KIND)
+      : decisions;
     const skills = viewer.isSession ? hubItems.filter((item) => item.kind === 'skill-publish') : [];
     const nativeReviews = nativeReviewsFor(hubItems, subtree);
 
     const verify = await this.verify(viewer, nativeReviews, null);
     const stuck = await this.stuck(viewer, null);
+    const adjust = await connectorDriftQueueService.adjustSummaries(this.pool, viewer.hub.actor);
     const projectNames = await this.projectNames(viewer, [...verify.rows, ...stuck.rows].map((row) => row.project_id));
     const projectOf = (id: unknown) => (id ? { id: String(id), name: projectNames.get(String(id)) ?? null } : null);
 
     const hubOrder = (kind: ActionKind, item: HubItem): OrderKey => ({ at: micros(null, item.requestedAt), key: `${kind}:${item.id}` });
-    const decisionItems = decisions
+    const sortedCapDecisions = capDecisions
       .sort((a, b) => compareOrder(hubOrder('decision', a), hubOrder('decision', b)))
-      .slice(0, ACTIONS_KIND_CAP)
+      .slice(0, ACTIONS_KIND_CAP);
+    // Keep owner-only decisions (holds, lifecycle-stale) in `theirs.answer.items` so
+    // `listForOwner`'s bearer filter strips them in one place, without letting them
+    // displace bearer-admissible approvals or trip `capped.decision`.
+    const decisionItems = [...sortedCapDecisions, ...ownerOnlyDecisions]
+      .sort((a, b) => compareOrder(hubOrder('decision', a), hubOrder('decision', b)))
       .map((item): ActionItem => {
         const lifecycleStale = item.kind === LIFECYCLE_STALE_KIND ? item.lifecycleStale : null;
         return {
@@ -318,7 +346,20 @@ export class NotificationActionsService {
         };
       });
 
+    const adjustItems = adjust.slice(0, ACTIONS_KIND_CAP).map((row): ActionItem => ({
+      key: `adjust:${row.serviceId}`,
+      kind: 'adjust',
+      seen: false,
+      reasons: ['needs-adjustment'],
+      since: row.since,
+      object: { type: 'service', id: row.serviceId, title: row.connectorName },
+      project: null,
+      href: `/settings/connections?affected=${row.serviceId}`,
+      detail: { counts: row.counts },
+    }));
+
     const order = new Map<string, OrderKey>();
+    for (const item of adjust) order.set(`adjust:${item.serviceId}`, { at: micros(null, item.since), key: `adjust:${item.serviceId}` });
     for (const item of decisions) order.set(`decision:${item.id}`, hubOrder('decision', item));
     for (const item of skills) order.set(`skill:${item.id}`, hubOrder('skill', item));
     for (const row of verify.rows) order.set(`verify:${row.id}`, { at: micros(row.since_us, row.since), key: `verify:${row.id}` });
@@ -326,12 +367,14 @@ export class NotificationActionsService {
     const byOrder = (a: ActionItem, b: ActionItem): number => compareOrder(order.get(a.key)!, order.get(b.key)!);
     verifyItems.sort(byOrder);
     stuckItems.sort(byOrder);
-    const items = [...decisionItems, ...verifyItems, ...stuckItems, ...skillItems];
+    adjustItems.sort(byOrder);
+    const items = [...decisionItems, ...verifyItems, ...stuckItems, ...skillItems, ...adjustItems];
     // E455: an item is seen while the caller's own mark names THIS occurrence.
     const marks = await this.seenMarks(viewer.principalId, items.map((item) => item.key));
     for (const item of items) item.seen = marks.get(item.key) === Date.parse(item.since);
     const counts = {
       decision: decisionItems.length, verify: verifyItems.length, stuck: stuckItems.length, skill: skillItems.length,
+      adjust: adjustItems.length,
       total: items.length,
       unseen: items.filter((item) => !item.seen).length,
     };
@@ -345,15 +388,17 @@ export class NotificationActionsService {
       targets.set(item.key, { task: item.object.id, project: item.project?.id ?? null, skill: null });
     }
     for (const item of skillItems) targets.set(item.key, { task: null, project: null, skill: item.object.id || null });
+    for (const item of adjustItems) targets.set(item.key, { task: null, project: null, skill: null, service: item.object.id });
     return {
       answer: {
         items,
         counts,
         capped: {
-          decision: decisions.length > ACTIONS_KIND_CAP,
+          decision: capDecisions.length > ACTIONS_KIND_CAP,
           verify: verify.rows.length > ACTIONS_KIND_CAP,
           stuck: stuck.rows.length > ACTIONS_KIND_CAP,
           skill: skills.length > ACTIONS_KIND_CAP,
+          adjust: adjust.length > ACTIONS_KIND_CAP,
         },
       },
       targets,
@@ -379,6 +424,19 @@ export class NotificationActionsService {
    * and the caller's own mark for one only the caller holds. The merged list is
    * capped per kind as a list is, oldest first.
    */
+  /**
+   * Protocol-3 decision wake read (task a72cdc30): every pending Approval the
+   * deciding Account may currently decide, newest first, without the dashboard
+   * list's ACTIONS_KIND_CAP = 200 oldest-first slice.
+   */
+  async openOwnerDecisionIds(account: ActionsViewer): Promise<string[]> {
+    if (!account.isSession) return [];
+    const items = await approvalHubService.listPendingApprovals(account.hub, { limit: null, decidableOnly: true });
+    return items
+      .filter((item) => !NOT_DECISIONS.has(String(item.kind)) && item.status === 'pending' && item.decidable !== false)
+      .map((item) => String(item.id));
+  }
+
   async listForOwner(caller: ActionsViewer, account: ActionsViewer | null, now: Date = new Date()): Promise<OwnerActionsAnswer> {
     const own = await this.compile(caller);
     const wait = (since: string): number => Math.max(0, Math.floor((now.getTime() - Date.parse(since)) / 1000));
@@ -388,7 +446,7 @@ export class NotificationActionsService {
     let accountCapped: Record<ActionKind, boolean> | null = null;
 
     if (account) {
-      const theirs = await this.compile(account);
+      const theirs = await this.compile(account, { forOwnerBearer: true });
       accountCapped = theirs.answer.capped;
       for (const [key, place] of theirs.order) order.set(key, place);
       const wanted = { task: [] as string[], project: [] as string[], skill: [] as string[] };
@@ -407,6 +465,15 @@ export class NotificationActionsService {
         // A stale lifecycle standing check is a dashboard owner item (E901 Q4 A); monitors read source status directly.
         if (item.kind === 'decision' && item.reasons.includes(LIFECYCLE_STALE_KIND)) continue;
         const target = theirs.targets.get(item.key);
+        // Card e8abb985 OL-3 (C2): an `adjust` item names a Connector; a caller that cannot read
+        // that Connector is given nothing about it, not even its id (the key carries it). Its counts are the
+        // Account's own (holders the caller may not read), so the caller gets the Connector and the link only;
+        // the caller's own counts join below where its own list holds the same Connector.
+        if (item.kind === 'adjust') {
+          if (!target?.service || !(await canReadConnectorService(this.pool, caller.hub.actor, target.service))) continue;
+          merged.set(item.key, { ...item, detail: {}, readable: true, waitingOn: 'account', waitedSeconds: wait(item.since) });
+          continue;
+        }
         const readable = item.kind === 'skill'
           ? Boolean(target?.skill && readableSkills.has(target.skill))
           : Boolean(target?.task && readableTasks.has(target.task));
@@ -440,6 +507,7 @@ export class NotificationActionsService {
         // On both lists: the person's seen mark stands; the caller's own reasons join; its own list rode its scope.
         held.waitingOn = 'both';
         held.reasons = [...new Set([...held.reasons, ...item.reasons])];
+        if (held.kind === 'adjust') held.detail = item.detail;
         if (!held.readable) {
           Object.assign(held, { object: item.object, project: item.project, detail: item.detail, readable: true });
         }
@@ -449,7 +517,7 @@ export class NotificationActionsService {
     }
 
     const items: OwnerActionItem[] = [];
-    const capped = { decision: false, verify: false, stuck: false, skill: false } as Record<ActionKind, boolean>;
+    const capped = { decision: false, verify: false, stuck: false, skill: false, adjust: false } as Record<ActionKind, boolean>;
     for (const kind of ACTION_KINDS) {
       const ofKind = [...merged.values()].filter((item) => item.kind === kind)
         .sort((a, b) => compareOrder(order.get(a.key)!, order.get(b.key)!));
@@ -463,6 +531,7 @@ export class NotificationActionsService {
       verify: items.filter((item) => item.kind === 'verify').length,
       stuck: items.filter((item) => item.kind === 'stuck').length,
       skill: items.filter((item) => item.kind === 'skill').length,
+      adjust: items.filter((item) => item.kind === 'adjust').length,
       total: items.length,
       unseen: items.reduce((count, item) => count + (item.seen ? 0 : 1), 0),
     };
@@ -664,7 +733,9 @@ export class NotificationActionsService {
   }
 
   /**
-   * Stuck, addressed to the shepherd, else the creator, else the Assignee.
+   * Stuck, addressed to the Shepherd, else the effective Owner (account owner, else Project owner, when active), else a
+   * Project admin or manager, else a platform admin or operator: TRM v1.4 Q6 B. A creator who is none of these is
+   * never addressed (taskRoleModelV14Live pins it).
    * With `onlyTaskIds` it is the per-Task form: the same query, narrowed to them.
    */
   private async stuck(viewer: ActionsViewer, onlyTaskIds: string[] | null): Promise<{ rows: any[] }> {
@@ -686,7 +757,24 @@ export class NotificationActionsService {
                 ELSE (SELECT max(fe.occurred_at) FROM feed_events fe
                        WHERE fe.name = 'task.stuck' AND fe.object_type = 'task' AND fe.object_id = st.id)
               END AS since) AS stuck_at
-        WHERE COALESCE(st.shepherd_principal_id, st.creator_principal_id, st.owner_principal_id) = $1::uuid
+        LEFT JOIN projects st_proj ON st_proj.id = st.project_id
+        WHERE COALESCE(
+                st.shepherd_principal_id,
+                (SELECT eff_p.id FROM principals eff_p
+                  WHERE eff_p.id = COALESCE(st.account_owner_principal_id, st_proj.owner_principal_id)
+                    AND eff_p.status = 'active' LIMIT 1),
+                (SELECT org.subject_id FROM object_role_grants org
+                  JOIN principals org_p ON org_p.id = org.subject_id
+                 WHERE org.object_type = 'project' AND org.object_id = st.project_id
+                   AND org.role IN ('admin', 'manager')
+                   AND (org.expires_at IS NULL OR org.expires_at > now())
+                   AND org_p.status = 'active'
+                 ORDER BY CASE org.role WHEN 'admin' THEN 0 ELSE 1 END, org.created_at ASC LIMIT 1),
+                (SELECT adm.id FROM principals adm
+                  WHERE adm.kind = 'human' AND adm.status = 'active' AND adm.role IN ('admin', 'operator')
+                    AND NOT adm.legacy_identity
+                  ORDER BY adm.created_at ASC LIMIT 1)
+              ) = $1::uuid
           AND (st.status = 'stuck'
             OR (st.status = 'in-progress' AND ${stuckEpisodeAnnouncedSql('st.id', stuckActivityAtSql('st'))}))
           AND EXISTS (SELECT 1 FROM ${viewer.taskScope.from} WHERE ${viewer.taskScope.id} = st.id AND ${scope.sql})

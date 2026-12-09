@@ -94,12 +94,14 @@ const MIN_ADMINISTRATOR_PASSWORD = 12;
 const FirstRunStep: React.FC<{
   onCreated: () => void;
   onDismiss: () => void;
-}> = ({ onCreated, onDismiss }) => {
+  insecureOrigin?: boolean;
+}> = ({ onCreated, onDismiss, insecureOrigin = false }) => {
   const [handle, setHandle] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [error, setError] = useState('');
+  const [createdNotice, setCreatedNotice] = useState('');
   const [loading, setLoading] = useState(false);
 
   const trimmedHandle = handle.trim().toLowerCase();
@@ -110,6 +112,7 @@ const FirstRunStep: React.FC<{
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
+    setCreatedNotice('');
     if (password !== confirmation) {
       setError('The two passwords do not match');
       return;
@@ -121,6 +124,20 @@ const FirstRunStep: React.FC<{
     setLoading(true);
     const result = await auth.completeFirstRun(trimmedHandle, displayName.trim(), password);
     if (result.success) {
+      if (insecureOrigin) {
+        if (typeof (auth as Partial<typeof auth>).clearToken === 'function') {
+          auth.clearToken();
+        }
+        setCreatedNotice(
+          'Administrator account created, but this browser cannot keep the Secure sign-in cookie '
+          + 'over plain HTTP here. Open the board over HTTPS, or at localhost on its own machine, '
+          + 'and sign in with the credentials you just set.'
+        );
+        setPassword('');
+        setConfirmation('');
+        setLoading(false);
+        return;
+      }
       onCreated();
       return;
     }
@@ -205,6 +222,13 @@ const FirstRunStep: React.FC<{
           disabled={loading}
         />
       </div>
+
+      {createdNotice && (
+        <div className="login-error" role="status" data-insecure-origin-created="">
+          <span className="error-icon"><AlertTriangle size={16} aria-hidden="true" /></span>
+          <span>{createdNotice}</span>
+        </div>
+      )}
 
       {error && (
         <div className="login-error" role="alert">
@@ -308,12 +332,24 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
     // An account name signs that Account in. A blank one is the permanent
     // break-glass door (design d95136d7 §8.5), which no configuration can
     // take away — including a broken identity provider.
-    const result = sessionsAvailable && trimmedAccount
+    const usingAccountSession = Boolean(sessionsAvailable && trimmedAccount);
+    const result = usingAccountSession
       ? await auth.loginWithAccount(trimmedAccount, password)
       : await auth.login(password);
 
     if (result.success) {
-      onLoginSuccess();
+      if (usingAccountSession && insecureOrigin) {
+        if (typeof (auth as Partial<typeof auth>).clearToken === 'function') {
+          auth.clearToken();
+        }
+        setError(
+          'Credentials verified, but this browser dropped the Secure session cookie over plain HTTP. '
+          + 'Open the board over HTTPS or localhost, or leave Account blank to use the deployment password.'
+        );
+        setPassword('');
+      } else {
+        onLoginSuccess();
+      }
     } else {
       setError(result.error || 'Invalid password');
       setShake(true);
@@ -343,12 +379,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
           </div>
         )}
 
-        {insecureOrigin && (firstRunMode || sessionsAvailable) && (
+        {insecureOrigin && (firstRunMode || sessionsAvailable || ssoAvailable) && (
           <InsecureOriginNotice firstRun={firstRunMode} />
         )}
 
         {firstRunMode ? (
-          <FirstRunStep onCreated={onLoginSuccess} onDismiss={() => setFirstRunDismissed(true)} />
+          <FirstRunStep insecureOrigin={insecureOrigin} onCreated={onLoginSuccess} onDismiss={() => setFirstRunDismissed(true)} />
         ) : (
         <>
         {ssoAvailable && (

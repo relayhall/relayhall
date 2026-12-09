@@ -476,7 +476,7 @@ describe('pure planning transitions require current canonical authority', () => 
     const account = await makeAccount('service', 'operator');
     const who = await connectorCaller('planning operator connector', account, NARROW_SCOPES);
     const id = await fixture(await ordinary(), 'ideas', false);
-    expect((await call(who, 'PATCH', `/tasks/${id}`, { status: 'todo' })).status).toBe(200);
+    expect((await call(who, 'PATCH', `/tasks/${id}`, { status: 'todo', acknowledgeShepherd: true })).status).toBe(200);
     expect(await state(id)).toMatchObject({ status: 'todo', auto_start: false });
   });
 
@@ -740,6 +740,22 @@ describe('whole-Task completion is an independent Verifier act', () => {
     }
     throw new Error('expected real PostgreSQL writer lock wait');
   }
+  // The parent-first lock statements the barriers and lock waits are anchored
+  // on, by name. Q3c (09a9b2e5) widened the supported child status writer's
+  // parent lock (updateSubtaskStatusById, which the index route also reaches)
+  // to read the owner and Verifier for Subtask completion authority: the same
+  // Task row, the same FOR UPDATE, still the first statement after BEGIN.
+  // The structured resolver (resolveReviewedSubtasks) keeps the narrow form.
+  const CHILD_STATUS_PARENT_LOCK='SELECT id, status, archived_at, owner_principal_id, verifier_principal_id FROM tasks WHERE id = $1 FOR UPDATE';
+  const RESOLVER_PARENT_LOCK='SELECT status FROM tasks WHERE id = $1 FOR UPDATE';
+  it('the barrier anchors are the writers\' real parent lock statements',()=>{
+    // A renamed statement fails here by name, not as a 10 s barrier timeout.
+    const source=require('fs').readFileSync(require('path').join(__dirname,'../services/TaskManagerDB.ts'),'utf8');
+    const body=(name:string)=>{ const at=source.indexOf(`async ${name}(`); expect(at).toBeGreaterThan(-1);
+      const next=source.indexOf('\n  async ',at+1); return source.slice(at,next<0?undefined:next); };
+    expect(body('updateSubtaskStatusById')).toContain(`'${CHILD_STATUS_PARENT_LOCK}'`);
+    expect(body('resolveReviewedSubtasks')).toContain(`'${RESOLVER_PARENT_LOCK}'`);
+  });
   // The barrier pauses a real writer after a real SQL statement, retaining
   // its actual locks. No rows, authority outcomes or query results are mocked.
   function barrier(id: string, match: (sql: string)=>boolean) {
@@ -843,7 +859,7 @@ describe('whole-Task completion is an independent Verifier act', () => {
       // AZ-A10 clause 7: the role writer first locks the Task row to read the
       // holders it reaps and materializes, so its real wait is on that lock.
       // Owner ruling E462 S4b: the same lock also reads `verification_none`, which a Verifier clears.
-      await waitForLock('SELECT shepherd_principal_id, verifier_principal_id, verification_none FROM tasks WHERE id = $1 FOR UPDATE');
+      await waitForLock('SELECT shepherd_principal_id, verifier_principal_id, verification_none, account_owner_principal_id, owner_principal_id, project_id FROM tasks WHERE id = $1 FOR UPDATE');
       gate.release(); expect((await approval).status).toBe(200); expect((await assigning).status).toBe(200);
       const after=await state(id);
       expect(after.task).toMatchObject({status:'completed',verifier_principal_id:replacement.principalId});
@@ -874,7 +890,7 @@ describe('whole-Task completion is an independent Verifier act', () => {
   it.each(['by-id','index'])('child-first %s supported writer commits open work and approval observes it',async address=>{
     const who=await reviewer(); const {id,childIds}=await fixture(who,['completed']);
     const route=address==='by-id'?`/tasks/${id}/subtasks/by-id/${childIds[0]}/status`:`/tasks/${id}/subtasks/0/status`;
-    const gate=barrier(id,sql=>sql==='SELECT status FROM tasks WHERE id = $1 FOR UPDATE');
+    const gate=barrier(id,sql=>sql===CHILD_STATUS_PARENT_LOCK);
     let writer:Promise<Answer>|undefined,approval:Promise<Answer>|undefined;
     try {
       writer=call(ROOT,'PATCH',route,{status:'review'}); await bounded(gate.reached);
@@ -891,7 +907,7 @@ describe('whole-Task completion is an independent Verifier act', () => {
     let writer:Promise<Answer>|undefined,approval:Promise<Answer>|undefined;
     try {
       approval=finish(who,id); await bounded(gate.reached);
-      writer=call(ROOT,'PATCH',route,{status:'review'}); await waitForLock('SELECT status FROM tasks WHERE id = $1 FOR UPDATE');
+      writer=call(ROOT,'PATCH',route,{status:'review'}); await waitForLock(CHILD_STATUS_PARENT_LOCK);
       gate.release(); expect((await approval).status).toBe(200);
       expect(await writer).toMatchObject({status:409,json:{code:'TASK_REOPEN_REQUIRED'}});
       const after=await state(id); expect(after.task.status).toBe('completed'); expect(after.children[0].status).toBe('completed');
@@ -1002,7 +1018,7 @@ describe('whole-Task completion is an independent Verifier act', () => {
   });
   it.each(['resolver-first','writer-first'])('structured resolver and supported child writer share parent-first order: %s',async order=>{
     const who=await reviewer(); const {id,childIds}=await fixture(who,['review']);
-    const gate=barrier(id,sql=>sql==='SELECT status FROM tasks WHERE id = $1 FOR UPDATE');
+    const gate=barrier(id,sql=>sql===(order==='resolver-first'?RESOLVER_PARENT_LOCK:CHILD_STATUS_PARENT_LOCK));
     const {taskManagerDB}=require('../services/TaskManagerDB');
     let resolver:Promise<boolean>|undefined,writer:Promise<Answer>|undefined;
     try {
@@ -1013,7 +1029,7 @@ describe('whole-Task completion is an independent Verifier act', () => {
         writer=call(ROOT,'PATCH',`/tasks/${id}/subtasks/by-id/${childIds[0]}/status`,{status:'review'}); await bounded(gate.reached);
         resolver=taskManagerDB.resolveReviewedSubtasks(id,'accepted','test verdict');
       }
-      await waitForLock('SELECT status FROM tasks WHERE id = $1 FOR UPDATE');
+      await waitForLock(order==='resolver-first'?CHILD_STATUS_PARENT_LOCK:RESOLVER_PARENT_LOCK);
       gate.release(); await resolver; expect((await writer).status).toBe(200);
       const after=await state(id); expect(after.task.status).toBe('review');
       expect(after.children[0].status).toBe(order==='resolver-first'?'review':'completed');
@@ -1048,7 +1064,7 @@ describe('whole-Task completion is an independent Verifier act', () => {
   it.each(['internal-first','reopen-first'])('explicit internal reviewer completion serializes prerequisites: %s',async order=>{
     const who=await reviewer(); const {id,childIds}=await fixture(who,['completed']);
     const gate=barrier(id,sql=>order==='internal-first'
-      ?sql.endsWith('FOR UPDATE NOWAIT'):sql==='SELECT status FROM tasks WHERE id = $1 FOR UPDATE');
+      ?sql.endsWith('FOR UPDATE NOWAIT'):sql===CHILD_STATUS_PARENT_LOCK);
     const {taskManagerDB}=require('../services/TaskManagerDB');
     // The exact explicit actor used by TaskReviewerService.defaultDependencies.
     // This exercises its real transaction writer, not a mocked completion result.
@@ -1060,7 +1076,7 @@ describe('whole-Task completion is an independent Verifier act', () => {
       if(order==='internal-first') {
         approval=complete(); await bounded(gate.reached);
         writer=call(ROOT,'PATCH',`/tasks/${id}/subtasks/by-id/${childIds[0]}/status`,{status:'review'});
-        await waitForLock('SELECT status FROM tasks WHERE id = $1 FOR UPDATE');
+        await waitForLock(CHILD_STATUS_PARENT_LOCK);
       } else {
         writer=call(ROOT,'PATCH',`/tasks/${id}/subtasks/by-id/${childIds[0]}/status`,{status:'review'}); await bounded(gate.reached);
         approval=complete(); await waitForLock('SELECT * FROM tasks WHERE id = $1 FOR UPDATE');
@@ -1079,4 +1095,69 @@ describe('whole-Task completion is an independent Verifier act', () => {
     } finally { gate.release(); gate.restore(); await approval; await writer; }
   });
 
+});
+describe('Gap B (2bc7b303): PATCH /tasks/batch post-commit readBack on real PostgreSQL', () => {
+  it('verifies multi-field batch updates, skips concealed/forbidden ids, keeps failed writable rows clean, and detects injected drift', async () => {
+    const writableRes = await pool.query(
+      `INSERT INTO tasks (title, status, priority, visibility, project_id, creator_principal_id, owner_principal_id, auto_start)
+       VALUES ($1, 'todo', 'normal', 'private', $2, $3, $4, false) RETURNING id`,
+      [`gap-b writable ${tag()}`, SHARED_PROJECT, ROOT_PRINCIPAL, OUTSIDER.principalId],
+    );
+    const writableId = String(writableRes.rows[0].id);
+
+    const readableOnlyRes = await pool.query(
+      `INSERT INTO tasks (title, status, priority, visibility, project_id, creator_principal_id, auto_start)
+       VALUES ($1, 'todo', 'normal', 'shared', $2, $3, false) RETURNING id`,
+      [`gap-b readable ${tag()}`, SHARED_PROJECT, ROOT_PRINCIPAL],
+    );
+    const readableOnlyId = String(readableOnlyRes.rows[0].id);
+
+    const hiddenRes = await pool.query(
+      `INSERT INTO tasks (title, status, priority, visibility, project_id, creator_principal_id, auto_start)
+       VALUES ($1, 'todo', 'normal', 'private', $2, $3, false) RETURNING id`,
+      [`gap-b hidden ${tag()}`, PRIVATE_PROJECT, ROOT_PRINCIPAL],
+    );
+    const hiddenId = String(hiddenRes.rows[0].id);
+
+    const mixed = await call(OUTSIDER, 'PATCH', '/tasks/batch', {
+      ids: [writableId, readableOnlyId, hiddenId],
+      updates: {
+        status: 'in-progress',
+        priority: 'high',
+        autoStart: true,
+        tags: ['gap-b', 'read-back'],
+        notes: 'verified batch note',
+        blockedReason: 'none',
+      },
+    });
+    expect(mixed.status).toBe(200);
+    expect(mixed.json.succeeded).toBe(1);
+    expect(mixed.json.readBack).toEqual({ checked: 1, clean: true, drift: [] });
+    expect(JSON.stringify(mixed.json.readBack)).not.toContain(hiddenId);
+    expect(JSON.stringify(mixed.json.readBack)).not.toContain(readableOnlyId);
+
+    const failedMove = await call(OUTSIDER, 'PATCH', '/tasks/batch', {
+      ids: [writableId],
+      updates: { project: PRIVATE_PROJECT },
+    });
+    expect(failedMove.status).toBe(422);
+    expect(failedMove.json.readBack).toEqual({ checked: 1, clean: true, drift: [] });
+
+    // Direct live drift detection proof: mutate committed PG row after snapshot and assert readBack flags it.
+    const { taskManagerDB } = require('../services/TaskManagerDB');
+    const before = await taskManagerDB.batchUpdateSnapshot([writableId]);
+    const startedAt = new Date();
+    await pool.query(`UPDATE tasks SET priority = 'low', updated_at = NOW() WHERE id = $1`, [writableId]);
+    const drifted = await taskManagerDB.batchUpdateReadBack(
+      [{ id: writableId, success: true }],
+      { priority: 'high' },
+      before,
+      startedAt,
+    );
+    expect(drifted.checked).toBe(1);
+    expect(drifted.clean).toBe(false);
+    expect(drifted.drift).toEqual([
+      { id: writableId, field: 'priority', expected: 'high', actual: 'low' },
+    ]);
+  });
 });

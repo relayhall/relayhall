@@ -68,8 +68,9 @@ CONTROLS = [
     # control keeps its mutation (the approval drops the lifetime it sends) on
     # the new assignment, and every hub test that reads the sent lifetime must
     # redden: the original stage 3 case and the three per-option cases.
-    ('hub lifetime payload', 'src/components/approvals/ApprovalsQueue.tsx',
-     'body.lifetime = lifetime;', 'body.notLifetime = lifetime;',
+    ('hub lifetime payload', 'src/components/approvals/UnifiedApprovalReviewCard.tsx',
+     'const body: Record<string, unknown> = lifetime ? { lifetime } : {};',
+     'const body: Record<string, unknown> = lifetime ? { notLifetime: lifetime } : {};',
      'src/components/approvals/ApprovalsQueue.authorityEdit.test.tsx',
      ('authority edit names its object and diff, requires a lifetime before step-up, and sends it on approval',
       'card 0e07c0c7 shortest: without a related task the hub offers "Until a date" first and sends exactly that revertAt',
@@ -101,19 +102,22 @@ CONTROLS = [
      '<option value="exact">Only these exact ids</option>', '',
      'src/components/approvals/ChangeRequests.test.tsx',
      'an all-of-type grant row narrows to the exact ids the decider types, sent as rules[].selectorForm exact'),
-    ('change requester relationships guard', 'src/components/approvals/ChangeRequestDetail.tsx',
-     "approval.view === 'requester' ? null : approval.relationships ?? null", 'approval.relationships ?? null',
+    ('change requester relationships guard', 'src/components/approvals/UnifiedApprovalReviewCard.tsx',
+     "approval.view === 'requester' ? null : (approval.relationships ?? null)", '(approval.relationships ?? null)',
      'src/components/approvals/ApprovalsHub.test.tsx',
      "the requester's own item: no relationships, no decision, even for a root viewer the old guess would let decide"),
     ('change server decidable', 'src/components/approvals/ApprovalsQueue.tsx',
-     "? approval.status === 'pending' && approval.decidable === true",
-     "? approval.status === 'pending' && viewerMayDecide(viewer, approval)",
+     "    const mayDecide = hub\n"
+     "      ? (approval.status === 'pending' && approval.decidable === true)\n"
+     "      : (approval.status === 'pending' && (changeRequest ? approval.decidable === true : approval.decidable !== false && viewerMayDecide(viewer, approval)));",
+     "    const mayDecide = approval.status === 'pending' && viewerMayDecide(viewer, approval);",
      'src/components/approvals/ApprovalsHub.test.tsx',
-     ("the requester's own item: no relationships, no decision, even for a root viewer the old guess would let decide",
+     ("a concealed title stays concealed, and an item someone else decides offers no decision",
+      "the requester's own item: no relationships, no decision, even for a root viewer the old guess would let decide",
       "the Access manager's plain row carries no decidable flag: it offers no decision and points to the hub")),
     ('change legacy decidable guess', 'src/components/approvals/ApprovalsQueue.tsx',
-     "? approval.status === 'pending' && approval.decidable === true",
-     "? approval.status === 'pending' && approval.decidable !== false && viewerMayDecide(viewer, approval)",
+     "(changeRequest ? approval.decidable === true :",
+     "(changeRequest ? approval.decidable !== false && viewerMayDecide(viewer, approval) :",
      'src/components/approvals/ApprovalsHub.test.tsx',
      "the Access manager's plain row carries no decidable flag: it offers no decision and points to the hub"),
     ('change compartment preview before filing', 'src/components/approvals/RequestChangeDialog.tsx',
@@ -195,7 +199,7 @@ CONTROLS = [
      ') : writer ? (', ') : true ? (',
      PAGE_TEST, 'the create page says why without Skill write access'),
     ('skill list: New Skill without its guard', 'src/pages/SkillsPage.tsx',
-     '{mayWriteSkills(scopes) && <SkillLinkButton to={SKILL_NEW_PATH}', '{<SkillLinkButton to={SKILL_NEW_PATH}',
+     'primaryAction={mayWriteSkills(scopes) ? (', 'primaryAction={true ? (',
      PAGE_TEST, 'New Skill is offered only with Skill write access'),
     ('skill page: Submit and Return without their guard', 'src/components/skills/SkillVersionActions.tsx',
      'const writer = mayWriteSkills(scopes);', 'const writer = true;',
@@ -326,8 +330,8 @@ CONTROLS = [
      'src/pages/MyConnectionsCredentialActions.test.tsx',
      'an unpicked connection still shows its Setup instructions rather than demanding a pick first'),
     ('credential actions: the notice says it is not a revoke', 'src/pages/MyConnectionsPage.tsx',
-     "This is not a revoke, and the connection's other credentials are unchanged.",
-     "The connection's other credentials are unchanged.",
+     "This is\n                    not a revoke, and the connection&apos;s other credentials are unchanged.",
+     "The connection&apos;s other credentials are unchanged.",
      'src/pages/MyConnectionsCredentialActions.test.tsx',
      'regenerating posts only the picked credential with the grace window, and the notice repeats what it did'),
     ('credential actions: Revoke asks first', 'src/pages/MyConnectionsPage.tsx',
@@ -377,11 +381,27 @@ def sha(path):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--output-dir', required=True, type=Path)
+    parser.add_argument('--output-dir', type=Path)
+    parser.add_argument('--describe', action='store_true',
+                        help='check every control anchor exists uniquely without running Vitest')
     parser.add_argument('--control', action='append', help='run only names starting with this prefix')
     args = parser.parse_args()
-    args.output_dir.mkdir(parents=True, exist_ok=True)
     chosen = [c for c in CONTROLS if not args.control or any(c[0].startswith(p) for p in args.control)]
+    if args.describe:
+        for index, (name, file, old, _new, suite, _expected) in enumerate(chosen, 1):
+            suite_path = FRONTEND / suite
+            if not suite_path.exists():
+                raise RuntimeError(f'{name}: missing test suite {suite}')
+            if file:
+                source = (FRONTEND / file).read_text(encoding='utf-8')
+                count = source.count(old)
+                if count != 1:
+                    raise RuntimeError(f'{name}: mutation anchor count {count} in {file}')
+            print(f'{index}/{len(chosen)} {name}: {file or "probe"} -> {suite}')
+        return
+    if not args.output_dir:
+        parser.error('--output-dir is required unless --describe is set')
+    args.output_dir.mkdir(parents=True, exist_ok=True)
     if not chosen or not NODE or not Path(NODE).exists() or not VITEST.exists():
         raise SystemExit('No controls selected or installed Node/Vitest unavailable')
     originals = {FRONTEND / c[1] for c in chosen if c[1]}

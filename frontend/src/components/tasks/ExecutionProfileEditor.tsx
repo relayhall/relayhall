@@ -23,7 +23,17 @@ import {
   ConnectorDescriptor,
   ConnectorSummary,
   DescriptorField,
+  DescriptorUnitRole,
 } from '../../hooks/useConnectorOptions';
+import {
+  evaluateDescriptorAvailability,
+  pruneUnavailableValues,
+  unitAllowsRole,
+  unitDisplayLabel,
+} from './descriptorAvailability';
+import { useMyPrincipal, usePrincipals } from '../../hooks/usePrincipals';
+import { ConnectorTreePicker } from './ConnectorTreePicker';
+import type { ConnectorTreePrincipal } from './connectorTree';
 
 export interface ExecutionProfileEditorProps {
   value: TaskExecutionProfile | null;
@@ -39,15 +49,37 @@ export interface ExecutionProfileEditorProps {
   hideServiceSelect?: boolean;
   disabled?: boolean;
   renderOptionAdornment?: (optionKey: string, paramKey?: string) => ReactNode;
+  /** Card d7d19694 (E1190): the id stem of every control, so several editors
+   *  (one per Task role) can share a page without duplicated ids. */
+  idPrefix?: string;
+  /** The Connector picker label (default "Connector"). */
+  serviceLabel?: string;
+  /** Optional principal directory + viewer for Human -> Connectors tree grouping & selectability. */
+  principals?: readonly ConnectorTreePrincipal[];
+  viewerPrincipal?: ConnectorTreePrincipal | null;
+  /** Role whose unit list is offered (v3.8 §3.6; defaults to implementer). */
+  role?: DescriptorUnitRole;
+  /** Label for the Connector unit picker (defaults to "Unit"). */
+  unitLabel?: string;
+  /** Render the descriptor-driven Unit & unitInputs controls (default true). */
+  showUnitPicker?: boolean;
 }
 
 type Scalar = string | number | boolean;
 
 function fieldValue(field: DescriptorField, raw: Scalar | undefined): Scalar {
   if (raw !== undefined) return raw;
-  if (field.default !== undefined) return field.default;
   if (field.type === 'boolean') return false;
   return '';
+}
+
+function formatDefaultHint(field: DescriptorField): string | null {
+  if (field.default === undefined || field.type === 'secretReference') return null;
+  if (field.type === 'enum') {
+    const match = (field.values || []).find((v) => v.value === String(field.default));
+    return match?.label || String(field.default);
+  }
+  return String(field.default);
 }
 
 function coerce(field: DescriptorField, raw: string): Scalar {
@@ -60,22 +92,26 @@ function coerce(field: DescriptorField, raw: string): Scalar {
 
 const BLUEPRINT_PLACEHOLDER_RE = /^\{\{[a-z][a-z0-9_]*\}\}$/;
 
-function FieldControl({
+export function DescriptorFieldControl({
   field,
   raw,
   onSet,
   idPrefix,
   disabled = false,
+  allowedValues,
 }: {
   field: DescriptorField;
   raw: Scalar | undefined;
   onSet: (value: Scalar | undefined) => void;
   idPrefix: string;
   disabled?: boolean;
+  allowedValues?: ReadonlySet<string>;
 }) {
   const inputId = `${idPrefix}-${field.key}`;
   const label = field.label || field.key;
   const current = fieldValue(field, raw);
+  const defaultHint = formatDefaultHint(field);
+  const inputPlaceholder = raw === undefined && defaultHint !== null ? `Connector default: ${defaultHint}` : undefined;
   const isParameterized = typeof raw === 'string' && BLUEPRINT_PLACEHOLDER_RE.test(raw);
   const controlDisabled = disabled || isParameterized;
 
@@ -94,9 +130,11 @@ function FieldControl({
         >
           <option value="">{field.required ? 'Select…' : '(unset)'}</option>
           {field.type === 'enum'
-            ? (field.values || []).map((v) => (
-                <option key={v.value} value={v.value}>{v.label || v.value}</option>
-              ))
+            ? (field.values || [])
+                .filter((v) => !allowedValues || allowedValues.has(v.value))
+                .map((v) => (
+                  <option key={v.value} value={v.value}>{v.label || v.value}</option>
+                ))
             : (field.allowedReferences || []).map((name) => (
                 <option key={name} value={name}>{name}</option>
               ))}
@@ -114,10 +152,14 @@ function FieldControl({
           id={inputId}
           type={field.type === 'number' ? 'number' : 'text'}
           value={String(current)}
+          placeholder={inputPlaceholder}
           disabled={controlDisabled}
           onChange={(e) => onSet(e.target.value === '' ? undefined : coerce(field, e.target.value))}
         />
       )}
+      {defaultHint !== null ? (
+        <p className="task-detail-hint execution-profile-default">Connector default: {defaultHint}</p>
+      ) : null}
       {field.help ? <p className="task-detail-hint execution-profile-help">{field.help}</p> : null}
     </div>
   );
@@ -135,6 +177,13 @@ export function ExecutionProfileEditorView({
   hideServiceSelect = false,
   disabled = false,
   renderOptionAdornment,
+  idPrefix = 'execution',
+  serviceLabel = 'Connector',
+  principals = [],
+  viewerPrincipal = null,
+  role = 'implementer',
+  unitLabel = 'Unit',
+  showUnitPicker = true,
 }: ExecutionProfileEditorProps) {
   const serviceId = value?.serviceId ?? null;
 
@@ -143,32 +192,14 @@ export function ExecutionProfileEditorView({
   // required defaulted option renders complete yet fails validation.
   // Secret references are never defaulted (they carry no defaults by
   // contract) and user-set values are never overwritten.
+  // Pin the descriptor version when a live descriptor loads, without copying
+  // declared defaults into task options (v3.8 §4.1 E1347).
   useEffect(() => {
     if (!value || !descriptor || descriptor.retired) return;
-    const options = { ...value.options };
-    let parameters = value.parameters ? { ...value.parameters } : undefined;
-    let changed = false;
-    for (const field of descriptor.options) {
-      if (field.default !== undefined && field.type !== 'secretReference' && !(field.key in options)) {
-        options[field.key] = field.default;
-        changed = true;
-      }
-      if (field.parameters && field.key in options) {
-        for (const param of field.parameters) {
-          const existing = parameters?.[field.key]?.[param.key];
-          if (param.default !== undefined && param.type !== 'secretReference' && existing === undefined) {
-            parameters = { ...(parameters || {}), [field.key]: { ...(parameters?.[field.key] || {}), [param.key]: param.default } };
-            changed = true;
-          }
-        }
-      }
-    }
-    if (changed || value.descriptorVersion !== descriptor.version) {
+    if (value.descriptorVersion !== descriptor.version) {
       onChange({
         ...value,
         descriptorVersion: descriptor.version,
-        options,
-        ...(parameters && Object.keys(parameters).length > 0 ? { parameters } : {}),
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -182,34 +213,116 @@ export function ExecutionProfileEditorView({
     onChange({ serviceId: nextServiceId, options: {} });
   };
 
+  const allowedUnits = (descriptor?.units || []).filter((u) => unitAllowsRole(u, role));
+  const selectedUnit = value?.unitRef
+    ? (descriptor?.units || []).find((u) => u.unitRef === value.unitRef) ?? null
+    : null;
+  const optionAvailability = descriptor
+    ? evaluateDescriptorAvailability(descriptor.options, value?.options || {})
+    : null;
+  const unitInputAvailability = descriptor && selectedUnit?.inputs?.length
+    ? evaluateDescriptorAvailability(
+        selectedUnit.inputs,
+        value?.unitInputs || {},
+        descriptor.options,
+        value?.options || {},
+      )
+    : null;
+
   const setOption = (field: DescriptorField, next: Scalar | undefined) => {
     if (!value) return;
-    const options = { ...value.options };
+    const rawOptions = { ...value.options };
     if (next === undefined) {
-      delete options[field.key];
+      delete rawOptions[field.key];
     } else {
-      options[field.key] = next;
+      rawOptions[field.key] = next;
     }
-    // Dropping an option drops its parameters with it; setting an option
-    // seeds its declared parameter defaults (same F3 rule as the effect).
+    const options = descriptor
+      ? pruneUnavailableValues(descriptor.options, rawOptions)
+      : rawOptions;
+    // Dropping an option drops its parameters with it; parameter defaults stay
+    // Connector-side suggestions until explicitly set by a person (v3.8 §4.1).
     const parameters = { ...(value.parameters || {}) };
-    if (next === undefined) {
-      delete parameters[field.key];
-    } else if (field.parameters) {
-      const seeded = { ...(parameters[field.key] || {}) };
-      for (const param of field.parameters) {
-        if (param.default !== undefined && param.type !== 'secretReference' && seeded[param.key] === undefined) {
-          seeded[param.key] = param.default;
+    for (const key of Object.keys(parameters)) {
+      if (options[key] === undefined) {
+        delete parameters[key];
+      } else {
+        const optField = descriptor?.options.find((f) => f.key === key);
+        if (optField?.parameters?.length) {
+          const prunedParams = pruneUnavailableValues(
+            optField.parameters,
+            parameters[key],
+            descriptor?.options || [],
+            options,
+          );
+          if (Object.keys(prunedParams).length > 0) parameters[key] = prunedParams;
+          else delete parameters[key];
         }
       }
-      if (Object.keys(seeded).length > 0) parameters[field.key] = seeded;
     }
-    onChange({
+    const nextProfile: TaskExecutionProfile = {
       ...value,
       descriptorVersion: descriptor?.version,
       options,
-      ...(Object.keys(parameters).length > 0 ? { parameters } : {}),
-    });
+    };
+    if (Object.keys(parameters).length > 0) {
+      nextProfile.parameters = parameters;
+    } else {
+      delete nextProfile.parameters;
+    }
+    if (value.unitInputs && selectedUnit?.inputs?.length && descriptor) {
+      const prunedUnitInputs = pruneUnavailableValues(
+        selectedUnit.inputs,
+        value.unitInputs,
+        descriptor.options,
+        options,
+      );
+      if (Object.keys(prunedUnitInputs).length > 0) nextProfile.unitInputs = prunedUnitInputs;
+      else delete nextProfile.unitInputs;
+    }
+    onChange(nextProfile);
+  };
+
+  const selectUnit = (nextUnitRef: string) => {
+    if (!value) return;
+    const nextProfile: TaskExecutionProfile = {
+      ...value,
+      descriptorVersion: descriptor?.version,
+    };
+    if (!nextUnitRef) {
+      delete nextProfile.unitRef;
+      delete nextProfile.unitInputs;
+    } else if (nextUnitRef !== value.unitRef) {
+      nextProfile.unitRef = nextUnitRef;
+      // §6.2: switching unit clears prior unit inputs so stale values never linger.
+      delete nextProfile.unitInputs;
+    }
+    onChange(nextProfile);
+  };
+
+  const setUnitInput = (field: DescriptorField, next: Scalar | undefined) => {
+    if (!value) return;
+    const rawInputs = { ...(value.unitInputs || {}) };
+    if (next === undefined) {
+      delete rawInputs[field.key];
+    } else {
+      rawInputs[field.key] = next;
+    }
+    const pruned = descriptor && selectedUnit?.inputs?.length
+      ? pruneUnavailableValues(
+          selectedUnit.inputs,
+          rawInputs,
+          descriptor.options,
+          value.options || {},
+        )
+      : rawInputs;
+    const nextProfile: TaskExecutionProfile = {
+      ...value,
+      descriptorVersion: descriptor?.version,
+    };
+    if (Object.keys(pruned).length > 0) nextProfile.unitInputs = pruned;
+    else delete nextProfile.unitInputs;
+    onChange(nextProfile);
   };
 
   const setParameter = (optionKey: string, field: DescriptorField, next: Scalar | undefined) => {
@@ -237,18 +350,17 @@ export function ExecutionProfileEditorView({
     <div className="execution-profile-editor">
       {!hideServiceSelect && (
         <div className="task-detail-ai-field execution-profile-field">
-          <label htmlFor="execution-profile-service">Service</label>
-          <Select
-            id="execution-profile-service"
+          <label htmlFor={`${idPrefix}-profile-service`}>{serviceLabel}</label>
+          <ConnectorTreePicker
+            id={`${idPrefix}-profile-service`}
             value={serviceId ?? ''}
+            connectors={connectors}
+            principals={principals}
+            viewerPrincipal={viewerPrincipal}
+            emptyLabel="Basic (no Connector)"
             disabled={disabled}
-            onChange={(e) => selectService(e.target.value)}
-          >
-            <option value="">Basic (no Connector)</option>
-            {connectors.map((connector) => (
-              <option key={connector.id} value={connector.id}>{connector.name}</option>
-            ))}
-          </Select>
+            onChange={selectService}
+          />
           {connectorsLoading ? <p className="task-detail-hint">Loading the Service registry…</p> : null}
           {connectorsError ? (
             <p className="task-detail-hint execution-profile-error">Service registry unavailable — basic profile only ({connectorsError})</p>
@@ -271,33 +383,92 @@ export function ExecutionProfileEditorView({
             {descriptor.retired ? ' (RETIRED — pick another Connector or wait for a live version)' : ''}
             {' — options are declared by the Connector; the board validates and never interprets them.'}
           </p>
-          {descriptor.options.map((field) => (
-            <div key={field.key} className="execution-profile-option">
-              <FieldControl
-                field={field}
-                raw={value?.options?.[field.key]}
-                onSet={(next) => setOption(field, next)}
-                idPrefix="execution-option"
-                disabled={disabled}
-              />
-              {renderOptionAdornment?.(field.key)}
-              {field.parameters && value?.options?.[field.key] !== undefined
-                ? field.parameters.map((param) => (
-                    <div key={param.key}>
-                      <FieldControl
-                        field={param}
-                        raw={value?.parameters?.[field.key]?.[param.key]}
-                        onSet={(next) => setParameter(field.key, param, next)}
-                        idPrefix={`execution-param-${field.key}`}
+          {descriptor.personality === 'ignored' ? (
+            <p className="task-detail-hint">This Connector ignores Personality.</p>
+          ) : null}
+          {descriptor.options
+            .filter((field) => !optionAvailability || optionAvailability.availableSettings.has(field.key))
+            .map((field) => {
+              const paramAvail = field.parameters && value?.options?.[field.key] !== undefined
+                ? evaluateDescriptorAvailability(
+                    field.parameters,
+                    value?.parameters?.[field.key] || {},
+                    descriptor.options,
+                    value?.options || {},
+                  )
+                : null;
+              return (
+                <div key={field.key} className="execution-profile-option">
+                  <DescriptorFieldControl
+                    field={field}
+                    raw={value?.options?.[field.key]}
+                    onSet={(next) => setOption(field, next)}
+                    idPrefix={`${idPrefix}-option`}
+                    disabled={disabled}
+                    allowedValues={optionAvailability?.availableChoices.get(field.key)}
+                  />
+                  {renderOptionAdornment?.(field.key)}
+                  {field.parameters && value?.options?.[field.key] !== undefined
+                    ? field.parameters
+                        .filter((param) => !paramAvail || paramAvail.availableSettings.has(param.key))
+                        .map((param) => (
+                          <div key={param.key}>
+                            <DescriptorFieldControl
+                              field={param}
+                              raw={value?.parameters?.[field.key]?.[param.key]}
+                              onSet={(next) => setParameter(field.key, param, next)}
+                              idPrefix={`${idPrefix}-param-${field.key}`}
+                              disabled={disabled}
+                              allowedValues={paramAvail?.availableChoices.get(param.key)}
+                            />
+                            {renderOptionAdornment?.(field.key, param.key)}
+                          </div>
+                        ))
+                    : null}
+                </div>
+              );
+            })}
+          {showUnitPicker && ((descriptor.units && descriptor.units.length > 0) || value?.unitRef) ? (
+            <div className="execution-profile-unit-section">
+              <div className="task-detail-ai-field execution-profile-field">
+                <label htmlFor={`${idPrefix}-unit`}>{unitLabel}</label>
+                <Select
+                  id={`${idPrefix}-unit`}
+                  value={value?.unitRef ?? ''}
+                  disabled={disabled}
+                  onChange={(e) => selectUnit(e.target.value)}
+                >
+                  <option value="">(Connector default)</option>
+                  {allowedUnits.map((unit) => (
+                    <option key={unit.unitRef} value={unit.unitRef}>
+                      {unitDisplayLabel(unit)}
+                    </option>
+                  ))}
+                  {value?.unitRef && !allowedUnits.some((u) => u.unitRef === value.unitRef) ? (
+                    <option value={value.unitRef}>{`${value.unitRef} (unavailable for this role)`}</option>
+                  ) : null}
+                </Select>
+              </div>
+              {selectedUnit?.inputs?.length ? (
+                <div className="execution-profile-unit-inputs">
+                  {selectedUnit.inputs
+                    .filter((input) => !unitInputAvailability || unitInputAvailability.availableSettings.has(input.key))
+                    .map((input) => (
+                      <DescriptorFieldControl
+                        key={input.key}
+                        field={input}
+                        raw={value?.unitInputs?.[input.key]}
+                        onSet={(next) => setUnitInput(input, next)}
+                        idPrefix={`${idPrefix}-unit-input`}
                         disabled={disabled}
+                        allowedValues={unitInputAvailability?.availableChoices.get(input.key)}
                       />
-                      {renderOptionAdornment?.(field.key, param.key)}
-                    </div>
-                  ))
-                : null}
+                    ))}
+                </div>
+              ) : null}
             </div>
-          ))}
-          {descriptor.options.length === 0 ? (
+          ) : null}
+          {descriptor.options.length === 0 && !(descriptor.units && descriptor.units.length > 0) ? (
             <p className="task-detail-hint">This Connector declares no execution options.</p>
           ) : null}
         </>
@@ -308,6 +479,8 @@ export function ExecutionProfileEditorView({
 
 function ConnectedExecutionProfileEditor(props: ExecutionProfileEditorProps) {
   const { connectors, loading: connectorsLoading, error: connectorsError } = useConnectors();
+  const { principals: fetchedPrincipals } = usePrincipals({ enabled: props.principals === undefined });
+  const { me: fetchedViewer } = useMyPrincipal();
   const serviceId = props.value?.serviceId ?? null;
   const { descriptor, loading: descriptorLoading, error: descriptorError } = useConnectorDescriptor(serviceId);
   return (
@@ -319,6 +492,8 @@ function ConnectedExecutionProfileEditor(props: ExecutionProfileEditorProps) {
       descriptor={descriptor}
       descriptorLoading={descriptorLoading}
       descriptorError={descriptorError}
+      principals={props.principals ?? fetchedPrincipals}
+      viewerPrincipal={props.viewerPrincipal !== undefined ? props.viewerPrincipal : fetchedViewer}
     />
   );
 }

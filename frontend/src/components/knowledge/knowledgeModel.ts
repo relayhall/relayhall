@@ -11,6 +11,8 @@
  * fields of the answer, never from a second request or a hidden field.
  */
 
+import { stripLeadingFrontMatterForSnippet } from './markdown/knowledgeFrontMatter';
+
 export type KnowledgeCompartment = string | { id: string; label?: string };
 
 /** One entry of `GET /knowledge-sources`: a source this caller may query. */
@@ -30,6 +32,25 @@ export interface KnowledgeSource {
   inProcess?: boolean;
   /** Notes design v1.2 ?6 (N9) and F14 ?3.6 (N10): present when this source supports bounded note neighbourhoods. */
   notes?: { protocol_version: 1; neighbourhood?: true; links?: true; list?: true; backlinks?: true; edges?: true };
+  /** ATT-B5 (§6.1): document write and digestion capability metadata. */
+  documents?: {
+    maxBytes?: number;
+    mediaTypes?: string[];
+    digestion?: {
+      ocr: boolean;
+      ocrLanguages?: string[];
+      captions: boolean;
+      layout: 'docling' | 'text';
+      embeddings?: 'off' | 'text' | 'multimodal';
+      embeddingsExternal?: boolean;
+      embeddingsProvider?: string;
+      transcription?: 'off' | 'local' | 'external';
+      transcriptionExternal?: boolean;
+      transcriptionProvider?: string;
+      transcriptionModel?: string;
+    };
+  };
+  media?: { maxBytes: number; mediaTypes: string[] };
 }
 
 /** One result as it leaves the core: the reference is a sealed handle. */
@@ -143,6 +164,39 @@ export function compartmentText(compartment: KnowledgeCompartment | undefined): 
   if (compartment === undefined) return '';
   if (typeof compartment === 'string') return compartment;
   return compartment.label ? `${compartment.label} (${compartment.id})` : compartment.id;
+}
+
+/** Short compartment label for compact list cards, omitting the raw UUID when a label exists. */
+export function compartmentLabel(compartment: KnowledgeCompartment | undefined): string {
+  if (compartment === undefined) return '';
+  if (typeof compartment === 'string') return compartment;
+  return compartment.label || compartment.id;
+}
+
+export interface InterleavedKnowledgeHit {
+  group: KnowledgeGroup;
+  groupIndex: number;
+  hit: KnowledgeHit;
+  rankIndex: number;
+}
+
+/**
+ * Interleave hits across answering groups strictly by per-source rank
+ * (Rank 1 from each source, then Rank 2, etc.). Never compares scores
+ * or reranks across sources.
+ */
+export function interleaveKnowledgeGroups(groups: readonly KnowledgeGroup[]): InterleavedKnowledgeHit[] {
+  const maxLen = groups.reduce((max, g) => Math.max(max, g.results.length), 0);
+  const items: InterleavedKnowledgeHit[] = [];
+  for (let rankIndex = 0; rankIndex < maxLen; rankIndex += 1) {
+    for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
+      const group = groups[groupIndex];
+      if (rankIndex < group.results.length) {
+        items.push({ group, groupIndex, hit: group.results[rankIndex], rankIndex });
+      }
+    }
+  }
+  return items;
 }
 
 const TITLE_UNICODE_ESCAPE_RE = /\\u([0-9a-fA-F]{4})/g;
@@ -344,6 +398,44 @@ export function groupNoStrongMatch(results: ReadonlyArray<Pick<KnowledgeHit, 'ma
     && !results.some((r) => r.match?.strength === 'strong');
 }
 
+/**
+ * E1191 S-KN-RESULTS: how many results a search asks each source for, and the
+ * most one source may return (the contract's `limitPerSource` bound, 1..25).
+ * "Show more from <source>" asks that one source again at the maximum; the
+ * search contract has no cursor, so 25 per source is as far as paging goes.
+ */
+export const KNOWLEDGE_LIMIT_PER_SOURCE = 8;
+export const KNOWLEDGE_LIMIT_PER_SOURCE_MAX = 25;
+
+/**
+ * E1191 S-KN-RESULTS: the one count line above the results ("12 results from
+ * 2 sources"), counting only the sources that returned something; null when
+ * there is nothing to count (the empty state speaks then). The MCP rendering
+ * and `relayhall knowledge search --explain` print the same words
+ * (docs/contracts/knowledge-v2/fixtures-results-summary-v1.json).
+ */
+export function resultsCountText(groups: ReadonlyArray<Pick<KnowledgeGroup, 'results'>>): string | null {
+  const total = groups.reduce((n, g) => n + g.results.length, 0);
+  if (total === 0) return null;
+  const sources = groups.filter((g) => g.results.length > 0).length;
+  return `${total} ${total === 1 ? 'result' : 'results'} from ${sources} ${sources === 1 ? 'source' : 'sources'}`;
+}
+
+/** E1191 S-KN-FLOOR: the core's words above results that no source rated a close match. */
+export const NO_CLOSE_MATCH_TEXT = 'No close match. Nearest results by meaning:';
+
+/**
+ * E1191 S-KN-FLOOR: true when there are results and EVERY source that returned
+ * some rated them all weak (`groupNoStrongMatch`). A source that rates nothing
+ * (no `match.strength`: it has no thresholds configured) makes it false, since
+ * the core cannot tell. The core never drops or re-ranks a result for this; the
+ * floor is the source's own (RelayBrain `rating_thresholds`, docs/knowledge-search.md).
+ */
+export function answerNoCloseMatch(groups: ReadonlyArray<Pick<KnowledgeGroup, 'results'>>): boolean {
+  const returned = groups.filter((g) => g.results.length > 0);
+  return returned.length > 0 && returned.every((g) => groupNoStrongMatch(g.results));
+}
+
 export function groupMatchView(group: Pick<KnowledgeGroup, 'results' | 'reading'>): GroupMatchView {
   const reading = group.reading;
   const kinds = Array.isArray(reading?.kinds) ? reading!.kinds.filter((k): k is string => typeof k === 'string' && k.length > 0) : [];
@@ -389,12 +481,21 @@ export interface ExplainInput {
 export function explainHit(input: ExplainInput): ExplainRow[] {
   const { hit, coverage } = input;
   const rows: ExplainRow[] = [];
+  const rating = ratingView(hit);
+  const sourceScore = hit.explain?.sourceScore;
+  const sourceScoreMax = hit.explain?.sourceScoreMax;
+  const hasSourceScale =
+    typeof sourceScore === 'number' && Number.isFinite(sourceScore)
+    && typeof sourceScoreMax === 'number' && Number.isFinite(sourceScoreMax) && sourceScoreMax > 0
+    && rating.barPercent !== null;
   rows.push({ term: 'Source', detail: `${input.sourceLabel} answered this search.` });
   rows.push({
     term: 'Score',
-    detail: typeof hit.score === 'number'
-      ? `${scoreText(hit.score)} of 1.00, as the source ranked it. The core keeps every score between 0 and 1 and never reranks across sources.`
-      : 'The source reported no score.',
+    detail: hasSourceScale
+      ? `${scoreText(sourceScore)} of ${scoreText(sourceScoreMax)} max (${rating.barPercent}% on this source's fusion scale — see Rating below; not a 0–100% scale). The core never reranks across sources.`
+      : typeof hit.score === 'number'
+        ? `${scoreText(hit.score)} of 1.00, as the source ranked it. The core keeps every score between 0 and 1 and never reranks across sources.`
+        : 'The source reported no score.',
   });
   rows.push({ term: 'Position', detail: `${input.rank} of ${input.groupSize} from this source, in the source's own order.` });
   if (hit.match) {
@@ -404,7 +505,6 @@ export function explainHit(input: ExplainInput): ExplainRow[] {
     rows.push({ term: 'Match', detail: parts.join(' · ') });
     if (mv.rules.length) rows.push({ term: 'Rules', detail: mv.rules.join('; ') });
   }
-  const rating = ratingView(hit);
   if (rating.barPercent !== null) {
     rows.push({
       term: 'Rating',
@@ -424,7 +524,8 @@ export function explainHit(input: ExplainInput): ExplainRow[] {
   if (rating.superseded) {
     rows.push({ term: 'Superseded', detail: rating.superseded === 'link' ? 'A newer version exists; open it from the result.' : 'A newer version exists.' });
   }
-  const haystack = `${hit.title}\n${hit.snippet}`.toLowerCase();
+  const visibleSnippet = stripLeadingFrontMatterForSnippet(hit.snippet);
+  const haystack = `${hit.title}\n${visibleSnippet}`.toLowerCase();
   const found = queryTerms(input.query).filter((term) => haystack.includes(term));
   rows.push({
     term: 'Your words',
@@ -563,7 +664,7 @@ const ACCESS_CODES: ReadonlySet<string> = new Set([
 ]);
 const TRANSIENT_CODES: ReadonlySet<string> = new Set([
   'source_unavailable', 'source_timed_out', 'transport',
-  'RATE_LIMITED', 'SESSION_AUTH_UNAVAILABLE', 'DELEGATION_EVALUATOR_FAILED',
+  'RATE_LIMITED', 'SESSION_AUTH_UNAVAILABLE', 'DELEGATION_EVALUATOR_FAILED', 'AUTHORIZATION_UNAVAILABLE',
 ]);
 const INVALID_ANSWER_CODES: ReadonlySet<string> = new Set(['source_protocol_error', 'source_response_invalid']);
 const STALE_LINK_CODES: ReadonlySet<string> = new Set([
@@ -632,13 +733,23 @@ export function classifyKnowledgeFailure(status: number, body: unknown, surface:
     if (INVALID_ANSWER_CODES.has(code)) return make('invalidAnswer', INVALID_ANSWER_TEXT, true);
     if (STALE_LINK_CODES.has(code)) return make('staleLink', STALE_LINK_TEXT, false);
     if (code === 'content_changed') return make('changed', CHANGED_TEXT, false);
+    if (code === 'SOURCE_CATEGORY_NOT_DECLARED') {
+      const detail = typeof record.message === 'string' && record.message
+        ? record.message
+        : typeof record.error === 'string' && record.error
+          ? record.error
+          : 'The source answered with a category that is not declared by the link\'s pinned descriptor version.';
+      return make('request', detail.includes(code) ? detail : `${detail} (${code})`, false);
+    }
     if (code === 'not_supported') return make('request', 'This source does not support note link navigation.', false);
     if (code === 'not_available_yet') return make('request', LINK_INDEX_PENDING_TEXT, false);
     if (code === 'invalid_depth') return make('request', 'Neighbourhood depth must be 1 or 2.', false);
     if (REQUEST_CODES.has(code)) return make('request', requestText(record), false);
-  } else if (status === 429 || status === 502 || status === 503 || status === 504) {
+  }
+  if (status === 429 || status === 502 || status === 503 || status === 504) {
     return make('unavailable', UNAVAILABLE_TEXT[surface], true);
-  } else if (status === 400 || status === 422) {
+  }
+  if (status === 400 || status === 422) {
     return make('request', requestText(record), false);
   }
   return make('failed', FAILED_TEXT, true);

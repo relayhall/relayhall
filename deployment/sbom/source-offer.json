@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "product": "relayhall-core",
+  "license": "MIT",
+  "distribution_mode": "source-only",
+  "prebuilt_images_published": false,
+  "system_package_sbom_required_before_image_publish": true,
+  "policy_reference": "docs/source-offer.md",
+  "notice_reference": "NOTICE",
+  "application_sboms": [
+    "deployment/sbom/sbom.backend.json",
+    "deployment/sbom/sbom.frontend.json",
+    "deployment/sbom/sbom.cli.json"
+  ],
+  "image_base_pins": {
+    "backend": "node:22.23.4-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d",
+    "frontend_builder": "node:22.23.4-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d",
+    "frontend_runtime": "nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae",
+    "database": "postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
+  },
+  "runtime_elections": [
+    {
+      "package": "dompurify",
+      "version": "3.4.13",
+      "upstream_license": "(MPL-2.0 OR Apache-2.0)",
+      "elected_license": "Apache-2.0",
+      "integrity": "sha512-2vmYIoqjze2d+kakP8S/nS5shfsl587kzwEjcGlTdiksUVgFHnFCsLYDVj/JNqJVOQZGSYBTmuycv0PodwmnMQ=="
+    }
+  ],
+  "published_image_requirements": {
+    "offer_validity_years": 3,
+    "required_system_package_sbom_formats": [
+      "CycloneDX-1.6"
+    ],
+    "required_os_package_inventories": [
+      "dpkg",
+      "apk"
+    ],
+    "upstream_source_mirrors": [
+      {
+        "os": "debian-bookworm-slim",
+        "source_reference": "https://snapshot.debian.org/"
+      },
+      {
+        "os": "alpine-3.24",
+        "source_reference": "https://gitlab.alpinelinux.org/alpine/aports"
+      }
+    ],
+    "offers": []
+  }
+}

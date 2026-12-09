@@ -35,6 +35,16 @@ const FILE_198 = '198_connector_object_cap_target.sql';
 const FILE_200 = '200_gateway_change_targets.sql';
 // CodeMap v2 RM-1b (E961(b)): 202 restates 200's vocabulary plus knowledge.repository_rebuild; it is now the newest.
 const FILE_202 = '202_codemap_cq2_cq3_contract.sql';
+// F9 Tool Registry Slice 1 (E1053): 207 restates 202's 78 targets plus 4 tool.* targets.
+const FILE_207 = '207_tool_registry.sql';
+const FILE_215 = '215_f8_messaging_gateway_completion.sql';
+const FILE_216 = '216_rc_approvals_target_type_union.sql';
+const FILE_219 = '219_connector_selectability.sql';
+const FILE_228 = '228_execution_setting_change_requests.sql';
+// F7-QUOTA S2 (card 5908f92c, migration 232): principal.quota appended.
+const FILE_232 = '232_principal_quota_overrides.sql';
+// Runner identity S1 (card 7ad3f3f0, migration 234): connector.invoker_disclosure appended.
+const FILE_234 = '234_invoker_provenance_and_disclosure.sql';
 
 const EXPECTED_70_TARGET_TYPES = [
   // Original 44 from migrations 158..180:
@@ -127,12 +137,33 @@ describe('(M-static) Migration 187 static file and target vocabulary', () => {
       'gateway.venue_override',
       'gateway.venue_bind',
       'identity.platform_link_revoke',
-      // CodeMap v2 RM-1b (E961(b), migration 202).
+      // CodeMap v2 RM-1b (E961(b), migration 202) + F8 v1.1 (migration 215).
       'knowledge.repository_rebuild',
+      // F9 Tool Registry Slice 1 (E1053, migration 207).
+      'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner', 'tool.manager_group.set',
+      // F8 v1.1 (E1116, migration 215).
+      'gateway.broker_audience',
+      'gateway.watchdog_override',
+      // SD-C1 (E1298, migration 219).
+      'task.connector_selection',
+      'service.selectability_share',
+      // Execution Options v3.8 Slice X5 (migration 228).
+      'task.execution_settings',
+      // F7-QUOTA S2 (migration 232).
+      'principal.quota',
+      // Runner identity S1 (migration 234).
+      'connector.invoker_disclosure',
     ]);
     expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_190))).toEqual([...EXPECTED_70_TARGET_TYPES, 'knowledge.note_erase', 'knowledge.document_erase']);
     expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_198))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_190)), 'connector.object_cap']);
-    expect([...CHANGE_TARGET_TYPES]).toEqual(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_202)));
+    expect([...CHANGE_TARGET_TYPES]).toEqual(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_234)));
+    expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_228))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_219)), 'task.execution_settings']);
+    expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_232))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_228)), 'principal.quota']);
+    expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_234))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_232)), 'connector.invoker_disclosure']);
+    expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_219))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_216)), 'task.connector_selection', 'service.selectability_share']);
+    expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_216))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_207)), 'gateway.broker_audience', 'gateway.watchdog_override']);
+    expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_207))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_202)), 'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner', 'tool.manager_group.set']);
+    expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_215))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_202)), 'gateway.broker_audience', 'gateway.watchdog_override']);
     expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_202))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_200)), 'knowledge.repository_rebuild']);
     expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_189))).toEqual([...EXPECTED_70_TARGET_TYPES, 'knowledge.note_erase']);
     for (const target of T3D_NEW_TARGETS) {
@@ -461,12 +492,29 @@ describeLive('F2-MAIN T3d E716 targets live PostgreSQL suite (migration 187, d22
         'gateway.venue_override',
         'gateway.venue_bind',
         'identity.platform_link_revoke',
-        // CodeMap v2 RM-1b (E961(b), migration 202).
+        // CodeMap v2 RM-1b (E961(b), migration 202) + F8 v1.1 (migration 215).
         'knowledge.repository_rebuild',
+        // F9 Tool Registry Slice 1 (E1053, migration 207).
+        'tool.connector.enable',
+        'tool.connector.disable',
+        'tool.connector.owner',
+        'tool.manager_group.set',
+        'gateway.broker_audience',
+        'gateway.watchdog_override',
+        'task.connector_selection',
+        'service.selectability_share',
+        'task.execution_settings',
+        'principal.quota',
+        'connector.invoker_disclosure',
       ]);
       expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_190))).toEqual([...EXPECTED_70_TARGET_TYPES, 'knowledge.note_erase', 'knowledge.document_erase']);
       expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_198))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_190)), 'connector.object_cap']);
-      expect(live).toEqual(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_202)));
+      expect(live).toEqual(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_234)));
+      expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_228))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_219)), 'task.execution_settings']);
+      expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_232))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_228)), 'principal.quota']);
+      expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_234))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_232)), 'connector.invoker_disclosure']);
+      expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_219))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_216)), 'task.connector_selection', 'service.selectability_share']);
+      expect(vocabularyOf(path.join(MIGRATIONS_DIR, FILE_207))).toEqual([...vocabularyOf(path.join(MIGRATIONS_DIR, FILE_202)), 'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner', 'tool.manager_group.set']);
     });
 
     it('M187-2: direct SQL INSERT into approvals succeeds inside a rolled-back transaction for all 4 new T3d target types', async () => {

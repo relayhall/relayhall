@@ -18,6 +18,13 @@ export default defineConfig({
     // test:unit:tz' sets Europe/Warsaw, which has both on the same clock
     // reading, and runs it as its own unconditional CI step. A config-level exclude would hide it from that
     // script too, because vitest applies exclude before a filename filter.
+    // E1225 (owner, 30 Nov 2026): "a limit should catch a hung job, not a
+    // slow one". Vitest's 5-second test and 10-second hook defaults are hang
+    // detectors; on a loaded runner they failed axe and render cases that
+    // were only slow (MapView, AccessManagerPage, telemetryProjectionPages).
+    // 30 seconds still fails a hung test well inside its job.
+    testTimeout: 30000,
+    hookTimeout: 30000,
     pool: 'forks',
     maxWorkers: 1,
     minWorkers: 1,

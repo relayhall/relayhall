@@ -75,6 +75,37 @@ export function groupNoStrongMatch(
     && !results.some((r) => r.match?.strength === 'strong');
 }
 
+/**
+ * E1191 S-KN-RESULTS: the one count line under "# Results" ("12 results from
+ * 2 sources"), counting only the sources that returned something; null when
+ * nothing was returned. The dashboard and `relayhall knowledge search
+ * --explain` print the same words
+ * (docs/contracts/knowledge-v2/fixtures-results-summary-v1.json).
+ */
+export function knowledgeResultsCountText(groups: ReadonlyArray<{ results: readonly unknown[] }>): string | null {
+  const total = groups.reduce((n, g) => n + g.results.length, 0);
+  if (total === 0) return null;
+  const sources = groups.filter((g) => g.results.length > 0).length;
+  return `${total} ${total === 1 ? 'result' : 'results'} from ${sources} ${sources === 1 ? 'source' : 'sources'}`;
+}
+
+/** E1191 S-KN-FLOOR: the core's words above results that no source rated a close match. */
+export const NO_CLOSE_MATCH_TEXT = 'No close match. Nearest results by meaning:';
+
+/**
+ * E1191 S-KN-FLOOR: true when there are results and EVERY source that returned
+ * some rated them all weak (`groupNoStrongMatch`). A source that rates nothing
+ * (no `match.strength`: no thresholds configured) makes it false, since the
+ * core cannot tell. Nothing is dropped or re-ranked: the floor is the source's
+ * own (RelayBrain `rating_thresholds`, docs/knowledge-search.md).
+ */
+export function answerNoCloseMatch(
+  groups: ReadonlyArray<{ results: ReadonlyArray<{ match?: { strength?: string } }> }>,
+): boolean {
+  const returned = groups.filter((g) => g.results.length > 0);
+  return returned.length > 0 && returned.every((g) => groupNoStrongMatch(g.results));
+}
+
 export function renderResult(result: KnowledgeEmittedResult, provenance: string, rank?: number): string {
   const metadata = quotedJsonBlock({
     ...(rank !== undefined ? { rank } : {}),
@@ -119,6 +150,15 @@ export function renderGroup(group: KnowledgeGroup): string {
     lines.push(...group.results.map((result, index) => renderResult(result, provenance, index + 1)));
   }
   return lines.join('\n');
+}
+
+/** E1191: the summary lines under "# Results": the count, then the no-close-match sentence when it holds. */
+function resultsSummaryLines(groups: readonly KnowledgeGroup[]): string[] {
+  const count = knowledgeResultsCountText(groups);
+  return [
+    ...(count ? [count] : []),
+    ...(answerNoCloseMatch(groups) ? [NO_CLOSE_MATCH_TEXT] : []),
+  ];
 }
 
 /**
@@ -186,6 +226,7 @@ export function renderKnowledgeResponse(
     `audit reference: ${auditRef}`,
     '',
     '# Results',
+    ...resultsSummaryLines(groups),
     ...groups.map(renderGroup),
   ].join('\n');
 }

@@ -80,7 +80,7 @@ it('allows canonical task administration without requiring a new tasks:admin rou
   row.shepherd_principal_id = parent;
   actor.authorization!.role = 'operator'; chain[0].role = 'operator';
   permission = new Set(['write', 'admin']);
-  expect((await manager.updateTask(id, { status: 'todo' }, actor)).status).toBe('todo');
+  expect((await manager.updateTask(id, { status: 'todo' }, { ...actor, acknowledgeShepherd: true })).status).toBe('todo');
 });
 it.each(['in-progress', 'review', 'stuck', 'completed', 'archived'])('does not reopen or otherwise plan from %s', async status => {
   row.status = status; await denied();

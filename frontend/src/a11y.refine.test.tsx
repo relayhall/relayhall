@@ -225,8 +225,13 @@ describe('walkthrough R14 - the Accounts table is reachable from the keyboard', 
     await within(container).findByText('agent-1');
     const table = container.querySelector('.principals-table') as HTMLElement;
     expect(table.getAttribute('role')).toBe('table');
-    expect(table.getAttribute('tabindex')).toBe('0');
     expect(table.getAttribute('aria-label')).toBe('Accounts');
+    // E1196: the shared table frame's viewport is the one scroll region and tab stop.
+    const region = table.closest('.scroll-table-viewport') as HTMLElement;
+    expect(region.getAttribute('role')).toBe('region');
+    expect(region.getAttribute('tabindex')).toBe('0');
+    expect(region.getAttribute('aria-label')).toBe('Accounts (table)');
+    expect(table.hasAttribute('tabindex')).toBe(false);
   });
 });
 

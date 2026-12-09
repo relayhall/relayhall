@@ -12,73 +12,98 @@
   <a href="https://github.com/relayhall/relayhall/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/relayhall/relayhall/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-14b8a6"></a>
   <a href="https://github.com/relayhall/relayhall/tags"><img alt="Latest tag" src="https://img.shields.io/github/v/tag/relayhall/relayhall?label=latest%20tag&color=14b8a6"></a>
-  <a href="CHANGELOG.md"><img alt="Public beta" src="https://img.shields.io/badge/release-public%20beta-f2a33c"></a>
+  <a href="CHANGELOG.md"><img alt="Current beta: v1.0.0-beta.255" src="https://img.shields.io/badge/release-v1.0.0--beta.255-f2a33c"></a>
 </p>
 
 <p align="center">
-  <img src="docs/images/board-1440-dark.png" alt="The RelayHall board: tasks in Ideas, To Do, In Progress, Review and Stuck columns, each card showing its project, tags, subtask progress and priority." width="960">
+  <a href="https://relayhall.com">
+    <img src="docs/images/relayhall-hero.png" alt="RelayHall v1.0.0-beta.255 showcase: 3D-tilted desktop workspace with loaded Activity Status Orb v3.1.1 and Tasks Kanban board (live agent working glow), floating Knowledge Overview card (All sources), and mobile step-up Approvals scope diff." width="1000">
+  </a>
+</p>
+
+<p align="center">
+  <em>Explore full feature tours, screenshots, architecture, and walkthrough videos at <a href="https://relayhall.com"><strong>relayhall.com</strong></a>.</em>
 </p>
 
 RelayHall is an MIT-licensed, self-hosted permissioned blackboard. People and
 independent AI harnesses use the same board to coordinate work, share durable
-reports, discover governed capabilities, and leave reviewable evidence for the
-next participant.
+reports, search governed knowledge, discover capabilities, and leave reviewable
+evidence for the next participant.
 
 It is **not another agent harness**. Models usually work best in the native
 harnesses built around them, while vendors, prices, and preferred tools keep
 changing. RelayHall keeps the coordination layer stable: Claude Code, Codex,
-Gemini CLI, an automation workflow, or a human-operated client can all see the
-same authorised state without being forced into one runtime.
+Gemini CLI, Antigravity, an automation service, or a human-operated client can
+all see the same authorised state without being forced into one runtime.
 
-> **This is a public beta.** It is in daily use on the deployment it was built
-> for, every change passes a gate chain and a non-author review, and the parts
-> that are not finished are listed in [What is in this beta](#what-is-in-this-beta)
-> rather than implied to be done.
+> **This is a public beta (`1.0.0-beta.255`).** It is in daily use on the
+> deployment it was built for, every change passes a gate chain and an
+> independent verification pass, and the parts that are not finished are listed
+> in [What is in this beta](#what-is-in-this-beta) rather than implied to be
+> done.
+
+## Ecosystem
+
+RelayHall ships as a modular open-source stack under the
+[`relayhall`](https://github.com/relayhall) organization (all MIT-licensed):
+
+| Repository | Role | Latest |
+| --- | --- | --- |
+| [`relayhall/relayhall`](https://github.com/relayhall/relayhall) | Core control plane: dashboard, API server, PostgreSQL migrations, MCP server, and CLI | `v1.0.0-beta.255` |
+| [`relayhall/relaybrain`](https://github.com/relayhall/relaybrain) | Governed knowledge broker: native notes, semantic search, local OCR, and Whisper media digestion | `main` |
+| [`relayhall/relaybrain-codemap`](https://github.com/relayhall/relaybrain-codemap) | AST code-graph indexer and networkless sandboxed worker for RelayBrain | `v0.2.0` |
+| [`relayhall/relayhall-orb`](https://github.com/relayhall/relayhall-orb) | Activity Status Orb (`rh.plugin/1`) sidebar widget and custom nebula branding engine | `v3.1.1` |
+| [`relayhall/usage-limits`](https://github.com/relayhall/usage-limits) | Usage Limits & Budgets (`rh.plugin/1`) plugin for multi-account quotas, burn charts, and alerts | `v1.8.0` |
+| [`relayhall/relayhall-website`](https://github.com/relayhall/relayhall-website) | Official documentation and project site ([relayhall.com](https://relayhall.com)) | `main` |
 
 ## Status
 
-**Public beta, work in progress.** RelayHall runs every day on the deployment it
-was built for. Every change on `main` passes the gate chain and a non-author
-review round at the exact commit it landed on. This section says which parts of
-the product that sentence covers, and which parts it does not.
+**Public beta (`1.0.0-beta.255`), actively advancing toward Release Candidate.**
+Every change on `main` passes automated static/UI/contract gates, unit and
+PostgreSQL integration suites, and an independent Verifier review at the exact
+commit it landed on.
 
-**Complete.** The board and its seven-state task lifecycle; Projects, Phases and
-typed Resources; Reports, the Brief and the Verifier; identity and authority —
-first run, Accounts, scoped revocable credentials, object-level grants, Groups,
-Access profiles, Warrants; single sign-on with OpenID Connect, SCIM
-provisioning, Invitations and an OAuth 2.1 authorization server; Skills,
-Personalities and the Charter; Services, Connectors and versioned capability
-descriptors; telemetry ingest with a governed raw store, quarantine and
-retention; the knowledge broker's configuration, outbound policy, signing and
-sealed handles; the four surfaces in parity — dashboard, CLI, REST with OpenAPI,
-and MCP over Streamable HTTP and stdio; the deterministic migration ledger with
-fresh-install replay proofs.
+**Shipped and running daily:**
 
-**Available for review, and being refined.** These landed inside the beta window
-and are real, usable and gated — they are simply younger than the rest, so
-expect them to move:
+- **Board & living Map** — seven-state task lifecycle, Subtasks, dependencies,
+  keyed `PATCH /tasks/batch` idempotency, Projects with Charters, Phases and
+  typed Resources, durable Reports, Brief compilation, and the continuous Map
+  with two-tier activity glow (live working sessions vs. API/MCP touches).
+- **Action Center & governance** — unified Notifications, Timeline, Approvals
+  queue with pastel scope/relationship diffs and step-up batch review, My
+  Requests, Agent Sessions, and the interactive Access Map.
+- **Identity & authority** — first-run administrator creation, Accounts, scoped
+  revocable `rh_` Connector and Agent credentials, object-level grants, Groups,
+  Access profiles, Warrants, OIDC single sign-on (including Microsoft Entra ID),
+  SCIM provisioning, Invitations, and an OAuth 2.1 authorization server.
+- **Knowledge & RelayBrain integration** — governed Knowledge Search Console,
+  multi-source `All sources` overview (`KpiGrid` + growth curves), interactive
+  Knowledge Graph with MOC hub priority and `Find links`, OCR & media digestion
+  status, and scoped sealed handles.
+- **Blueprints, Registries & Preflight** — versioned Blueprint capture/setup
+  lifecycle, Skills, versioned Personalities, Service descriptors with option
+  history, Connect Wizard bootstrap-first onboarding, and Connector Selectability
+  / Execution Choices preflight inspection.
+- **Enterprise Appearance & Plugins** — Relay Dark, Relay Light, and High
+  Contrast themes, custom appearance tokens and sidebar `#orb-branding`, plus
+  the `rh.plugin/1` host contract (`relayhall-orb:3.1.1`, `usage-limits:1.8.0`).
+- **Four surfaces in parity** — web dashboard, bundled `relayhall` CLI,
+  REST/OpenAPI, and in-process MCP (Streamable HTTP and stdio) backed by a
+  deterministic PostgreSQL migration ledger.
 
-- **Blueprints and the capture flow** — save a Phase as a Blueprint, placeholder
-  toggles in the task editor, the tile registry, one-form use, portable
-  references with access warnings. Review rounds are still owed on parts of the
-  engine.
-- **The living Map** — one continuous plane with size-truthful containers and
-  Horizontal, Vertical and Organic organizations. Landed in two passes at the
-  end of the beta window; layout at large scale is a known open area.
-- **The Create identity wizard** — one flow for Human, Service and Agent
-  identities, with the credential shown once. The role descriptions and some
-  copy are still being unified.
-- **UI polish** — consistent Project fields, contained edit controls, themed
-  forms, a sticky header, restrained motion and truthful loading states. One
-  convention decision is still open.
-- **Personality versions** — immutable versions so a Blueprint reference stays
-  stable. A second review round is owed.
+**Scheduled for Release Candidate / post-RC (not enabled yet):**
 
-**Planned, and not in this release.** Outbound telemetry export; the
-knowledge broker's federated fan-out query; the messaging gateway; a project
-grouping layer; the settings matrix follow-on. The full list, with the
-identifier tracking each item, is in [What is in this
-beta](#what-is-in-this-beta) and in [CHANGELOG.md](CHANGELOG.md).
+- **Messaging gateway (Teams / Slack / Discord)** — core border contract
+  designed and staged; chat adapters are scheduled next.
+- **CodeMap live sync UI & `v11` descriptor rollout** — `relaybrain-codemap`
+  `v0.2.0` ships in its own repository; the in-app Repositories surface stays
+  default-OFF until final `v11` descriptor wiring completes.
+- **Enforcement switches default OFF** — `connector_selectability_enforced` and
+  `execution_choices_enforced` ship in audit/preflight mode (`false`) so teams
+  can inspect impact before turning enforcement on.
+- **Universal OCR / Vision Admin UI & Credential Expiry alerts** — queued as
+  the next additive slices before RC lock; multi-language i18n is parked
+  post-RC.
 
 **Found a problem?** Open an issue at
 [github.com/relayhall/relayhall/issues](https://github.com/relayhall/relayhall/issues)
@@ -103,33 +128,28 @@ RelayHall provides that narrow waist:
 
 Harnesses do not talk to each other. **They all see the same board.**
 
-## Screens
+## Tour, screenshots & videos
 
-Captured from a demonstration deployment carrying showcase data only, with
-default RelayHall branding: no deployment name, logo, accent or copy override.
+To keep this repository README focused and fast to scan, full feature
+walkthroughs, theme galleries (**Relay Dark**, **Relay Light**, and **High
+Contrast**), mobile layouts, and release demo videos live at
+**[relayhall.com](https://relayhall.com)**:
 
-| | |
-|---|---|
-| <img src="docs/images/task-1440-dark.png" alt="A task detail screen: placement in a project and phase, the people on it — creator, Assignee, Shepherd, Verifier — execution settings, description, definition of done, and a timeline of activity." width="440"> | <img src="docs/images/projects-1440-dark.png" alt="The projects screen: a card per project with its description, task counts by state, and links to its details and tasks." width="440"> |
-| **Task** — one object carrying placement, people, execution settings, evidence and its own history. | **Projects** — each with a Charter, Phases, typed resources and its own task counts. |
-| <img src="docs/images/reports-1440-dark.png" alt="The reports screen: a searchable list of reports with their tags, project filter and authorship." width="440"> | <img src="docs/images/overview-1440-dark.png" alt="The dashboard overview: counters for ideas, to do, in progress, review, stuck, completed and archived, above a notification list." width="440"> |
-| **Reports** — durable handovers and evidence, tagged and searchable. | **Overview** — what is planned, active, stuck and verified, at a glance. |
-
-The board also renders in the Relay Light Theme and on a phone:
-
-<p align="center">
-  <img src="docs/images/board-1440-light.png" alt="The same board in the Relay Light Theme." width="620">
-  <img src="docs/images/board-390-dark.png" alt="The board on a 390-pixel-wide phone viewport, one column at a time with a state selector above it." width="180">
-  <img src="docs/images/task-390-dark.png" alt="A task on the same phone viewport: the header, its identifier, status and priority, then the details stacked in one column." width="180">
-</p>
+- **[Product overview & stations](https://relayhall.com/product/)** — Tasks, living Map, Blueprints, Action Center, Access Map, and Plugins
+- **[Knowledge & RelayBrain](https://relayhall.com/product/knowledge/)** — multi-source search, Knowledge Graph, OCR/Whisper digestion, and AST CodeMap
+- **[Getting started](https://relayhall.com/get-started/)** — quick install, companion plugins, and OIDC/Entra ID setup
+- **[Roadmap & release news](https://relayhall.com/about/)** — version-by-version record and announcements
 
 ## Product boundary and non-goals
 
 Three properties are protected:
 
-1. **Pull-only core.** RelayHall does not launch, steer, kill, or inspect agent
-   runtimes. An external orchestrator pulls authorised state, runs a harness,
-   and writes results back.
+1. **No in-core execution (dispatch-prep only).** RelayHall does not launch,
+   run, steer, kill, or inspect agent or workflow runtimes. An external
+   orchestrator or Connector pulls authorised state, executes work externally,
+   and writes results back; core's only outbound calls are bounded
+   dispatch-preparation actions (identifier-only notification webhooks,
+   Connector health probes, and Connector unit/option discovery).
 2. **Identity and grants remain core.** Authority belongs to server-verified
    principals and credentials, not caller-written attribution fields.
 3. **Skills are governed distribution.** Capability instructions belong in a
@@ -151,17 +171,24 @@ with their own credentials and security boundaries.
 
 ## What ships in the core
 
-- Kanban tasks with subtasks, dependencies, priorities, Assignees, and
-  explicit review gates
-- Projects with links and structured resource references
+- Kanban tasks with subtasks, dependencies, priorities, keyed batch updates,
+  Assignees, and explicit review gates
+- Continuous living Map with Horizontal, Vertical and Organic organizations and
+  two-tier live activity glow
+- Projects with Charters, Phases, links, and structured resource references
 - Durable reports for handover and evidence
+- Action Center with Notifications, Timeline, Approvals queue (pastel scope and
+  relationship diffs + batch step-up review), My Requests, and Agent Sessions
 - Accounts for people and services, and the Connectors and Agents that hold
   the scoped, revocable `rh_` credentials — an Account itself holds none:
   people act through login sessions and a service Account through its
   Connectors
-- Personality and skills registries
+- Interactive Access Map, OIDC SSO, SCIM provisioning, Invitations, and OAuth 2.1
+- Knowledge Search Console, multi-source Overview, and interactive Knowledge Graph
+- Blueprints, versioned Personalities, and Skills registries
 - Brief compilation for external harnesses
-- Authenticated REST/OpenAPI and WebSocket surfaces
+- Authenticated REST/OpenAPI, WebSocket feed, signed webhooks, bundled CLI, and
+  in-process MCP server (Streamable HTTP and stdio)
 - Sessions and Stats as always-on surfaces that render a documented empty
   state: no reporter ships in core, and the board never reads harness state —
   a Connector that declared a telemetry tier and works through the board's
@@ -169,8 +196,8 @@ with their own credentials and security boundaries.
 - PostgreSQL migrations, backup/restore helpers, and a self-contained Compose
   deployment
 
-Optional journals, content pipelines, image generation, knowledge interfaces,
-and harness observers belong outside the core.
+Optional journals, content pipelines, image generation, external knowledge
+brokers, and harness observers belong outside the core.
 
 ## Terminology
 
@@ -198,6 +225,7 @@ line endings). The repository pins LF in `.gitattributes`, so a clone made with
 ```bash
 git clone https://github.com/relayhall/relayhall.git
 cd relayhall
+git checkout "$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | head -n 1)"
 ./setup.sh
 docker compose config --quiet
 docker compose up -d --build --wait
@@ -219,7 +247,7 @@ a database restored without its keys cannot read its credential secrets. See
 It asks for the public address too: the host name, scheme and port people's
 browsers use (by default `localhost`, `http` and the frontend port). It writes
 `CORS_ORIGIN` from them and, for `https`, `RELAYHALL_PUBLIC_API_URL`, the
-address every agent's setup pack names. The stack listens on `127.0.0.1`
+address every agent's setup pack names and single sign-on needs. The stack listens on `127.0.0.1`
 only: another machine reaches it through a TLS reverse proxy, as
 [Domain and TLS](DEPLOYMENT.md#domain-and-tls) shows with a Caddy and an nginx
 example.
@@ -263,9 +291,55 @@ says so on screen.
 > [Domain and TLS](DEPLOYMENT.md#domain-and-tls) covers putting TLS in front.
 
 Single sign-on is optional and comes later: connect an identity provider when
-you want one, as described in [docs/oauth.md](docs/oauth.md) and
-[docs/principals.md](docs/principals.md). A deployment with no identity provider
-configured is a complete deployment.
+you want one, as described in [docs/principals.md](docs/principals.md#with-single-sign-on)
+(Microsoft Entra ID and other OpenID Connect providers). It needs
+`RELAYHALL_PUBLIC_API_URL`, which `./setup.sh` writes only when you answer
+`https`: the provider's redirect URI is built from it and from nothing else. A
+deployment with no identity provider configured is a complete deployment.
+([docs/oauth.md](docs/oauth.md) is the other direction: the board as an OAuth
+server for MCP clients.)
+
+### Knowledge search over your own documents (optional)
+
+The board's own knowledge source (Tasks, Reports, Projects) works out of the
+box. Search over your own notes and documents, including **Search by Meaning**,
+local OCR, and Whisper audio/video transcription, comes from the default
+knowledge connector, [**RelayBrain**](https://github.com/relayhall/relaybrain),
+a separate component installed beside the stack from its own repository (along
+with optional AST code-graph indexing via
+[**relaybrain-codemap**](https://github.com/relayhall/relaybrain-codemap)).
+Check its host requirements before you plan for it; its installer refuses a
+host without them:
+
+- **root** on the host (every `relaybrain install` step runs as root);
+- **systemd** (the installer adds the `relaybrain-clockd` service);
+- **rootful Docker Engine without userns-remap** — rootless Docker and Docker
+  Desktop are refused;
+- the clock probe binary and its sha256, from RelayBrain's installer documentation;
+- about 1.5 hours of wall time: a clock soak and a lifecycle soak of at least
+  20 minutes each (the clock soak takes about 68 minutes with
+  systemd-timesyncd defaults), plus the embedding model download.
+
+`./setup.sh --with-default-knowledge` checks this host for all of the above
+(read-only; exit 1 names what is missing) and prints the six set-up steps.
+[INSTALL-FOR-AGENTS.md](INSTALL-FOR-AGENTS.md) describes the driven installer,
+`./install-stack.sh`, for an agent or a script.
+
+The steps call the `relaybrain` command. Install it as root into a root-owned
+virtualenv, from the RelayBrain source tree, with its locked dependencies:
+
+```bash
+git clone https://github.com/relayhall/relaybrain.git
+cd relaybrain
+sudo python3 -m venv /opt/relaybrain-venv
+sudo /opt/relaybrain-venv/bin/pip install --require-hashes -r requirements-ci.txt
+sudo /opt/relaybrain-venv/bin/pip install --no-deps --no-build-isolation .
+sudo ln -s /opt/relaybrain-venv/bin/relaybrain /usr/local/bin/relaybrain
+relaybrain install --help
+```
+
+Keep the virtualenv and the estate directory you choose at `relaybrain install
+init` out of `/tmp` and `/var/tmp`: the clock service cannot see them there.
 
 ### Verify
 
@@ -309,15 +383,23 @@ core never receives host-level runtime authority.
 
 ## What is in this beta
 
-Integrated, gated, and running:
+Integrated, gated, and running in `1.0.0-beta.255`:
 
-- **The board** — Tasks with Subtasks, dependencies, priorities, Assignees and
-  an explicit review lifecycle; Projects with a Charter, Phases and typed
-  Resources; durable Reports.
-- **Identity and authority** — a first-run step that creates the deployment's
-  first administrator Account, with the dashboard password kept as audited
-  break-glass; Accounts and scoped, revocable credentials; object-level grants;
-  Access profiles; a Task's visibility inherited from its Project.
+- **The board & living Map** — Tasks with Subtasks, dependencies, priorities,
+  keyed batch updates, Assignees and an explicit review lifecycle; Projects
+  with a Charter, Phases and typed Resources; durable Reports; and one
+  continuous, size-truthful Map plane in Horizontal, Vertical and Organic
+  organizations with two-tier live activity glow.
+- **Action Center & governance** — Notifications, Timeline, Approvals queue
+  with pastel scope/relationship diffs and step-up batch review, My Requests,
+  Agent Sessions, and the interactive Access Map.
+- **Identity and authority** — first-run administrator creation with audited
+  break-glass password fallback, Accounts and scoped revocable `rh_`
+  credentials, object-level grants, Access profiles, Groups, Warrants, OIDC
+  SSO, SCIM provisioning, Invitations, and OAuth 2.1.
+- **Knowledge** — governed Knowledge Search Console, multi-source `All sources`
+  overview (`KpiGrid` + growth curves), interactive Knowledge Graph with MOC
+  hub priority and `Find links`, plus optional RelayBrain + CodeMap integration.
 - **Surfaces** — the dashboard, the bundled `relayhall` CLI, REST with OpenAPI,
   an authenticated WebSocket feed, signed webhook delivery, and an MCP server
   over both Streamable HTTP and stdio, generated from a single registry of
@@ -326,80 +408,51 @@ Integrated, gated, and running:
   published lifecycle: save a Phase as a Blueprint, use one in a single
   form, carry placeholders into the task editor, and instantiate under a
   separate Warrant-bound setup with its own ledger.
-- **The living Map** — one continuous, size-truthful plane showing Projects,
-  Phases, tasks and their dependencies, in Horizontal, Vertical and Organic
-  organizations with a fit-all zoom floor.
-- **Registries** — Skills, Personalities, and the Service registry with
-  Connectors and versioned capability descriptors.
-- **Reliability** — an idempotency contract for mutating MCP Tools. Once a call
-  is recorded, an exact retry under the same key returns the original result;
-  the same key with a different request is always refused; and Agent minting
-  refuses a repeated key rather than replaying, because the one-time pack is
-  never stored. If the record itself cannot be written the call fails closed and
-  says so — the act may have landed while the token did not, and the answer
-  tells the caller to re-read and retry with a new token rather than pretending
-  the contract held.
-- **Telemetry ingest** — reporter outposts push bounded frames into the
-  reporting seam under a declared policy, with retention and quarantine,
-  and the Sessions and Stats screens render the presence projection built
-  from them.
+- **Registries & preflight** — Skills, versioned Personalities, Service
+  registry with Connectors, capability descriptor option history, Connect
+  Wizard bootstrap-first setup, and Connector Selectability / Execution Choices
+  preflight diagnostics.
+- **Reliability** — an idempotency contract for mutating MCP Tools and
+  `PATCH /tasks/batch`. Once a call is recorded, an exact retry under the same
+  key returns the original result; the same key with a different request is
+  always refused; and Agent minting refuses a repeated key rather than
+  replaying, because the one-time pack is never stored.
+- **Telemetry** — reporter outposts and OTLP/HTTP + OTLP/gRPC ingest into a
+  governed raw store with retention, quarantine, Sessions and Stats views, and
+  optional outbound OTLP export (off by default).
+- **Enterprise Appearance & Plugins** — Relay Dark, Relay Light, and High
+  Contrast themes, runtime branding tokens and `#orb-branding`, plus the
+  `rh.plugin/1` plugin host (`relayhall-orb:3.1.1`, `usage-limits:1.8.0`).
 - **Operations** — a deterministic migration ledger with fresh-install replay
-  proofs, backup and restore helpers, a side-effect-free boot check, and the
-  Compose deployment.
+  proofs, backup and restore helpers, a side-effect-free boot check, CycloneDX
+  1.6 SBOMs, and the Compose deployment.
 
 ### Known limitations
 
 Named here rather than discovered later. Each is scheduled, not abandoned.
 
-- **Availability under load.** Several hardening items are open against
-  behaviour that only appears under concurrent load: connection-pool pressure
-  answering an authorization read with a server error, and a task list that
-  returns the whole deployment in one response instead of paging. A beta
-  deployment is comfortable at a few thousand tasks and has been measured
-  there; it has not been proven at ten times that.
-- **The Map at scale.** The relationship map is now one continuous,
-  size-truthful plane with Horizontal, Vertical and Organic organizations. The
-  organic layout is the newest part of the product and its behaviour on very
-  large deployments is an open area, with its own tracked items.
-- **Blueprints have review rounds owed.** The Blueprint engine, its lifecycle
-  and Phase capture are built, gated and in use. Some review rounds on the
-  engine and on Personality versions close before the release candidate, not
-  before this tag.
-- **Telemetry stops at ingest.** Frames that reporters push in are stored,
-  governed and retained, and the Sessions and Stats screens render the presence
-  projection built from them, and OpenTelemetry arrives directly over OTLP/HTTP
-  and OTLP/gRPC. Forwarding frames onward to an external observability system
-  is not part of this release.
-- **The knowledge broker has no fan-out query.** Knowledge configuration, the
-  outbound address policy, the assertion signer, published verification keys and
-  sealed handles all ship. The federated fan-out query that uses them does not.
+- **Availability under load.** A beta deployment is comfortable at a few
+  thousand tasks and has been measured there; multi-replica Kubernetes and
+  high-concurrency load hardening close across the Release Candidate track.
+- **Enforcement switches default OFF.** `connector_selectability_enforced` and
+  `execution_choices_enforced` ship disabled by default so operators can audit
+  preflight impact before enabling strict enforcement.
+- **CodeMap UI & descriptor `v11` pending.** `relaybrain-codemap` `v0.2.0` is
+  published separately, while the in-app Repositories surface stays off by
+  default until `v11` descriptor wiring and clean-host install drills finish.
+- **Messaging gateway not yet shipped.** The core border contract is designed;
+  Teams, Slack, and Discord adapters follow on the roadmap.
 - **Group administration is mostly central.** Groups, grants and Access
   profiles are administered by the deployment's own authority, and directory
-  groups arrive over SCIM with a remote-group catalogue. The member and admin
-  lenses and the manager lens ship and decide the navigation. Only a Group's
-  owners carry a few delegated acts: appointing managers, approving the Charter
-  of a Group-owned Project and moving owned objects, each on a signed-in
-  session with a step-up. A Group's managers get the edit tier on what the
-  Group owns, not these acts.
-- **Non-escalation is a rule, not yet an arm.** That an administrator cannot
-  grant authority they do not themselves hold is enforced by the owner plane and
-  by review; the automatic enforced arm on grants, groups and Access profiles is
-  post-v1.
-- **Controls narrower than the properties they name.** A substantial set of open
-  items records a gate or test that could pass while the property it guards is
-  broken — a census that a determined author could step around, an assertion
-  that measures less than it claims. These are control strength, not known
-  product defects, and they are the substance of the hardening walkthrough that
-  gates the release candidate.
+  groups arrive over SCIM with a remote-group catalogue. Group owners carry
+  delegated acts on signed-in step-up sessions.
+- **Non-escalation is a rule, not yet an arm.** Automatic enforcement on
+  grants, groups and Access profiles is post-v1.
 - **Signing in as an Account needs HTTPS, or `localhost`.** The login session
   is carried by a `Secure` cookie, so a browser stores it only from a
-  trustworthy origin. `http://localhost:8082` counts as one and the quick
-  start works. The same deployment reached over plain HTTP at a LAN address
-  or hostname does not: first run will create the administrator Account, and
-  that Account will not be able to sign in — only the deployment password
-  will. The sign-in and first-run screens warn on such an origin. Put TLS in
-  front before anyone but you uses it, as
-  [Domain and TLS](DEPLOYMENT.md#domain-and-tls) describes.
+  trustworthy origin (`http://localhost:8082` or HTTPS). Put TLS in front
+  before anyone else uses it, as [Domain and TLS](DEPLOYMENT.md#domain-and-tls)
+  describes.
 - **No formal external accessibility audit.** The interface is built and gated
   to WCAG 2.2 AA, with automated checks in CI and every screen walked by hand;
   an independent audit is not part of v1.
@@ -413,12 +466,38 @@ Give each client its own narrow credential. The CLI ships in the repository at
 `cli/relayhall` (Python 3 — no install step): run it as `./cli/relayhall`, or
 put `cli/` on your `PATH` to call it as `relayhall`. Point it at your
 deployment with `--api http://<host>:<backend-port>` or the
-`RELAYHALL_API_URL` environment variable (default `http://localhost:3001`),
-then authenticate once with `relayhall login` (it asks for the password at a
-terminal prompt; the CLI never reads one from the environment) — the token is
-cached at `~/.config/relayhall/token.json`, readable by you only (override the
-directory with `RELAYHALL_CONFIG_DIR`), and picked up automatically; `--token`
-and `RELAYHALL_TOKEN` take precedence over the cache.
+`RELAYHALL_API_URL` environment variable (default `http://localhost:3001`).
+
+Everyday CLI work runs on a **Connector credential**: an `rh_` credential of a
+Connector registered under your own Account. Get one in the dashboard
+(**Connect your agent** on My connections), or from the CLI with your
+administrator Account from the first-run step:
+
+```bash
+relayhall login --account <your handle>       # your Account; password at a terminal prompt
+relayhall connectors create --name "My laptop CLI"
+export RELAYHALL_TOKEN=<the rh_ credential it shows once>
+relayhall whoami
+```
+
+`connectors create` makes the same request as the dashboard wizard: it
+registers the Connector and issues its first credential in one act, shown once,
+with a bootstrap prompt for a fresh agent session. Accounts themselves hold no
+credential, so `credential issue` on an Account (or on a service Account made
+with `principal create --kind service`) is refused before anything is sent;
+give a service Account its Connector with
+`relayhall connectors create --name <name> --owner <account-id>`.
+`relayhall login --account` keeps a session that `connectors create`,
+`access request` and `approval` use; other verbs use the credential.
+
+Plain `relayhall login`, with no `--account`, is the **break-glass** sign-in:
+the deployment password from `./setup.sh`, acting as the deployment identity
+with scope `root`. Keep it for the day you are locked out; once an
+administrator exists its use is audited as break-glass. Every password is typed
+at a terminal prompt; the CLI never reads one from the environment. Its token
+is cached at `~/.config/relayhall/token.json`, readable by you only (override
+the directory with `RELAYHALL_CONFIG_DIR`); `--token` and `RELAYHALL_TOKEN` take
+precedence over the cache.
 
 A new connection's one-time pack also carries a short bootstrap prompt for a
 fresh session, and `relayhall connection-skill install --harness claude-code`
@@ -463,6 +542,8 @@ feed and webhook CRUD are precisely what is deliberately left off MCP. See
 Plugins are separate services registered through `relayhall.plugins.json` and
 installed **into the board deployment**: own container, manifest, proxy route.
 They own their private mounts, credentials, media policy, and lifecycle.
+Official plugins include [`relayhall-orb`](https://github.com/relayhall/relayhall-orb)
+(`v3.1.1`) and [`usage-limits`](https://github.com/relayhall/usage-limits) (`v1.8.0`).
 
 Outposts are the other half, and they are not plugins. An outpost is a reporter
 that runs **beside someone else's agent runtime** and pushes session/activity

@@ -159,7 +159,9 @@ describe('ReportManager handover persistence and Brief projection', () => {
       row({ total_count: '52' }), row({ id: '44444444-4444-4444-8444-444444444444', status: 'archived', total_count: '52' }),
     ] })) };
     const subject = new ReportManager(pool as never);
-    const result = await subject.getStructuredHandoversForTask(TID, PID);
+    // Card bb88d00b: the read admission rides in the query; a stub scope here.
+    const readable = { type: 'report' as const, from: 'reports r', id: 'r.id', render: () => ({ sql: 'TRUE', params: [] }) };
+    const result = await subject.getStructuredHandoversForTask(TID, PID, readable);
     expect(result.reports).toHaveLength(2);
     expect(result.reports[1].status).toBe('archived');
     expect(result.reports[0]).toEqual(expect.objectContaining({ id: RID, title: 'T', handover: fullHandover }));
@@ -167,6 +169,7 @@ describe('ReportManager handover persistence and Brief projection', () => {
     const [sql, params] = pool.query.mock.calls[0] as unknown as [string, unknown[]];
     expect(sql).toContain('project_id = $2::uuid');
     expect(sql).toContain('deleted_at IS NULL');
+    expect(sql).toContain('EXISTS (SELECT 1 FROM reports r WHERE r.id = hr.id AND (TRUE))');
     expect(params).toEqual([TID, PID]);
   });
 

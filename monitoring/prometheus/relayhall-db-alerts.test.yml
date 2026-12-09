@@ -1,0 +1,98 @@
+rule_files:
+  - relayhall-db-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: healthy baseline never fires
+    interval: 1m
+    input_series:
+      - series: 'relayhall_db_query_inflight_oldest_seconds{instance="app",pool="main"}'
+        values: '0.2x10'
+      - series: 'relayhall_db_slow_queries_total{instance="app",pool="main"}'
+        values: '0x10'
+      - series: 'relayhall_db_statement_timeouts_total{instance="app",pool="main"}'
+        values: '0x10'
+      - series: 'relayhall_db_pool_acquire_timeouts_total{instance="app",pool="main"}'
+        values: '0x10'
+      - series: 'relayhall_db_pool_waiting_clients{instance="app",pool="main"}'
+        values: '0x10'
+      - series: 'relayhall_db_pool_idle_connections{instance="app",pool="main"}'
+        values: '4x10'
+      - series: 'relayhall_db_pool_exhausted_total{instance="app",pool="main"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RelayHallDbSlowQuery
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: RelayHallDbPoolAcquireTimeout
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: RelayHallDbPoolExhausted
+        exp_alerts: []
+
+  - name: inflight 30s query alerts immediately
+    interval: 1m
+    input_series:
+      - series: 'relayhall_db_query_inflight_oldest_seconds{instance="app",pool="main"}'
+        values: '0 31'
+      - series: 'relayhall_db_slow_queries_total{instance="app",pool="main"}'
+        values: '0 0'
+      - series: 'relayhall_db_statement_timeouts_total{instance="app",pool="main"}'
+        values: '0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: RelayHallDbSlowQuery
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: relayhall
+              component: database
+              instance: app
+              pool: main
+            exp_annotations:
+              summary: "RelayHall PostgreSQL slow query (>=30s) or statement timeout on main"
+              description: "Pool main on app observed a statement at or above the 30s slow-query threshold or cancelled by statement_timeout."
+
+  - name: acquire timeout alerts immediately
+    interval: 1m
+    input_series:
+      - series: 'relayhall_db_pool_acquire_timeouts_total{instance="app",pool="telemetry"}'
+        values: '0 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: RelayHallDbPoolAcquireTimeout
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: relayhall
+              component: database
+              instance: app
+              pool: telemetry
+            exp_annotations:
+              summary: "RelayHall PostgreSQL pool telemetry acquisition timeout"
+              description: "Callers timed out waiting for a PostgreSQL connection from pool telemetry on app."
+
+  - name: sustained pool exhaustion with waiters alerts
+    interval: 1m
+    input_series:
+      - series: 'relayhall_db_pool_waiting_clients{instance="app",pool="main"}'
+        values: '0 3 3'
+      - series: 'relayhall_db_pool_idle_connections{instance="app",pool="main"}'
+        values: '2 0 0'
+      - series: 'relayhall_db_pool_exhausted_total{instance="app",pool="main"}'
+        values: '0 3 6'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: RelayHallDbPoolExhausted
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: relayhall
+              component: database
+              instance: app
+              pool: main
+            exp_annotations:
+              summary: "RelayHall PostgreSQL pool main exhausted"
+              description: "All connections in pool main on app are busy and callers are queueing for connections."

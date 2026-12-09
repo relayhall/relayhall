@@ -77,6 +77,17 @@ const FILE_198 = path.join(MIGRATIONS, '198_connector_object_cap_target.sql');
 const FILE_200 = path.join(MIGRATIONS, '200_gateway_change_targets.sql');
 // CodeMap v2 RM-1b (E961(b)): 202 restates 200's vocabulary plus knowledge.repository_rebuild; it is now the newest.
 const FILE_202 = path.join(MIGRATIONS, '202_codemap_cq2_cq3_contract.sql');
+// F9 Tool Registry Slice 1 (E1053): 207 restates 202's vocabulary plus 4 tool.* targets.
+const FILE_207 = path.join(MIGRATIONS, '207_tool_registry.sql');
+// F8 v1.1 (E1116): 215 restates 202 plus 2 gateway.* targets; 216 unions 207 + 215.
+const FILE_215 = path.join(MIGRATIONS, '215_f8_messaging_gateway_completion.sql');
+const FILE_216 = path.join(MIGRATIONS, '216_rc_approvals_target_type_union.sql');
+const FILE_219 = path.join(MIGRATIONS, '219_connector_selectability.sql');
+const FILE_228 = path.join(MIGRATIONS, '228_execution_setting_change_requests.sql');
+// F7-QUOTA S2 (card 5908f92c) - reserved slot 232 (230-231 held in RESERVED): principal.quota appended.
+const FILE_232 = path.join(MIGRATIONS, '232_principal_quota_overrides.sql');
+// Runner identity S1 (card 7ad3f3f0) - reserved slot 234 (233 held in RESERVED): connector.invoker_disclosure appended.
+const FILE_234 = path.join(MIGRATIONS, '234_invoker_provenance_and_disclosure.sql');
 
 function vocabularyOf(file: string): string[] {
   const text = fs.readFileSync(file, 'utf8');
@@ -356,13 +367,21 @@ describeLive('D1 Option A2 + OAuth-A Live Contract Suite (33329326, E945)', () =
       'identity.platform_link_revoke',
     ]);
     expect(vocabularyOf(FILE_200)).toHaveLength(77);
-    expect([...CHANGE_TARGET_TYPES]).toEqual(vocabularyOf(FILE_202));
+    expect([...CHANGE_TARGET_TYPES]).toEqual(vocabularyOf(FILE_234));
+    expect(vocabularyOf(FILE_216)).toEqual([...vocabularyOf(FILE_207), 'gateway.broker_audience', 'gateway.watchdog_override']);
+    expect(vocabularyOf(FILE_219)).toEqual([...vocabularyOf(FILE_216), 'task.connector_selection', 'service.selectability_share']);
+    expect(vocabularyOf(FILE_228)).toEqual([...vocabularyOf(FILE_219), 'task.execution_settings']);
+    expect(vocabularyOf(FILE_232)).toEqual([...vocabularyOf(FILE_228), 'principal.quota']);
+    expect(vocabularyOf(FILE_234)).toEqual([...vocabularyOf(FILE_232), 'connector.invoker_disclosure']);
+    expect(vocabularyOf(FILE_207)).toEqual([...vocabularyOf(FILE_202), 'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner', 'tool.manager_group.set']);
+    expect(vocabularyOf(FILE_215)).toEqual([...vocabularyOf(FILE_202), 'gateway.broker_audience', 'gateway.watchdog_override']);
     expect(vocabularyOf(FILE_202)).toEqual([...vocabularyOf(FILE_200), 'knowledge.repository_rebuild']);
     const def = String((await pool.query(
       `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'approvals_target_type_check' AND conrelid = 'approvals'::regclass`,
     )).rows[0].def);
     const live = [...def.matchAll(/'([a-z_.]+)'::text/g)].map((m) => m[1]);
-    expect(live).toEqual(vocabularyOf(FILE_202));
+    expect(live).toEqual(vocabularyOf(FILE_234));
+    expect(vocabularyOf(FILE_219)).toEqual([...vocabularyOf(FILE_216), 'task.connector_selection', 'service.selectability_share']);
 
     const sql198 = fs.readFileSync(FILE_198, 'utf8');
     expect(sql198.replace(/--[^\n]*/g, '')).not.toMatch(/^\s*(COMMIT|BEGIN|ROLLBACK|START\s+TRANSACTION|END)\s*;/im);

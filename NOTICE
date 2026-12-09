@@ -1,0 +1,54 @@
+RelayHall
+Copyright (c) 2026 RelayHall contributors.
+
+RelayHall Core is licensed under the MIT License (see LICENSE).
+
+Third-Party Assets and Dependencies
+-----------------------------------
+1. Embedded Webfonts (SIL Open Font License 1.1):
+   IBM Plex Sans and IBM Plex Mono woff2 assets are bundled under
+   frontend/src/assets/fonts/ under SIL Open Font License 1.1.
+   See docs/third-party-licenses.md for the verbatim OFL-1.1 text.
+
+2. npm Dependencies (backend/package-lock.json and frontend/package-lock.json):
+   All production and development npm dependencies are audited against
+   dependency-policy.json by scripts/check-licenses.py and inventoried in
+   CycloneDX 1.6 format under deployment/sbom/sbom.backend.json and
+   deployment/sbom/sbom.frontend.json.
+   - dompurify 3.4.13 (frontend production dependency, dual-licensed
+     "(MPL-2.0 OR Apache-2.0)"): RelayHall elects Apache-2.0.
+   - busboy 1.6.0, streamsearch 1.1.0, exit 0.1.2, and khroma 2.1.0 omit the
+     "license" field in lockfile metadata; their upstream package tarballs carry
+     MIT licenses verified by integrity hash in dependency-policy.json.
+   - axe-core 4.13.0 (MPL-2.0) and caniuse-lite 1.0.30001766 (CC-BY-4.0) are
+     development/test-only packages (dev: true) and are never bundled into
+     runtime artifacts.
+
+3. Python CLI (cli/):
+   The RelayHall CLI runtime imports Python standard-library modules only
+   (with an optional import of PyYAML, MIT, for YAML Blueprint files) and
+   uses pytest (MIT) for test execution. See cli/requirements-ci.txt and
+   deployment/sbom/sbom.cli.json.
+
+4. Windows x64 Self-Contained Connector Runtime (cli/connector-bundle-pins.json):
+   The Windows x64 connector bundle packages python.org's pinned unmodified
+   CPython 3.13.12 embeddable package (PSF-2.0) along with its bundled
+   OpenSSL 3.0.18 (Apache-2.0), SQLite 3.50.4 (blessing), Expat (MIT),
+   libffi (MIT), zlib (Zlib), bzip2 1.0.8 (bzip2-1.0.6), xz/lzma (0BSD),
+   mpdecimal (BSD-2-Clause), and Microsoft VC++ redistributable runtime DLLs.
+   See deployment/sbom/sbom.connector-windows-x64.json and
+   docs/third-party-licenses.md; upstream LICENSE.txt is retained in-bundle.
+
+Source-Only Distribution and Container Image Source Offer Boundary
+------------------------------------------------------------------
+RelayHall Core currently distributes source code and Dockerfiles only; no
+prebuilt container images are published to a public registry.
+
+Per ratified policy (F5 N8, E1115), NO prebuilt container image of RelayHall
+Core may be published until it carries:
+  (a) a full system-package CycloneDX 1.6 SBOM covering installed OS packages
+      (dpkg for Debian bookworm-slim backend images; apk for Alpine nginx
+      frontend images), and
+  (b) a written source offer (docs/source-offer.md and
+      deployment/sbom/source-offer.json) covering all redistributed copyleft
+      base OS packages.

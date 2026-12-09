@@ -30,6 +30,7 @@ import skillsRoutes from '../routes/skills';
 import { pool } from '../db/connection';
 import { toolByName } from '../mcp/registry';
 import { authorizationRepository } from '../services/AuthorizationRepository';
+import { toolRegistryService } from '../services/ToolRegistryService';
 import { credentialLifecycleService, CredentialLifecycleError } from '../services/CredentialLifecycleService';
 import { principalService, type Principal, type PrincipalCredential } from '../services/PrincipalService';
 import { skillManager, SkillContractError } from '../services/SkillManager';
@@ -108,17 +109,42 @@ function stubSkillManager(): void {
     if (!knownSkill(id)) throw skillNotFound();
     return { skill, changed: true } as never;
   });
+  jest.spyOn(skillManager, 'listVersionFiles').mockImplementation(async (id, ref) => {
+    const v = findVersion(id, ref);
+    return { skillId: id, version: v.version, versionId: v.id, bundleSha256: 'b'.repeat(64), fileCount: 1, totalFileBytes: 10, files: [] } as never;
+  });
+  jest.spyOn(skillManager, 'getVersionSha256Sums').mockImplementation(async (id, ref) => {
+    findVersion(id, ref);
+    return { bundleSha256: 'b'.repeat(64), text: '' } as never;
+  });
+  jest.spyOn(skillManager, 'getVersionFile').mockImplementation(async (id, ref) => {
+    const v = findVersion(id, ref);
+    return {
+      skillId: id, version: v.version, versionId: v.id, bundleSha256: 'b'.repeat(64),
+      path: 'install.sh', sha256: 'a'.repeat(64), byteSize: 10, mime: 'text/x-shellscript', executable: true,
+      bytes: Buffer.from('#!/bin/sh\n'),
+    } as never;
+  });
+  jest.spyOn(skillManager, 'assertCanStageBlob').mockImplementation(async (id) => {
+    if (!knownSkill(id)) throw skillNotFound();
+  });
+  jest.spyOn(skillManager, 'stageBlob').mockImplementation(async (id) => {
+    if (!knownSkill(id)) throw skillNotFound();
+    return { sha256: 'a'.repeat(64), byteSize: 10, mime: 'text/x-shellscript' } as never;
+  });
 }
 
 // ── /skills: the route table is the census ──────────────────────────────────
 
-type ManagerMethod = 'getById' | 'listVersions' | 'getVersion' | 'update' | 'transition' | 'setGlobal' | 'delete' | 'changeOwner';
+type ManagerMethod = 'getById' | 'listVersions' | 'getVersion' | 'update' | 'transition' | 'setGlobal' | 'delete' | 'changeOwner' | 'listVersionFiles' | 'getVersionSha256Sums' | 'getVersionFile' | 'stageBlob';
 interface SkillRoute {
   route: string;
   reads: ManagerMethod;
   ok: number;
   notFound: string;
   body?: Record<string, unknown>;
+  query?: string;
+  rawBytes?: string;
   revisionBound?: boolean;
 }
 const SKILL_ROUTES: SkillRoute[] = [
@@ -126,6 +152,10 @@ const SKILL_ROUTES: SkillRoute[] = [
   { route: 'GET /skills/:id/versions', reads: 'listVersions', ok: 200, notFound: 'SKILL_NOT_FOUND' },
   { route: 'GET /skills/:id/versions/:version', reads: 'getVersion', ok: 200, notFound: 'SKILL_VERSION_NOT_FOUND' },
   { route: 'GET /skills/:id/versions/:version/content', reads: 'getVersion', ok: 200, notFound: 'SKILL_VERSION_NOT_FOUND' },
+  { route: 'GET /skills/:id/versions/:version/files', reads: 'listVersionFiles', ok: 200, notFound: 'SKILL_VERSION_NOT_FOUND' },
+  { route: 'GET /skills/:id/versions/:version/files/SHA256SUMS', reads: 'getVersionSha256Sums', ok: 200, notFound: 'SKILL_VERSION_NOT_FOUND' },
+  { route: 'GET /skills/:id/versions/:version/files/raw', reads: 'getVersionFile', ok: 200, notFound: 'SKILL_VERSION_NOT_FOUND', query: '?path=install.sh' },
+  { route: 'POST /skills/:id/blobs', reads: 'stageBlob', ok: 201, notFound: 'SKILL_NOT_FOUND', rawBytes: '#!/bin/sh\n' },
   { route: 'PUT /skills/:id', reads: 'update', ok: 201, notFound: 'SKILL_NOT_FOUND', body: { description: 'next draft' }, revisionBound: true },
   { route: 'POST /skills/:id/versions/:version/submit-review', reads: 'transition', ok: 200, notFound: 'SKILL_NOT_FOUND', revisionBound: true },
   { route: 'POST /skills/:id/versions/:version/reject', reads: 'transition', ok: 200, notFound: 'SKILL_NOT_FOUND', revisionBound: true },
@@ -158,14 +188,23 @@ async function withApp(app: express.Express, run: (origin: string) => Promise<vo
   }
 }
 
-async function request(origin: string, method: string, path: string, body?: unknown, ifMatch?: string): Promise<Answer> {
+async function request(origin: string, method: string, path: string, body?: unknown, ifMatch?: string, rawBytes?: string): Promise<Answer> {
+  const isRaw = rawBytes !== undefined;
   const response = await fetch(origin + path, {
     method,
-    headers: { 'Content-Type': 'application/json', ...(ifMatch ? { 'If-Match': ifMatch } : {}) },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    headers: {
+      'Content-Type': isRaw ? 'application/octet-stream' : 'application/json',
+      ...(isRaw ? { 'X-Skill-Filename': 'install.sh' } : {}),
+      ...(ifMatch ? { 'If-Match': ifMatch } : {}),
+    },
+    ...(isRaw ? { body: rawBytes } : body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const text = await response.text();
-  return { status: response.status, body: text ? JSON.parse(text) : {} };
+  let parsed: Record<string, unknown> = {};
+  if (text) {
+    try { parsed = JSON.parse(text) as Record<string, unknown>; } catch { parsed = {}; }
+  }
+  return { status: response.status, body: parsed };
 }
 
 function skillsApp(): express.Express {
@@ -181,11 +220,11 @@ function skillsApp(): express.Express {
 
 async function sendSkill(route: SkillRoute, id: string, ref = '1'): Promise<Answer> {
   const [method, template] = route.route.split(' ');
-  const path = template.replace(':id', id).replace(':version', ref);
+  const path = template.replace(':id', id).replace(':version', ref) + (route.query ?? '');
   let answer: Answer = { status: 0, body: {} };
   await withApp(skillsApp(), async (origin) => {
-    answer = await request(origin, method, path, route.body ?? (method === 'GET' || method === 'DELETE' ? undefined : {}),
-      route.revisionBound ? REV : undefined);
+    answer = await request(origin, method, path, route.body ?? (method === 'GET' || method === 'DELETE' || route.rawBytes !== undefined ? undefined : {}),
+      route.revisionBound ? REV : undefined, route.rawBytes);
   });
   return answer;
 }
@@ -267,6 +306,7 @@ describe('relayhall_skill_get rides the same refusal through the in-process disp
     };
     jest.spyOn(principalService, 'authenticatePrincipalKey').mockResolvedValue({ principal, credential });
     jest.spyOn(principalService, 'bumpLastSeen').mockImplementation(() => undefined as never);
+  jest.spyOn(toolRegistryService, 'isAreaAllowedForActor').mockResolvedValue(true);
     // As AuthorizationRepository.resolve does for a readable Skill's NAME: it exists and may be read.
     jest.spyOn(authorizationRepository, 'authorizePoint').mockResolvedValue({ exists: true, allowed: true } as never);
   });

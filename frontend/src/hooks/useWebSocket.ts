@@ -1,5 +1,6 @@
 import { useEffect, useRef, useCallback, useState } from 'react';
 import { auth } from '../utils/auth';
+import { isDocumentHidden } from '../utils/visibilityPolling';
 
 type MessageHandler = (data: any) => void;
 
@@ -82,19 +83,53 @@ function connect() {
 
       if (refCount > 0) {
         const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30000);
-        reconnectTimeout = setTimeout(() => {
-          reconnectAttempts++;
-          connect();
-        }, delay);
+        scheduleReconnect(delay, true);
       }
     };
   } catch {
     console.error('[useWebSocket] Connection failed');
-    reconnectTimeout = setTimeout(connect, 5000);
+    scheduleReconnect(5000, false);
   }
 }
 
+/**
+ * The reconnect loop pauses while the tab is hidden: a background tab does not
+ * keep re-dialling the board. The reconnect it skipped happens once, straight
+ * away, when the tab is shown again (see `visibilityPolling`).
+ */
+let reconnectWhenVisible = false;
+
+function scheduleReconnect(delay: number, countsAsAttempt: boolean) {
+  if (isDocumentHidden()) {
+    reconnectWhenVisible = true;
+    return;
+  }
+  reconnectTimeout = setTimeout(() => {
+    reconnectTimeout = null;
+    if (isDocumentHidden()) {
+      reconnectWhenVisible = true;
+      return;
+    }
+    if (countsAsAttempt) reconnectAttempts++;
+    connect();
+  }, delay);
+}
+
+function onVisibilityChange() {
+  if (isDocumentHidden() || !reconnectWhenVisible || refCount === 0) return;
+  reconnectWhenVisible = false;
+  connect();
+}
+
+function watchVisibility(on: boolean) {
+  if (typeof document === 'undefined') return;
+  if (on) document.addEventListener('visibilitychange', onVisibilityChange);
+  else document.removeEventListener('visibilitychange', onVisibilityChange);
+}
+
 function disconnect() {
+  reconnectWhenVisible = false;
+  watchVisibility(false);
   if (reconnectTimeout) {
     clearTimeout(reconnectTimeout);
     reconnectTimeout = null;
@@ -126,6 +161,7 @@ export function useWebSocket(): WebSocketManager {
 
     // Start connection if first consumer
     if (refCount === 1) {
+      watchVisibility(true);
       connect();
     } else if (globalConnected) {
       setConnected(true);

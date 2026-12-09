@@ -130,8 +130,12 @@ async function streamEntry(taskId: string, eventType: string, ageSeconds: number
 }
 /** A real handback: a Task created in-progress over REST, finished over REST into Review. */
 async function handback(who: Caller, projectId: string): Promise<void> {
-  const created = await call(who, 'POST', '/tasks', { title: `bm handback ${tag()}`, project: projectId, status: 'in-progress' });
+  const created = await call(who, 'POST', '/tasks', { title: `bm handback ${tag()}`, project: projectId, status: 'todo', autoStart: true });
   expect([created.status, created.json?.code]).toEqual([201, undefined]);
+  const claimed = await call(who, 'POST', `/tasks/${created.json.task.id}/claim`, {});
+  expect(claimed.status).toBe(200);
+  const moved = await call(who, 'PATCH', `/tasks/${created.json.task.id}`, { status: 'in-progress' });
+  expect(moved.status).toBe(200);
   const finished = await call(who, 'POST', `/tasks/${created.json.task.id}/finish`,
     { report: { title: 'Board metrics handback', content: 'Handed back for the board-metrics drill.' } });
   expect(finished.status).toBe(200);
@@ -302,6 +306,7 @@ describe('(F) freshness and the existing fields', () => {
     // availability and settings; every other field is unchanged.
     // Telemetry design v3 section 3.4 item 3 (E961): telemetryStats joins under the SAME telemetry.sessions
     // capability (no third capability, C7); every other field is unchanged.
-    expect(Object.keys(answer).sort()).toEqual(['availability', 'boardMetrics', 'metrics', 'metricsSources', 'observedAt', 'schemaVersion', 'sessions', 'settings', 'telemetryStats']);
+    // Card 6f981219 (K-C): agents joins under the SAME capability; every other field is unchanged.
+    expect(Object.keys(answer).sort()).toEqual(['agents', 'appearance', 'availability', 'boardMetrics', 'metrics', 'metricsSources', 'observedAt', 'schemaVersion', 'sessions', 'settings', 'telemetryStats']);
   });
 });

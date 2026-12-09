@@ -165,16 +165,17 @@ type State = 'todo' | 'in-progress' | 'review' | 'rejected-in-progress' | 'compl
 const STATES: State[] = ['todo', 'in-progress', 'review', 'rejected-in-progress', 'completed', 'archived'];
 const runTasks: string[] = [];
 
-async function makeTask(state: State, claimant: string | null = assignee.id, fields: { executionServiceId?: string; minutesAgo?: number } = {}): Promise<string> {
+async function makeTask(state: State, claimant: string | null = assignee.id, fields: { executionServiceId?: string; minutesAgo?: number; creator?: string } = {}): Promise<string> {
   const status = state === 'rejected-in-progress' ? 'in-progress' : state;
   const ago = fields.minutesAgo ?? 180;
+  const creatorId = fields.creator ?? owner.id;
   const id = (await pool.query(
     `INSERT INTO tasks(title,description,status,auto_start,visibility,creator_principal_id,owner_principal_id,account_owner_principal_id,
                        shepherd_principal_id,verifier_principal_id,success_criteria,created_at,started_at,completed_at,archived_at)
      VALUES($1,'Review the linked evidence',$2,false,'private',$3,$4,$3,$5,$6,$7,NOW() - make_interval(mins => $8),
             CASE WHEN $9::boolean THEN NOW() - make_interval(mins => $8) END,
             CASE WHEN $10::boolean THEN NOW() END, CASE WHEN $11::boolean THEN NOW() END) RETURNING id`,
-    [`Task report link ${tag()}`, status, owner.id, claimant, shepherd.id, verifierConnector.id,
+    [`Task report link ${tag()}`, status, creatorId, claimant, shepherd.id, verifierConnector.id,
       JSON.stringify(['The evidence is reviewed']), ago, ['in-progress', 'review', 'completed'].includes(status),
       status === 'completed', status === 'archived'])).rows[0].id;
   if (fields.executionServiceId) {
@@ -189,8 +190,8 @@ async function makeTask(state: State, claimant: string | null = assignee.id, fie
 }
 /** A Task of ANOTHER Account (implementingParent's), where the standing cast holds nothing. */
 async function foreignTask(): Promise<string> {
-  const id = await makeTask('in-progress', implementingParent.id);
-  await pool.query('UPDATE tasks SET account_owner_principal_id=$2, creator_principal_id=$2, shepherd_principal_id=$2 WHERE id=$1', [id, implementingParent.id]);
+  const id = await makeTask('in-progress', implementingParent.id, { creator: implementingParent.id });
+  await pool.query('UPDATE tasks SET account_owner_principal_id=$2, shepherd_principal_id=$2 WHERE id=$1', [id, implementingParent.id]);
   return id;
 }
 async function report(opts: { minutesAgo?: number; author?: string; visibility?: string; handover?: boolean;
@@ -299,10 +300,14 @@ async function rest(who: Caller, method: string, routePath: string, body?: unkno
 }
 const answered = (answer: { status: number; json: any }) => ({ status: answer.status, code: answer.json?.code });
 const idem = () => ({ 'Idempotency-Key': crypto.randomUUID() });
-const link = (who: Caller, taskId: string, reportId: string) => rest(who, 'POST', `/tasks/${taskId}/report-links`, { reportId });
+const link = (who: Caller, taskId: string, reportId: string, acknowledgeShepherd = false) =>
+  rest(who, 'POST', `/tasks/${taskId}/report-links`, { reportId, ...(acknowledgeShepherd ? { acknowledgeShepherd: true } : {}) });
 const NO_REASON = Symbol('no reason');
-const unlink = (who: Caller, taskId: string, reportId: string, reason: unknown = 'The run was superseded') =>
-  rest(who, 'POST', `/tasks/${taskId}/report-links/${reportId}/unlink`, reason === NO_REASON ? {} : { reason });
+const unlink = (who: Caller, taskId: string, reportId: string, reason: unknown = 'The run was superseded', acknowledgeShepherd = false) =>
+  rest(who, 'POST', `/tasks/${taskId}/report-links/${reportId}/unlink`, {
+    ...(reason === NO_REASON ? {} : { reason }),
+    ...(acknowledgeShepherd ? { acknowledgeShepherd: true } : {}),
+  });
 const listLinks = (who: Caller, taskId: string, unlinked = false) => rest(who, 'GET', `/tasks/${taskId}/report-links${unlinked ? '?include=unlinked' : ''}`);
 const hint = async (who: Caller, taskId: string) => {
   const response = await rest(who, 'GET', `/tasks/${taskId}`);
@@ -499,7 +504,10 @@ describe('E767 the matrix: actor x state x evidence of record x act, each answer
         else expect(shown.access.link).toBe(expected.status === 201);
       }
 
-      const answer = cell.act === 'unlink' ? await unlink(caller, taskId, reportId) : await link(caller, taskId, reportId);
+      const ack = Boolean(caller.token);
+      const answer = cell.act === 'unlink'
+        ? await unlink(caller, taskId, reportId, 'The run was superseded', ack)
+        : await link(caller, taskId, reportId, ack);
       expect({ status: answer.status, code: answer.json?.code, basis: answer.json?.basis })
         .toEqual({ status: expected.status, code: expected.code, basis: expected.basis });
 
@@ -635,7 +643,7 @@ describe('E767 door rules beyond the matrix', () => {
     await seedLink(taskId, failing, { minutesAgo: 50 });
     // The Verifier records the supersession through W2.
     const recorded = await rest(verifierConnector, 'POST', `/tasks/${taskId}/references`,
-      { kind: 'report', targetId: clean, label: 'Evidence', metadata: { supersedesReportId: failing } }, idem());
+      { kind: 'report', targetId: clean, label: 'Evidence', metadata: { supersedesReportId: failing }, acknowledgeShepherd: true }, idem());
     expect(recorded.status).toBe(201);
     expect(await reportManager.getSupersessionLinksForTask(taskId)).toHaveLength(1);
     // Both ends are evidence of record (e): the Shepherd unlinks neither.
@@ -643,7 +651,7 @@ describe('E767 door rules beyond the matrix', () => {
       const refused = await unlink(shepherd, taskId, end);
       expect(answered(refused)).toEqual({ status: 403, code: 'TASK_REPORT_UNLINK_PROTECTED' });
     }
-    const lapsed = await unlink(verifierConnector, taskId, clean);
+    const lapsed = await unlink(verifierConnector, taskId, clean, 'The run was superseded', true);
     expect(lapsed.status).toBe(200);
     expect(lapsed.json.basis).toBe('verifier');
     expect(await reportManager.getSupersessionLinksForTask(taskId)).toEqual([]);
@@ -778,7 +786,7 @@ describe('E767 E762: an implementer never removes its own failing evidence', () 
     // The administrator may unlink on the first (Task writer, ordinary link) but not the second (evidence by status).
     const refused = await rest(admin, 'DELETE', `/reports/${shared}`);
     expect(answered(refused)).toEqual({ status: 409, code: 'REPORT_IS_TASK_EVIDENCE' });
-    expect((await unlink(verifierConnector, second, shared)).status).toBe(200);
+    expect((await unlink(verifierConnector, second, shared, 'The run was superseded', true)).status).toBe(200);
     expect((await rest(admin, 'DELETE', `/reports/${shared}`)).status).toBe(200);
   });
 
@@ -833,7 +841,7 @@ describe('E767 readers: class E and D drop an unlinked Report and keep a relinke
     const own = await makeTask('review');
     const live = await report(); const dropped = await report();
     await seedLink(own, live); await seedLink(own, dropped);
-    expect((await unlink(verifierConnector, own, dropped)).status).toBe(200);
+    expect((await unlink(verifierConnector, own, dropped, 'The run was superseded', true)).status).toBe(200);
     await pool.query('UPDATE reports SET deleted_at = NOW() WHERE id=$1', [dropped]);
     const client = await pool.connect();
     try {
@@ -899,9 +907,9 @@ describe('E767 readers: class E and D drop an unlinked Report and keep a relinke
     await seedLink(own, failing, { minutesAgo: 50 });
     await seedLink(own, clean, { by: verifierConnector.id, minutesAgo: 4, metadata: { supersedesReportId: failing } });
     expect(await reportManager.getSupersessionLinksForTask(own)).toHaveLength(1);
-    expect((await unlink(verifierConnector, own, clean)).status).toBe(200);
+    expect((await unlink(verifierConnector, own, clean, 'The run was superseded', true)).status).toBe(200);
     expect(await reportManager.getSupersessionLinksForTask(own)).toEqual([]);
-    expect((await link(verifierConnector, own, clean)).status).toBe(201);
+    expect((await link(verifierConnector, own, clean, true)).status).toBe(201);
     // A relink writes an ordinary row: the lapsed supersession does not come back by itself.
     expect(await reportManager.getSupersessionLinksForTask(own)).toEqual([]);
   });
@@ -1003,16 +1011,16 @@ describe('E767 the AZ-A10 11c cap: a verifier-agent links and unlinks on its own
   test('E767 11c a verifier-agent links and unlinks on its own Task over REST, on the verifier basis, read back', async () => {
     const taskId = await makeTask('in-progress'); const reportId = await report();
     const va = await agent(verifierConnector, taskId, 'verifier');
-    const linked = await link(va, taskId, reportId);
+    const linked = await link(va, taskId, reportId, true);
     expect([linked.status, linked.json?.alreadyLinked]).toEqual([201, false]);
     expect(await liveRows(taskId, reportId)).toEqual([expect.objectContaining({ created_by_principal_id: va.id })]);
-    const unlinked = await unlink(va, taskId, reportId);
+    const unlinked = await unlink(va, taskId, reportId, 'The run was superseded', true);
     expect([unlinked.status, unlinked.json?.unlinked, unlinked.json?.basis]).toEqual([200, 1, 'linker']);
     // Evidence of record (a): in review only the review-evidence basis unlinks; the verifier-agent holds it (Q3 = A).
     const reviewTask = await makeTask('review'); const evidence = await report();
     const reviewAgent = await agent(verifierConnector, reviewTask, 'verifier');
     await seedLink(reviewTask, evidence);
-    const protectedUnlink = await unlink(reviewAgent, reviewTask, evidence);
+    const protectedUnlink = await unlink(reviewAgent, reviewTask, evidence, 'The run was superseded', true);
     expect([protectedUnlink.status, protectedUnlink.json?.basis]).toEqual([200, 'verifier']);
     expect(await rowsOf(reviewTask, evidence)).toEqual([expect.objectContaining({ unlinked_by_principal_id: reviewAgent.id, unlink_basis: 'verifier' })]);
     await expectInvariants();
@@ -1021,10 +1029,10 @@ describe('E767 the AZ-A10 11c cap: a verifier-agent links and unlinks on its own
   test('E767 11c a verifier-agent links and unlinks on its own Task over MCP', async () => {
     const taskId = await makeTask('in-progress'); const reportId = await report();
     const va = await agent(verifierConnector, taskId, 'verifier');
-    const linked = await mcp(va, 'relayhall_task_report_link', { task: taskId, reportId, idempotencyKey: crypto.randomUUID() });
+    const linked = await mcp(va, 'relayhall_task_report_link', { task: taskId, reportId, idempotencyKey: crypto.randomUUID(), acknowledgeShepherd: true });
     expect(linked.failed).toBe(false);
     expect(await liveRows(taskId, reportId)).toEqual([expect.objectContaining({ created_by_principal_id: va.id })]);
-    const unlinked = await mcp(va, 'relayhall_task_report_unlink', { task: taskId, reportId, reason: 'The run was superseded', idempotencyKey: crypto.randomUUID() });
+    const unlinked = await mcp(va, 'relayhall_task_report_unlink', { task: taskId, reportId, reason: 'The run was superseded', idempotencyKey: crypto.randomUUID(), acknowledgeShepherd: true });
     expect(unlinked.failed).toBe(false);
     expect(await liveRows(taskId, reportId)).toEqual([]);
     await expectInvariants();
@@ -1072,8 +1080,8 @@ describe('E767 the AZ-A10 11c cap: a verifier-agent links and unlinks on its own
       ['POST', `/tasks/${taskId}/report-links/${older}/unlink/again`, { reason: 'x' }, CAP, CAP],
       ['PUT', `/tasks/${taskId}/report-links`, { reportId }, CAP, CAP],
       // The door's two writes: capped before, answered by the handler now.
-      ['POST', `/tasks/${taskId}/report-links`, { reportId }, CAP, { status: 201 }],
-      ['POST', `/tasks/${taskId}/report-links/${older}/unlink`, { reason: 'The run was superseded' }, CAP, { status: 200 }],
+      ['POST', `/tasks/${taskId}/report-links`, { reportId, acknowledgeShepherd: true }, CAP, { status: 201 }],
+      ['POST', `/tasks/${taskId}/report-links/${older}/unlink`, { reason: 'The run was superseded', acknowledgeShepherd: true }, CAP, { status: 200 }],
     ];
     const table: Array<Record<string, unknown>> = [];
     for (const [method, routePath, body] of rows) {
@@ -1114,8 +1122,8 @@ describe('E767 the AZ-A10 11c cap: a verifier-agent links and unlinks on its own
     const va = await agent(verifierConnector, taskId, 'verifier');
     const shown = await hint(va, taskId);
     expect(shown).toEqual({ status: 200, access: { link: true, unlink: { [reportId]: true } } });
-    expect((await link(va, taskId, fresh)).status).toBe(201);
-    expect((await unlink(va, taskId, reportId)).status).toBe(200);
+    expect((await link(va, taskId, fresh, true)).status).toBe(201);
+    expect((await unlink(va, taskId, reportId, 'The run was superseded', true)).status).toBe(200);
   });
 
   test('E767 11c a held Connector still stops its verifier-agent: 423 USAGE_HOLD on link and unlink over REST and MCP, nothing written', async () => {
@@ -1209,7 +1217,7 @@ describe('E767 I1 and I2 hold after every writer', () => {
     await expectInvariants();
     await seedLink(taskId, failing, { minutesAgo: 50 });
     expect((await rest(verifierConnector, 'POST', `/tasks/${taskId}/references`,
-      { kind: 'report', targetId: clean, label: 'Evidence', metadata: { supersedesReportId: failing } }, idem())).status).toBe(201);
+      { kind: 'report', targetId: clean, label: 'Evidence', metadata: { supersedesReportId: failing }, acknowledgeShepherd: true }, idem())).status).toBe(201);
     expect(await taskIdsOf(clean)).toContain(taskId);
     expect((await streamOf(taskId, plain)).map((row: any) => row.metadata.basis)).toEqual(['task-reference']);
     await expectInvariants();
@@ -1264,8 +1272,8 @@ describe('E767 I1 and I2 hold after every writer', () => {
     // shepherds the Task and is the parent of the service Verifier.
     const parent = await human('admin');
     const verifier = await connector(parent, { nativeReview: true, scopes: [...SCOPES, 'services:read', 'services:invoke', 'telemetry:write'] });
-    const taskId = await makeTask('review', assignee.id);
-    await pool.query(`UPDATE tasks SET shepherd_principal_id=$2, creator_principal_id=$2, account_owner_principal_id=$2, verifier_principal_id=$3
+    const taskId = await makeTask('review', assignee.id, { creator: parent.id });
+    await pool.query(`UPDATE tasks SET shepherd_principal_id=$2, account_owner_principal_id=$2, verifier_principal_id=$3
                        WHERE id=$1`, [taskId, parent.id, verifier.id]);
     const evidence = await report({ author: parent.id });
     await seedLink(taskId, evidence);
@@ -1309,19 +1317,20 @@ describe('E767 REST, MCP and CLI answer the same', () => {
   const PLANES: Plane[] = ['rest', 'mcp', 'cli'];
   /** ok, the refusal text the plane printed, and the basis it reported. */
   async function act(plane: Plane, who: Caller, kind: 'link' | 'unlink', taskId: string, reportId: string): Promise<{ ok: boolean; text: string; basis?: string }> {
+    const ack = Boolean(who.token);
     if (plane === 'rest') {
-      const answer = kind === 'link' ? await link(who, taskId, reportId) : await unlink(who, taskId, reportId);
+      const answer = kind === 'link' ? await link(who, taskId, reportId, ack) : await unlink(who, taskId, reportId, 'The run was superseded', ack);
       return { ok: answer.status < 300, text: answer.status < 300 ? '' : answer.text, basis: answer.json?.basis };
     }
     if (plane === 'mcp') {
       const answer = kind === 'link'
-        ? await mcp(who, 'relayhall_task_report_link', { task: taskId, reportId, idempotencyKey: crypto.randomUUID() })
-        : await mcp(who, 'relayhall_task_report_unlink', { task: taskId, reportId, reason: 'The run was superseded', idempotencyKey: crypto.randomUUID() });
+        ? await mcp(who, 'relayhall_task_report_link', { task: taskId, reportId, idempotencyKey: crypto.randomUUID(), ...(ack ? { acknowledgeShepherd: true } : {}) })
+        : await mcp(who, 'relayhall_task_report_unlink', { task: taskId, reportId, reason: 'The run was superseded', idempotencyKey: crypto.randomUUID(), ...(ack ? { acknowledgeShepherd: true } : {}) });
       return { ok: !answer.failed, text: answer.failed ? answer.text : '', basis: /basis: ([a-z-]+)/.exec(answer.content)?.[1] };
     }
     const run = kind === 'link'
-      ? await cli(who, ['task-report-link', 'add', taskId, reportId])
-      : await cli(who, ['task-report-link', 'remove', taskId, reportId, '--reason', 'The run was superseded']);
+      ? await cli(who, ['task-report-link', 'add', taskId, reportId, ...(ack ? ['--acknowledge-shepherd'] : [])])
+      : await cli(who, ['task-report-link', 'remove', taskId, reportId, '--reason', 'The run was superseded', ...(ack ? ['--acknowledge-shepherd'] : [])]);
     return { ok: run.status === 0, text: run.status === 0 ? '' : run.stderr + run.stdout, basis: /basis: ([a-z-]+)/.exec(run.stdout)?.[1] };
   }
   const shapes: Array<{ name: string; who: () => Caller; kind: 'link' | 'unlink'; state: State; claimant?: () => string; expected: { ok: boolean; code: string | null; basis?: string } }> = [
@@ -1349,7 +1358,7 @@ describe('E767 REST, MCP and CLI answer the same', () => {
   test('E767 parity the links list reads the same over REST, MCP and CLI', async () => {
     const taskId = await makeTask('in-progress'); const live = await report(); const dropped = await report();
     await seedLink(taskId, live); await seedLink(taskId, dropped);
-    expect((await unlink(main, taskId, dropped)).status).toBe(200);
+    expect((await unlink(main, taskId, dropped, 'The run was superseded', true)).status).toBe(200);
     const restList = await listLinks(main, taskId, true);
     expect(restList.json.links.map((row: any) => row.reportId)).toEqual([live]);
     expect(restList.json.unlinked.map((row: any) => row.reportId)).toEqual([dropped]);
@@ -1420,14 +1429,14 @@ describe('E767 retry: the link door is keyed on the shared retry middleware', ()
     expect(unkeyedLink.text).toContain('idempotencyKey');
     expect(await rowsOf(taskId, reportId)).toEqual([]);
     const linkKey = crypto.randomUUID();
-    expect((await mcp(main, 'relayhall_task_report_link', { task: taskId, reportId, idempotencyKey: linkKey })).failed).toBe(false);
+    expect((await mcp(main, 'relayhall_task_report_link', { task: taskId, reportId, idempotencyKey: linkKey, acknowledgeShepherd: true })).failed).toBe(false);
     expect(await recordsFor('task.report.link', linkKey)).toHaveLength(1);
     const unkeyedUnlink = await mcp(main, 'relayhall_task_report_unlink', { task: taskId, reportId, reason: 'The run was superseded' });
     expect(unkeyedUnlink.failed).toBe(true);
     expect(unkeyedUnlink.text).toContain('idempotencyKey');
     expect(await liveRows(taskId, reportId)).toHaveLength(1);
     const unlinkKey = crypto.randomUUID();
-    expect((await mcp(main, 'relayhall_task_report_unlink', { task: taskId, reportId, reason: 'The run was superseded', idempotencyKey: unlinkKey })).failed).toBe(false);
+    expect((await mcp(main, 'relayhall_task_report_unlink', { task: taskId, reportId, reason: 'The run was superseded', idempotencyKey: unlinkKey, acknowledgeShepherd: true })).failed).toBe(false);
     expect(await recordsFor('task.report.unlink', unlinkKey)).toHaveLength(1);
     expect(await liveRows(taskId, reportId)).toEqual([]);
   });
@@ -1435,10 +1444,10 @@ describe('E767 retry: the link door is keyed on the shared retry middleware', ()
   test('E767 retry CLI forwards --idempotency-key on add and remove; REST without the header stays unkeyed as on the other keyed routes', async () => {
     const taskId = await makeTask('in-progress'); const reportId = await report();
     const addKey = `cli-${crypto.randomUUID()}`;
-    expect((await cli(main, ['task-report-link', 'add', taskId, reportId, '--idempotency-key', addKey])).status).toBe(0);
+    expect((await cli(main, ['task-report-link', 'add', taskId, reportId, '--idempotency-key', addKey, '--acknowledge-shepherd'])).status).toBe(0);
     expect(await recordsFor('task.report.link', addKey)).toHaveLength(1);
     const removeKey = `cli-${crypto.randomUUID()}`;
-    expect((await cli(main, ['task-report-link', 'remove', taskId, reportId, '--reason', 'The run was superseded', '--idempotency-key', removeKey])).status).toBe(0);
+    expect((await cli(main, ['task-report-link', 'remove', taskId, reportId, '--reason', 'The run was superseded', '--idempotency-key', removeKey, '--acknowledge-shepherd'])).status).toBe(0);
     expect(await recordsFor('task.report.unlink', removeKey)).toHaveLength(1);
     const before = await linkRecordCount();
     expect((await link(owner, taskId, reportId)).status).toBe(201);
@@ -1931,7 +1940,7 @@ interface TerminalWorld { taskId: string; run: () => Promise<{ ok: boolean; code
 async function terminalWorld(writer: TerminalWriter): Promise<TerminalWorld> {
   if (writer === 'delete') {
     const taskId = await makeTask('in-progress');
-    return { taskId, run: () => outcome(taskManagerDB.deleteTask(taskId, { principalId: admin.id, handle: 'a1-delete' })) };
+    return { taskId, run: () => outcome(taskManagerDB.deleteTask(taskId, { principalId: admin.id, handle: 'a1-delete', authMethod: 'session' })) };
   }
   if (writer === 'verdict') {
     const taskId = await makeTask('review');

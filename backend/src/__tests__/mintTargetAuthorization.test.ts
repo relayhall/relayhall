@@ -587,3 +587,42 @@ describe('the mint transaction re-decides the target it was handed', () => {
     expect(minted.approval?.id).toBeTruthy();
   });
 });
+
+// ─────────────── 7d42837f: bearer approval-path concealment parity ─────────────
+
+describe('7d42837f: POST /delegation/agent-mints approval path does not distinguish absent, unreadable active, and unreadable terminal Tasks', () => {
+  it('via: approval and omitted via answer byte-for-byte identically for absent, unreadable active, and unreadable completed Tasks', async () => {
+    const ownerProject = (await pool.query('SELECT project_id FROM tasks WHERE id = $1', [PRIVATE_TASK])).rows[0].project_id;
+    const completedPrivateTask = await makeTask(`MINT PRIVATE COMPLETED ${tag()}`, String(ownerProject), OWNER.principalId, 'private');
+    await pool.query(`UPDATE tasks SET status = 'completed', completed_at = NOW() WHERE id = $1`, [completedPrivateTask]);
+
+    for (const viaField of [{ via: 'approval' }, {}]) {
+      const bodyFor = (targetTaskId: string): Record<string, unknown> => ({
+        targetTaskId,
+        ...viaField,
+        requestedScopes: ['tasks:read'],
+      });
+      const absent = await call(CONNECTOR, 'POST', '/delegation/agent-mints', bodyFor(ABSENT_TASK));
+      const unreadableActive = await call(CONNECTOR, 'POST', '/delegation/agent-mints', bodyFor(PRIVATE_TASK));
+      const unreadableCompleted = await call(CONNECTOR, 'POST', '/delegation/agent-mints', bodyFor(completedPrivateTask));
+
+      expect([absent.status, absent.json?.code]).toEqual([404, 'TASK_NOT_FOUND']);
+      expect(unreadableActive.status).toBe(404);
+      expect(unreadableActive.raw).toBe(absent.raw);
+      expect(unreadableCompleted.status).toBe(404);
+      expect(unreadableCompleted.raw).toBe(absent.raw);
+    }
+
+    // Non-vacuity: an authorized caller on a readable completed Task still receives 409 TASK_TERMINAL.
+    const completedSharedTask = await makeTask(`MINT SHARED COMPLETED ${tag()}`,
+      String((await pool.query('SELECT project_id FROM tasks WHERE id = $1', [SHARED_TASK])).rows[0].project_id),
+      OWNER.principalId, 'shared');
+    await pool.query(`UPDATE tasks SET status = 'completed', completed_at = NOW() WHERE id = $1`, [completedSharedTask]);
+    const readableTerminal = await call(CONNECTOR, 'POST', '/delegation/agent-mints', {
+      targetTaskId: completedSharedTask,
+      via: 'approval',
+      requestedScopes: ['tasks:read'],
+    });
+    expect([readableTerminal.status, readableTerminal.json?.code]).toEqual([409, 'TASK_TERMINAL']);
+  });
+});

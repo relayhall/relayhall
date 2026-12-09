@@ -79,6 +79,12 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({ project, to, onClick, 
               <span className="stat-pill stat-done">{stats.completed_tasks} done</span>
             </>
           )}
+          {(stats.archived_tasks ?? 0) > 0 && (
+            <>
+              <span className="stat-sep">·</span>
+              <span className="stat-pill project-card-stat-archived">{stats.archived_tasks} archived</span>
+            </>
+          )}
           {stats.active_agents > 0 && (
             <>
               <span className="stat-sep">·</span>

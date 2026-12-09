@@ -1,18 +1,16 @@
 /**
- * TaskAnalyzer - Phase 4 Step 4
- * 
- * Breaks down tasks into subtasks using pattern-based analysis.
- * When a task moves to "in-progress" and has no subtasks, this service
- * auto-generates a breakdown based on the task title, description, and tags.
- * 
- * Uses keyword/pattern matching rather than external API calls to avoid
- * token cost and latency. Can be upgraded to use Claude API later.
+ * TaskAnalyzer - manual breakdown support (`POST /tasks/:id/breakdown`).
+ *
+ * Automatic template-subtask generation on `task.updated -> in-progress` was
+ * retired (card d7d86d9f) because injecting generic template subtasks blocked
+ * Task completion until callers skipped them. Explicit `breakdownTask()`
+ * calls remain available for manual requests.
  */
 
 import { taskManagerDB as taskManager, type Task, type Subtask } from './TaskManagerDB';
 import { EventEmitter } from 'events';
-import { logCaughtFailure } from '../utils/secretSafeLog';
 import type { FeedActorRef } from './FeedEventService';
+import type { TaskActor } from './TaskHistoryService';
 
 export interface BreakdownResult {
   subtasks: Subtask[];
@@ -121,19 +119,11 @@ export class TaskAnalyzer extends EventEmitter {
   }
 
   /**
-   * Initialize — listen for task status changes
+   * Retired no-op retained only for caller compatibility: automatic
+   * `task.updated -> in-progress` subtask generation is permanently disabled.
    */
   initialize(): void {
-    // Listen for task updates to auto-generate subtasks
-    taskManager.on('task.updated', (task: Task) => {
-      if (task.status === 'in-progress' && (!task.subtasks || task.subtasks.length === 0)) {
-        this.generateSubtasks(task).catch(err => {
-          logCaughtFailure('[TaskAnalyzer] subtask generation failed', err);
-        });
-      }
-    });
-
-    console.log('[TaskAnalyzer] Initialized — listening for task status changes');
+    // Card d7d86d9f: never subscribe to `task.updated` for automatic breakdown.
   }
 
   /**
@@ -148,8 +138,11 @@ export class TaskAnalyzer extends EventEmitter {
       // Save subtasks to the task
       // Card 5854f0d6, round 2: a requested breakdown is the requester's write
       // in the feed; the status listener's own breakdown stays the board's.
+      const ackActor = feedActor && 'principalId' in feedActor && feedActor.principalId
+        ? (feedActor as TaskActor)
+        : undefined;
       const updated = feedActor
-        ? await taskManager.updateTask(task.id, { subtasks: result.subtasks }, undefined, undefined, undefined, undefined, undefined, feedActor)
+        ? await taskManager.updateTask(task.id, { subtasks: result.subtasks }, undefined, undefined, undefined, undefined, undefined, feedActor, ackActor)
         : await taskManager.updateTask(task.id, { subtasks: result.subtasks });
       if (updated?.subtasks) {
         result.subtasks = updated.subtasks;

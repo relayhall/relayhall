@@ -691,12 +691,52 @@ describe('(X) the act session', () => {
   });
   test(X_BULK, async () => {
     const ids = [await grantRow(USER.principalId), await grantRow(USER.principalId)];
+    const expectedTargetId = bulkRevokeIdSetHash(ids);
     const started = await start(REQ_ROOT, { act: 'grant.bulk_revoke', method: 'POST', route: '/grants/bulk-revoke', body: { ids, dryRun: false } });
     const page = await call(ROOT.headers, 'GET', `/auth/cli-handoffs/${started.id}`);
-    expect(page.json.target.view.idSetHash).toBe(bulkRevokeIdSetHash(ids));
-    expect(page.json.handoff.stepUp).toEqual({ action: 'grant.bulk_revoke', targetId: bulkRevokeIdSetHash(ids) });
+    expect(page.json.target.view.idSetHash).toBe(expectedTargetId);
+    expect(page.json.handoff.stepUp).toEqual({ action: 'grant.bulk_revoke', targetId: expectedTargetId });
     const dry = await start(REQ_ROOT, { act: 'grant.bulk_revoke', method: 'POST', route: '/grants/bulk-revoke', body: { ids, dryRun: true } });
     expect(dry.answer.json.code).toBe('HANDOFF_BODY_INVALID');
+
+    // Step-up bound to a different idSetHash (e.g. a subset) is refused on approve and remains unconsumed.
+    const wrongHash = bulkRevokeIdSetHash([ids[0]]);
+    expect(wrongHash).not.toBe(expectedTargetId);
+    const originalMethods = stepUpMethodsModule.stepUpMethodsFor;
+    const ssoSpy = jest.spyOn(stepUpMethodsModule, 'stepUpMethodsFor').mockImplementation(async (input: any) =>
+      (input.principalId === ROOT.principalId ? { methods: ['password', 'sso'], hasPassword: true, sso: true } : originalMethods(input)));
+    const wrongStepUp = await stepUpService.mint(ROOT.principalId, 'grant.bulk_revoke', wrongHash, 'oidc');
+    try {
+      const refusedApprove = await approve(ROOT, started.id, { stepUpToken: wrongStepUp.token });
+      expect([refusedApprove.status, refusedApprove.json?.code]).toEqual([403, 'STEP_UP_REQUIRED']);
+      expect(refusedApprove.json?.stepUp).toEqual(expect.objectContaining({ action: 'grant.bulk_revoke', targetId: expectedTargetId }));
+    } finally {
+      ssoSpy.mockRestore();
+    }
+    const stillUnused = await pool.query('SELECT consumed_at FROM step_up_tokens WHERE id = $1', [wrongStepUp.tokenId]);
+    expect(stillUnused.rows[0].consumed_at).toBeNull();
+
+    // Approving with matching password arm -> exchanging -> mismatched ids on bulk-revoke fails idSetHash check.
+    const approved = await approve(ROOT, started.id, { password: PASSWORD });
+    expect(approved.status).toBe(200);
+    const ex = await exchange(REQ_ROOT, started.id, approved.json.code, started.verifier);
+    expect(ex.status).toBe(200);
+    const mismatchBulk = await call(ROOT.headers, 'POST', '/grants/bulk-revoke',
+      { ids: [ids[0]], dryRun: false, stepUpToken: ex.json.stepUpToken });
+    expect([mismatchBulk.status, mismatchBulk.json?.code]).toEqual([403, 'STEP_UP_REQUIRED']);
+    expect(mismatchBulk.json?.stepUp).toEqual(expect.objectContaining({ action: 'grant.bulk_revoke', targetId: wrongHash }));
+
+    // Performing the exchanged hand-off with the exact id set succeeds and marks the hand-off used.
+    const performed = await call(bearer(ex.json.actToken), 'POST', '/grants/bulk-revoke',
+      { ...ex.json.finalBody, stepUpToken: ex.json.stepUpToken });
+    expect(performed.status).toBe(200);
+    expect(performed.json?.idSetHash).toBe(expectedTargetId);
+    expect(performed.json?.rolledBack).toBe(false);
+    expect(performed.json?.skipped?.effective).toBe(2);
+    expect((performed.json?.results ?? []).map((r: any) => r.id).sort()).toEqual([...ids].sort());
+    expect((await handoffRow(started.id)).state).toBe('used');
+    expect(await grantExists(ids[0])).toBe(true);
+    expect(await grantExists(ids[1])).toBe(true);
   });
   test(X_VIA, async () => {
     const { actingVia } = require('../utils/actingVia');

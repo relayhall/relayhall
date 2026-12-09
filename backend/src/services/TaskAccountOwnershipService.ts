@@ -8,7 +8,7 @@ import { taskAuthoritySnapshot } from './TaskAuthoritySnapshot';
 import { authorizationRepository } from './AuthorizationRepository';
 import { auditService } from './AuditService';
 import { taskHistoryService, type TaskActor } from './TaskHistoryService';
-import { feedEventService } from './FeedEventService';
+import { feedEventService, type FeedEventInput } from './FeedEventService';
 import { isStoredLoginSessionKind } from '../utils/administratorSession';
 import { sessionIdleMs } from './LoginSessionService';
 import { ResourceContractError } from './ProjectResourceService';
@@ -99,7 +99,7 @@ class TaskAccountOwnershipService {
    * commits or rolls back.
    */
   async changeWithin(client: PoolClient, taskId: string, input: AccountOwnerChange, actor: TaskActor, standing?: GroupTransferStanding,
-    ledger: Record<string, unknown> | null = null) {
+    ledger: Record<string, unknown> | null = null, deferFeedEvents?: FeedEventInput[]) {
     const targetId = input.accountOwnerPrincipalId.toLowerCase();
     const expected = input.expectedAccountOwnerPrincipalId?.toLowerCase() ?? null;
     {
@@ -155,9 +155,11 @@ class TaskAccountOwnershipService {
           // Clause 9(f): kinds, member count, step-up and the admitting arm.
           ...groupTransferAuditFields(evidence) } }, client);
       await taskHistoryService.recordChange(taskId, task.title, 'accountOwnerPrincipalId', previous, targetId, actor.handle, actor.principalId, client);
-      await feedEventService.emit(client, { name: 'task.acl_changed', objectType: 'task', objectId: taskId,
+      const ownerAclEvent: FeedEventInput = { name: 'task.acl_changed', objectType: 'task', objectId: taskId,
         projectId: task.project_id, actorPrincipalId: actor.principalId, actorHandle: actor.handle,
-        ownerPrincipalId: previous, payload: {} });
+        ownerPrincipalId: previous, payload: {} };
+      if (deferFeedEvents) deferFeedEvents.push(ownerAclEvent);
+      else await feedEventService.emit(client, ownerAclEvent);
       return { taskId, accountOwnerPrincipalId: targetId, updatedAt: updated.rows[0].owner_revision, changed: true };
     }
   }

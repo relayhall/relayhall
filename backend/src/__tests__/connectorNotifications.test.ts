@@ -7,6 +7,18 @@ let rows: any[] = [];
 let chainAlive = true;
 const query = jest.fn(async (sql: string, args: any[]) => {
   if (!sql.includes('FROM feed_events')) throw new Error('Unexpected query in isolated fixture');
+  // Card bb88d00b round 2: the caller-facing feed admits IN its query. This
+  // isolated transport fixture stands in for that predicate with the same
+  // grant map the row-by-row double uses (the real predicate is proved on
+  // PostgreSQL by pageBeforeHideHubFeedLive's parity drill): the principal is
+  // the first list-scope parameter, the page size the last parameter.
+  if (sql.includes('ledger_head')) {
+    const principal = args[1];
+    const limit = args[args.length - 1];
+    const head = rows.reduce((max, row) => (BigInt(row.cursor) > BigInt(max) ? String(row.cursor) : max), '0');
+    const page = rows.filter(row => BigInt(row.cursor) > BigInt(args[0]) && grants.get(principal)?.has(row.object_id)).slice(0, limit);
+    return { rows: page.length > 0 ? page.map(row => ({ ledger_head: head, ...row })) : [{ ledger_head: head, cursor: null }] };
+  }
   return { rows: rows.filter(row => BigInt(row.cursor) > BigInt(args[0])).slice(0, args[1]) };
 });
 jest.mock('../db/connection', () => ({ pool: { query: (...args: any[]) => query(args[0], args[1]) } }));
@@ -32,6 +44,10 @@ jest.mock('../services/AuthorizationRepository', () => ({
   authorizationRepository: {
     authorizedIds: async (actor: any, _type: string, ids: string[]) =>
       new Set(ids.filter(id => grants.get(actor.principalId)?.has(id))),
+    listScope: (actor: any, type: string) => ({
+      type, from: 'fixture_scope', id: 'fixture_scope.id',
+      render: () => ({ sql: 'fixture_scope.reader = $x', params: [actor.principalId] }),
+    }),
   },
 }));
 import { ConnectorNotificationService } from '../services/ConnectorNotificationService';
@@ -99,10 +115,13 @@ test('real socket + canonical credential/route acceptance + feed hide another ac
   const a = await connect(issue('a')) as WebSocket;
   const b = await connect(issue('b')) as WebSocket;
   expect((await page(a, '3')).events.map((e: any) => e.objectId)).toEqual(['private-a', 'private-a']);
-  expect((await page(b, '3')).events.map((e: any) => e.objectId)).toEqual(['private-b']);
+  // Card bb88d00b: the frame cursor is the last event SENT (2), never the hidden
+  // row after it (3): no frame to b names a cursor of a row b may not read.
+  expect((await page(b, '2')).events.map((e: any) => e.objectId)).toEqual(['private-b']);
+  expect(inbox.get(b)!.some((frame: any) => frame.nextCursor === '3')).toBe(false);
   const resumed = await connect(issue('a'), '?cursor=1') as WebSocket;
   expect((await page(resumed, '3')).events.map((e: any) => e.cursor)).toEqual(['3']);
-  expect(query.mock.calls.every(([, args]) => args[1] === 200)).toBe(true);
+  expect(query.mock.calls.every(([, args]) => args[args.length - 1] === 200)).toBe(true);
 });
 
 test.each([
@@ -142,12 +161,19 @@ test('revoked delegation parent closes an existing socket', async () => {
   expect(await new Promise<number>(resolve => ws.once('close', resolve))).toBe(1008);
 });
 
-test('revoked object grant is reread; hidden events still advance recovery cursor without metadata', async () => {
+// Card bb88d00b replaced "hidden events still advance recovery cursor": a frame
+// cursor naming a hidden row's position depends on a row the client may not
+// read. The SOCKET still reads past the hidden row (its own position moves to
+// 1, so it is not re-read every tick); the client's cursor stays where it was.
+test('revoked object grant is reread; hidden events advance the socket, never the client cursor', async () => {
   grants.set('a', new Set(['private-a']));
   const ws = await connect(issue('a')) as WebSocket;
   await page(ws, '0');
   grants.get('a')!.clear(); rows = [event(1, 'private-a')];
-  expect((await page(ws, '1')).events).toEqual([]);
+  await until(() => (query.mock.calls.some(([, args]) => (args as unknown[])[0] === '1') ? true : undefined));
+  const sent = inbox.get(ws)!;
+  expect(sent.flatMap((frame: any) => frame.events)).toEqual([]);
+  expect(sent.some((frame: any) => frame.nextCursor === '1')).toBe(false);
 });
 
 test('credential revocation during an in-flight feed read refuses the resulting frame', async () => {

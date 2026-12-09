@@ -165,14 +165,15 @@ describe('GrantsPage', () => {
     const target = '5e5e5e5e-5e5e-4e5e-8e5e-5e5e5e5e5e5e';
     render(<GrantsPage />);
     await screen.findByText('Every resource of this type');
-    const identity = screen.getByLabelText('Identity') as HTMLSelectElement;
+    const identity = screen.getByLabelText('Identity') as HTMLButtonElement;
     const resourceType = screen.getByLabelText('Resource type') as HTMLSelectElement;
     const permission = screen.getByLabelText('Permission') as HTMLSelectElement;
-    const resourceId = screen.getByLabelText(/Specific resource ID/) as HTMLInputElement;
     const expires = screen.getByLabelText(/Expires/) as HTMLInputElement;
     const create = screen.getByRole('button', { name: 'Create grant' });
 
     await user.selectOptions(resourceType, 'service');
+    // E1237: a task or project grant picks its resource by name; a service grant keeps the id field.
+    const resourceId = screen.getByLabelText(/Specific resource ID/) as HTMLInputElement;
     await user.type(resourceId, target);
     fireEvent.change(expires, { target: { value: '2099-12-01T10:00' } });
     await user.click(create);
@@ -180,7 +181,7 @@ describe('GrantsPage', () => {
     const status = await screen.findByRole('status');
 
     // After the first grant the form still shows exactly what was entered.
-    expect(identity).toHaveValue(principal.id);
+    expect(identity.value).toBe(principal.id);
     expect(resourceType).toHaveValue('service');
     expect(permission).toHaveValue('read');
     expect(resourceId).toHaveValue(target);

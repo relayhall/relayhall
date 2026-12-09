@@ -115,6 +115,7 @@ export const SELECTOR_FORM_ADMISSIBILITY: Readonly<Record<GrantResourceType, Sel
   plugin: { forms: ['exact', 'all-of-type', 'all-except'], because: 'a Plugin carries no project coordinate' },
   blueprint: { forms: ['exact', 'all-of-type', 'all-except'], because: 'a Blueprint carries no project coordinate' },
   surface: { forms: ['exact'], because: 'AUTHZ amendment AZ-A5 clause 3' },
+  tool: { forms: ['exact', 'all-of-type', 'all-except'], because: 'a Tool connector carries no project coordinate' },
 };
 
 /** The seam placeholders a caller must substitute. `renderAuthoritySeam` is
@@ -992,6 +993,36 @@ export class AccessProfileService {
    * arm (094). Point/list parity is structural: both paths compose THIS
    * text.
    */
+  /** Non-correlated SELECT query for published profile rules of one `selectorForm` (shared with CTE list scopes). */
+  activeProfileRuleQuery(input: {
+    principalParam: string;
+    resourceType: GrantResourceType;
+    verbsParam: string;
+    selectorForm: 'all-of-type' | 'exact' | 'all-in-project' | 'all-except';
+    memberGroupsCte?: string;
+  }): string {
+    const groupIdsSql = input.memberGroupsCte
+      ? `SELECT group_id FROM ${input.memberGroupsCte}`
+      : `SELECT gm.group_id FROM group_members gm ` +
+        `JOIN principals mp ON mp.id = gm.account_principal_id AND mp.status = 'active' ` +
+        `WHERE gm.account_principal_id = ${input.principalParam}`;
+    const selectExpr = input.selectorForm === 'all-of-type'
+      ? '1'
+      : input.selectorForm === 'all-except'
+        ? 'apr.selector_ids'
+        : 'unnest(apr.selector_ids) AS id';
+    const extraGuard = (input.selectorForm === 'all-of-type' || input.selectorForm === 'all-except')
+      ? ` AND apr.resource_type <> 'surface'`
+      : '';
+    return `SELECT ${selectExpr} FROM access_profile_assignments apa ` +
+      `JOIN access_profiles ap ON ap.id = apa.profile_id AND ap.published_version_id IS NOT NULL ` +
+      `JOIN access_profile_rules apr ON apr.version_id = ap.published_version_id ` +
+      `WHERE ((apa.assignee_type = 'principal' AND apa.assignee_id = ${input.principalParam}) ` +
+      `OR (apa.assignee_type = 'group' AND apa.assignee_id IN (${groupIdsSql}))) ` +
+      `AND apr.resource_type = '${input.resourceType}' AND apr.verbs && ${input.verbsParam}::text[] ` +
+      `AND apr.selector_form = '${input.selectorForm}'${extraGuard}`;
+  }
+
   activeProfileCondition(
     paramOffset: number,
     options: { assumeMembership?: AssumedGroupMembership } = {},

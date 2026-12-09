@@ -15,7 +15,7 @@ export function verifierBannerText(arm: VerifierFailedArm, name: string | null):
     case 'none': return 'No usable Verifier: none set';
     case 'principal': return `No usable Verifier: ${who} is not active`;
     case 'chain': return `No usable Verifier: ${who} is disabled or has no live credential`;
-    case 'scope': return `No usable Verifier: ${who} lacks tasks:write`;
+    case 'scope': return `No usable Verifier: ${who} lacks tasks:verify or tasks:write`;
     case 'independence': return `No usable Verifier: ${who} is also the Assignee`;
     default: return 'No usable Verifier';
   }

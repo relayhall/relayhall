@@ -135,11 +135,12 @@ it('preserves the explicit internal structured-review role path', async () => {
   expect(auth).not.toHaveBeenCalled();
   expect(statements()).toContain('SELECT status FROM subtasks WHERE task_id = $1 ORDER BY id FOR UPDATE NOWAIT');
 });
-it('classifies only the original pure completed body as verify', () => {
+it('classifies only pure completed (with optional feedback) as verify', () => {
   for (const route of ['/tasks/' + id, '/TASKS/' + id + '/']) {
     expect(pointAuthorizationTarget('PATCH', route, { status: 'completed' })).toEqual({ type: 'task', identifier: id, action: 'verify' });
+    expect(pointAuthorizationTarget('PATCH', route, { status: 'completed', feedback: 'Verifier accept' })).toEqual({ type: 'task', identifier: id, action: 'verify' });
   }
-  for (const body of [{ status: 'todo' }, { status: 'completed', title: 'mixed' }, { status: 'completed', id }]) {
+  for (const body of [{ status: 'todo' }, { status: 'completed', title: 'mixed' }, { status: 'completed', feedback: 'ok', title: 'mixed' }, { status: 'completed', id }]) {
     expect(pointAuthorizationTarget('PATCH', '/tasks/' + id, body)).toEqual({ type: 'task', identifier: id, action: 'write' });
     expect(isTaskCompletionPatch(body)).toBe(false);
   }
@@ -180,4 +181,110 @@ it('the classifier matrix retains task and subtask review, planning and mixed wr
   expect(pointAuthorizationTarget('POST', '/tasks/reviewer/'+id+'/review')).toMatchObject({ action: 'verify' });
   expect(pointAuthorizationTarget('PATCH', '/tasks/'+id, { status: 'ideas' })).toMatchObject({ action: 'write' });
   expect(pointAuthorizationTarget('PATCH', '/tasks/'+id, { status: 'completed', notes: 'metadata' })).toMatchObject({ action: 'write' });
+});
+
+it('Q3c (E1417 option C): an appointed Main Connector\'s account control never substitutes for Verifier on Task or Subtask completion', async () => {
+  const accountControl = require('../services/AccountControlService');
+  // A Main Connector's account control answers its PARENT Account, never the acting principal.
+  const controlSpy = jest.spyOn(accountControl, 'taskAccountControl').mockResolvedValue(other);
+  try {
+    row.verifier_principal_id = other;
+    row.owner_principal_id = null;
+    await expect(manager.updateTask(id, { status: 'completed' }, actor)).rejects.toMatchObject({
+      status: 403, code: 'TASK_COMPLETION_FORBIDDEN',
+    });
+    expect(statements().some(sql => sql.startsWith('UPDATE tasks'))).toBe(false);
+
+    const { assertSubtaskCompletionAuthority } = require('../services/TaskCompletionAuthority');
+    const prevQuery = query.getMockImplementation()!;
+    query.mockImplementation(async (sql: string, values?: any[]) => {
+      if (sql.includes('FROM tasks WHERE id = $1 FOR UPDATE')) return { rows: [{ ...row }] };
+      if (sql.includes('FROM subtasks s')) return { rows: [{ id: '7', index: 0, status: 'review', note: null }] };
+      return prevQuery(sql, values);
+    });
+    await expect(manager.updateSubtaskStatusById(id, '7', 'completed', 'orchestrator', undefined, undefined, actor, false))
+      .rejects.toMatchObject({ status: 403, code: 'TASK_COMPLETION_FORBIDDEN' });
+    await expect(manager.updateSubtaskStatusById(id, '7', 'completed', 'orchestrator', undefined, undefined, actor, true))
+      .rejects.toMatchObject({ status: 403, code: 'TASK_COMPLETION_FORBIDDEN' });
+
+    // Assigned Verifier passes assertSubtaskCompletionAuthority when parent is review or in-progress (D-73) & subtask is review;
+    // non-open/non-review parent (e.g. todo) or non-review subtask gets 409 conflict even for assigned Verifier.
+    row.verifier_principal_id = pid;
+    auth.mockResolvedValue(new Set([id]));
+    await expect(assertSubtaskCompletionAuthority({ query } as any, row, actor, 'review')).resolves.toBeNull();
+    await expect(assertSubtaskCompletionAuthority({ query } as any, { ...row, status: 'in-progress' }, actor, 'review')).resolves.toBeNull();
+    await expect(assertSubtaskCompletionAuthority({ query } as any, row, actor, 'empty')).rejects.toMatchObject({
+      status: 409, code: 'SUBTASK_NOT_IN_REVIEW',
+    });
+    await expect(assertSubtaskCompletionAuthority({ query } as any, { ...row, status: 'todo' }, actor, 'review')).rejects.toMatchObject({
+      status: 409, code: 'SUBTASK_REVIEW_REQUIRES_TASK_REVIEW',
+    });
+  } finally {
+    controlSpy.mockRestore();
+  }
+});
+
+it('E1417 option C: the human Account Owner completes a Task and a Subtask directly, with or without a Verifier, from any open state', async () => {
+  const accountControl = require('../services/AccountControlService');
+  // A person acting for their own Account: account control answers the acting principal itself.
+  const controlSpy = jest.spyOn(accountControl, 'taskAccountControl').mockResolvedValue(pid);
+  const dispositionSpy = jest.spyOn(accountControl, 'recordAccountTaskDisposition').mockResolvedValue(undefined);
+  try {
+    const { assertSubtaskCompletionAuthority, humanAccountOwnerControl } = require('../services/TaskCompletionAuthority');
+    row.verifier_principal_id = null;
+    row.owner_principal_id = null;
+    row.status = 'todo';
+    auth.mockResolvedValue(new Set());
+    expect(await manager.updateTask(id, { status: 'completed' }, actor)).toMatchObject({ status: 'completed' });
+    expect(dispositionSpy).toHaveBeenCalledWith(expect.anything(), id, actor, pid, 'completed');
+    expect(auth).not.toHaveBeenCalled();
+    // Subtask: owner standing is returned for the caller to record, in any subtask/parent state.
+    await expect(assertSubtaskCompletionAuthority({ query } as any, { ...row, status: 'in-progress' }, actor, 'empty')).resolves.toBe(pid);
+    // completionMode owner (requireAccountControl) admits the person and records one disposition.
+    const prevQuery = query.getMockImplementation()!;
+    query.mockImplementation(async (sql: string, values?: any[]) => {
+      if (sql.includes('FROM tasks WHERE id = $1 FOR UPDATE')) return { rows: [{ ...row, status: 'in-progress' }] };
+      if (sql.includes('FROM subtasks s')) return { rows: [{ id: '7', index: 0, status: 'empty', note: null }] };
+      return prevQuery(sql, values);
+    });
+    jest.spyOn(manager as any, 'getTask').mockResolvedValue({ id, status: 'in-progress' });
+    for (const ownerMode of [false, true]) {
+      dispositionSpy.mockClear();
+      await expect(manager.updateSubtaskStatusById(id, '7', 'completed', 'orchestrator', undefined, undefined, actor, ownerMode))
+        .resolves.toBeDefined();
+      expect(dispositionSpy).toHaveBeenCalledWith(expect.anything(), id, actor, pid, 'completed', '7');
+    }
+    // An archived Task gives no owner shortcut; nor does a missing principal.
+    await expect(humanAccountOwnerControl({ query } as any, id, { ...actor, principalId: null })).resolves.toBeNull();
+    await expect(assertSubtaskCompletionAuthority({ query } as any, { ...row, archived_at: '2026-12-05' }, actor, 'review'))
+      .rejects.toMatchObject({ status: 403, code: 'TASK_COMPLETION_FORBIDDEN' });
+  } finally {
+    controlSpy.mockRestore();
+    dispositionSpy.mockRestore();
+  }
+});
+
+it('E1417 option C: a Main Connector with completionMode owner is refused with a clear 403 before any write', async () => {
+  const accountControl = require('../services/AccountControlService');
+  const controlSpy = jest.spyOn(accountControl, 'taskAccountControl').mockResolvedValue(other);
+  try {
+    const prevQuery = query.getMockImplementation()!;
+    query.mockImplementation(async (sql: string, values?: any[]) => {
+      if (sql.includes('FROM tasks WHERE id = $1 FOR UPDATE')) return { rows: [{ ...row }] };
+      if (sql.includes('FROM subtasks s')) return { rows: [{ id: '7', index: 0, status: 'review', note: null }] };
+      return prevQuery(sql, values);
+    });
+    // Even as the exact assigned Verifier, owner mode is not the Connector's act.
+    await expect(manager.updateSubtaskStatusById(id, '7', 'completed', 'orchestrator', undefined, undefined, actor, true))
+      .rejects.toMatchObject({ status: 403, code: 'TASK_COMPLETION_FORBIDDEN', message: expect.stringContaining('human Account Owner') });
+    expect(statements().some(sql => sql.startsWith('UPDATE subtasks'))).toBe(false);
+  } finally {
+    controlSpy.mockRestore();
+  }
+});
+
+it('Q3c: subtask status completion maps to verify while owner completionMode stays write for T12 handshake', () => {
+  expect(pointAuthorizationTarget('PATCH', '/tasks/' + id + '/subtasks/by-id/1/status', { status: 'completed' })).toMatchObject({ action: 'verify' });
+  expect(pointAuthorizationTarget('PATCH', '/tasks/' + id + '/subtasks/by-id/1/status', { status: 'completed', completionMode: 'owner' })).toMatchObject({ action: 'write' });
+  expect(pointAuthorizationTarget('PUT', '/tasks/' + id + '/subtasks/by-id/1', { completed: true })).toMatchObject({ action: 'verify' });
 });

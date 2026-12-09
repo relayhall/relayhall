@@ -24,6 +24,7 @@
 import { authenticatedFetch } from '../../utils/auth';
 import type { PluginInfo } from '../../types/plugin';
 import { parseDefaultConnector, type DefaultConnectorView } from '../../utils/knowledgeSourceRegistrationApi';
+import { parseDescriptorDigestion, type DescriptorDigestionSummary } from './knowledgeDigestion';
 
 const API = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -79,6 +80,7 @@ export interface RegistrationDetails {
  */
 export type UsableReason =
   | { basis: 'root' | 'administrator' | 'grant' | 'selector' }
+  | { basis: 'project'; projectId: string; projectName: string }
   | { basis: 'compartment'; projectId: string; projectName: string; operation: 'read' | 'write'; expiresAt: string | null; via: 'account' | 'group' };
 
 /** One source on the tab. `admin` is present only for an administrator's list, `usableBecause` only for the viewer's. */
@@ -92,6 +94,7 @@ export interface SourceRow {
   compartmentMode: string | null;
   categories: string[];
   compartments: string[];
+  digestion?: DescriptorDigestionSummary;
   usableBecause?: UsableReason[];
   admin?: {
     origin: RegistrationOrigin;
@@ -138,6 +141,7 @@ function strings(value: unknown): string[] { return Array.isArray(value) ? value
 function adminRow(raw: any): SourceRow {
   const owner = raw?.ownerPlane;
   const reg = raw?.registration;
+  const digestion = parseDescriptorDigestion(raw?.documents);
   return {
     id: str(raw?.id), name: str(raw?.name), slug: str(raw?.slug), description: str(raw?.description),
     inProcess: raw?.inProcess === true,
@@ -145,6 +149,7 @@ function adminRow(raw: any): SourceRow {
     compartmentMode: typeof raw?.compartmentMode === 'string' ? raw.compartmentMode : null,
     categories: strings(raw?.categories),
     compartments: strings(raw?.compartments),
+    ...(digestion ? { digestion } : {}),
     admin: {
       origin: raw?.registrationOrigin === 'services' || raw?.registrationOrigin === 'built-in' ? raw.registrationOrigin : 'by-hand',
       builtInDefault: raw?.builtInDefault === true,
@@ -196,7 +201,13 @@ function usableReasons(raw: unknown): UsableReason[] {
   const reasons: UsableReason[] = [];
   for (const entry of raw as any[]) {
     if (SIMPLE_BASES.has(entry?.basis)) reasons.push({ basis: entry.basis });
-    else if (entry?.basis === 'compartment' && typeof entry.projectId === 'string') {
+    else if (entry?.basis === 'project' && typeof entry.projectId === 'string') {
+      reasons.push({
+        basis: 'project',
+        projectId: entry.projectId,
+        projectName: str(entry.projectName),
+      });
+    } else if (entry?.basis === 'compartment' && typeof entry.projectId === 'string') {
       reasons.push({
         basis: 'compartment', projectId: entry.projectId, projectName: str(entry.projectName),
         operation: entry.operation === 'write' ? 'write' : 'read',
@@ -215,6 +226,7 @@ export function usableReasonText(reason: UsableReason, formatInstant: (value: st
     case 'administrator': return 'Your Account is an administrator';
     case 'grant': return 'An access grant on this source';
     case 'selector': return 'An access profile whose selector covers this source';
+    case 'project': return `Read access on Project ${reason.projectName}`;
     case 'compartment':
       return `Compartment ${reason.operation} on Project ${reason.projectName}${reason.via === 'group' ? ', through a Group' : ''}; `
         + (reason.expiresAt ? `until ${formatInstant(reason.expiresAt)}` : 'no expiry');
@@ -223,6 +235,7 @@ export function usableReasonText(reason: UsableReason, formatInstant: (value: st
 }
 
 function viewerRow(raw: any): SourceRow {
+  const digestion = parseDescriptorDigestion(raw?.documents);
   return {
     id: str(raw?.id), name: str(raw?.name), slug: str(raw?.slug), description: str(raw?.description),
     inProcess: raw?.inProcess === true,
@@ -230,6 +243,7 @@ function viewerRow(raw: any): SourceRow {
     compartmentMode: typeof raw?.compartment_mode === 'string' ? raw.compartment_mode : null,
     categories: strings(raw?.categories),
     compartments: strings(raw?.compartments),
+    ...(digestion ? { digestion } : {}),
     usableBecause: usableReasons(raw?.usableBecause),
   };
 }

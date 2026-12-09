@@ -1,0 +1,2402 @@
+name: CI (drills)
+
+# TIER 3 - THE MUTATION DRILLS (owner ruling E1230, drill cadence N2).
+#
+# Every red-proof drill: each control withdraws one guard in a disposable copy
+# and must redden exactly the tests it declares. A drill proves the STRENGTH OF
+# THE TESTS, not the behaviour of the product, and its answer changes only when
+# the mutated source, the tests or the drill change. So the drills run on a
+# cadence instead of on every candidate sha:
+#
+#   * nightly on the default branch (`schedule`, 20:30 UTC, ahead of the
+#     03:20-06:00 UTC runner quiet window);
+#   * on demand (`workflow_dispatch`);
+#   * on a push to `ci-drills/<name>`, which is how a PUBLIC CUT asks for one
+#     green drill run on its exact sha:
+#
+#         git push origin <sha>:refs/heads/ci-drills/<name>
+#
+# The live product suites stay in `ci-full.yml`, which still runs per sha.
+#
+# THE GATES IN FORCE (docs/ci.md, THE GUARD): internal releases need fast CI
+# plus the TST rehearsal, snapshot and read-back on the exact sha (E334); the
+# full tier is a non-blocking signal (E346). The PUBLIC CUT needs `ci-full.yml`
+# green AND one run of this file green on the public sha (E1230); failed jobs
+# may be re-run on that sha, each red log kept and classified (E1226).
+#
+# TRANSITION (E1230): until the drill-cadence slice is merged, the old full
+# tier on a sha means `ci-full.yml` AND one run of this file green on it.
+#
+# `ci.yml` ignores `ci-drills/**` for the same reason it ignores `ci-full/**`:
+# one ref, one workflow (see the triggers note in `ci-full.yml`).
+#
+# NOTHING IN THIS FILE IS CONDITIONAL BUT ONE PATTERN, the one `ci-full.yml`
+# describes (E1169, scripts/check-workflow-shape.py rules 9 and 12): its
+# trigger decides whether it runs; a red drill step does not stop the drills
+# after it and still fails its job; a red setup step (ids `setup_*`) stops the
+# job and skips every drill; the last step names every red or skipped step. A
+# red nightly is not silent: see docs/ci.md, "The drill tier", for who reads
+# it and who repairs it.
+on:
+  schedule:
+    - cron: '30 20 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - 'ci-drills/**'
+
+permissions:
+  contents: read
+
+jobs:
+
+  # DEFINITION ORDER IS LOAD ORDER: the longest jobs first (step minutes of
+  # runs 9114 and 9257), so the ones dispatched last are short. Every
+  # relayhall_ci service runs without durability (E1227), as in ci-full.yml.
+  drill_controls:
+    name: Mutation drills given a tier
+    # Machinery queue 9b761f09: eighteen drills ran in no tier, and four of them
+    # had rotted (anchors moved by a refactor, a timing ratio measured against
+    # an acquisition deadline that later grew, a developer's fixed container
+    # name). Each cheap green one now has a step here, on this job's own
+    # database; the two expensive ones stay on demand (docs/ci.md, "Drills
+    # outside both tiers"). The compiled-process drill that needs a FRESH
+    # database runs first. The two drills that bring their own databases run
+    # in board_drill_controls, so neither job comes near its budget. The
+    # Connector ring drill (about 46 minutes, pytest only, no database) runs
+    # in blueprint_controls: with it this job measured 126 to 139 minutes and
+    # full-tier run 7601 reached the 150-minute timeout in its last step.
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    # Measured: 95-103 min with the compiled-process drills, which take about a
+    # minute and stay per sha in ci-full.yml as compiled_process_drills.
+    # Machinery queue 9b761f09 (run 9419): the job had grown to about 175 min
+    # on the full-tier runner and was killed at its 150; five of its connector
+    # steps run in drill_controls_connector, defined next. What stays measured
+    # 93 min there, plus the planner cost drill (about 5): about 98.
+    timeout-minutes: 210
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The disposable-copy drills copy the committed tree; the history is
+          # fetched so a copy is the same tree a developer's checkout holds.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      # The disposable-copy mutation drills: each control edits one anchor in
+      # a copy of the tree and must redden exactly its declared tests.
+      - id: gate_default_verifier_mutation_controls_41e24358
+        name: Default Verifier mutation controls (41e24358)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/default-verifier-mutations.py --output-dir "$proof_dir/receipts"
+      - id: gate_group_owner_tier_mutation_controls_ee81ee0f
+        name: Group owner tier mutation controls (ee81ee0f)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/group-owner-mutations.py --output-dir "$proof_dir/receipts"
+      - id: gate_group_ownership_transfer_mutation_controls
+        name: Group ownership transfer mutation controls (311229fd)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/group-ownership-transfer-mutations.py --output-dir "$proof_dir/receipts"
+      - id: gate_group_principal_mutation_controls_20f40e40
+        name: Group principal mutation controls (20f40e40)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/group-principal-mutations.py --output-dir "$proof_dir/receipts"
+      - id: gate_group_owner_hub_mutation_controls_a9b1e69c
+        name: Group owner hub mutation controls (a9b1e69c)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/group-owner-hub-mutations.py --output-dir "$proof_dir/receipts"
+      - id: gate_non_uuid_path_id_mutation_controls_bc847bd0
+        name: Non-UUID path id mutation controls (bc847bd0)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/non-uuid-path-id-mutations.py --out "$proof_dir/receipts" --live
+      # The in-place mutation drills: each edits a file of this throwaway
+      # checkout, runs its suites and restores it; nothing else writes the
+      # checkout while they run.
+      - id: gate_project_scoped_authorization_mutation
+        name: Project-scoped authorization mutation controls (RH-AZ.PROJ-a)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node ./node_modules/.bin/tsx scripts/az-proj-mutation-drill.ts
+      - id: gate_dashboard_authorization_mutation_controls
+        name: Dashboard authorization mutation controls (72258a60)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node ./node_modules/.bin/tsx scripts/dashboard-authorization-mutation-drill.ts
+      - id: gate_first_run_administrator_and_role_act
+        name: First-run administrator and role act mutation controls (27322abb)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node ./node_modules/.bin/tsx scripts/first-run-mutation-drill.ts
+      - id: gate_mint_target_authorization_mutation_controls
+        name: Mint target authorization mutation controls (45e7110a)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node ./node_modules/.bin/tsx scripts/mint-target-authorization-mutation-drill.ts
+      - id: gate_liveness_bookkeeping_bound_mutation_controls
+        name: Liveness bookkeeping bound mutation controls (8491557e)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node ./node_modules/.bin/tsx scripts/presence-write-bound-mutation-drill.ts
+      # Card 9b761f09 (the beta.109 review): the planner-cost gate's own
+      # controls. Each control puts one cost regression back (the arm per Task
+      # row, the text candidate filter, an arm that admits any Task, a filter
+      # that takes any letter case) in a copy of the tree and must redden
+      # exactly its declared tests of the live suite, which also runs once in
+      # live_gates (npm run test:authorization-planner-cost).
+      # Machinery queue 9b761f09 (V-96): the drill brings its own database (a
+      # fresh migrated template, one copy per run; the job database is put
+      # back at the end), so earlier drills' rows no longer move its plans and
+      # it no longer has to run last.
+      - id: gate_task_authorization_planner_cost_mutation
+        name: Task authorization planner cost mutation controls (9b761f09)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: python3 ../scripts/authorization-planner-cost-mutations.py --output-dir "$(mktemp -d)/proof"
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job drill_controls
+
+  drill_controls_connector:
+    name: Connector and Shepherd mutation drills
+    # Machinery queue 9b761f09 (ci-drills run 9419, job 29870): drill_controls
+    # needed about 175 minutes on the full-tier runner, whose own limit kills a
+    # job at 150 whatever timeout-minutes says (docs/ci.md, "Time limits"). Its
+    # wake protocol 2, verification modes, Shepherd run, Connector holds H1 and
+    # hold enrolment H2 steps moved here whole, in the same order, with the same
+    # setup steps on a database of their own (H1 asks for a fresh one). The
+    # planner cost drill stays last in drill_controls; it now brings its own
+    # database, so it could run anywhere in that job. Run 9419
+    # measured the first three at 19.2, 19.7 and 10.4 min and H1 at about 41 s
+    # per control (9 of 32 in 8 min before the kill).
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    # Estimated: about 86 min: 19.2 + 19.7 + 10.4 measured in run 9419, H1 about 24
+    # (41 s x 32 controls), H2 about 12 (local 6.95 x the 1.7 ratio of VM and
+    # Shepherd), setup under 1: max(2 x 86, 86 + 30) = 172.
+    timeout-minutes: 180
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The disposable-copy drills copy the committed tree; the history is
+          # fetched so a copy is the same tree a developer's checkout holds.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      # Owner ruling E462 (universal harness connector design, section 6): wake
+      # protocol 2. Each control withdraws one guard (the verify and stuck
+      # predicates, their per-kind withdrawal and dedupe, the protocol-1 gate,
+      # the own-work guard, the outcome frame) in a copy of the tree and must
+      # redden exactly its declared tests of the live suite, which also runs
+      # once in live_gates (npm run test:connector-notifications).
+      - id: gate_wake_protocol_2_kinds_and_outcome_mutation
+        name: Wake protocol 2 kinds and outcome mutation controls (E462 S4)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: python3 ../scripts/connector-wake-kinds-mutations.py --output-dir "$(mktemp -d)/proof"
+      # Owner ruling E462 S4b: each control withdraws one verification-mode
+      # guard (setter, timing, finish, claim, the verifier-agent arm, G(Task),
+      # the legacy arm, the wake) in a copy of the tree and must redden exactly
+      # its declared tests of the live suite, which also runs once in
+      # live_gates (npm run test:verification-modes).
+      - id: gate_verification_modes_mutation_controls_e462
+        name: Verification modes mutation controls (E462 S4b)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: python3 ../scripts/verification-modes-mutations.py --output-dir "$(mktemp -d)/proof"
+      # TRM Shepherd execution delta v2 (E1190/E1194, C1, Verifier V-53 B1): each
+      # control withdraws one Shepherd run guard (the arm's parent and holder
+      # checks, the NULL ceiling refusal in the arm and at mint, the narrowed
+      # ceiling, the act cap's /roles and roleProfiles refusals, the re-arm from
+      # stuck, C1's claimed-To-Do refusal and the Agent-life bound) in a copy of
+      # the tree and must redden exactly its declared tests of the census and the
+      # live suite, which also run once in ci-full (npm run test:shepherd-run).
+      - id: gate_shepherd_run_mutation_controls_e1190_s4
+        name: Shepherd run mutation controls (E1190 S4)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: python3 ../scripts/shepherd-run-mutations.py --output-dir "$(mktemp -d)/proof"
+      # Owner ruling E492 (Budgets, slice H1): each control withdraws one guard
+      # (the gate, the classifier and its census, the Agent-mint refusal, the
+      # connector predicate, agents-only, expiry, the memo, fail open, the
+      # one-Account batch, the holder-only clear, the release session, standing
+      # and step-up, the release window, the hub and owner-queue exclusions, the
+      # Timeline reader) in a copy of the tree and must redden exactly its
+      # declared tests of the live suite and the classifier census, which also
+      # run once in live_gates (npm run test:connector-holds).
+      - id: gate_connector_holds_mutation_controls_e492_h1
+        name: Connector holds mutation controls (E492 H1)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: python3 ../scripts/connector-holds-mutations.py --output-dir "$(mktemp -d)/proof"
+      # Owner ruling E492 (Budgets, slice H2): each control withdraws one guard
+      # (holds:write carried alone and never on an Agent, the hold Connector's
+      # fixed scopes, the holder check, its exemption, the enrolment step-up,
+      # viewer refusal and one live enrolment, leaving, the one-Account reads,
+      # the holder's own release windows, the observation writer, the retention
+      # prune, the scope census) in a copy of the tree and must redden exactly
+      # its declared tests of the live suite and the holds:write census, which
+      # also run once in live_gates (npm run test:connector-holds).
+      - id: gate_connector_hold_enrolment_mutation_controls
+        name: Connector hold enrolment mutation controls (E492 H2)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: python3 ../scripts/connector-hold-enrolment-mutations.py --output-dir "$(mktemp -d)/proof"
+      - id: gate_connector_selectability_clearing_mutation_controls
+        name: Connector selectability clearing mutation controls (SD-C2b)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          MUTATION_OUT="$proof_dir/receipts" python3 ../scripts/connector-selectability-clearing-mutations.py
+      - id: gate_content_consent_acts_mutation_controls
+        name: Content consent acts mutation controls (82ac79c4 CC-2)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/content-consent-acts-mutations.py --output-dir "$proof_dir/receipts"
+      - id: gate_invoker_disclosure_mutation_controls
+        name: Invoker disclosure mutation controls (7ad3f3f0)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/invoker-disclosure-mutations.py --output-dir "$proof_dir/receipts"
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job drill_controls_connector
+
+  connector_ring_controls:
+    name: Connector ring mutation drill
+    # E1227 (30 Nov 2026): the longest single step in the repository (79.5 min
+    # of the 91.5 min blueprint_controls took in run 9257) has a job of its own,
+    # defined first so it starts first. It reads no database; the PostgreSQL
+    # service and readiness gate are the shape every full-tier job keeps
+    # (ciPostgresReadiness.test.ts).
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    # Measured: 45-48 min (October), 79.5 min (run 9257): max(2 x 80, 80 + 30) = 160.
+    timeout-minutes: 180
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The migration-ledger gate resolves a BASELINE commit and fails
+          # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
+          # no `origin/main` and no first parent, so the deletion and
+          # append-only controls would have nothing to compare against. A
+          # warning-and-skip is not a safety control, so the history it needs
+          # is fetched instead of the control being softened.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      # Runner service health is supplemental: this job must independently pass
+      # the TCP/query readiness gate before loading schema or running any tests.
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        # A shared, bounded gate keeps two successful queries two seconds apart.
+        # Slow first boot is allowed up to 180s; failures retain safe diagnostics.
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      # Owner ruling E462 S5: the connector's ring (cli/relayhall_connector_ring.py).
+      # It moved from drill_controls, which it pushed past its 150-minute
+      # timeout (full-tier run 7601), to blueprint_controls, and from there
+      # (E1227) to this job of its own. It reads no database, so its place in
+      # a job changes no other step's database state; it runs first, on the
+      # clean checkout.
+      # Each control withdraws one guard (the acknowledgement, the receive-only
+      # rule, the local policy, the Agent per run, the run's MCP isolation,
+      # publisher trust, the own-work guard, supervision, the secret strip) in
+      # a copy of cli/ and must redden exactly its declared tests of the ring,
+      # census and task suites, by an assertion. pytest only; no database.
+      - id: gate_connector_ring_mutation_controls_e462_s5
+        name: Connector ring mutation controls (E462 S5)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        run: |
+          python3 -c 'import pytest' 2>/dev/null || pip install --quiet --break-system-packages pytest
+          python3 ../scripts/connector-ring-mutations.py --output-dir "$(mktemp -d)/proof" --jobs 2
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job connector_ring_controls
+
+  change_request_target_drill:
+    name: Universal change request target mutation controls (T2)
+    # E1230: the T2 change-request target mutation controls, the second longest
+    # single step (64.7 min in run 9257, 83 in run 9114), in a job of their own.
+    # Measured: 65-83 min: max(2 x 83, 83 + 30) = 166.
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    timeout-minutes: 180
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The migration-ledger gate resolves a BASELINE commit and fails
+          # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
+          # no `origin/main` and no first parent, so the deletion and
+          # append-only controls would have nothing to compare against. A
+          # warning-and-skip is not a safety control, so the history it needs
+          # is fetched instead of the control being softened.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      # Runner service health is supplemental: this job must independently pass
+      # the TCP/query readiness gate before loading schema or running any tests.
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        # A shared, bounded gate keeps two successful queries two seconds apart.
+        # Slow first boot is allowed up to 180s; failures retain safe diagnostics.
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      # The seventeen controls of the T2 drill, each red at exactly its declared
+      # tests: the target principal, a revoked credential's holder and a
+      # warrant's holder deciding; an operator giving an elevated role; the
+      # status seam's session revoke, its lapse and its direct door dropped;
+      # the root-only identity targets decided by an administrator; the role
+      # and warrant stale checks dropped; a role narrowed sideways; a warrant
+      # cap widened; a pin loosened by request; a user asking a role on its own
+      # Connector; the role not published after COMMIT; the warrant losing the
+      # decision's step-up; and principal.create losing the decision ledger.
+      # Slice S5's thirty-one controls, each measured on the object section's
+      # own suite: the decider's reach on the object unchecked per target, the
+      # decider's session facts replaced, the principal a change names deciding
+      # it, forged or foreign decision evidence on both seams that accept it,
+      # the Group arms of a Project's owner, the new Report executor's three
+      # refusals, the filing standing and grantee, the access audit row, the
+      # opening-only visibility, both stale checks, and E311 on both routes.
+      - id: gate_universal_change_requests_mutation_controls
+        name: 'Universal change requests: mutation controls (e97e65ea T2)'
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/change-request-target-mutations.py --output-dir "$proof_dir/receipts"
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job change_request_target_drill
+
+  mutation_controls_authority:
+    name: Inheritance, mint ceiling, access request and owner-only gate mutation controls
+    # E1227 (30 Nov 2026): one of the three parts of the former mutation_controls
+    # (29 steps; about 130 min in run 9257 and killed at 150 in run 9300). The
+    # parts were balanced on the step minutes of run 9257, the last complete
+    # run, to about 45 min each. Every drill drives its own suite under mutation
+    # and reads no rows another gate wrote, so each part starts from its own
+    # freshly migrated database and keeps the relative order the steps held.
+    #
+    # Measured in run 9257: 23.2 + 3.7 + 7.1 + 11.8 = 46 min; run 9300 (busy host)
+    # took 74 min for the first two alone, so about 115 min busy (estimate).
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    timeout-minutes: 240
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The migration-ledger gate resolves a BASELINE commit and fails
+          # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
+          # no `origin/main` and no first parent, so the deletion and
+          # append-only controls would have nothing to compare against. A
+          # warning-and-skip is not a safety control, so the history it needs
+          # is fetched instead of the control being softened.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      # Runner service health is supplemental: this job must independently pass
+      # the TCP/query readiness gate before loading schema or running any tests.
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        # A shared, bounded gate keeps two successful queries two seconds apart.
+        # Slow first boot is allowed up to 180s; failures retain safe diagnostics.
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      - id: gate_project_to_task_inheritance_semantic
+        name: Project to Task inheritance semantic controls
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/project-task-inheritance-mutations.py --output-dir "$proof_dir/receipts"
+      # Card 785e1eed P1-C. Eight controls widen the mint ceiling past the live
+      # predicate (three in the live arm, three in the algebra arm, two by
+      # dropping a half of the filing check) and one narrows it back to the
+      # pre-repair algebra; each must redden exactly its declared tests.
+      - id: gate_agent_mint_ceiling_mutation_controls
+        name: Agent mint ceiling mutation controls (785e1eed)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/mint-ceiling-mutations.py --output-dir "$proof_dir/receipts"
+      # Card 785e1eed P1-B (AZ-A9 grant requests). Twelve controls each withdraw
+      # one rule the amendment's clauses bind - the inert grantee, ALREADY_HELD,
+      # the approved expiry, the decider ceiling, the bearer-only plane, the
+      # administrator-or-root decider, the admin-verb closure, both terminal
+      # writers' revocation, the phase arm, the narrowing rule and (E43 Q1) the
+      # administrator arm on every kind - and each must redden exactly its
+      # declared tests of the live suite. P1-B-2 (clause 13) adds the credential
+      # suite's controls: the executor and decide ceilings, the collect binding,
+      # the scope closures, the scope narrowing, the terminal revoke, the secret
+      # kept out of the ledger, ALREADY_HELD and the decider arm.
+      - id: gate_grant_and_credential_request_mutation
+        name: Grant and credential request mutation controls (785e1eed P1-B, P1-B-2)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          export proof_dir="$(mktemp -d)"
+          python3 ../scripts/ci-run-all.py \
+            'python3 ../scripts/access-request-mutations.py --output-dir "$proof_dir/receipts"' \
+            'python3 ../scripts/access-request-mutations.py --suite credential --output-dir "$proof_dir/credential-receipts"'
+      # Card b5c83682 (LENSES-c c1-B; design delta G.2 drill 11): every control
+      # of the owner-only gates and the manager lens ships a mutation that
+      # reddens it alone - the scope rules' order, each gate's predicate order
+      # and its owner-only standing, the step-up bindings, the row locks, the
+      # lens's fragment and its absent key - each of which must redden exactly
+      # its declared tests of the live, register, seam and lens suites, in a
+      # disposable copy, with a closing baseline and a fingerprinted source.
+      - id: gate_owner_only_gates_mutation_controls_b5c83682
+        name: Owner-only gates mutation controls (b5c83682)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/lenses-gates-mutations.py --output-dir "$proof_dir/receipts"
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job mutation_controls_authority
+
+  board_drill_controls:
+    name: Board-wide mutation drills on their own databases
+    # Machinery queue 9b761f09: the Access Explorer and the Notifications and
+    # Timeline drills read board-wide state, so each migrates a fresh template
+    # database and starts every live run on a fresh copy of it, restoring this
+    # job's database at the end (docs/ci.md). On the shared database the Access
+    # Explorer runs grew slower one after another and pushed drill_controls
+    # past its 150 minutes (full-tier run 6440); together they are about 50
+    # minutes, so they have this job to themselves.
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    # Measured: 61-80 min (runs 9011, 9114, 9257).
+    timeout-minutes: 180
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The disposable-copy drills copy the committed tree; the history is
+          # fetched so a copy is the same tree a developer's checkout holds.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      - id: gate_access_explorer_mutation_controls_1e56dbef
+        name: Access Explorer mutation controls (1e56dbef)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/access-explorer-mutations.py --output-dir "$proof_dir/receipts"
+      - id: gate_notifications_and_timeline_mutation_controls
+        name: Notifications and Timeline mutation controls (5854f0d6)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/notifications-timeline-mutations.py --output-dir "$proof_dir/receipts"
+      - id: gate_action_center_queue_for_agents_mutation
+        name: Action Center queue for agents mutation controls (E467)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/action-items-owner-mutations.py --output-dir "$proof_dir/receipts"
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job board_drill_controls
+
+  knowledge_console_controls:
+    name: Knowledge search console mutation drill
+    # Machinery queue 9b761f09: the console drill (about 105 controls, growing
+    # to about 116, roughly 56 minutes of work on its own) left
+    # mutation_controls at 135 of its 150 minutes, so it has this job to
+    # itself. It already migrates a fresh template database and restores this
+    # job's database at the end (docs/ci.md), so moving it changes nothing it
+    # reads.
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    # Measured: 61-70 min (runs 9011, 9114, 9257).
+    timeout-minutes: 150
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The drill copies the committed tree; the history is fetched so a
+          # copy is the same tree a developer's checkout holds.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      - id: setup_frontend_deps
+        name: Install the frontend for the Knowledge search console drill (F14 1fd5de08)
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      # Card 1fd5de08, line 1 (owner ruling E428). 90 controls, each of
+      # which must redden exactly its declared tests of the console's live suite
+      # or its six vitest suites: the source list, the search fan-out and the
+      # get route each without the selector arm; the page filtering results on
+      # the client; the explain view dropping the score; the coverage lines
+      # dropping an unavailable source; one per class of the shared failure map;
+      # and (KV-1, d1063d31) every place note bytes meet the DOM: the side
+      # panel's and the full page's Raw views and loading fallbacks as markup,
+      # no sanitiser, handlers kept, the URL rule dropped, code and diagram
+      # source unescaped, a diagram inlined, no output pass, either side of the
+      # frame protocol accepting any sender, the full-page link unencoded and a
+      # reference link for any id; and (round 3c) 59 more, one per place
+      # the page, the panel, the console results and the Notes explorer show
+      # note or source text, rendered as markup. Every mutant must type-check.
+      # The frontend installed above serves the vitest half.
+      - id: gate_knowledge_search_console_mutation_controls
+        name: Knowledge search console mutation controls (F14 1fd5de08)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-console-mutations.py --output-dir "$proof_dir/receipts"
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job knowledge_console_controls
+
+  change_request_drills:
+    name: Change request, Main key seeding and note erasure mutation controls
+    # E1230: the T1 change-request, RF-4 Main key seeding and note erasure
+    # mutation controls, from live_gates_targets. Measured in run 9114:
+    # 32.1 + 21.1 + 5.3 = 59 min: max(2 x 59, 59 + 30) = 118.
+    # Re-measured on the full-tier runner in run 9915 job 34519: 66.9 + 46.0 =
+    # 112.9 min before c1694c88 (~125 min total) -> 240 min per E1225 rule.
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    timeout-minutes: 240
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The migration-ledger gate resolves a BASELINE commit and fails
+          # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
+          # no `origin/main` and no first parent, so the deletion and
+          # append-only controls would have nothing to compare against. A
+          # warning-and-skip is not a safety control, so the history it needs
+          # is fetched instead of the control being softened.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      # Runner service health is supplemental: this job must independently pass
+      # the TCP/query readiness gate before loading schema or running any tests.
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        # A shared, bounded gate keeps two successful queries two seconds apart.
+        # Slow first boot is allowed up to 180s; failures retain safe diagnostics.
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      # The six controls of the change-request drill, each red at exactly its
+      # declared tests: the change arm removed, a self-decision admitted, a
+      # second step-up consumed, the ELSE arm changed, the E299 F3 filter
+      # dropped, and the KNOWLEDGE_NOT_EXPORTED re-check at decide dropped.
+      - id: gate_universal_change_requests_mutation_controls
+        name: 'Universal change requests: mutation controls (e97e65ea T1)'
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/change-request-mutations.py --output-dir "$proof_dir/receipts"
+      - id: gate_rf_4_main_key_seeding_mutation_controls
+        name: 'RF-4 Main key seeding mutation controls (93b9683b)'
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          export proof_dir="$(mktemp -d)"
+          python3 ../scripts/ci-run-all.py \
+            'python3 ../scripts/main-key-seeding-mutations.py --output-dir "$proof_dir/seeding-receipts"' \
+            'python3 ../scripts/main-key-seeding-mutations.py --suite resolver --output-dir "$proof_dir/resolver-receipts"' \
+            'python3 ../scripts/main-key-seeding-mutations.py --suite narrowing --output-dir "$proof_dir/narrowing-receipts"'
+      - id: gate_knowledge_note_erasure_target_mutation
+        name: 'Knowledge note erasure target: mutation controls (c1694c88)'
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-note-erase-mutations.py --output-dir "$proof_dir/receipts"
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job change_request_drills
+
+  mutation_controls_knowledge:
+    name: Knowledge page and write door mutation controls
+    # E1227 (30 Nov 2026): one of the three parts of the former mutation_controls
+    # (29 steps; about 130 min in run 9257 and killed at 150 in run 9300). The
+    # parts were balanced on the step minutes of run 9257, the last complete
+    # run, to about 45 min each. Every drill drives its own suite under mutation
+    # and reads no rows another gate wrote, so each part starts from its own
+    # freshly migrated database and keeps the relative order the steps held.
+    #
+    # Measured in run 9257: 1.9 + 17.5 + 11.6 + 7.1 + 8.6 = 47 min; run 9300 (busy
+    # host) took 38 and 21+ min for the Sources and Access tabs, so about 100 min busy
+    # (estimate).
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    timeout-minutes: 210
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The migration-ledger gate resolves a BASELINE commit and fails
+          # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
+          # no `origin/main` and no first parent, so the deletion and
+          # append-only controls would have nothing to compare against. A
+          # warning-and-skip is not a safety control, so the history it needs
+          # is fetched instead of the control being softened.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      # Runner service health is supplemental: this job must independently pass
+      # the TCP/query readiness gate before loading schema or running any tests.
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        # A shared, bounded gate keeps two successful queries two seconds apart.
+        # Slow first boot is allowed up to 180s; failures retain safe diagnostics.
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      # Card 40e0e542. Seven controls, each of which must redden exactly its
+      # declared tests of the unit, pin, live and Knowledge page suites: drop
+      # the archive subtraction; forward includeArchive to the source as a
+      # field; let archiveCategories escape the declared categories; change the
+      # selector schema without moving its sha256 pin; and the rider's three -
+      # make the scope sentence unconditional; drop the opt-in from the search
+      # ledger; remove the page's fix for a tick made before the principal
+      # read resolves. The page suite is vitest, so the frontend is installed.
+      - id: setup_frontend_deps
+        name: Install the frontend for the default search scope drill (40e0e542)
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - id: gate_knowledge_default_search_scope_mutation
+        name: Knowledge default search scope mutation controls (40e0e542)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-default-scope-mutations.py --output-dir "$proof_dir/receipts"
+      # F14 Knowledge pages, slice F14-3a (E497). Twenty controls, each of which must
+      # redden exactly its declared tests of the live suite, the fast suite or the
+      # two vitest suites: the login-session guard, the administrator question and
+      # the principal requirement dropped; every session reading the estate; a
+      # hidden source answering a different 404; the own-Account filter dropped from
+      # the search figures and from the get figures; the window dropped from each;
+      # an answer with dropped invalid results unclassed; a source refusal counted
+      # as an outage; a get nobody dialled counted as a failure; a row field beside
+      # the aggregates; a registered source listed as registered by hand; the
+      # channel bearer in the body; and, in the page, a person who is not an
+      # administrator shown an error, the owner-plane read moved to the Services
+      # list, an unhealthy plugin linked, a refusal called an outage and the
+      # tabpanel labelled by the wrong tab. The frontend installed above serves the
+      # vitest half.
+      - id: gate_knowledge_sources_tab_mutation_controls_f14
+        name: Knowledge Sources tab mutation controls (F14-3a)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-source-pages-mutations.py --output-dir "$proof_dir/receipts"
+      # F14 Knowledge pages, slice F14-3b (E497, choice C4: a new read authority).
+      # One control per guard of the Access tab read, each of which must redden
+      # exactly its declared tests of the live suite, the fast suite or the two
+      # vitest suites: the machine-credential refusal, a bearer never reading the
+      # administrator view and its Account's status (E548), the services:read
+      # ceiling, the caller's own point read of the source, the owner tier's
+      # owner-source basis and its enumeration, the resolved principal, the
+      # administrator question, the change-request owner tier, the owner's own
+      # source set and the filing door's service read, the identical 404 and the
+      # empty answer for no standing; what an owner never receives; each condition
+      # of the exporter's delivery filter; the stale and exported marks; and, in
+      # the page, who is shown the tab and asked, the request button outside the
+      # export, the board source and the dialog's starting compartment. The
+      # frontend installed above serves the vitest half.
+      - id: gate_knowledge_access_tab_mutation_controls_f14
+        name: Knowledge Access tab mutation controls (F14-3b)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-source-access-mutations.py --output-dir "$proof_dir/receipts"
+      # F14 Knowledge pages, slice F14-3c (E497 sections 3.1 and 3.4). One control
+      # per guard of the status panel's recorded figures, each of which must
+      # redden exactly its declared tests of the live suite, the fast suite or
+      # the vitest suites: the session-or-bearer refusal, the estate for an
+      # administrator session only (never a bearer), the bearer's own principal
+      # and its resolved chain, the services:read ceiling, the own
+      # filter of each statement, the UTC window, the refusal outside the share,
+      # the null share, the caller's own source set, the aggregate-only select
+      # list and, in the panel, the read only on opening, the audience as the
+      # core answered and the refusal apart.
+      - id: gate_knowledge_recorded_figures_mutation_controls
+        name: Knowledge recorded figures mutation controls (F14-3c)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-statistics-mutations.py --output-dir "$proof_dir/receipts"
+      # NM D-2 (card 0a42b17d). One control per guard the D-2 write door adds to the
+      # core, each of which must redden exactly its declared tests of the door's
+      # fast or live suite: a Report or Task link read without the caller's scope
+      # ceiling or without its object authority, the cited revisions, the
+      # same-source note link, the two link lists, the source-minted token and the
+      # bare handle, the relay of links, nonce and retire, the body and JSON
+      # bounds, the via claim (login session, CLI session, Agent), and the pre-D-2
+      # door a source gets until its descriptor declares door_revision 2 (its body
+      # and request bounds, its field refusals, no via, the descriptor value and
+      # the one predicate).
+      - id: gate_knowledge_write_door_d_2_mutation_controls
+        name: Knowledge write door D-2 mutation controls (0a42b17d)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-write-door-mutations.py --output-dir "$proof_dir/receipts"
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job mutation_controls_knowledge
+
+  mutation_controls_interface:
+    name: Interface, plugin, Blueprint document and lens mutation controls
+    # E1227 (30 Nov 2026): one of the three parts of the former mutation_controls
+    # (29 steps; about 130 min in run 9257 and killed at 150 in run 9300). The
+    # parts were balanced on the step minutes of run 9257, the last complete
+    # run, to about 45 min each. Every drill drives its own suite under mutation
+    # and reads no rows another gate wrote, so each part starts from its own
+    # freshly migrated database and keeps the relative order the steps held.
+    #
+    # Measured in run 9257: 37 min without the Steward grant arm drill, which
+    # has no complete timing yet (estimate 10); about 95 min busy (estimate). The UI
+    # refinement drill clones the clean checkout, so it still runs first after
+    # the frontend install.
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    timeout-minutes: 210
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The migration-ledger gate resolves a BASELINE commit and fails
+          # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
+          # no `origin/main` and no first parent, so the deletion and
+          # append-only controls would have nothing to compare against. A
+          # warning-and-skip is not a safety control, so the history it needs
+          # is fetched instead of the control being softened.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      # Runner service health is supplemental: this job must independently pass
+      # the TCP/query readiness gate before loading schema or running any tests.
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        # A shared, bounded gate keeps two successful queries two seconds apart.
+        # Slow first boot is allowed up to 180s; failures retain safe diagnostics.
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      # The vitest half of the UI refinement, Settings identity UI, Map plane,
+      # Authority edit frontend, Task activity, Sidebar widget grow and Lens
+      # contract drills reads the frontend's own dependencies.
+      - id: setup_frontend_deps
+        name: Install the frontend for the interface drills (9b761f09)
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      # Machinery queue 9b761f09: two vitest-only lane drills that sat in no
+      # tier and rotted unseen (a literal test count; anchors that moved). The
+      # UI drill clones the clean checkout and must run before any step could
+      # leave a file in it; each control must redden exactly its declared test
+      # and the source is fingerprinted before and after. No database.
+      - id: gate_ui_refinement_mutation_controls_9b761f09
+        name: UI refinement mutation controls (9b761f09)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/ui-refinement-mutations.py --source .. --output "$proof_dir/ui-refinement"
+      - id: gate_settings_identity_ui_mutation_controls
+        name: Settings identity UI mutation controls (9b761f09)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/ui-settings-mutations.py --source .. --output "$proof_dir/ui-settings"
+      - id: gate_map_plane_mutation_controls_9b761f09
+        name: Map plane mutation controls (9b761f09)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        run: python3 ../scripts/test-map-plane-mutations.py
+      # The Personality projection controls run jest against a private copy of
+      # backend/src with a mocked database (no live schema proof; the live
+      # Personality contract runs in live_gates).
+      - id: gate_personality_version_projection_mutation
+        name: Personality version projection mutation controls (9b761f09)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/test-personality-version-mutations.py --output-dir "$proof_dir/personality-version"
+      - id: gate_authority_edit_frontend_mutation_controls_az
+        name: Authority edit frontend mutation controls (AZ-A13 stage 3)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/authority-edit-frontend-mutations.py --output-dir "$proof_dir/receipts"
+      # Card b595b3b0. Twenty-one controls, each of which must redden exactly its
+      # declared tests of the live activity suite or the board and hook vitest
+      # suites: activity read for ids the caller may not read; an absent
+      # observation presented as activity; an earlier assignment epoch revived;
+      # the card inferring activity from the lifecycle status; a hidden tab
+      # still reading; an obsolete read publishing over a newer one; and the
+      # 30d198df follow-ups: a board update emptying every badge; the board
+      # reading cards outside In Progress; such a card showing a badge; clock
+      # skew refusing the batch; a kept row losing its deadline. Card 3f14b57a
+      # (contract v2 on the card, the Map, the working list and Task details)
+      # re-anchors the card and board controls on the agent-write line and
+      # adds ten: the label rendered as markup; an active write that never
+      # expires; an omitted Task shown as none; colour as the only signal; a
+      # hidden page still reading; no skew tolerance; a failed read keeping
+      # the earlier answer; the working list ignoring the write time; no
+      # divider; the Map slot showing only a name. The frontend installed
+      # above serves the vitest half.
+      - id: gate_task_activity_mutation_controls_b595b3b0
+        name: Task activity mutation controls (b595b3b0)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/task-activity-mutations.py --output-dir "$proof_dir/receipts"
+      # Card 8fe6d7bb. Eight controls on the plugin deployment view default,
+      # each of which must redden exactly its declared tests of the plugin host
+      # contract, proxy, installation-route and view-default live suites: the
+      # default satisfies a non-view capability; the proxy write path admits
+      # it; the write description admits it; the settings filter applies it to
+      # a non-view entry; a malformed default loads; a default that bypassed
+      # validation counts at use time; it reaches a request without an Account;
+      # the per-entry settings read-only flag admits it (card bedf50cc).
+      # Jest only, no database.
+      - id: gate_plugin_view_default_mutation_controls
+        name: Plugin view default mutation controls (8fe6d7bb)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/plugin-view-default-mutations.py --output-dir "$proof_dir/receipts"
+      # Card d1471ea9 (owner ruling E438(1)). Five controls on the sidebar
+      # widget grow opt-in, each of which must redden exactly its declared tests
+      # of the widget vitest suite or the plugin contract and installation jest
+      # suites: every widget grows without the opt-in; an opted-in widget has no
+      # host ceiling; a resize message skips the origin and source-window check;
+      # a grow that is not a boolean loads; the registry drops grow: true. The
+      # frontend installed above serves the vitest half. No database.
+      - id: gate_sidebar_widget_grow_mutation_controls_e438
+        name: Sidebar widget grow mutation controls (E438, d1471ea9)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/plugin-widget-grow-mutations.py --output-dir "$proof_dir/receipts"
+      # Card fa519c4c (subtask 2085337). Fourteen controls on the plugin health
+      # probe, each of which must redden exactly its declared tests of the probe
+      # suite (real sockets, real fetch, the answers recorded from the plugin
+      # containers) or the loader pin: the cause code is not read; the cause is
+      # read through a getter; a timeout is not named; a 3xx is not named; a
+      # redirect is followed; a degraded 2xx counts healthy; the recorded
+      # "healthy" word is refused; an undocumented 2xx body marks the plugin
+      # unhealthy; the body read is unbounded; the log line loses the plugin
+      # name; the log line carries an address; an unchanged failure logs on
+      # every tick; a recovery is silent; a non-2xx loses its number. No database.
+      - id: gate_plugin_health_probe_mutation_controls
+        name: Plugin health probe mutation controls (fa519c4c)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/plugin-health-probe-mutations.py --output-dir "$proof_dir/receipts"
+      # Card a4ee4a62, W140 (d): trusting the edge proxy by address. Four
+      # controls each must redden exactly their declared tests of
+      # trustProxyAddress.test.ts: the address check dropped (a direct caller's
+      # forged X-Forwarded-For becomes its key again), hop 0 trusted without the
+      # trusted-peer check, IPv6 entries compared as typed, the hop ceiling
+      # dropped. No database.
+      - id: gate_trust_proxy_by_address_real_red_controls
+        name: Trust proxy by address real-red controls (a4ee4a62)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/trust-proxy-address-mutations.py --output-dir "$proof_dir/receipts"
+      - id: gate_blueprint_document_policy_and_census_real
+        name: Blueprint document policy and census real-red controls (7e202fca)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        run: |
+          python3 ../scripts/ci-run-all.py \
+            'python3 ../scripts/blueprints-document-mutations.py --output-dir /tmp/blueprint-document-proof' \
+            'python3 ../scripts/blueprints-descriptor-mutations.py --output-dir /tmp/blueprint-descriptor-proof' \
+            'python3 ../scripts/blueprints-schema-mutations.py --output-dir /tmp/blueprint-schema-proof' \
+            'python3 ../scripts/blueprints-setup-mutations.py --output-dir /tmp/blueprint-setup-proof' \
+            'python3 ../scripts/blueprints-census-mutations.py --root .. --output /tmp/blueprint-census-proof'
+      # Card 46cfbd1d (LENSES-c c1-A), given a tier by machinery queue
+      # 9b761f09: its anchors drifted twice while it ran nowhere. Seventeen
+      # controls on the Group roles relation (migration 152, the fragment, the
+      # route register, the owner removal order, the bearer branch, the
+      # session seam), each of which must redden exactly its declared tests of
+      # the live, register and seam suites, in a disposable copy; a closing
+      # run re-applies the original migration and the source is fingerprinted.
+      - id: gate_group_roles_mutation_controls_46cfbd1d
+        name: Group roles mutation controls (46cfbd1d)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/lenses-stewards-mutations.py --output-dir "$proof_dir/receipts"
+      # Card 4e159741 (RH-LENSES-d, obligation B-L10d): the design names no red
+      # mutation, so the build writes and proves them. Ten on the lens contract
+      # (the route ceiling's placement, the admin arm in both directions, the
+      # absent manager key, the one session classification, a route that
+      # consults the lens - which the live comparison sees once the lens surface
+      # is removed - and a load-time copy the importer register sees) and six
+      # on the dashboard's lens navigation (frontend installed above), each of
+      # which must redden exactly its declared tests, in a disposable copy.
+      - id: gate_lens_contract_mutation_controls_4e159741
+        name: Lens contract mutation controls (4e159741)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          export proof_dir="$(mktemp -d)"
+          python3 ../scripts/ci-run-all.py \
+            'python3 ../scripts/lenses-d-mutations.py --output-dir "$proof_dir/receipts"' \
+            'python3 ../scripts/lenses-d-mutations.py --suite frontend --output-dir "$proof_dir/frontend-receipts"'
+      # F2 subtask 2085756 (LENSES-c c2; AUTHZ amendment AZ-A8, ruling E483):
+      # every guard of the steward grant arm ships a mutation that reddens it
+      # alone - the two scope rules and /grants' root rule, the fixed grantee,
+      # the standing's session test, both roles, the live fragment, the person
+      # test and its row locks, the three types, the wildcard, admin, the
+      # manager ceiling, the read check, the content cap and its source verbs,
+      # the covering horizon, the duplicate, both step-up bindings, the steward
+      # origin, the revoke's projection and origin test and the refusal audit -
+      # each of which must redden exactly its declared tests of the live and
+      # register suites, in a disposable copy, with a closing baseline and a
+      # fingerprinted source.
+      - id: gate_steward_grant_arm_mutation_controls_2085756
+        name: Steward grant arm mutation controls (2085756)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_frontend_deps.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/steward-grant-mutations.py --output-dir "$proof_dir/receipts"
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job mutation_controls_interface
+
+  live_gates_drills:
+    name: Mutation controls of the live authorization chain
+    # E1230: every mutation drill that ran inside live_gates (whole steps, and
+    # the mutation half of each "live and mutation controls" step), in the order
+    # they held there, on a freshly migrated database of their own. The live
+    # halves run per sha in ci-full.yml. Measured: about 45 min of these steps
+    # in run 9114 (estimate for the halves): max(2 x 45, 45 + 30) = 90.
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    timeout-minutes: 120
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The migration-ledger gate resolves a BASELINE commit and fails
+          # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
+          # no `origin/main` and no first parent, so the deletion and
+          # append-only controls would have nothing to compare against. A
+          # warning-and-skip is not a safety control, so the history it needs
+          # is fetched instead of the control being softened.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      # Runner service health is supplemental: this job must independently pass
+      # the TCP/query readiness gate before loading schema or running any tests.
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        # A shared, bounded gate keeps two successful queries two seconds apart.
+        # Slow first boot is allowed up to 180s; failures retain safe diagnostics.
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      # Card c3880767: the success-criteria mutation drill, moved from the live
+      # step of the same name in ci-full.yml by E1230.
+      - id: gate_success_criteria_mutation_drill_c3880767
+        name: Success criteria mutation drill (c3880767)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          npm run drill:success-criteria
+      - id: gate_authority_preview_mutation_controls_p2_d
+        name: Authority preview mutation controls (P2-D)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        working-directory: backend
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgresql://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: python3 scripts/authority-preview-drill.py
+      # Card bc5cd9f0: the charter approval audit mutation drill, moved from the
+      # live step "The password act" in ci-full.yml by E1230.
+      - id: gate_charter_approval_audit_mutation_drill
+        name: Charter approval audit mutation drill (bc5cd9f0)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          npm run drill:charter-approval-audit
+      # Each control withdraws ONE rule of the hand-off (the requester check,
+      # the Agent refusal, the stored session, the deployment-hash refusal, the
+      # body hash, the route binding, single use, PKCE, the live session, the
+      # read under the approver, the step-up binding, the via mapping, the
+      # sweeper order) and must redden exactly its declared tests, for an
+      # assertion.
+      - id: gate_cli_hand_off_mutation_controls_e560_cs_2
+        name: CLI hand-off mutation controls (E560 CS-2)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/cli-handoff-mutations.py --output-dir "$proof_dir/receipts"
+      # Each control withdraws ONE rule of the design's section 6 list and
+      # must redden exactly its declared tests, for an assertion.
+      - id: gate_step_up_grace_window_and_batch_approval
+        name: Step-up grace window and batch approval mutation controls (W95 0ea090b2)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/step-up-grace-mutations.py --output-dir "$proof_dir/receipts"
+      # Card 549cc51f: the mutation half of the former "Shared-area writer list, live and mutation
+      # controls" step; its live half stays in ci-full.yml (E1230).
+      - id: gate_shared_area_writer_list_mutation_controls
+        name: Shared-area writer list mutation controls (549cc51f)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/shared-writers-mutations.py --output-dir "$proof_dir/receipts"
+      # The five controls of the action-log drill, each red at exactly its
+      # declared tests: arguments stored, a non-allowlisted target accepted,
+      # an allowlisted tool reading another argument, the visibility check
+      # dropped, and a retention sweep that ignores its bound.
+      - id: gate_mcp_action_log_mutation_controls_ab8f78e9
+        name: MCP action log mutation controls (ab8f78e9)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/mcp-action-log-mutations.py --output-dir "$proof_dir/receipts"
+      # The eight controls of the board-metrics drill, each red at exactly its
+      # declared tests: a global queue count, another Account's handbacks, the
+      # window widened, unarmed Tasks counted, unknown shown as 0, the
+      # freshness stamp dropped, the caller-reach guard dropped, and the
+      # tasks:read scope check dropped.
+      - id: gate_plugin_bridge_board_metrics_mutation
+        name: 'Plugin bridge board metrics: mutation controls (e220be94)'
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/board-metrics-mutations.py --output-dir "$proof_dir/receipts"
+      # Card bedf50cc: the mutation half of the former "Plugin availability and settings, live and mutation
+      # controls" step; its live half stays in ci-full.yml (E1230).
+      - id: gate_plugin_availability_and_settings_mutation
+        name: Plugin availability and settings mutation controls (bedf50cc)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/plugin-availability-mutations.py --output-dir "$proof_dir/receipts"
+      # Card bedf50cc: the mutation half of the former "Example plugin contract proof, live and mutation
+      # controls" step; its live half stays in ci-full.yml (E1230).
+      - id: gate_example_plugin_contract_proof_mutation
+        name: Example plugin contract proof mutation controls (bedf50cc)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/plugin-example-mutations.py --output-dir "$proof_dir/receipts"
+      # Card 08792425: the mutation half of the former "Knowledge source registration, live and mutation
+      # controls" step; its live half stays in ci-full.yml (E1230).
+      - id: gate_knowledge_source_registration_mutation
+        name: Knowledge source registration mutation controls (08792425)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-registration-mutations.py --output-dir "$proof_dir/receipts"
+      # Card 9c73ea38: the mutation half of the former "Knowledge repositories, live and mutation
+      # controls" step; its live half stays in ci-full.yml (E1230).
+      - id: gate_knowledge_repositories_mutation_controls
+        name: Knowledge repositories mutation controls (9c73ea38)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-repository-mutations.py --output-dir "$proof_dir/receipts"
+      # Card 62fc7bef: the mutation half of the former "Task agent writes, live and mutation
+      # controls" step; its live half stays in ci-full.yml (E1230).
+      - id: gate_task_agent_writes_mutation_controls_62fc7bef
+        name: Task agent writes mutation controls (62fc7bef)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/task-agent-writes-mutations.py --output-dir "$proof_dir/receipts"
+      # The Personality live mutation controls, moved from the live step
+      # "Immutable Personality versions and production API contract" (E1230).
+      - id: gate_personality_live_mutation_controls
+        name: Personality live mutation controls
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          python3 ../scripts/personality-live-mutations.py --output-dir "$(mktemp -d)/proof"
+      # Card 1444cc80 (restriction first). A reader that may read the Task but
+      # not its session is answered {state: restricted} for an expired and a
+      # live link alike, through REST and MCP as current principals. Three
+      # controls, each red at exactly its declared tests of the live and the
+      # service suite with its own leak in the values received: the link's
+      # expiry evaluated before the restriction, the native triple added to a
+      # restricted session, and a count added to it.
+      - id: gate_native_verification_session_privacy_mutation
+        name: Native verification session privacy mutation controls (1444cc80)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/native-review-privacy-mutations.py --output-dir "$proof_dir/receipts"
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job live_gates_drills
+
+  authority_edit_drills:
+    name: Authority edit and grants writer mutation controls
+    # E1230: the two mutation drills of authority_edit_controls. Measured:
+    # 3.3 + 37.0 = 40 min in run 9114: max(2 x 41, 41 + 30) = 82.
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    timeout-minutes: 90
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The migration-ledger gate resolves a BASELINE commit and fails
+          # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
+          # no `origin/main` and no first parent, so the deletion and
+          # append-only controls would have nothing to compare against. A
+          # warning-and-skip is not a safety control, so the history it needs
+          # is fetched instead of the control being softened.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      # Runner service health is supplemental: this job must independently pass
+      # the TCP/query readiness gate before loading schema or running any tests.
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        # A shared, bounded gate keeps two successful queries two seconds apart.
+        # Slow first boot is allowed up to 180s; failures retain safe diagnostics.
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      # Each control withdraws ONE rule of E407 item 2, E413 or E418(b) (or one
+      # engine arm the writer's skip rests on) and must redden exactly its
+      # declared tests of that suite, for an assertion.
+      - id: gate_grants_writer_and_bulk_revoke_mutation
+        name: Grants writer and bulk revoke mutation controls (E413)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/grants-bulk-revoke-mutations.py --output-dir "$proof_dir/receipts"
+      # Each control withdraws ONE rule the amendment binds and must redden
+      # exactly its declared tests, for an assertion: the census controls (the
+      # writer and reader registers, the method-specific MCP ban), the live
+      # controls, and drill 8, one mutation in the shared credential policy
+      # that reddens the credential-request suite too (clause 7, E73), and the
+      # follow-ups controls (E148, E149), and the stage 3 lifetime/step-up and
+      # N14 quota controls against their own named assertions.
+      - id: gate_authority_edit_in_place_mutation_controls
+        name: Authority edit in place mutation controls (1a38270d)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          export proof_dir="$(mktemp -d)"
+          python3 ../scripts/ci-run-all.py \
+            'python3 ../scripts/authority-edit-mutations.py --suite census --output-dir "$proof_dir/census-receipts"' \
+            'python3 ../scripts/authority-edit-mutations.py --output-dir "$proof_dir/receipts"' \
+            'python3 ../scripts/authority-edit-mutations.py --suite credential --output-dir "$proof_dir/credential-receipts"' \
+            'python3 ../scripts/authority-edit-mutations.py --suite followups --output-dir "$proof_dir/followups-receipts"' \
+            'python3 ../scripts/authority-edit-mutations.py --suite stage3 --output-dir "$proof_dir/stage3-receipts"'
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job authority_edit_drills
+
+  assignment_coupling_drills:
+    name: Role-grant-expiry and report delete mutation controls
+    # E1230: the two drills of assignment_coupling_controls, with its job
+    # environment. Measured: 10.5 + 17.8 = 28 min in run 9114: 28 + 30 = 58.
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    timeout-minutes: 60
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      CI: 'true'
+      RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+      DB_HOST: postgres
+      DB_PORT: '5432'
+      DB_NAME: relayhall_ci
+      DB_USER: relayhall_ci
+      DB_PASSWORD: relayhall_ci
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        run: node scripts/load-base-schema.js && npm run migrate
+      - id: gate_role_grant_expiry_mutation_controls_500fedaa
+        name: Role-grant-expiry mutation controls (500fedaa, absorbs 699b1f0b)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        run: |
+          proof_dir="$(mktemp -d)"
+          npm run drill:role-grant-expiry -- --output-dir "$proof_dir/receipts"
+          cat "$proof_dir/receipts/closure.json"
+      # Card 5752ccb0 (E767 amendment A1). Fifteen controls, each red at exactly its
+      # declared tests: on the A1 tests of the Task Report link suite, the apply
+      # check, NOWAIT on the approval path and on the Report row alone, the lock
+      # order, rules (i) and (ii) (the second on the higher-id linked Task), the
+      # filing's readable-Task filter, fail closed, and the feed lock taken last in
+      # each of the five Task terminal writers; on the reaper's lock-order unit
+      # suite, the reaper's order. Each control is type-checked first. It edits a
+      # private copy of the tree. Measured on the lane host: about 15 minutes.
+      - id: gate_report_delete_through_a_change_request
+        name: Report delete through a change request mutation controls (5752ccb0)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/report-delete-change-request-mutations.py --output-dir "$proof_dir/receipts"
+          cat "$proof_dir/receipts/closure.json"
+      - id: gate_review_lifecycle_defects_mutation_controls
+        name: Review lifecycle defects mutation controls (01703f1f)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/review-lifecycle-defects-mutations.py --output-dir "$proof_dir/receipts"
+      - id: gate_role_profile_cross_role_mutation_controls
+        name: Role profile cross-role mutation controls (da785162)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/role-profile-cross-role-mutations.py --output-dir "$proof_dir/receipts"
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job assignment_coupling_drills
+
+  blueprint_drills:
+    name: Blueprint runtime, gate and MCP real-red controls
+    # E1230: the Blueprint real-red controls of blueprint_controls. Measured:
+    # 10.9-12.9 min (runs 9257, 9114): 13 + 30 = 43.
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    timeout-minutes: 45
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The migration-ledger gate resolves a BASELINE commit and fails
+          # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
+          # no `origin/main` and no first parent, so the deletion and
+          # append-only controls would have nothing to compare against. A
+          # warning-and-skip is not a safety control, so the history it needs
+          # is fetched instead of the control being softened.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      # Runner service health is supplemental: this job must independently pass
+      # the TCP/query readiness gate before loading schema or running any tests.
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        # A shared, bounded gate keeps two successful queries two seconds apart.
+        # Slow first boot is allowed up to 180s; failures retain safe diagnostics.
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      # Card 7e202fca: the runtime, gate-authority, lifecycle and replay-order
+      # real-red controls. The descriptor and setup live suites that ran in the
+      # same step stay in ci-full.yml as "Blueprint descriptor and setup, live" (E1230).
+      - id: gate_blueprint_canonical_runtime_and_gate_real
+        name: Blueprint canonical runtime and gate real-red controls (7e202fca)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          # Exact inventory: 22 runtime checks plus five Phase-capture checks.
+          python3 ../scripts/ci-run-all.py \
+            'python3 ../scripts/blueprints-runtime-mutations.py --output-dir /tmp/blueprint-runtime-proof' \
+            'python3 ../scripts/blueprints-gate-authority-mutations.py .. /tmp/blueprint-authority-proof' \
+            'python3 ../scripts/blueprints-lifecycle-mutations.py --output-dir /tmp/blueprint-lifecycle-proof' \
+            'CI=true python3 ../scripts/blueprints-replay-order-mutations.py --profile ci --expected-tests 36 --output-dir /tmp/blueprint-replay-order-proof'
+      - id: gate_blueprint_mcp_real_red_controls_in_isolated
+        name: Blueprint MCP real-red controls in isolated source (7e202fca)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        run: python3 ../scripts/blueprints-isolated-proof.py --kind transport --output /tmp/blueprint-mcp-proof D15-forbidden-MCP-publish MCP-required-key MCP-header-forwarding MCP-complete-receipt MCP-target-closed
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job blueprint_drills
+
+  feata_drills:
+    name: FEAT-A mutation drills
+    # The FEAT-A drills own this job. On main the backend drill runs directly
+    # after the Task write-field contract on the shared database; it drives that
+    # same suite under mutation and builds its own fixtures, so a freshly
+    # migrated database is the stricter starting state, not a weaker one.
+    # 150m is a hang detector, not a measured budget (E1225; docs/ci.md, Job
+    # time limits: measured 6-10 min).
+    timeout-minutes: 150
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The migration-ledger gate resolves a BASELINE commit and fails
+          # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
+          # no `origin/main` and no first parent, so the deletion and
+          # append-only controls would have nothing to compare against. A
+          # warning-and-skip is not a safety control, so the history it needs
+          # is fetched instead of the control being softened.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      # Runner service health is supplemental: this job must independently pass
+      # the TCP/query readiness gate before loading schema or running any tests.
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        # A shared, bounded gate keeps two successful queries two seconds apart.
+        # Slow first boot is allowed up to 180s; failures retain safe diagnostics.
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      - id: gate_feat_a_backend_red_proofs_7d38a6e0
+        name: FEAT-A backend red proofs (7d38a6e0)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: python3 ../scripts/feata-mutation-drill.py --suite backend
+      - id: gate_feat_a_mcp_receipt_and_schema_red_proofs
+        name: FEAT-A MCP receipt and schema red proofs
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        run: python3 ../scripts/feata-mcp-mutations.py
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job feata_drills
+
+  # The carriage drill (17-29 minutes on runs 1019-1021, 5-13 since) cannot be
+  # split. Keep the complete carriage mutation drill in its own job with an isolated
+  # database, so it does not share that budget with the live gates.
+  carriage_controls:
+    name: Directory carriage mutation controls
+    timeout-minutes: 150
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+        with:
+          # The migration-ledger gate resolves a BASELINE commit and fails
+          # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
+          # no `origin/main` and no first parent, so the deletion and
+          # append-only controls would have nothing to compare against. A
+          # warning-and-skip is not a safety control, so the history it needs
+          # is fetched instead of the control being softened.
+          fetch-depth: 0
+      - id: setup_node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - id: setup_backend_deps
+        run: npm ci --no-audit --no-fund
+      # Runner service health is supplemental: this job must independently pass
+      # the TCP/query readiness gate before loading schema or running any tests.
+      - id: setup_postgres
+        name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        # A shared, bounded gate keeps two successful queries two seconds apart.
+        # Slow first boot is allowed up to 180s; failures retain safe diagnostics.
+        run: node scripts/wait-for-postgres.js
+      - id: setup_schema
+        name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      # RH-LENSES-a obligation B-L10a. Every control this card ships carries at
+      # least one RED MUTATION, proven HERE - at build time - to redden that
+      # control while every other control in the drill stays green. A mutation
+      # that reddens nothing FAILS THE BUILD, and so does one that reddens
+      # something the table does not name: collateral is how one over-sensitive
+      # assertion stands in for an independently broken control. The design
+      # record deliberately names no mutations, because whether one reddens is a
+      # runtime property no design round can measure.
+      - id: gate_red_proof_drill_for_the_carriage_controls
+        name: Red-proof drill for the carriage controls (74e02a05, B-L10a)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
+        env:
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run drill:lenses-a
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci-drills.yml --job carriage_controls

@@ -9,6 +9,11 @@ export interface ShareButtonProps {
   objectTitle?: string;
   label?: string;
   size?: 'compact' | 'standard';
+  iconOnly?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  hideTrigger?: boolean;
+  returnFocusRef?: React.RefObject<HTMLElement | null>;
   /** For ordinary (non-confidential) Phases: opens the parent Project's sharing dialog instead. */
   parentProjectId?: string | null;
   parentProjectName?: string | null;
@@ -22,13 +27,23 @@ export const ShareButton: React.FC<ShareButtonProps> = ({
   objectTitle,
   label,
   size = 'compact',
+  iconOnly = false,
+  open: controlledOpen,
+  onOpenChange,
+  hideTrigger = false,
+  returnFocusRef,
   parentProjectId,
   parentProjectName,
   isConfidentialPhase = true,
   onChanged,
 }) => {
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
   const triggerRef = useRef<HTMLSpanElement>(null);
+  const open = controlledOpen !== undefined ? controlledOpen : internalOpen;
+  const setOpen = (next: boolean) => {
+    if (onOpenChange) onOpenChange(next);
+    else setInternalOpen(next);
+  };
 
   const effectiveType: ShareObjectType =
     objectType === 'phase' && !isConfidentialPhase && parentProjectId ? 'project' : objectType;
@@ -45,19 +60,25 @@ export const ShareButton: React.FC<ShareButtonProps> = ({
 
   return (
     <>
-      <span ref={triggerRef}>
-      <Button
-        type="button"
-        variant="secondary"
-        size={size}
-        icon={objectType === 'phase' && !isConfidentialPhase
-          ? <Users size={16} aria-hidden="true" />
-          : <Share2 size={16} aria-hidden="true" />}
-        onClick={() => setOpen(true)}
-      >
-        {buttonLabel}
-      </Button>
-      </span>
+      {!hideTrigger && (
+        <span ref={triggerRef}>
+        <Button
+          type="button"
+          variant="secondary"
+          size={size}
+          className={iconOnly ? 'task-header-btn--icon-only' : undefined}
+          ariaLabel={buttonLabel}
+          title={buttonLabel}
+          labelTip={iconOnly}
+          icon={objectType === 'phase' && !isConfidentialPhase
+            ? <Users size={16} aria-hidden="true" />
+            : <Share2 size={16} aria-hidden="true" />}
+          onClick={() => setOpen(true)}
+        >
+          {buttonLabel}
+        </Button>
+        </span>
+      )}
       <ShareDialog
         objectType={effectiveType}
         objectId={effectiveId}
@@ -65,7 +86,8 @@ export const ShareButton: React.FC<ShareButtonProps> = ({
         open={open}
         onClose={() => {
           setOpen(false);
-          triggerRef.current?.querySelector('button')?.focus();
+          if (returnFocusRef?.current) returnFocusRef.current.focus();
+          else triggerRef.current?.querySelector('button')?.focus();
         }}
         onChanged={onChanged}
       />

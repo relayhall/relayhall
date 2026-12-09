@@ -32,7 +32,23 @@ const secret = 'rh_live_abcdefghijklmnopqrstuvwxyz';
 const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.signature';
 const uuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const shippedLimits = { ...documentCode.blueprintLimits };
-const expectedBindings = { 'tasks.roles.shepherd': 'principal-ref', 'tasks.roles.verifier': 'principal-ref', 'humanGates.decider': 'principal-ref', 'target.project': 'project-ref', 'tasks.phase': 'phase-ref', 'tasks.defaults.personality': 'personality-ref', 'tasks.defaults.executionProfile.service': 'service-ref' };
+const expectedBindings = {
+  'tasks.roles.shepherd': 'principal-ref',
+  'tasks.roles.verifier': 'principal-ref',
+  'tasks.roles.accountOwner': 'principal-ref',
+  'tasks.roles.intendedAssignee': 'principal-ref',
+  'humanGates.decider': 'principal-ref',
+  'target.project': 'project-ref',
+  'tasks.phase': 'phase-ref',
+  'tasks.defaults.personality': 'personality-ref',
+  'tasks.defaults.executionProfile.service': 'service-ref',
+  'tasks.roleProfiles.implementer.service': 'service-ref',
+  'tasks.roleProfiles.shepherd.service': 'service-ref',
+  'tasks.roleProfiles.verifier.service': 'service-ref',
+  'tasks.roleProfiles.implementer.personality': 'personality-ref',
+  'tasks.roleProfiles.shepherd.personality': 'personality-ref',
+  'tasks.roleProfiles.verifier.personality': 'personality-ref',
+};
 function fixture(): documentCode.BlueprintDocument {
   return { schemaVersion: BLUEPRINT_SCHEMA,
     blueprint: { key: 'boundary-document', name: 'Boundary document', version: 1, summary: '', description: '', tags: [], provenance: 'human-authored' },
@@ -43,7 +59,7 @@ function fixture(): documentCode.BlueprintDocument {
     humanGates: [], reports: [], dependencies: [] };
 }
 function context(): BlueprintPlanContext {
-  return { target: { mode: 'new-project' }, resolve: jest.fn(async (kind, name) => ({ kind, name, id: uuid })), authorize: jest.fn(async () => true) };
+  return { target: { mode: 'new-project' }, resolve: jest.fn(async (kind, name) => ({ kind, name, id: uuid })), authorize: jest.fn(async () => true), executionChoicesEnforced: async () => false };
 }
 let stored: documentCode.BlueprintDocument;
 let client: { query: jest.Mock; release: jest.Mock };
@@ -139,8 +155,14 @@ describe('Blueprint substitution territory', () => {
     else if (slot === 'tasks.phase') d.tasks[0].phase = binding;
     else if (slot === 'tasks.roles.shepherd') d.tasks[0].roles.shepherd = binding;
     else if (slot === 'tasks.roles.verifier') d.tasks[0].roles.verifier = binding;
+    else if (slot === 'tasks.roles.accountOwner') d.tasks[0].roles.accountOwner = binding;
+    else if (slot === 'tasks.roles.intendedAssignee') d.tasks[0].roles.intendedAssignee = binding;
     else if (slot === 'tasks.defaults.personality') d.tasks[0].defaults = { personality: binding };
-    else d.tasks[0].defaults = { executionProfile: { service: binding, options: {} } };
+    else if (slot === 'tasks.defaults.executionProfile.service') d.tasks[0].defaults = { executionProfile: { service: binding, options: {} } };
+    else if (slot.startsWith('tasks.roleProfiles.')) {
+      const [, , role, prop] = slot.split('.');
+      d.tasks[0].roleProfiles = { [role]: prop === 'service' ? { service: binding } : { personality: binding } } as any;
+    }
     expect(validateBlueprintDocument(d, jsonBodyOptions)).toEqual(d);
   });
   test.each(['title', 'description', 'definitionOfDone', 'constraints', 'tags'])('D21 ref binding outside set refuses task %s', field => {

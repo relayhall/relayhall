@@ -62,6 +62,7 @@ import {
 } from './KnowledgeHandleSealer';
 import { knowledgeNoteIdReader } from './KnowledgeNoteId';
 import { relayKnowledgeNotesList, type KnowledgeNotesRelayRefusal } from './KnowledgeNotesRelay';
+import { admitKnowledgeItems, narrowingAdmitsUnplacedRead } from './KnowledgeProjectNarrowing';
 import { sealSourceNote, validateSourceNote, type SourceNote } from './KnowledgeNeighbourhoodExecutor';
 
 /** One answer: at most 24 notes, the source's release audit bound with room for nothing else (design v5 §2.2). */
@@ -84,17 +85,27 @@ export type KnowledgeNotesListOrder = typeof KNOWLEDGE_NOTES_LIST_ORDERS[number]
 /** KV-G6 overview cluster groupings (`GET /knowledge-notes?group=...`). */
 export const KNOWLEDGE_NOTES_GROUPS = ['compartment', 'category', 'moc'] as const;
 export type KnowledgeNotesGroup = typeof KNOWLEDGE_NOTES_GROUPS[number];
+/** E1528 (`56688033`) Stage 1 cluster sorting orders (`POST /knowledge/notes/list`). */
+export const KNOWLEDGE_CLUSTER_ORDERS = ['count_desc', 'label_asc'] as const;
+export type KnowledgeClusterOrder = typeof KNOWLEDGE_CLUSTER_ORDERS[number];
+/** E1528 (`56688033`) Stage 1 compartment kind filters when `group=compartment`. */
+export const KNOWLEDGE_CLUSTER_KINDS = ['all', 'shared', 'base', 'project', 'group', 'personal', 'repository'] as const;
+export type KnowledgeClusterKind = typeof KNOWLEDGE_CLUSTER_KINDS[number];
+export const KNOWLEDGE_CLUSTER_QUERY_MAX = 80;
 /** A note type narrowing: the vault's front-matter `type` grammar (letters, digits, `_` and `-`), 1..64 characters. */
 export const KNOWLEDGE_NOTE_TYPE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const SOURCE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** CHECK-v2 Note 3: `cluster:moc:<opaque>` uses an opaque lowercase hex digest (never a vault path or stem). */
 const OPAQUE_MOC_CLUSTER_ID_PATTERN = /^[0-9a-f]{12,64}$/;
+const LAST_UPDATED_AT_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const CLUSTER_KEYS = ['clusterId', 'kind', 'label', 'category', 'compartment', 'noteCount', 'documentCount', 'mocCount'] as const;
+const CLUSTER_EXTRA_KEYS = ['compartmentKind', 'lastUpdatedAt'] as const;
 const CLUSTER_EDGE_KEYS = ['from', 'to', 'weight'] as const;
 
 export type KnowledgeNotesListRefusal =
   // the caller's own input
   | 'invalid_source_id' | 'invalid_compartment' | 'invalid_category' | 'invalid_type' | 'invalid_group' | 'invalid_order' | 'invalid_cursor'
+  | 'invalid_cluster_order' | 'invalid_cluster_kind' | 'invalid_cluster_query' | 'invalid_clusters_only'
   // the caller's own walk has read the page cap (slice N1): alike for every source and caller
   | 'cursor_limit'
   // estate state, concealed as one; the source's declared surface, its state and its answer
@@ -109,6 +120,8 @@ export interface OverviewCluster {
   noteCount?: number;
   documentCount?: number;
   mocCount?: number;
+  compartmentKind?: Exclude<KnowledgeClusterKind, 'all'>;
+  lastUpdatedAt?: string;
 }
 
 export interface OverviewClusterEdge {
@@ -134,6 +147,8 @@ export interface KnowledgeNotesListPage {
   sourceId: string;
   clusters?: OverviewCluster[];
   truncatedClusters?: boolean;
+  totalClusters?: number;
+  clusterAfter?: string;
   orphanCount?: number;
   clusterEdges?: OverviewClusterEdge[];
   notes: KnowledgeNotesListEntry[];
@@ -153,11 +168,22 @@ export interface KnowledgeNotesListInput {
   group?: unknown;
   order?: unknown;
   after?: unknown;
+  clustersOnly?: unknown;
+  clusterOrder?: unknown;
+  clusterKind?: unknown;
+  clusterQuery?: unknown;
+  clusterAfter?: unknown;
   auditRef?: string;
 }
 
 const refuse = (refused: KnowledgeNotesListRefusal): KnowledgeNotesListResult => ({ ok: false, refused });
 const optionalString = (value: unknown): string | undefined | null => (value === undefined ? undefined : typeof value === 'string' ? value : null);
+const optionalClustersOnly = (value: unknown): boolean | undefined | null => {
+  if (value === undefined) return undefined;
+  if (value === true || value === 'true' || value === '1') return true;
+  if (value === false || value === 'false' || value === '0') return false;
+  return null;
+};
 
 /**
  * The binding of a list cursor: the caller and the list's narrowing (including
@@ -172,6 +198,18 @@ export function knowledgeNotesListBinding(input: {
     ? [1, input.caller, input.compartment ?? null, input.category ?? null, input.type ?? null, input.order]
     : [1, input.caller, input.compartment ?? null, input.category ?? null, input.type ?? null, input.order, input.group];
   const canonical = JSON.stringify(tuple);
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+/** Distinct SHA-256 cursor binding for Stage 1 cluster-page `clusterAfter` cursors (`56688033`). */
+export function knowledgeClusterListBinding(input: {
+  caller: string; compartment?: string; category?: string; type?: string; group?: KnowledgeNotesGroup;
+  clusterOrder?: KnowledgeClusterOrder; clusterKind?: KnowledgeClusterKind; clusterQuery?: string; clustersOnly?: boolean;
+}): string {
+  const canonical = JSON.stringify([
+    'clusters', 1, input.caller, input.compartment ?? null, input.category ?? null, input.type ?? null,
+    input.group ?? null, input.clusterOrder ?? null, input.clusterKind ?? null, input.clusterQuery ?? null, Boolean(input.clustersOnly),
+  ]);
   return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
@@ -226,12 +264,48 @@ async function inner(
   const orderInput = optionalString(input.order);
   if (orderInput === null || (orderInput !== undefined && !(KNOWLEDGE_NOTES_LIST_ORDERS as readonly string[]).includes(orderInput))) return refuse('invalid_order');
   const order = (orderInput ?? 'title') as KnowledgeNotesListOrder;
+  const clustersOnly = optionalClustersOnly(input.clustersOnly);
+  if (clustersOnly === null || (clustersOnly === true && group === undefined)) return refuse('invalid_clusters_only');
+  const clusterOrderInput = optionalString(input.clusterOrder);
+  if (clusterOrderInput === null || (clusterOrderInput !== undefined && !(KNOWLEDGE_CLUSTER_ORDERS as readonly string[]).includes(clusterOrderInput))) {
+    return refuse('invalid_cluster_order');
+  }
+  const clusterOrder = clusterOrderInput as KnowledgeClusterOrder | undefined;
+  const clusterKindInput = optionalString(input.clusterKind);
+  if (clusterKindInput === null || (clusterKindInput !== undefined && (!(KNOWLEDGE_CLUSTER_KINDS as readonly string[]).includes(clusterKindInput) || group !== 'compartment'))) {
+    return refuse('invalid_cluster_kind');
+  }
+  const clusterKind = clusterKindInput as KnowledgeClusterKind | undefined;
+  const clusterQueryRaw = optionalString(input.clusterQuery);
+  if (clusterQueryRaw === null) return refuse('invalid_cluster_query');
+  let clusterQuery: string | undefined;
+  if (clusterQueryRaw !== undefined) {
+    const trimmed = clusterQueryRaw.trim();
+    if (trimmed.length > 0) {
+      if (Array.from(trimmed).length > KNOWLEDGE_CLUSTER_QUERY_MAX || /[\x00-\x1f\x7f]/.test(trimmed)) {
+        return refuse('invalid_cluster_query');
+      }
+      clusterQuery = trimmed;
+    }
+  }
+  const caller = callerOf(req);
   const binding = knowledgeNotesListBinding({
-    caller: callerOf(req), order,
+    caller, order,
     ...(compartment !== undefined ? { compartment } : {}),
     ...(category !== undefined ? { category } : {}),
     ...(type !== undefined ? { type } : {}),
     ...(group !== undefined ? { group } : {}),
+  });
+  const clusterBinding = knowledgeClusterListBinding({
+    caller,
+    ...(compartment !== undefined ? { compartment } : {}),
+    ...(category !== undefined ? { category } : {}),
+    ...(type !== undefined ? { type } : {}),
+    ...(group !== undefined ? { group } : {}),
+    ...(clusterOrder !== undefined ? { clusterOrder } : {}),
+    ...(clusterKind !== undefined ? { clusterKind } : {}),
+    ...(clusterQuery !== undefined ? { clusterQuery } : {}),
+    ...(clustersOnly !== undefined ? { clustersOnly } : {}),
   });
   let cursor: KnowledgeHandlePayload | undefined;
   if (input.after !== undefined) {
@@ -241,9 +315,19 @@ async function inner(
     // The page cap (slice N1, Q4 D): the walk stops at a bound, before anything is dialled.
     if (knowledgeCursorPastCap(cursor)) return refuse('cursor_limit');
   }
+  let clusterCursor: KnowledgeHandlePayload | undefined;
+  if (input.clusterAfter !== undefined) {
+    if (group === undefined) return refuse('invalid_cursor');
+    try { clusterCursor = unsealKnowledgeHandle(input.clusterAfter, 'list'); } catch { return refuse('invalid_cursor'); }
+    if (clusterCursor.s !== sourceId || clusterCursor.b !== clusterBinding) return refuse('invalid_cursor');
+    if (knowledgeCursorPastCap(clusterCursor)) return refuse('cursor_limit');
+  }
 
   // ── 2. THE SOURCE, THE ARMS, THE CURRENT MODE, THE DECLARED READ, THE FILTER, THE DIAL ──
-  const relayed = await relayKnowledgeNotesList(req, {
+  const hasDrilldownClusterParams = Boolean(
+    clustersOnly !== undefined || clusterOrder !== undefined || clusterKind !== undefined || clusterQuery !== undefined,
+  );
+  const dialWithBody = (includeClusterParams: boolean) => relayKnowledgeNotesList(req, {
     sourceId,
     auditCompartment: compartment ?? '*',
     ...(input.auditRef ? { auditRef: input.auditRef } : {}),
@@ -252,6 +336,7 @@ async function inner(
       if (typeof filter === 'string') return { ok: false, refused: filter };
       // A cursor of an earlier descriptor version or another filter continues nothing.
       if (cursor && (cursor.dv !== descriptorVersion || cursor.fh !== knowledgeFilterHash(filter))) return { ok: false, refused: 'invalid_cursor' };
+      if (clusterCursor && (clusterCursor.dv !== descriptorVersion || clusterCursor.fh !== knowledgeFilterHash(filter))) return { ok: false, refused: 'invalid_cursor' };
       return {
         ok: true,
         filter,
@@ -261,17 +346,39 @@ async function inner(
           ...(group !== undefined ? { group } : {}),
           order,
           ...(cursor ? { after: cursor.a } : {}),
+          ...(includeClusterParams && clustersOnly !== undefined ? { clustersOnly } : {}),
+          ...(includeClusterParams && clusterOrder !== undefined ? { clusterOrder } : {}),
+          ...(includeClusterParams && clusterKind !== undefined ? { clusterKind } : {}),
+          ...(includeClusterParams && clusterQuery !== undefined ? { clusterQuery } : {}),
+          ...(includeClusterParams && clusterCursor ? { clusterAfter: clusterCursor.a } : {}),
         },
       };
     },
   }, options);
+
+  let relayed = await dialWithBody(true);
+  if (!relayed.ok && relayed.refused === 'source_protocol_error' && hasDrilldownClusterParams && !clusterCursor) {
+    // Pre-0036 RelayBrain (`0034` PROD) rejects unknown 0036 cluster-paging keys with HTTP 400:
+    // fall back once to legacy `{ compartment_id, note_type, group, order, after }` so Graph tab never breaks.
+    relayed = await dialWithBody(false);
+  }
   if (!relayed.ok) return refuse(relayed.refused as KnowledgeNotesListRefusal);
   const page = validateNotesListAnswer(relayed.answer, relayed.filter, relayed.declaredCategories, compartment, group);
   // A source that hands back the very cursor it was given would loop the caller (slice N1, Q4 D): a protocol error.
-  if (!page || (cursor !== undefined && page.after === cursor.a)) {
+  if (
+    !page
+    || (cursor !== undefined && page.after === cursor.a)
+    || (clusterCursor !== undefined && page.clusterAfter !== undefined && page.clusterAfter === clusterCursor.a)
+  ) {
     await relayed.audit('source_response_invalid');
     return refuse('source_protocol_error');
   }
+
+  // ── 2b. S0a (card 029705b4): THE PROJECT-COVERAGE ALLOW-LIST, after validation and before sealing ──
+  // Notes outside a matched Project's compartment are dropped. The overview's clusters, cluster
+  // edges and orphan count are aggregates with no placement, so a Project-only caller gets none.
+  const aggregates = narrowingAdmitsUnplacedRead(relayed.narrowing);
+  const admittedNotes = await admitKnowledgeItems(relayed.narrowing, page.notes, (note) => note.placement);
 
   // ── 3. SEAL every note (with its id for this reader), and the cursor (with its page counter) ──
   await relayed.audit('ok');
@@ -282,11 +389,17 @@ async function inner(
     protocol_version: 2,
     status: 'list',
     sourceId,
-    ...(page.clusters !== undefined ? { clusters: page.clusters } : {}),
-    ...(page.truncatedClusters !== undefined ? { truncatedClusters: page.truncatedClusters } : {}),
-    ...(page.orphanCount !== undefined ? { orphanCount: page.orphanCount } : {}),
-    ...(page.clusterEdges !== undefined ? { clusterEdges: page.clusterEdges } : {}),
-    notes: page.notes.map((note) => ({
+    ...(page.clusters !== undefined ? { clusters: aggregates ? page.clusters : [] } : {}),
+    ...(page.truncatedClusters !== undefined && aggregates ? { truncatedClusters: page.truncatedClusters } : {}),
+    ...(page.totalClusters !== undefined && aggregates ? { totalClusters: page.totalClusters } : {}),
+    ...(page.clusterAfter && aggregates ? {
+      clusterAfter: sealKnowledgeHandle({
+        s: sourceId, dv: relayed.descriptorVersion, c: '', r: '', f: relayed.filter, domain: 'list', a: page.clusterAfter, b: clusterBinding, p: knowledgeNextCursorPage(clusterCursor),
+      }),
+    } : {}),
+    ...(page.orphanCount !== undefined && aggregates ? { orphanCount: page.orphanCount } : {}),
+    ...(page.clusterEdges !== undefined ? { clusterEdges: aggregates ? page.clusterEdges : [] } : {}),
+    notes: admittedNotes.map((note) => ({
       ...sealSourceNote(address, note, reader),
       ...(note.snippet !== undefined ? { snippet: note.snippet } : {}),
     })),
@@ -304,6 +417,8 @@ interface SourceListNote extends SourceNote { snippet?: string }
 interface SourceListPage {
   clusters?: OverviewCluster[];
   truncatedClusters?: boolean;
+  totalClusters?: number;
+  clusterAfter?: string;
   orphanCount?: number;
   clusterEdges?: OverviewClusterEdge[];
   notes: SourceListNote[];
@@ -333,7 +448,7 @@ export function validateOverviewCluster(
 ): OverviewCluster | null {
   const raw = value as Record<string, unknown>;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  if (Object.keys(raw).some((key) => !(CLUSTER_KEYS as readonly string[]).includes(key))) return null;
+  if (Object.keys(raw).some((key) => !(CLUSTER_KEYS as readonly string[]).includes(key) && !(CLUSTER_EXTRA_KEYS as readonly string[]).includes(key))) return null;
   if (raw.kind !== group || !(KNOWLEDGE_NOTES_GROUPS as readonly string[]).includes(raw.kind as string)) return null;
   if (typeof raw.clusterId !== 'string' || raw.clusterId.length === 0 || raw.clusterId.length > KNOWLEDGE_CLUSTER_ID_MAX) return null;
   const prefix = `cluster:${group}:`;
@@ -393,6 +508,24 @@ export function validateOverviewCluster(
   const mocCount = validateOptionalBoundedInt(raw.mocCount, 0, KNOWLEDGE_NOTES_COUNT_MAX);
   if (mocCount === null) return null;
 
+  let compartmentKind: Exclude<KnowledgeClusterKind, 'all'> | undefined;
+  if (raw.compartmentKind !== undefined) {
+    if (
+      typeof raw.compartmentKind !== 'string'
+      || raw.compartmentKind === 'all'
+      || !(KNOWLEDGE_CLUSTER_KINDS as readonly string[]).includes(raw.compartmentKind)
+    ) {
+      return null;
+    }
+    compartmentKind = raw.compartmentKind as Exclude<KnowledgeClusterKind, 'all'>;
+  }
+
+  let lastUpdatedAt: string | undefined;
+  if (raw.lastUpdatedAt !== undefined) {
+    if (typeof raw.lastUpdatedAt !== 'string' || !LAST_UPDATED_AT_PATTERN.test(raw.lastUpdatedAt)) return null;
+    lastUpdatedAt = raw.lastUpdatedAt;
+  }
+
   return {
     clusterId: raw.clusterId,
     kind: group,
@@ -402,6 +535,8 @@ export function validateOverviewCluster(
     ...(noteCount !== undefined ? { noteCount } : {}),
     ...(documentCount !== undefined ? { documentCount } : {}),
     ...(mocCount !== undefined ? { mocCount } : {}),
+    ...(compartmentKind !== undefined ? { compartmentKind } : {}),
+    ...(lastUpdatedAt !== undefined ? { lastUpdatedAt } : {}),
   };
 }
 
@@ -427,13 +562,16 @@ export function validateNotesListAnswer(
   const keys = group === undefined
     ? ['protocol_version', 'status', 'notes', 'truncated', 'retrieval', 'after']
     : ['protocol_version', 'status', 'notes', 'truncated', 'retrieval', 'after', 'clusters', 'truncatedClusters', 'orphanCount', 'clusterEdges'];
-  if (Object.keys(answer).some((key) => !keys.includes(key))) return null;
+  const extraGroupedKeys = group === undefined ? [] : ['totalClusters', 'clusterAfter'];
+  if (Object.keys(answer).some((key) => !keys.includes(key) && !extraGroupedKeys.includes(key))) return null;
   if (answer.protocol_version !== 2 || answer.status !== 'list' || typeof answer.truncated !== 'boolean') return null;
   const retrieval = validateRetrieval(answer.retrieval);
   if (!retrieval) return null;
 
   let clusters: OverviewCluster[] | undefined;
   let truncatedClusters: boolean | undefined;
+  let totalClusters: number | undefined;
+  let clusterAfter: string | undefined;
   let orphanCount: number | undefined;
   let clusterEdges: OverviewClusterEdge[] | undefined;
   if (group !== undefined) {
@@ -448,6 +586,15 @@ export function validateNotesListAnswer(
       clusters.push(checked);
     }
     if (answer.truncatedClusters !== undefined) truncatedClusters = answer.truncatedClusters;
+    const validatedTotalClusters = validateOptionalBoundedInt(answer.totalClusters, 0, KNOWLEDGE_NOTES_COUNT_MAX);
+    if (validatedTotalClusters === null) return null;
+    if (validatedTotalClusters !== undefined) totalClusters = validatedTotalClusters;
+    if (answer.clusterAfter !== undefined) {
+      if (!truncatedClusters || typeof answer.clusterAfter !== 'string' || !LIST_CURSOR_PATTERN.test(answer.clusterAfter)) {
+        return null;
+      }
+      clusterAfter = answer.clusterAfter;
+    }
     const validatedOrphanCount = validateOptionalBoundedInt(answer.orphanCount, 0, KNOWLEDGE_NOTES_COUNT_MAX);
     if (validatedOrphanCount === null) return null;
     if (validatedOrphanCount !== undefined) orphanCount = validatedOrphanCount;
@@ -490,6 +637,8 @@ export function validateNotesListAnswer(
   return {
     ...(clusters !== undefined ? { clusters } : {}),
     ...(truncatedClusters !== undefined ? { truncatedClusters } : {}),
+    ...(totalClusters !== undefined ? { totalClusters } : {}),
+    ...(clusterAfter !== undefined ? { clusterAfter } : {}),
     ...(orphanCount !== undefined ? { orphanCount } : {}),
     ...(clusterEdges !== undefined ? { clusterEdges } : {}),
     notes,

@@ -242,9 +242,10 @@ describe('412 REVISION_MISMATCH shows the reload conflict notice', () => {
     });
 
     const allCalls = vi.mocked(authenticatedFetch).mock.calls;
-    const reloadCall = allCalls[allCalls.length - 1];
-    expect(String(reloadCall[0])).toBe(`/api/projects/${projectId}`);
-    expect(reloadCall[1]?.method ?? 'GET').toBe('GET');
+    const reloadCall = [...allCalls].reverse().find(
+      ([url, init]) => String(url) === `/api/projects/${projectId}` && (init?.method ?? 'GET') === 'GET',
+    );
+    expect(reloadCall).toBeDefined();
     expect(conflictNotices(tree)).toHaveLength(0);
 
     // The next mutation is built on the reloaded revision.
@@ -265,23 +266,25 @@ describe('412 REVISION_MISMATCH shows the reload conflict notice', () => {
 });
 
 describe('project Task rows use the canonical routed Task details page', () => {
+  // E1191 S-LINKS: the row's opener is a real link (its stretched hit area
+  // covers the row), so the row carries no click handler of its own; the
+  // routed path is the link's href.
   const openTaskRow = async (tree: ReactTestRenderer) => {
-    // The Work sub-view is its own address now (E792); open its task row.
+    // The Work sub-view is its own address now (E792); find its task row.
     const taskRow = tree.root.find(node =>
       String(node.props?.className || '').includes('task-item-clickable'));
-    await act(async () => {
-      taskRow.props.onClick();
-      await settle();
-    });
+    expect(taskRow.props.onClick).toBeUndefined();
+    const opener = taskRow.find(node => node.type === 'a'
+      && String(node.props?.className || '').includes('task-item-title-link'));
+    await act(async () => { await settle(); });
+    return String(opener.props.href);
   };
 
   test('opening a task row on an archived project navigates without PUT/DELETE', async () => {
     mockBackgroundReads([taskFixture]);
     const tree = await renderModal(projectFixture({ status: 'archived' }), 'work');
 
-    await openTaskRow(tree);
-
-    expect(navigate).toHaveBeenCalledWith(`/tasks/${taskFixture.id}`);
+    expect(await openTaskRow(tree)).toBe(`/tasks/${taskFixture.id}`);
     expect(mutationCalls()).toHaveLength(0);
 
     act(() => tree.unmount());
@@ -291,9 +294,7 @@ describe('project Task rows use the canonical routed Task details page', () => {
     mockBackgroundReads([taskFixture]);
     const tree = await renderModal(projectFixture(), 'work');
 
-    await openTaskRow(tree);
-
-    expect(navigate).toHaveBeenCalledWith(`/tasks/${taskFixture.id}`);
+    expect(await openTaskRow(tree)).toBe(`/tasks/${taskFixture.id}`);
     expect(mutationCalls()).toHaveLength(0);
 
     act(() => tree.unmount());
@@ -482,5 +483,62 @@ describe('Unified Sharing access & capabilities tab split', () => {
     const serialized = JSON.stringify(tree.toJSON());
     expect(serialized).toContain('Capabilities');
     expect(serialized).toContain('Share');
+  });
+});
+
+describe('Project progress includes archived completed tasks without fetching archived payloads', () => {
+  test('fetches /stats, shows archived count in Overall progress, and includes archived in Task breakdown', async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+      const u = String(url);
+      if (u.includes('/stats')) {
+        return jsonResponse({
+          success: true,
+          stats: {
+            total_tasks: 253,
+            completed_tasks: 204,
+            in_progress_tasks: 1,
+            active_agents: 0,
+            last_activity: '2026-11-29T00:00:00Z',
+            archived_tasks: 200,
+            stuck_tasks: 0,
+          },
+        });
+      }
+      if (u.includes('/tasks')) {
+        // Only active non-archived tasks (e.g., 4 completed + 1 in-progress + 48 others -> here 4 completed + 1 in-progress = 5, plus 200 archived = 205 total, 204 completed)
+        const activeTasks: Task[] = [
+          ...Array.from({ length: 4 }, (_, i) => ({ ...taskFixture, id: `c-${i}`, status: 'completed' as const })),
+          { ...taskFixture, id: 'ip-1', status: 'in-progress' as const },
+          ...Array.from({ length: 48 }, (_, i) => ({ ...taskFixture, id: `td-${i}`, status: 'todo' as const })),
+        ];
+        return jsonResponse({ success: true, tasks: activeTasks });
+      }
+      if (u.includes('/sessions')) return jsonResponse({ success: true, sessions: [] });
+      if (u.includes('/resources')) return jsonResponse({ success: true, resources: [] });
+      return jsonResponse({ success: true });
+    });
+
+    const tree = await renderModal(projectFixture(), 'overview');
+    const serialized = JSON.stringify(tree.toJSON());
+
+    // Never requests includeArchived=true on /tasks
+    const taskCalls = vi.mocked(authenticatedFetch).mock.calls
+      .map(([url]) => String(url))
+      .filter(u => u.includes('/tasks'));
+    expect(taskCalls.length).toBeGreaterThan(0);
+    expect(taskCalls.every(u => !u.includes('includeArchived'))).toBe(true);
+
+    // Overall progress reflects 204 of 253 tasks completed (200 archived) -> 81%
+    expect(serialized).toContain('81%');
+    expect(serialized).toContain('204');
+    expect(serialized).toContain('253');
+    expect(serialized).toContain('(200 archived)');
+
+    // Task breakdown includes archived segment with count 200
+    const breakdownNames = tree.root.findAll(
+      node => node.type === 'span' && node.props.className === 'breakdown-status-name',
+    ).map(n => n.children.join(''));
+    expect(breakdownNames).toContain('archived');
+    tree.unmount();
   });
 });

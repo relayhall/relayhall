@@ -36,6 +36,23 @@ import type { AuthRequest } from '../middleware/auth';
 import { dialKnowledgeSource } from './KnowledgeDialClient';
 import { dialTrustFor, type EndpointTrustRow } from './KnowledgeEndpointTrust';
 import { evaluateKnowledgeArms, isBoardSource, type KnowledgeSourceArmRow } from './KnowledgeArmEvaluator';
+import type { KnowledgeSourceSummary } from './KnowledgeSourceService';
+import {
+  buildBucketKeys,
+  readBoardContentStatistics,
+  type BoardOverviewKpis,
+  type BoardOverviewStats,
+  type BoardSearchCoverage,
+  type BoardSearchCoverageCompartment,
+} from './KnowledgeBoardStatistics';
+
+export type {
+  BoardOverviewKpis,
+  BoardOverviewStats,
+  BoardSearchCoverage,
+  BoardSearchCoverageCompartment,
+};
+import { knowledgeProjectNarrowing, narrowingAdmitsUnplacedRead } from './KnowledgeProjectNarrowing';
 import { signKnowledgeAssertion } from './KnowledgeAssertionSigner';
 import { resolveChannelCredential, channelAuthDialOptions } from './KnowledgeChannelAuth';
 import { normalizeKnowledgeFilter } from './KnowledgeV2';
@@ -55,10 +72,16 @@ export const VECTOR_TIER_KEYS = [
 ] as const;
 export type VectorTierKey = typeof VECTOR_TIER_KEYS[number];
 
-export const ESTATE_TIER_KEYS = ['shared', 'public', 'groups', 'projects', 'personal'] as const;
+export const LEGACY_ESTATE_TIER_KEYS = ['shared', 'public', 'groups', 'projects', 'personal'] as const;
+export type LegacyEstateTierKey = typeof LEGACY_ESTATE_TIER_KEYS[number];
+
+export const ESTATE_TIER_KEYS = ['shared', 'public', 'groups', 'projects', 'personal', 'repositories', 'other'] as const;
 export type EstateTierKey = typeof ESTATE_TIER_KEYS[number];
 
-export const OWN_TIER_KEYS = ['shared', 'public', 'groups', 'projects', 'personal', 'sources'] as const;
+export const LEGACY_OWN_TIER_KEYS = ['shared', 'public', 'groups', 'projects', 'personal', 'sources'] as const;
+export type LegacyOwnTierKey = typeof LEGACY_OWN_TIER_KEYS[number];
+
+export const OWN_TIER_KEYS = ['shared', 'public', 'groups', 'projects', 'personal', 'sources', 'repositories', 'other'] as const;
 export type OwnTierKey = typeof OWN_TIER_KEYS[number];
 
 export type ContentStatisticsAudienceKind = 'estate' | 'own';
@@ -92,7 +115,7 @@ export interface EstateBrokerReachableStats {
   vaultNotes: {
     total: number;
     bySource: Record<string, number>;
-    byTier: Record<EstateTierKey, number | null>;
+    byTier: Partial<Record<EstateTierKey, number | null>>;
   } | null;
   vectors: {
     ledgerNotes: number | null;
@@ -153,13 +176,161 @@ export type EstateBrokerStats =
   | { reachable: false; asOf: string | null }
   | EstateBrokerReachableStats;
 
+/**
+ * Native (PG) estate statistics. Fields a source does not report are `null`
+ * (never faked zeros): RelayBrain's `stats_version: 2` `nativeStore` answer
+ * (E1126) carries no orphan count, no per-tier breakdown, no embedder model id
+ * and no item/chunk split, so those arrive as `null` after adaptation.
+ */
+export interface GrowthBucket {
+  bucketStart?: string;
+  bucketDate: string;
+  newNotes: number;
+  newDocuments: number;
+  newTotal: number;
+  cumulativeNotes: number;
+  cumulativeDocuments: number;
+  cumulativeTotal: number;
+}
+
+export interface GrowthFacets {
+  compartments: Array<{ id: string; key?: string; label: string; kind: 'project' | 'personal' | 'base' | 'shared' | 'groups' | 'group' | 'repository'; count: number; windowNewCount?: number }>;
+  noteTypes: Array<{ key: string; label: string; category?: string; count: number; windowNewCount?: number }>;
+  authors: Array<{ key: string; id?: string; label?: string; displayName: string; count: number; windowNewCount?: number }>;
+}
+
+export interface KnowledgeGrowthSeries {
+  granularity: 'day' | 'week';
+  windowDays: 30 | 90 | 365;
+  priorBaselineTotal: number;
+  buckets: GrowthBucket[];
+  facets: GrowthFacets;
+}
+
+export interface KnowledgeGrowthFilterQuery {
+  granularity: 'day' | 'week';
+  windowDays: 30 | 90 | 365;
+  compartment?: string;
+  noteType?: string;
+  project?: string;
+  kind?: string;
+  author?: string;
+}
+
+export interface NativeEstateStats {
+  available: boolean;
+  asOf?: string | null;
+  notes?: {
+    total: number;
+    mocs: number;
+    documents: number;
+    links: number;
+    orphans: number | null;
+    byTier: Partial<Record<EstateTierKey, number>> | null;
+    byNoteType?: Record<string, number> | null;
+    compartments?: number;
+  };
+  vectors?: {
+    available: boolean;
+    activeGeneration: string | number | null;
+    modelId: string | null;
+    dimensions: number | null;
+    indexedItems: number | null;
+    chunks: number | null;
+    projections: number | null;
+    metric?: string | null;
+    coverageRatio?: number | null;
+  };
+  storage?: {
+    casObjects: number;
+    casBytes: number;
+  };
+  growth?: KnowledgeGrowthSeries | null;
+}
+
 export interface OwnReadableStats {
   notes: number;
   mocs: number;
   documents: number;
   wikilinkEdges: number;
   orphans: number;
-  byTier: Record<OwnTierKey, number>;
+  compartments?: number;
+  /** Compartment tiers (vault index path); `null` when the source reports a note-type breakdown instead. */
+  byTier: Partial<Record<OwnTierKey, number>> | null;
+  /** RelayBrain native PG `stats_version: 2`/`3` breakdown by note type (e.g. `note`, `moc`, `document`). */
+  byNoteType?: Record<string, number>;
+  growth?: KnowledgeGrowthSeries | null;
+}
+
+export interface AllSourcesOverviewSourceItem {
+  sourceId: string;
+  sourceName: string;
+  inProcess: boolean;
+  status: 'ok' | 'unsupported' | 'unavailable';
+  errorCode?: 'SOURCE_REFUSED' | 'SOURCE_PROTOCOL_ERROR' | 'SOURCE_UNAVAILABLE';
+  errorMessage?: string;
+  summaryCount: number | null;
+  notesCount?: number | null;
+  documentsCount?: number | null;
+  indexedShare?: number | null;
+  searchEngine?: string;
+  latestTotal?: number | null;
+  windowAddedTotal?: number | null;
+}
+
+export interface AllSourcesGrowthSeriesItem {
+  sourceId: string;
+  sourceName: string;
+  inProcess: boolean;
+  status: 'ok' | 'unsupported' | 'unavailable';
+  available: boolean;
+  latestTotal: number;
+  windowAddedTotal: number;
+  buckets: Array<{
+    bucketDate: string;
+    newTotal: number;
+    cumulativeTotal: number;
+  }>;
+}
+
+export interface AllSourcesContentStatisticsEnvelope {
+  schemaVersion: typeof CONTENT_STATISTICS_SCHEMA;
+  mode: 'all';
+  audience: ContentStatisticsAudienceKind;
+  sources: AllSourcesOverviewSourceItem[];
+  combined: {
+    sourcesTotal: number;
+    sourcesOnline: number;
+    sourcesUnsupported: number;
+    sourcesUnavailable: number;
+    externalSourcesTotal: number;
+    externalSourcesOnline: number;
+    externalSourcesUnavailable: number;
+    searchableObjects: number;
+    boardReports: number;
+    boardReportsPinned: number;
+    boardReportsArchived?: number;
+    boardTasks: number;
+    boardTasksOpen: number;
+    boardTasksCompleted: number;
+    boardProjects: number;
+    boardProjectsArchived?: number;
+    boardSkills: number;
+    externalNotes: number | null;
+    externalDocuments: number | null;
+    boardSearchCoverage: {
+      engine: 'pg_trgm';
+      extensionInstalled: boolean;
+      readableIndexed: number;
+      overallCoverageRatio?: number | null;
+    } | null;
+  };
+  growth: {
+    granularity: 'day' | 'week';
+    windowDays: 30 | 90 | 365;
+    bucketDates: string[];
+    series: AllSourcesGrowthSeriesItem[];
+  };
 }
 
 export type KnowledgeContentStatisticsEnvelope =
@@ -167,8 +338,18 @@ export type KnowledgeContentStatisticsEnvelope =
     schemaVersion: typeof CONTENT_STATISTICS_SCHEMA;
     sourceId: string;
     sourceName: string;
+    inProcess?: boolean;
     audience: ContentStatisticsAudienceKind;
     supported: false;
+  }
+  | {
+    schemaVersion: typeof CONTENT_STATISTICS_SCHEMA;
+    sourceId: string;
+    sourceName: string;
+    inProcess: true;
+    audience: ContentStatisticsAudienceKind;
+    supported: true;
+    board: BoardOverviewStats;
   }
   | {
     schemaVersion: typeof CONTENT_STATISTICS_SCHEMA;
@@ -177,6 +358,7 @@ export type KnowledgeContentStatisticsEnvelope =
     audience: 'estate';
     supported: true;
     broker: EstateBrokerStats;
+    native?: NativeEstateStats;
     digestion: DigestionStatusCounts;
   }
   | {
@@ -204,7 +386,7 @@ interface SourceRow extends KnowledgeSourceArmRow, EndpointTrustRow {
   descriptor: ServiceDescriptor | null;
 }
 
-const SLUG_RE = /^[a-z0-9_-]{1,64}$/i;
+const SLUG_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const CONTROL_RE = /[\x00-\x1f\x7f]/;
 const MD_RE = /\.md/i;
@@ -309,9 +491,9 @@ function validateEstateVaultNotes(raw: unknown): EstateBrokerReachableStats['vau
     if (count === INVALID) return INVALID;
     bySource[k] = count;
   }
-  if (!isPlainObject(raw.byTier) || !onlyAllowedKeys(raw.byTier, ESTATE_TIER_KEYS)) return INVALID;
-  const byTier = {} as Record<EstateTierKey, number | null>;
-  for (const tier of ESTATE_TIER_KEYS) {
+  if (!isPlainObject(raw.byTier) || !onlyAllowedKeys(raw.byTier, LEGACY_ESTATE_TIER_KEYS)) return INVALID;
+  const byTier = {} as Record<LegacyEstateTierKey, number | null>;
+  for (const tier of LEGACY_ESTATE_TIER_KEYS) {
     const count = optNullableNonNegInt(raw.byTier[tier]);
     if (count === INVALID) return INVALID;
     byTier[tier] = count;
@@ -377,16 +559,392 @@ function validateNotesOverTime(raw: unknown): Array<{ date: string; notes: numbe
   return series;
 }
 
+function validateNativeEstateStats(raw: unknown): NativeEstateStats | typeof INVALID {
+  if (!isPlainObject(raw) || typeof raw.available !== 'boolean') return INVALID;
+  if (!raw.available) {
+    return onlyAllowedKeys(raw, ['available']) ? { available: false } : INVALID;
+  }
+  if (!onlyAllowedKeys(raw, ['available', 'notes', 'vectors', 'storage'])) return INVALID;
+
+  const out: NativeEstateStats = { available: true };
+  if (raw.notes !== undefined) {
+    const n = raw.notes;
+    if (!isPlainObject(n) || !onlyAllowedKeys(n, ['total', 'mocs', 'documents', 'links', 'orphans', 'byTier'])) return INVALID;
+    const total = reqNonNegInt(n.total);
+    const mocs = reqNonNegInt(n.mocs);
+    const documents = reqNonNegInt(n.documents);
+    const links = reqNonNegInt(n.links);
+    const orphans = reqNonNegInt(n.orphans);
+    if (total === INVALID || mocs === INVALID || documents === INVALID || links === INVALID || orphans === INVALID) return INVALID;
+    if (!isPlainObject(n.byTier) || !onlyAllowedKeys(n.byTier, LEGACY_ESTATE_TIER_KEYS)) return INVALID;
+    const byTier = {} as Record<LegacyEstateTierKey, number>;
+    for (const tier of LEGACY_ESTATE_TIER_KEYS) {
+      const count = reqNonNegInt(n.byTier[tier]);
+      if (count === INVALID) return INVALID;
+      byTier[tier] = count;
+    }
+    out.notes = { total, mocs, documents, links, orphans, byTier };
+  }
+  if (raw.vectors !== undefined) {
+    const v = raw.vectors;
+    if (!isPlainObject(v) || typeof v.available !== 'boolean') return INVALID;
+    if (!onlyAllowedKeys(v, ['available', 'activeGeneration', 'modelId', 'dimensions', 'indexedItems', 'chunks', 'projections'])) return INVALID;
+    let activeGeneration: string | number | null = null;
+    if (v.activeGeneration !== undefined && v.activeGeneration !== null) {
+      if (typeof v.activeGeneration === 'number') {
+        const g = reqNonNegInt(v.activeGeneration);
+        if (g === INVALID) return INVALID;
+        activeGeneration = g;
+      } else if (typeof v.activeGeneration === 'string' && v.activeGeneration.length <= 64) {
+        activeGeneration = v.activeGeneration;
+      } else {
+        return INVALID;
+      }
+    }
+    const modelId = optNullableStr(v.modelId, 64);
+    const dimensions = optNullableNonNegInt(v.dimensions);
+    const indexedItems = reqNonNegInt(v.indexedItems);
+    const chunks = reqNonNegInt(v.chunks);
+    const projections = optNullableNonNegInt(v.projections);
+    if (modelId === INVALID || dimensions === INVALID || indexedItems === INVALID || chunks === INVALID || projections === INVALID) {
+      return INVALID;
+    }
+    out.vectors = {
+      available: v.available,
+      activeGeneration,
+      modelId,
+      dimensions,
+      indexedItems,
+      chunks,
+      projections,
+    };
+  }
+  if (raw.storage !== undefined) {
+    const s = raw.storage;
+    if (!isPlainObject(s) || !onlyAllowedKeys(s, ['casObjects', 'casBytes'])) return INVALID;
+    const casObjects = reqNonNegInt(s.casObjects);
+    const casBytes = reqNonNegInt(s.casBytes);
+    if (casObjects === INVALID || casBytes === INVALID) return INVALID;
+    out.storage = { casObjects, casBytes };
+  }
+  return out;
+}
+
+const NATIVE_STORE_V2_KEYS = ['available', 'asOf', 'notes', 'mocs', 'documents', 'wikilinkEdges', 'compartments', 'vectors'] as const;
+const NATIVE_STORE_V2_VECTOR_KEYS = ['activeGeneration', 'dimensions', 'metric', 'indexed', 'projectionsCount', 'coverageRatio'] as const;
+
+/**
+ * E1126: adapt RelayBrain's exact `stats_version: 2` estate `nativeStore` block
+ * (`stats_door._native_estate_stats_v2`, RelayBrain e5c454f3) to the envelope's
+ * `native` shape. Every key is strictly validated (unknown keys fail closed);
+ * fields RelayBrain does not report are `null`, never zero.
+ *
+ *   { available: false }
+ *   { available: true, asOf, notes, mocs, documents, wikilinkEdges, compartments,
+ *     vectors: { activeGeneration: bool, dimensions, metric, indexed: bool,
+ *                projectionsCount, coverageRatio } }
+ */
+const GROWTH_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const COMPARTMENT_KIND_SET = new Set(['project', 'personal', 'base', 'shared', 'groups', 'group', 'repository']);
+const NATIVE_STORE_V3_KEYS = [
+  'available', 'asOf', 'notes', 'mocs', 'documents', 'wikilinkEdges', 'orphans',
+  'compartments', 'byTier', 'byNoteType', 'storage', 'vectors', 'growth',
+] as const;
+const NATIVE_STORE_V3_VECTOR_KEYS = [
+  'activeGeneration', 'modelId', 'dimensions', 'metric', 'indexed',
+  'indexedItems', 'chunks', 'projectionsCount', 'coverageRatio',
+] as const;
+
+export function validateGrowthSeries(raw: unknown): KnowledgeGrowthSeries | null | typeof INVALID {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainObject(raw)) return INVALID;
+  if (!onlyAllowedKeys(raw, ['granularity', 'windowDays', 'priorBaselineTotal', 'buckets', 'facets'])) return INVALID;
+  if (raw.granularity !== 'day' && raw.granularity !== 'week') return INVALID;
+  if (raw.windowDays !== 30 && raw.windowDays !== 90 && raw.windowDays !== 365) return INVALID;
+  const priorBaselineTotal = reqNonNegInt(raw.priorBaselineTotal);
+  if (priorBaselineTotal === INVALID) return INVALID;
+  if (!Array.isArray(raw.buckets) || raw.buckets.length > 400) return INVALID;
+
+  const buckets: GrowthBucket[] = [];
+  for (const item of raw.buckets) {
+    if (!isPlainObject(item) || !onlyAllowedKeys(item, [
+      'bucketDate', 'newNotes', 'newDocuments', 'newTotal',
+      'cumulativeNotes', 'cumulativeDocuments', 'cumulativeTotal',
+    ])) return INVALID;
+    const bucketDate = reqStr(item.bucketDate, 16);
+    if (bucketDate === INVALID || !GROWTH_DATE_RE.test(bucketDate)) return INVALID;
+    const newNotes = reqNonNegInt(item.newNotes);
+    const newDocuments = reqNonNegInt(item.newDocuments);
+    const newTotal = reqNonNegInt(item.newTotal);
+    const cumulativeNotes = reqNonNegInt(item.cumulativeNotes);
+    const cumulativeDocuments = reqNonNegInt(item.cumulativeDocuments);
+    const cumulativeTotal = reqNonNegInt(item.cumulativeTotal);
+    if (
+      newNotes === INVALID || newDocuments === INVALID || newTotal === INVALID
+      || cumulativeNotes === INVALID || cumulativeDocuments === INVALID || cumulativeTotal === INVALID
+    ) return INVALID;
+    buckets.push({
+      bucketDate, newNotes, newDocuments, newTotal,
+      cumulativeNotes, cumulativeDocuments, cumulativeTotal,
+    });
+  }
+
+  if (!isPlainObject(raw.facets) || !onlyAllowedKeys(raw.facets, ['compartments', 'noteTypes', 'authors'])) return INVALID;
+  const facetCompartments = raw.facets.compartments;
+  if (!Array.isArray(facetCompartments) || facetCompartments.length > 500) return INVALID;
+  if (!Array.isArray(raw.facets.noteTypes) || raw.facets.noteTypes.length > 64) return INVALID;
+  if (!Array.isArray(raw.facets.authors) || raw.facets.authors.length > 500) return INVALID;
+
+  const compartments: GrowthFacets['compartments'] = [];
+  for (const c of facetCompartments) {
+    if (!isPlainObject(c) || !onlyAllowedKeys(c, ['id', 'label', 'kind', 'count'])) return INVALID;
+    const id = reqStr(c.id, 128);
+    const label = reqStr(c.label, 128);
+    const count = reqNonNegInt(c.count);
+    if (id === INVALID || label === INVALID || count === INVALID) return INVALID;
+    if (typeof c.kind !== 'string' || !COMPARTMENT_KIND_SET.has(c.kind)) return INVALID;
+    compartments.push({ id, label, kind: c.kind as GrowthFacets['compartments'][number]['kind'], count });
+  }
+
+  const noteTypes: GrowthFacets['noteTypes'] = [];
+  for (const nt of raw.facets.noteTypes) {
+    if (!isPlainObject(nt) || !onlyAllowedKeys(nt, ['key', 'label', 'category', 'count'])) return INVALID;
+    const key = reqStr(nt.key, 64);
+    const label = reqStr(nt.label, 64);
+    const category = optNullableStr(nt.category, 64);
+    const count = reqNonNegInt(nt.count);
+    if (key === INVALID || !SLUG_RE.test(key) || label === INVALID || category === INVALID || count === INVALID) return INVALID;
+    noteTypes.push({ key, label, ...(category !== null ? { category } : {}), count });
+  }
+
+  const authors: GrowthFacets['authors'] = [];
+  for (const a of raw.facets.authors) {
+    if (!isPlainObject(a) || !onlyAllowedKeys(a, ['key', 'displayName', 'count'])) return INVALID;
+    const key = reqStr(a.key, 128);
+    const displayName = optNullableStr(a.displayName, 128);
+    const count = reqNonNegInt(a.count);
+    if (key === INVALID || displayName === INVALID || count === INVALID) return INVALID;
+    authors.push({ key, displayName: displayName ?? `Author #${key.slice(0, 6)}`, count });
+  }
+
+  return {
+    granularity: raw.granularity,
+    windowDays: raw.windowDays,
+    priorBaselineTotal,
+    buckets,
+    facets: { compartments, noteTypes, authors },
+  };
+}
+
+export function adaptNativeStoreV3(raw: unknown): NativeEstateStats | null {
+  if (!isPlainObject(raw) || typeof raw.available !== 'boolean') return null;
+  if (!raw.available) {
+    return onlyAllowedKeys(raw, ['available']) ? { available: false } : null;
+  }
+  if (!onlyAllowedKeys(raw, NATIVE_STORE_V3_KEYS)) return null;
+  const asOf = optNullableStr(raw.asOf, 64);
+  const total = reqNonNegInt(raw.notes);
+  const mocs = reqNonNegInt(raw.mocs);
+  const documents = reqNonNegInt(raw.documents);
+  const links = reqNonNegInt(raw.wikilinkEdges);
+  const orphans = reqNonNegInt(raw.orphans);
+  const compartments = reqNonNegInt(raw.compartments);
+  if (
+    asOf === INVALID || total === INVALID || mocs === INVALID || documents === INVALID
+    || links === INVALID || orphans === INVALID || compartments === INVALID
+  ) return null;
+
+  let byTier: Record<EstateTierKey, number> | null = null;
+  if (raw.byTier !== undefined && raw.byTier !== null) {
+    if (!isPlainObject(raw.byTier) || !onlyAllowedKeys(raw.byTier, ESTATE_TIER_KEYS)) return null;
+    const parsedTier = {} as Record<EstateTierKey, number>;
+    for (const tier of ESTATE_TIER_KEYS) {
+      const rawCount = raw.byTier[tier];
+      if (rawCount === undefined) {
+        parsedTier[tier] = 0;
+        continue;
+      }
+      const c = reqNonNegInt(rawCount);
+      if (c === INVALID) return null;
+      parsedTier[tier] = c;
+    }
+    byTier = parsedTier;
+  }
+
+  let byNoteType: Record<string, number> | null = null;
+  if (raw.byNoteType !== undefined && raw.byNoteType !== null) {
+    if (!isPlainObject(raw.byNoteType) || Object.keys(raw.byNoteType).length > 64) return null;
+    const parsedTypes: Record<string, number> = {};
+    for (const [k, val] of Object.entries(raw.byNoteType)) {
+      if (!SLUG_RE.test(k)) return null;
+      const c = reqNonNegInt(val);
+      if (c === INVALID) return null;
+      parsedTypes[k] = c;
+    }
+    byNoteType = parsedTypes;
+  }
+
+  let storage: { casObjects: number; casBytes: number } | undefined;
+  if (raw.storage !== undefined && raw.storage !== null) {
+    if (!isPlainObject(raw.storage) || !onlyAllowedKeys(raw.storage, ['casObjects', 'casBytes'])) return null;
+    const casObjects = reqNonNegInt(raw.storage.casObjects);
+    const casBytes = reqNonNegInt(raw.storage.casBytes, 1e15);
+    if (casObjects === INVALID || casBytes === INVALID) return null;
+    storage = { casObjects, casBytes };
+  }
+
+  const v = raw.vectors;
+  if (!isPlainObject(v) || !onlyAllowedKeys(v, NATIVE_STORE_V3_VECTOR_KEYS)) return null;
+  const activeGeneration = optNullableStr(v.activeGeneration, 64);
+  const modelId = optNullableStr(v.modelId, 128);
+  const dimensions = optNullableNonNegInt(v.dimensions, 65_536);
+  const metric = optNullableStr(v.metric, 32);
+  const indexedItems = optNullableNonNegInt(v.indexedItems);
+  const chunks = optNullableNonNegInt(v.chunks);
+  const projections = optNullableNonNegInt(v.projectionsCount);
+  const coverageRatio = optNullableNonNegNum(v.coverageRatio, 1);
+  if (
+    activeGeneration === INVALID || modelId === INVALID || dimensions === INVALID || metric === INVALID
+    || indexedItems === INVALID || chunks === INVALID || projections === INVALID || coverageRatio === INVALID
+  ) return null;
+  if (v.indexed !== undefined && typeof v.indexed !== 'boolean') return null;
+  if (metric !== null && !SLUG_RE.test(metric)) return null;
+  const vectorAvailable = typeof v.indexed === 'boolean'
+    ? (v.indexed && activeGeneration !== null)
+    : activeGeneration !== null;
+
+  const growth = validateGrowthSeries(raw.growth);
+  if (growth === INVALID) return null;
+
+  return {
+    available: true,
+    asOf,
+    notes: {
+      total,
+      mocs,
+      documents,
+      links,
+      orphans,
+      byTier,
+      ...(byNoteType !== null ? { byNoteType } : {}),
+      compartments,
+    },
+    vectors: {
+      available: vectorAvailable,
+      activeGeneration,
+      modelId,
+      dimensions,
+      indexedItems,
+      chunks,
+      projections,
+      metric,
+      coverageRatio,
+    },
+    ...(storage ? { storage } : {}),
+    ...(growth !== null ? { growth } : {}),
+  };
+}
+
+export function isNativeStoreV3Answer(raw: unknown): boolean {
+  return isPlainObject(raw) && raw.stats_version === 3 && 'nativeStore' in raw;
+}
+
+export function adaptNativeStoreV2(raw: unknown): NativeEstateStats | null {
+  if (!isPlainObject(raw) || typeof raw.available !== 'boolean') return null;
+  if (!raw.available) {
+    return onlyAllowedKeys(raw, ['available']) ? { available: false } : null;
+  }
+  if (!onlyAllowedKeys(raw, NATIVE_STORE_V2_KEYS)) return null;
+  const asOf = optNullableStr(raw.asOf, 64);
+  const total = reqNonNegInt(raw.notes);
+  const mocs = reqNonNegInt(raw.mocs);
+  const documents = reqNonNegInt(raw.documents);
+  const links = reqNonNegInt(raw.wikilinkEdges);
+  const compartments = reqNonNegInt(raw.compartments);
+  if (asOf === INVALID || total === INVALID || mocs === INVALID || documents === INVALID
+    || links === INVALID || compartments === INVALID) return null;
+
+  const v = raw.vectors;
+  if (!isPlainObject(v) || !onlyAllowedKeys(v, NATIVE_STORE_V2_VECTOR_KEYS)) return null;
+  if (typeof v.activeGeneration !== 'boolean' || typeof v.indexed !== 'boolean') return null;
+  const dimensions = optNullableNonNegInt(v.dimensions, 65_536);
+  const metric = optNullableStr(v.metric, 32);
+  const projections = reqNonNegInt(v.projectionsCount);
+  const coverageRatio = optNullableNonNegNum(v.coverageRatio, 1);
+  if (dimensions === INVALID || metric === INVALID || projections === INVALID || coverageRatio === INVALID) return null;
+  if (metric !== null && !SLUG_RE.test(metric)) return null;
+
+  return {
+    available: true,
+    asOf,
+    notes: { total, mocs, documents, links, orphans: null, byTier: null, compartments },
+    vectors: {
+      available: v.indexed && v.activeGeneration,
+      activeGeneration: null,
+      modelId: null,
+      dimensions,
+      indexedItems: null,
+      chunks: null,
+      projections,
+      metric,
+      coverageRatio,
+    },
+  };
+}
+
+/** True when an estate answer is RelayBrain's `stats_version: 2` native-store shape. */
+export function isNativeStoreV2Answer(raw: unknown): boolean {
+  return isPlainObject(raw) && raw.stats_version === 2 && 'nativeStore' in raw;
+}
+
 export function validateEstateStatsResponse(
   raw: unknown,
-): { audience: 'estate'; broker: EstateBrokerStats; digestion: DigestionStatusCounts } | null {
+): { audience: 'estate'; broker: EstateBrokerStats; native?: NativeEstateStats; digestion: DigestionStatusCounts } | null {
   if (!isPlainObject(raw)) return null;
   if (raw.protocol_version !== 2 || raw.audience !== 'estate') return null;
-  if (!onlyAllowedKeys(raw, ['protocol_version', 'audience', 'broker', 'digestion'])) return null;
+  if (raw.stats_version !== undefined && raw.stats_version !== 2 && raw.stats_version !== 3) return null;
+  if (isNativeStoreV3Answer(raw)) {
+    if (!onlyAllowedKeys(raw, ['protocol_version', 'stats_version', 'audience', 'nativeStore', 'digestion'])) return null;
+    if (hasUnsafeStatsText(raw)) return null;
+    const digestionV3 = raw.digestion === undefined ? { available: false } : validateDigestion(raw.digestion);
+    if (digestionV3 === INVALID) return null;
+    const nativeV3 = adaptNativeStoreV3(raw.nativeStore);
+    if (!nativeV3) return null;
+    return {
+      audience: 'estate',
+      broker: { reachable: false, asOf: null },
+      native: nativeV3,
+      digestion: digestionV3,
+    };
+  }
+  if (raw.stats_version === 3) return null;
+  if (isNativeStoreV2Answer(raw)) {
+    // RelayBrain native PG estate answer (E1126): no broker block at all.
+    if (!onlyAllowedKeys(raw, ['protocol_version', 'stats_version', 'audience', 'nativeStore', 'digestion'])) return null;
+    if (hasUnsafeStatsText(raw)) return null;
+    const digestionV2 = raw.digestion === undefined ? { available: false } : validateDigestion(raw.digestion);
+    if (digestionV2 === INVALID) return null;
+    const nativeV2 = adaptNativeStoreV2(raw.nativeStore);
+    if (!nativeV2) return null;
+    return {
+      audience: 'estate',
+      broker: { reachable: false, asOf: null },
+      native: nativeV2,
+      digestion: digestionV2,
+    };
+  }
+  if (!onlyAllowedKeys(raw, ['protocol_version', 'stats_version', 'audience', 'broker', 'native', 'digestion'])) return null;
   if (hasUnsafeStatsText(raw)) return null;
 
   const digestion = raw.digestion === undefined ? { available: false } : validateDigestion(raw.digestion);
   if (digestion === INVALID) return null;
+
+  let native: NativeEstateStats | undefined;
+  if (raw.native !== undefined) {
+    const parsedNative = validateNativeEstateStats(raw.native);
+    if (parsedNative === INVALID) return null;
+    native = parsedNative;
+  }
 
   const brokerRaw = raw.broker;
   if (!isPlainObject(brokerRaw) || typeof brokerRaw.reachable !== 'boolean') return null;
@@ -395,7 +953,12 @@ export function validateEstateStatsResponse(
     if (!onlyAllowedKeys(brokerRaw, ['reachable', 'asOf'])) return null;
     const asOf = optNullableStr(brokerRaw.asOf, 64);
     if (asOf === INVALID) return null;
-    return { audience: 'estate', broker: { reachable: false, asOf }, digestion };
+    return {
+      audience: 'estate',
+      broker: { reachable: false, asOf },
+      ...(native !== undefined ? { native } : {}),
+      digestion,
+    };
   }
 
   const brokerAllowed = [
@@ -493,6 +1056,7 @@ export function validateEstateStatsResponse(
       vaultHealth,
       notesOverTime,
     },
+    ...(native !== undefined ? { native } : {}),
     digestion,
   };
 }
@@ -502,7 +1066,8 @@ export function validateOwnStatsResponse(
 ): { audience: 'own'; indexComplete: boolean; indexUpdatedAt: string | null; readable: OwnReadableStats | null; digestion: DigestionStatusCounts } | null {
   if (!isPlainObject(raw)) return null;
   if (raw.protocol_version !== 2 || raw.audience !== 'own') return null;
-  if (!onlyAllowedKeys(raw, ['protocol_version', 'audience', 'indexComplete', 'indexUpdatedAt', 'readable', 'digestion'])) return null;
+  if (raw.stats_version !== undefined && raw.stats_version !== 2 && raw.stats_version !== 3) return null;
+  if (!onlyAllowedKeys(raw, ['protocol_version', 'stats_version', 'audience', 'indexComplete', 'indexUpdatedAt', 'readable', 'digestion'])) return null;
   if (hasUnsafeStatsText(raw)) return null;
   if (typeof raw.indexComplete !== 'boolean') return null;
   const indexUpdatedAt = optNullableStr(raw.indexUpdatedAt, 64);
@@ -517,6 +1082,74 @@ export function validateOwnStatsResponse(
   }
 
   const r = raw.readable;
+  if (raw.stats_version === 3) {
+    if (!isPlainObject(r) || !onlyAllowedKeys(r, [
+      'notes', 'mocs', 'documents', 'wikilinkEdges', 'orphans',
+      'compartments', 'byTier', 'byNoteType', 'growth',
+    ])) return null;
+    const notes = reqNonNegInt(r.notes);
+    const mocs = reqNonNegInt(r.mocs);
+    const documents = reqNonNegInt(r.documents);
+    const wikilinkEdges = reqNonNegInt(r.wikilinkEdges);
+    const orphans = reqNonNegInt(r.orphans);
+    const compartments = r.compartments === undefined ? undefined : reqNonNegInt(r.compartments);
+    if (
+      notes === INVALID || mocs === INVALID || documents === INVALID
+      || wikilinkEdges === INVALID || orphans === INVALID || compartments === INVALID
+    ) return null;
+
+    let byTier: Record<OwnTierKey, number> | null = null;
+    if (r.byTier !== undefined && r.byTier !== null) {
+      if (!isPlainObject(r.byTier) || !onlyAllowedKeys(r.byTier, OWN_TIER_KEYS)) return null;
+      const parsedTier = {} as Record<OwnTierKey, number>;
+      for (const tier of OWN_TIER_KEYS) {
+        const val = r.byTier[tier];
+        if (val === undefined) {
+          parsedTier[tier] = 0;
+          continue;
+        }
+        const c = reqNonNegInt(val);
+        if (c === INVALID) return null;
+        parsedTier[tier] = c;
+      }
+      byTier = parsedTier;
+    }
+
+    let byNoteType: Record<string, number> | undefined;
+    if (r.byNoteType !== undefined && r.byNoteType !== null) {
+      if (!isPlainObject(r.byNoteType) || Object.keys(r.byNoteType).length > 64) return null;
+      const parsedTypes: Record<string, number> = {};
+      for (const [k, val] of Object.entries(r.byNoteType)) {
+        if (!SLUG_RE.test(k)) return null;
+        const c = reqNonNegInt(val);
+        if (c === INVALID) return null;
+        parsedTypes[k] = c;
+      }
+      byNoteType = parsedTypes;
+    }
+
+    const growth = validateGrowthSeries(r.growth);
+    if (growth === INVALID) return null;
+
+    return {
+      audience: 'own',
+      indexComplete: true,
+      indexUpdatedAt,
+      readable: {
+        notes,
+        mocs,
+        documents,
+        wikilinkEdges,
+        orphans,
+        ...(compartments !== undefined ? { compartments } : {}),
+        byTier,
+        ...(byNoteType !== undefined ? { byNoteType } : {}),
+        ...(growth !== null ? { growth } : {}),
+      },
+      digestion,
+    };
+  }
+
   if (!isPlainObject(r) || !onlyAllowedKeys(r, ['notes', 'mocs', 'documents', 'wikilinkEdges', 'orphans', 'byTier'])) return null;
   const notes = reqNonNegInt(r.notes);
   const mocs = reqNonNegInt(r.mocs);
@@ -524,9 +1157,32 @@ export function validateOwnStatsResponse(
   const wikilinkEdges = reqNonNegInt(r.wikilinkEdges);
   const orphans = reqNonNegInt(r.orphans);
   if (notes === INVALID || mocs === INVALID || documents === INVALID || wikilinkEdges === INVALID || orphans === INVALID) return null;
-  if (!isPlainObject(r.byTier) || !onlyAllowedKeys(r.byTier, OWN_TIER_KEYS)) return null;
-  const byTier = {} as Record<OwnTierKey, number>;
-  for (const tier of OWN_TIER_KEYS) {
+  if (!isPlainObject(r.byTier)) return null;
+  const tierKeys = Object.keys(r.byTier);
+  const isCompartmentTiers = onlyAllowedKeys(r.byTier, LEGACY_OWN_TIER_KEYS)
+    && LEGACY_OWN_TIER_KEYS.every((tier) => (r.byTier as Record<string, unknown>)[tier] !== undefined);
+  if (!isCompartmentTiers) {
+    // E1126: RelayBrain native PG `stats_version: 2` reports `byTier` as a note-type
+    // map (`rb_notes.native_own_stats.tier_counts`, e.g. {"note":3,"moc":1,"document":2},
+    // or {} when no compartment is admitted). Accept it only on a v2 answer, as `byNoteType`.
+    if (raw.stats_version !== 2 || tierKeys.length > 32) return null;
+    const byNoteType: Record<string, number> = {};
+    for (const [k, v] of Object.entries(r.byTier)) {
+      if (!SLUG_RE.test(k)) return null;
+      const count = reqNonNegInt(v);
+      if (count === INVALID) return null;
+      byNoteType[k] = count;
+    }
+    return {
+      audience: 'own',
+      indexComplete: true,
+      indexUpdatedAt,
+      readable: { notes, mocs, documents, wikilinkEdges, orphans, byTier: null, byNoteType },
+      digestion,
+    };
+  }
+  const byTier = {} as Record<LegacyOwnTierKey, number>;
+  for (const tier of LEGACY_OWN_TIER_KEYS) {
     const count = reqNonNegInt(r.byTier[tier]);
     if (count === INVALID) return null;
     byTier[tier] = count;
@@ -556,9 +1212,39 @@ export function knowledgeStatsUrl(endpoint: string): string | null {
   return url.toString();
 }
 
+const AUTHOR_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function enrichGrowthAuthorNames(growth: KnowledgeGrowthSeries | null | undefined): Promise<void> {
+  if (!growth || growth.facets.authors.length === 0) return;
+  const unresolvedUuids = growth.facets.authors
+    .filter((a) => AUTHOR_UUID_RE.test(a.key) && (AUTHOR_UUID_RE.test(a.displayName) || a.displayName.startsWith('Author #')))
+    .map((a) => a.key);
+  if (unresolvedUuids.length === 0) return;
+  try {
+    const rows = await pool.query(
+      `SELECT id::text AS id, COALESCE(NULLIF(display_name, ''), handle) AS label
+         FROM principals
+        WHERE id = ANY($1::uuid[]) AND status = 'active'`,
+      [unresolvedUuids],
+    );
+    const byId = new Map<string, string>();
+    for (const r of rows.rows) {
+      if (r.id && r.label && !isUnsafeText(String(r.label))) {
+        byId.set(String(r.id).toLowerCase(), String(r.label));
+      }
+    }
+    for (const author of growth.facets.authors) {
+      const mapped = byId.get(author.key.toLowerCase());
+      if (mapped) author.displayName = mapped;
+    }
+  } catch {
+    // Fallback cleanly to Author #<short> when principal lookup is unavailable.
+  }
+}
+
 export async function readKnowledgeContentStatistics(
   req: AuthRequest,
-  input: { sourceId: string; audience: ContentStatisticsAudienceKind },
+  input: { sourceId: string; audience: ContentStatisticsAudienceKind; growth?: KnowledgeGrowthFilterQuery },
   options: { issuer: string; callerGroupIds?: readonly string[]; trustAnchors?: string | string[] },
 ): Promise<ContentStatisticsResult> {
   const result = await pool.query(
@@ -585,14 +1271,20 @@ export async function readKnowledgeContentStatistics(
     return { ok: false, kind: 'not_found', message: 'No such knowledge source' };
   }
   if (isBoardSource(row.slug)) {
+    const board = await readBoardContentStatistics(req, {
+      audience: input.audience,
+      growth: input.growth,
+    });
     return {
       ok: true,
       envelope: {
         schemaVersion: CONTENT_STATISTICS_SCHEMA,
         sourceId: row.id,
         sourceName: row.name,
+        inProcess: true,
         audience: input.audience,
-        supported: false,
+        supported: true,
+        board,
       },
     };
   }
@@ -621,21 +1313,54 @@ export async function readKnowledgeContentStatistics(
         },
       };
     }
+    // S0a (card 029705b4): own-audience statistics are counts over the caller's whole
+    // scope with no per-item placement, so no count can be shown to be about a matched
+    // Project only. A Project-only caller gets the unsupported envelope, before signing.
+    if (!narrowingAdmitsUnplacedRead(knowledgeProjectNarrowing(req, row.id, arms))) {
+      return {
+        ok: true,
+        envelope: {
+          schemaVersion: CONTENT_STATISTICS_SCHEMA,
+          sourceId: row.id,
+          sourceName: row.name,
+          audience: 'own',
+          supported: false,
+        },
+      };
+    }
     const assertion = await signKnowledgeAssertion({
       armEvaluation: arms,
       issuer: options.issuer,
       callerGroupIds: options.callerGroupIds ?? [],
     });
+    const growthReq = {
+      granularity: input.growth?.granularity ?? 'day',
+      windowDays: input.growth?.windowDays ?? 90,
+      ...(input.growth?.compartment ? { compartment: input.growth.compartment } : {}),
+      ...(input.growth?.noteType ? { noteType: input.growth.noteType } : {}),
+      ...(input.growth?.author ? { author: input.growth.author } : {}),
+    };
     requestBody = {
       protocol_version: 2,
+      stats_version: 3,
       audience: 'own',
       assertion,
       filter: normalizeKnowledgeFilter(['docs']),
+      growth: growthReq,
     };
   } else {
+    const growthReq = {
+      granularity: input.growth?.granularity ?? 'day',
+      windowDays: input.growth?.windowDays ?? 90,
+      ...(input.growth?.compartment ? { compartment: input.growth.compartment } : {}),
+      ...(input.growth?.noteType ? { noteType: input.growth.noteType } : {}),
+      ...(input.growth?.author ? { author: input.growth.author } : {}),
+    };
     requestBody = {
       protocol_version: 2,
+      stats_version: 3,
       audience: 'estate',
+      growth: growthReq,
     };
   }
 
@@ -659,10 +1384,10 @@ export async function readKnowledgeContentStatistics(
     return { ok: false, kind: 'unavailable', message: 'Knowledge source channel credential is unavailable' };
   }
   const channel = channelAuthDialOptions(credential);
-  const dialed = await dialKnowledgeSource({
+  const dialOnce = (bodyObj: Record<string, unknown>) => dialKnowledgeSource({
     url,
     method: 'POST',
-    body: JSON.stringify(requestBody),
+    body: JSON.stringify(bodyObj),
     headers: { 'content-type': 'application/json', ...(channel.headers ?? {}) },
     allowedNetworks: row.knowledge_allowed_networks ?? [],
     ...(channel.clientCertificate ? { clientCertificate: channel.clientCertificate } : {}),
@@ -671,6 +1396,20 @@ export async function readKnowledgeContentStatistics(
     ...(options.trustAnchors !== undefined ? { trustAnchors: options.trustAnchors } : {}),
     trust: dialTrustFor(row),
   });
+
+  let dialed = await dialOnce(requestBody);
+  // Fall back cleanly from stats_version: 3 -> stats_version: 2 -> legacy v1 when a source rejects newer protocol fields with 400.
+  if (dialed.ok && dialed.status === 400 && requestBody.stats_version === 3) {
+    const { growth: _droppedGrowth, ...v2Base } = requestBody;
+    dialed = await dialOnce({ ...v2Base, stats_version: 2 });
+    if (dialed.ok && dialed.status === 400) {
+      const { stats_version: _droppedVer, ...legacyBody } = v2Base;
+      dialed = await dialOnce(legacyBody);
+    }
+  } else if (dialed.ok && dialed.status === 400 && 'stats_version' in requestBody) {
+    const { stats_version: _dropped, growth: _droppedGrowth, ...legacyBody } = requestBody;
+    dialed = await dialOnce(legacyBody);
+  }
 
   if (!dialed.ok) {
     return { ok: false, kind: 'unavailable', message: 'Knowledge source content statistics are currently unavailable' };
@@ -740,10 +1479,27 @@ export async function readKnowledgeContentStatistics(
   }
 
   if (input.audience === 'estate') {
-    const validated = validateEstateStatsResponse(parsed);
+    let validated = validateEstateStatsResponse(parsed);
     if (!validated) {
       return { ok: false, kind: 'protocol_error', message: 'Knowledge source returned an invalid content statistics response' };
     }
+    // E1126: a stats_version-aware source without a native PG store (legacy kf-broker
+    // deployment) answers v2 with `nativeStore: { available: false }` and no broker block.
+    // Ask once more with the legacy v1 body so the kf-broker estate statistics stay intact;
+    // keep the v2 answer if the legacy dial does not yield a valid broker answer.
+    if (validated.native?.available === false && (isNativeStoreV3Answer(parsed) || isNativeStoreV2Answer(parsed)) && 'stats_version' in requestBody) {
+      const { stats_version: _droppedV2, growth: _droppedGrowth, ...legacyBody } = requestBody;
+      const legacy = await dialOnce(legacyBody);
+      if (legacy.ok && legacy.status >= 200 && legacy.status < 300) {
+        let legacyParsed: unknown = null;
+        try { legacyParsed = JSON.parse(legacy.body); } catch { legacyParsed = null; }
+        const legacyValidated = (isNativeStoreV3Answer(legacyParsed) || isNativeStoreV2Answer(legacyParsed))
+          ? null
+          : validateEstateStatsResponse(legacyParsed);
+        if (legacyValidated) validated = legacyValidated;
+      }
+    }
+    await enrichGrowthAuthorNames(validated.native?.growth);
     return {
       ok: true,
       envelope: {
@@ -760,6 +1516,7 @@ export async function readKnowledgeContentStatistics(
   if (!validated) {
     return { ok: false, kind: 'protocol_error', message: 'Knowledge source returned an invalid content statistics response' };
   }
+  await enrichGrowthAuthorNames(validated.readable?.growth);
   return {
     ok: true,
     envelope: {
@@ -768,6 +1525,485 @@ export async function readKnowledgeContentStatistics(
       sourceName: row.name,
       supported: true,
       ...validated,
+    },
+  };
+}
+
+
+function safeOverviewSourceName(raw: string): string {
+  const cleaned = String(raw ?? '').replace(CONTROL_RE, ' ').trim();
+  if (!cleaned || isUnsafeText(cleaned)) return 'Knowledge source';
+  return cleaned;
+}
+
+function alignSourceGrowthToDates(
+  growth: KnowledgeGrowthSeries | null | undefined,
+  canonicalDates: string[],
+): {
+  available: boolean;
+  latestTotal: number;
+  windowAddedTotal: number;
+  buckets: Array<{ bucketDate: string; newTotal: number; cumulativeTotal: number }>;
+} {
+  if (!growth || !Array.isArray(growth.buckets) || growth.buckets.length === 0) {
+    return {
+      available: false,
+      latestTotal: 0,
+      windowAddedTotal: 0,
+      buckets: canonicalDates.map((bucketDate) => ({ bucketDate, newTotal: 0, cumulativeTotal: 0 })),
+    };
+  }
+  const byDate = new Map<string, { newTotal: number; cumulativeTotal: number }>();
+  for (const b of growth.buckets) {
+    const d = b.bucketDate ?? b.bucketStart;
+    if (!d) continue;
+    byDate.set(d, {
+      newTotal: Number.isFinite(b.newTotal) ? b.newTotal : 0,
+      cumulativeTotal: Number.isFinite(b.cumulativeTotal) ? b.cumulativeTotal : 0,
+    });
+  }
+  let running = Number.isFinite(growth.priorBaselineTotal) ? growth.priorBaselineTotal : 0;
+  let windowAddedTotal = 0;
+  const aligned: Array<{ bucketDate: string; newTotal: number; cumulativeTotal: number }> = [];
+  for (const bucketDate of canonicalDates) {
+    const hit = byDate.get(bucketDate);
+    if (hit) {
+      running = hit.cumulativeTotal;
+      windowAddedTotal += hit.newTotal;
+      aligned.push({ bucketDate, newTotal: hit.newTotal, cumulativeTotal: hit.cumulativeTotal });
+    } else {
+      aligned.push({ bucketDate, newTotal: 0, cumulativeTotal: running });
+    }
+  }
+  const latestTotal = aligned.length > 0 ? aligned[aligned.length - 1].cumulativeTotal : running;
+  return {
+    available: true,
+    latestTotal,
+    windowAddedTotal,
+    buckets: aligned,
+  };
+}
+
+function mapBrokerNotesOverTime(
+  notesOverTime: Array<{ date: string; notes: number; orphans: number }> | undefined,
+  canonicalDates: string[],
+): KnowledgeGrowthSeries | null {
+  if (!Array.isArray(notesOverTime) || notesOverTime.length === 0) return null;
+  const sorted = [...notesOverTime]
+    .filter((pt) => pt && typeof pt.date === 'string' && DATE_RE.test(pt.date) && Number.isFinite(pt.notes))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  if (sorted.length === 0) return null;
+  const pointAt = (dateStr: string): number | null => {
+    let val: number | null = null;
+    for (const pt of sorted) {
+      if (pt.date <= dateStr) val = pt.notes;
+      else break;
+    }
+    return val;
+  };
+  let prev = pointAt(canonicalDates[0] ?? '') ?? sorted[0].notes;
+  const buckets: GrowthBucket[] = canonicalDates.map((bucketDate, idx) => {
+    const cur = pointAt(bucketDate) ?? prev;
+    const delta = idx === 0 ? 0 : Math.max(0, cur - prev);
+    prev = cur;
+    return {
+      bucketDate,
+      newNotes: delta,
+      newDocuments: 0,
+      newTotal: delta,
+      cumulativeNotes: cur,
+      cumulativeDocuments: 0,
+      cumulativeTotal: cur,
+    };
+  });
+  return {
+    granularity: 'week',
+    windowDays: 90,
+    priorBaselineTotal: buckets[0]?.cumulativeTotal ?? 0,
+    buckets,
+    facets: { compartments: [], noteTypes: [], authors: [] },
+  };
+}
+
+export async function readAllSourcesContentStatistics(
+  req: AuthRequest,
+  input: {
+    sources: KnowledgeSourceSummary[];
+    audience: ContentStatisticsAudienceKind;
+    growth?: KnowledgeGrowthFilterQuery;
+    now?: Date;
+  },
+  options: { issuer: string; callerGroupIds?: readonly string[]; trustAnchors?: string | string[] },
+): Promise<AllSourcesContentStatisticsEnvelope> {
+  const windowDays: 30 | 90 | 365 = input.growth?.windowDays === 30 || input.growth?.windowDays === 365 ? input.growth.windowDays : 90;
+  const granularity: 'day' | 'week' = input.growth?.granularity === 'day' || input.growth?.granularity === 'week'
+    ? input.growth.granularity
+    : (windowDays === 30 ? 'day' : 'week');
+  const growthQuery: KnowledgeGrowthFilterQuery = {
+    granularity,
+    windowDays,
+    ...(input.growth?.project ? { project: input.growth.project } : {}),
+    ...(input.growth?.kind ? { kind: input.growth.kind } : {}),
+    ...(input.growth?.author ? { author: input.growth.author } : {}),
+  };
+
+  const orderedSources = [...input.sources].sort((a, b) => {
+    const aIn = a.inProcess === true ? 0 : 1;
+    const bIn = b.inProcess === true ? 0 : 1;
+    if (aIn !== bIn) return aIn - bIn;
+    return a.name.localeCompare(b.name);
+  });
+
+  const { bucketDates } = buildBucketKeys(windowDays, granularity, input.now ?? new Date());
+
+  const outcomes = await Promise.all(
+    orderedSources.map(async (source) => {
+      try {
+        const outcome = await readKnowledgeContentStatistics(
+          req,
+          { sourceId: source.id, audience: input.audience, growth: growthQuery },
+          options,
+        );
+        return { source, outcome };
+      } catch {
+        return {
+          source,
+          outcome: { ok: false, kind: 'unavailable', message: 'Knowledge source content statistics are currently unavailable' } as ContentStatisticsResult,
+        };
+      }
+    }),
+  );
+
+  let boardSearchableTotal = 0;
+  let boardReports = 0;
+  let boardReportsPinned = 0;
+  let boardReportsArchived: number | undefined;
+  let boardTasks = 0;
+  let boardTasksOpen = 0;
+  let boardTasksCompleted = 0;
+  let boardProjects = 0;
+  let boardProjectsArchived: number | undefined;
+  let boardSkills = 0;
+  let boardSearchCoverage: AllSourcesContentStatisticsEnvelope['combined']['boardSearchCoverage'] = null;
+
+  let externalNotesSum = 0;
+  let externalDocumentsSum = 0;
+  let externalSourcesTotal = 0;
+  let externalSourcesOnline = 0;
+  let externalSourcesUnavailable = 0;
+  let sourcesOnline = 0;
+  let sourcesUnsupported = 0;
+  let sourcesUnavailable = 0;
+
+  const sourceItems: AllSourcesOverviewSourceItem[] = [];
+  const series: AllSourcesGrowthSeriesItem[] = [];
+
+  for (const { source, outcome } of outcomes) {
+    const isBoard = source.inProcess === true;
+    const safeName = safeOverviewSourceName(source.name);
+    if (!isBoard) externalSourcesTotal += 1;
+
+    if (!outcome.ok) {
+      sourcesUnavailable += 1;
+      if (!isBoard) externalSourcesUnavailable += 1;
+      const errorCode =
+        outcome.kind === 'refused'
+          ? 'SOURCE_REFUSED'
+          : outcome.kind === 'protocol_error'
+            ? 'SOURCE_PROTOCOL_ERROR'
+            : 'SOURCE_UNAVAILABLE';
+      sourceItems.push({
+        sourceId: source.id,
+        sourceName: safeName,
+        inProcess: isBoard,
+        status: 'unavailable',
+        errorCode,
+        errorMessage: outcome.message,
+        summaryCount: null,
+        notesCount: null,
+        documentsCount: null,
+        indexedShare: null,
+        latestTotal: null,
+        windowAddedTotal: null,
+      });
+      series.push({
+        sourceId: source.id,
+        sourceName: safeName,
+        inProcess: isBoard,
+        status: 'unavailable',
+        available: false,
+        latestTotal: 0,
+        windowAddedTotal: 0,
+        buckets: bucketDates.map((bucketDate) => ({ bucketDate, newTotal: 0, cumulativeTotal: 0 })),
+      });
+      continue;
+    }
+
+    const env = outcome.envelope;
+    if (env.supported !== true) {
+      sourcesUnsupported += 1;
+      sourceItems.push({
+        sourceId: source.id,
+        sourceName: safeName,
+        inProcess: isBoard,
+        status: 'unsupported',
+        summaryCount: null,
+        notesCount: null,
+        documentsCount: null,
+        indexedShare: null,
+        latestTotal: null,
+        windowAddedTotal: null,
+      });
+      series.push({
+        sourceId: source.id,
+        sourceName: safeName,
+        inProcess: isBoard,
+        status: 'unsupported',
+        available: false,
+        latestTotal: 0,
+        windowAddedTotal: 0,
+        buckets: bucketDates.map((bucketDate) => ({ bucketDate, newTotal: 0, cumulativeTotal: 0 })),
+      });
+      continue;
+    }
+
+    if ('board' in env) {
+      sourcesOnline += 1;
+      const b = env.board;
+      boardReports += b.kpis.reports.active;
+      boardReportsPinned += b.kpis.reports.pinned;
+      if (typeof b.kpis.reports.archived === 'number') {
+        boardReportsArchived = (boardReportsArchived ?? 0) + b.kpis.reports.archived;
+      }
+      boardTasks += b.kpis.tasks.active;
+      boardTasksOpen += b.kpis.tasks.todo + b.kpis.tasks.inProgress + b.kpis.tasks.review + b.kpis.tasks.stuck;
+      boardTasksCompleted += b.kpis.tasks.completed;
+      boardProjects += b.kpis.projects.active;
+      if (typeof b.kpis.projects.archived === 'number') {
+        boardProjectsArchived = (boardProjectsArchived ?? 0) + b.kpis.projects.archived;
+      }
+      boardSkills += b.kpis.skills.total;
+
+      const readableIndexed = b.searchCoverage.compartments.reduce(
+        (sum, c) => sum + (c.indexedCount ?? 0),
+        0,
+      );
+      const boardSearchable = b.searchCoverage.compartments.reduce(
+        (sum, c) => sum + c.readableCount,
+        0,
+      );
+      boardSearchableTotal += boardSearchable;
+      boardSearchCoverage = {
+        engine: b.searchCoverage.engine,
+        extensionInstalled: b.searchCoverage.extensionInstalled,
+        readableIndexed,
+        ...(typeof b.searchCoverage.overallCoverageRatio !== 'undefined'
+          ? { overallCoverageRatio: b.searchCoverage.overallCoverageRatio }
+          : {}),
+      };
+
+      const aligned = alignSourceGrowthToDates(b.growth, bucketDates);
+      const summaryCount = b.kpis.reports.active + b.kpis.tasks.active + b.kpis.projects.active + b.kpis.skills.total;
+      sourceItems.push({
+        sourceId: source.id,
+        sourceName: safeName,
+        inProcess: true,
+        status: 'ok',
+        summaryCount,
+        indexedShare: b.searchCoverage.overallCoverageRatio ?? (b.searchCoverage.extensionInstalled ? 1 : 0),
+        searchEngine: b.searchCoverage.engine,
+        latestTotal: aligned.latestTotal,
+        windowAddedTotal: aligned.windowAddedTotal,
+      });
+      series.push({
+        sourceId: source.id,
+        sourceName: safeName,
+        inProcess: true,
+        status: 'ok',
+        available: aligned.available,
+        latestTotal: aligned.latestTotal,
+        windowAddedTotal: aligned.windowAddedTotal,
+        buckets: aligned.buckets,
+      });
+      continue;
+    }
+
+    if (env.audience === 'estate') {
+      const hasBroker = env.broker.reachable === true;
+      const hasNative = env.native?.available === true;
+      if (!hasBroker && !hasNative) {
+        sourcesUnavailable += 1;
+        externalSourcesUnavailable += 1;
+        sourceItems.push({
+          sourceId: source.id,
+          sourceName: safeName,
+          inProcess: false,
+          status: 'unavailable',
+          errorCode: 'SOURCE_UNAVAILABLE',
+          errorMessage: 'External knowledge source broker and store are currently unavailable',
+          summaryCount: null,
+          notesCount: null,
+          documentsCount: null,
+          indexedShare: null,
+          latestTotal: null,
+          windowAddedTotal: null,
+        });
+        series.push({
+          sourceId: source.id,
+          sourceName: safeName,
+          inProcess: false,
+          status: 'unavailable',
+          available: false,
+          latestTotal: 0,
+          windowAddedTotal: 0,
+          buckets: bucketDates.map((bucketDate) => ({ bucketDate, newTotal: 0, cumulativeTotal: 0 })),
+        });
+        continue;
+      }
+
+      sourcesOnline += 1;
+      externalSourcesOnline += 1;
+      const reachableBroker = env.broker.reachable === true ? env.broker : null;
+      const notesCount = hasNative
+        ? (env.native?.notes?.total ?? 0)
+        : (reachableBroker ? (reachableBroker.vaultNotes?.total ?? 0) : 0);
+      const documentsCount = hasNative ? (env.native?.notes?.documents ?? 0) : 0;
+      const summaryCount = notesCount + documentsCount;
+      externalNotesSum += notesCount;
+      externalDocumentsSum += documentsCount;
+
+      const indexedShare = hasNative && typeof env.native?.vectors?.coverageRatio === 'number'
+        ? env.native.vectors.coverageRatio
+        : (reachableBroker && reachableBroker.vectors?.livePoints != null && notesCount > 0
+          ? Math.min(1, reachableBroker.vectors.livePoints / Math.max(1, reachableBroker.vectors.ledgerNotes ?? notesCount))
+          : null);
+
+      const fallbackSeries = !env.native?.growth && reachableBroker
+        ? mapBrokerNotesOverTime(reachableBroker.notesOverTime, bucketDates)
+        : null;
+      const aligned = alignSourceGrowthToDates(env.native?.growth ?? fallbackSeries, bucketDates);
+
+      sourceItems.push({
+        sourceId: source.id,
+        sourceName: safeName,
+        inProcess: false,
+        status: 'ok',
+        summaryCount,
+        notesCount,
+        documentsCount,
+        indexedShare,
+        latestTotal: aligned.available ? aligned.latestTotal : summaryCount,
+        windowAddedTotal: aligned.available ? aligned.windowAddedTotal : null,
+      });
+      series.push({
+        sourceId: source.id,
+        sourceName: safeName,
+        inProcess: false,
+        status: 'ok',
+        available: aligned.available,
+        latestTotal: aligned.latestTotal,
+        windowAddedTotal: aligned.windowAddedTotal,
+        buckets: aligned.buckets,
+      });
+      continue;
+    }
+
+    // Own audience external source
+    if (env.indexComplete !== true || !env.readable) {
+      sourcesUnavailable += 1;
+      externalSourcesUnavailable += 1;
+      sourceItems.push({
+        sourceId: source.id,
+        sourceName: safeName,
+        inProcess: false,
+        status: 'unavailable',
+        errorCode: 'SOURCE_UNAVAILABLE',
+        errorMessage: 'Readable content index is not yet complete',
+        summaryCount: null,
+        notesCount: null,
+        documentsCount: null,
+        indexedShare: null,
+        latestTotal: null,
+        windowAddedTotal: null,
+      });
+      series.push({
+        sourceId: source.id,
+        sourceName: safeName,
+        inProcess: false,
+        status: 'unavailable',
+        available: false,
+        latestTotal: 0,
+        windowAddedTotal: 0,
+        buckets: bucketDates.map((bucketDate) => ({ bucketDate, newTotal: 0, cumulativeTotal: 0 })),
+      });
+      continue;
+    }
+
+    sourcesOnline += 1;
+    externalSourcesOnline += 1;
+    const notesCount = env.readable.notes;
+    const documentsCount = env.readable.documents;
+    const summaryCount = notesCount + documentsCount;
+    externalNotesSum += notesCount;
+    externalDocumentsSum += documentsCount;
+    const aligned = alignSourceGrowthToDates(env.readable.growth, bucketDates);
+    sourceItems.push({
+      sourceId: source.id,
+      sourceName: safeName,
+      inProcess: false,
+      status: 'ok',
+      summaryCount,
+      notesCount,
+      documentsCount,
+      indexedShare: null,
+      latestTotal: aligned.available ? aligned.latestTotal : summaryCount,
+      windowAddedTotal: aligned.available ? aligned.windowAddedTotal : null,
+    });
+    series.push({
+      sourceId: source.id,
+      sourceName: safeName,
+      inProcess: false,
+      status: 'ok',
+      available: aligned.available,
+      latestTotal: aligned.latestTotal,
+      windowAddedTotal: aligned.windowAddedTotal,
+      buckets: aligned.buckets,
+    });
+  }
+
+  const hasReadableExternal = externalSourcesTotal === 0 || externalSourcesOnline > 0;
+  return {
+    schemaVersion: CONTENT_STATISTICS_SCHEMA,
+    mode: 'all',
+    audience: input.audience,
+    sources: sourceItems,
+    combined: {
+      sourcesTotal: orderedSources.length,
+      sourcesOnline,
+      sourcesUnsupported,
+      sourcesUnavailable,
+      externalSourcesTotal,
+      externalSourcesOnline,
+      externalSourcesUnavailable,
+      searchableObjects: boardSearchableTotal + externalNotesSum + externalDocumentsSum,
+      boardReports,
+      boardReportsPinned,
+      ...(typeof boardReportsArchived === 'number' ? { boardReportsArchived } : {}),
+      boardTasks,
+      boardTasksOpen,
+      boardTasksCompleted,
+      boardProjects,
+      ...(typeof boardProjectsArchived === 'number' ? { boardProjectsArchived } : {}),
+      boardSkills,
+      externalNotes: hasReadableExternal ? externalNotesSum : null,
+      externalDocuments: hasReadableExternal ? externalDocumentsSum : null,
+      boardSearchCoverage,
+    },
+    growth: {
+      granularity,
+      windowDays,
+      bucketDates,
+      series,
     },
   };
 }

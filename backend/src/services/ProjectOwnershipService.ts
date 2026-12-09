@@ -516,6 +516,20 @@ export class ProjectOwnershipService {
     if (priorOwnerId === normalizedOwnerId) {
       return { project: await projectService.getById(projectId, client), moved: null };
     }
+    if (normalizedOwnerId === null && priorOwnerId !== null) {
+      const dependentTask = await client.query(
+        'SELECT 1 FROM tasks WHERE project_id = $1 AND account_owner_principal_id IS NULL LIMIT 1',
+        [projectId],
+      );
+      if (dependentTask.rows.length > 0) {
+        throw new ResourceContractError(
+          409,
+          'PROJECT_OWNER_REQUIRED_BY_TASKS',
+          'Project owner cannot be cleared while Tasks depend on it as effective owner',
+          'ownerPrincipalId',
+        );
+      }
+    }
     await client.query(
       `UPDATE projects SET owner_principal_id = $2, revision = gen_random_uuid(),
               updated_at = CURRENT_TIMESTAMP WHERE id = $1`,

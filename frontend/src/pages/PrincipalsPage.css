@@ -96,6 +96,11 @@
   min-width: 0;
 }
 
+.principals-search:focus-within {
+  border-color: var(--border-accent);
+  box-shadow: var(--focus-ring);
+}
+
 .principals-search input {
   border: none;
   background: transparent;
@@ -103,6 +108,12 @@
   outline: none;
   width: 100%;
   font-size: var(--text-sm);
+}
+
+.principals-search input:focus,
+.principals-search input:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 
 .principals-search input::placeholder {
@@ -190,6 +201,29 @@
   box-shadow: var(--focus-ring);
 }
 
+.principals-group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin: 0 0 var(--space-2);
+}
+
+.principals-group-head .principals-group-title {
+  margin: 0;
+}
+
+.principals-group-count {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.principals-group-pagination {
+  display: flex;
+  width: 100%;
+  margin-top: var(--space-3);
+}
+
 .principals-group-title {
   font-size: var(--text-xs);
   text-transform: uppercase;
@@ -198,12 +232,11 @@
   margin: 0 0 var(--space-2);
 }
 
-/* Wide content scrolls inside its own container so the page never scrolls
-   sideways on a narrow screen. */
+/* Wide content scrolls inside the shared table frame (ScrollTable, E1196),
+   which draws the border, so the page never scrolls sideways on a narrow
+   screen. */
 .principals-table {
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-  overflow-x: auto;
+  min-inline-size: 0;
 }
 
 .principals-row {
@@ -259,7 +292,7 @@
   padding: var(--space-0) var(--space-1);
   border-radius: var(--radius-full);
   background: var(--accent-color);
-  color: var(--bg-app);
+  color: var(--text-on-fill);
 }
 
 .principals-status {
@@ -404,6 +437,33 @@
 .principals-back {
   display: inline-block;
   margin-bottom: var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.principals-tabs {
+  max-width: 100%;
+  margin: var(--space-4) 0;
+}
+
+.principals-panel:focus-visible {
+  outline: none;
+  border-radius: var(--radius-md);
+  box-shadow: var(--focus-ring);
+}
+
+.principals-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.principals-pagination-status {
   font-size: var(--text-sm);
   color: var(--text-secondary);
 }

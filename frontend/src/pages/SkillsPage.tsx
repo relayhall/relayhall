@@ -6,6 +6,7 @@ import { Skill } from '../types/skill';
 import { skillOwnerLabel } from '../components/skills/skillOwner';
 import { mayWriteSkills } from '../components/skills/skillPermissions';
 import { SkillLinkButton } from '../components/skills/SkillLinkButton';
+import { PageHeader } from '../components/ui/PageHeader';
 import { useMyPrincipal } from '../hooks/usePrincipals';
 import { RequestStatus } from '../components/RequestStatus';
 import { isSkillId, skillPath, SKILL_NEW_PATH } from '../utils/skillRoutes';
@@ -13,6 +14,18 @@ import { SkillNotFound } from './SkillDetailPage';
 import './SkillsPage.css';
 
 type ViewFilter = 'all' | 'global' | 'owners';
+
+interface SkillFacets { categories: string[]; tags: string[] }
+
+function facetsOf(list: Skill[]): SkillFacets {
+  return {
+    categories: Array.from(new Set(list.map(t => t.category).filter(Boolean))) as string[],
+    tags: Array.from(new Set(list.flatMap(t => t.tags || []))),
+  };
+}
+
+/** The chosen value stays an option even when the registry no longer holds it. */
+const withSelected = (values: string[], selected: string) => (selected && !values.includes(selected) ? [...values, selected] : values);
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -52,6 +65,10 @@ const SkillsRegistry: React.FC = () => {
   // whether this session administers the registry.
   const [administrator, setAdministrator] = useState(false);
   const allOwners = administrator && viewFilter === 'owners';
+  // Triage row 8a: the category and tag choices come from the last UNFILTERED
+  // list for this owner view, not from the server-filtered answer, so picking
+  // one category no longer removes every other category from the menu.
+  const [facets, setFacets] = useState<(SkillFacets & { allOwners: boolean }) | null>(null);
 
   const fetchSkills = useCallback(async () => {
     const request = ++requestSequence.current;
@@ -68,7 +85,9 @@ const SkillsRegistry: React.FC = () => {
       const data = await response.json();
       if (request !== requestSequence.current) return;
       if (response.ok && data.success) {
-        setSkills(data.skills || []);
+        const list: Skill[] = data.skills || [];
+        setSkills(list);
+        if (!searchQuery && !categoryFilter && !tagFilter) setFacets({ allOwners, ...facetsOf(list) });
         setAdministrator(data.viewer?.administrator === true);
       } else {
         setError(data.error || 'Failed to fetch skills');
@@ -85,9 +104,10 @@ const SkillsRegistry: React.FC = () => {
     return () => { requestSequence.current += 1; };
   }, [fetchSkills]);
 
-  // Derive unique categories and tags from skills
-  const categories = Array.from(new Set(skills.map(t => t.category).filter(Boolean))) as string[];
-  const allTags = Array.from(new Set(skills.flatMap(t => t.tags || [])));
+  // Until an unfiltered list for this owner view has been read, the current list stands in.
+  const known = facets && facets.allOwners === allOwners ? facets : facetsOf(skills);
+  const categories = withSelected(known.categories, categoryFilter);
+  const allTags = withSelected(known.tags, tagFilter);
 
   // Client-side filter for view toggle (global vs all)
   const displayedSkills = viewFilter === 'global' ? skills.filter(t => t.is_global) : skills;
@@ -98,16 +118,17 @@ const SkillsRegistry: React.FC = () => {
   return (
     <div className="skills-page">
       {/* Header */}
-      <div className="skills-page-header">
-        <div className="skills-page-header-title">
-          <h1><GraduationCap size={24} aria-hidden="true" /> Skills registry</h1>
-          <p>Manage skills available to agents and projects</p>
-        </div>
-        <div className="skills-page-header-actions">
-          {/* Owner ruling E988 Q-A A: drafting needs Skill write access. */}
-          {mayWriteSkills(scopes) && <SkillLinkButton to={SKILL_NEW_PATH} variant="primary" compact={false} icon={<Plus size={16} />}>New Skill</SkillLinkButton>}
-        </div>
-      </div>
+      <PageHeader
+        icon={<GraduationCap size={24} aria-hidden="true" />}
+        title="Skills registry"
+        subtitle="Manage skills available to agents and projects"
+        className="skills-page-header"
+        titleClassName="skills-page-header-title"
+        actionsClassName="skills-page-header-actions"
+        primaryAction={mayWriteSkills(scopes) ? (
+          <SkillLinkButton to={SKILL_NEW_PATH} variant="primary" compact={false} icon={<Plus size={16} />}>New Skill</SkillLinkButton>
+        ) : undefined}
+      />
 
       {/* View Toggle */}
       <div className="skills-view-toggle">

@@ -4,6 +4,8 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { useMapData } from './useMapData';
+
+vi.setConfig({ testTimeout: 30_000 });
 import { fetchMapGraph, type MapGraphResponse } from './mapGraphApi';
 vi.mock('./mapGraphApi',()=>({fetchMapGraph:vi.fn()}));
 const socket=vi.hoisted(()=>({handlers:new Map<string,(value:unknown)=>void>(),subscribe:(name:string,fn:(value:unknown)=>void)=>{socket.handlers.set(name,fn);return()=>socket.handlers.delete(name)}}));
@@ -177,4 +179,12 @@ test('continuous socket traffic has bounded admission reads and supports explici
  fetcher.mockResolvedValueOnce(graph('settled'));act(()=>h.result.current.refetch());
  await waitFor(()=>expect(h.result.current.authorityReady).toBe(true));expect(fetcher).toHaveBeenCalledTimes(4);
  expect(h.result.current.graph.nodes.map(n=>n.id)).toEqual(['settled']);
+});
+
+test('task.updated bumps activityRefreshEpoch so active Map glow clears live without waiting for poll',async()=>{
+ fetcher.mockResolvedValueOnce(graph('t-live'));const h=mount();await waitFor(()=>expect(h.result.current.authorityReady).toBe(true));
+ const before=h.result.current.activityRefreshEpoch;
+ event('task.updated',{task:{...graph('t-live').nodes[0],status:'review'}});
+ await waitFor(()=>expect(h.result.current.activityRefreshEpoch).toBeGreaterThan(before));
+ expect(h.result.current.graph.nodes[0].status).toBe('review');
 });

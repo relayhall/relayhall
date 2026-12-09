@@ -13,10 +13,16 @@ Run `relayhall --help` (or `relayhall <verb> --help`) for the full flag list;
 ## Conventions
 
 - **Authentication.** `--token`, then `RELAYHALL_TOKEN`, then the token cached
-  by `relayhall login`. `--api` (or `RELAYHALL_API_URL`) names the board. The
-  CLI never reads a password from the environment: `relayhall login` (the
-  break-glass sign-in) asks for it at a terminal prompt only, and caches the
-  token in `token.json` readable by you only (0600).
+  by `relayhall login`. `--api` (or `RELAYHALL_API_URL`) names the board. For
+  everyday work set `RELAYHALL_TOKEN` to a Connector credential (`rh_`): get one
+  with `relayhall login --account <handle>` then `relayhall connectors create
+  --name <name>`, or on the dashboard's Connect your agent. Accounts hold no
+  credential, so `credential issue` on an Account (human or service) is refused
+  before anything is sent and names `connectors create`. The CLI never reads a
+  password from the environment: `relayhall login` (the break-glass sign-in:
+  the deployment password, scope `root`, audited once an administrator exists)
+  asks for it at a terminal prompt only, and caches the token in `token.json`
+  readable by you only (0600).
 - **Acts you approve in your browser (CLI hand-offs).** `approvals list`,
   `approvals show`, `approvals decide`, `grant remove`, `grant bulk-revoke`,
   `knowledge source register` and `shared-writers add|remove` never act on a
@@ -37,15 +43,23 @@ Run `relayhall --help` (or `relayhall <verb> --help`) for the full flag list;
   became for 10 minutes. See [api.md](api.md#cli-step-up-hand-offs-e560).
 - **Signing in as yourself.** `relayhall login --account <handle>` signs in as
   that Account on `POST /auth/session` and keeps the session cookie, readable
-  by you only, for the board that issued it. Only `access request` and
-  `approval` use it, and only when no `--token` or `RELAYHALL_TOKEN` is set:
+  by you only, for the board that issued it. Only `access request`,
+  `approval`, `connectors create` and the pairing verbs (`connectors pair`,
+  `connectors pairing list|approve|deny`) use it, and only when no `--token` or
+  `RELAYHALL_TOKEN` is set (`connectors create` never falls back to the
+  break-glass login; the pairing verbs use this session only, never another
+  `--token` value, and refuse an `rh_` credential):
   signing in never changes what a configured credential does, and an `rh_`
   credential is refused before anything is sent for a login-session act.
   `relayhall logout` ends the session and forgets it.
 - **Passwords.** A password is typed at a hidden prompt on a terminal only:
-  `login`, `login --account`, `approval approve|deny` and `holds
+  `login`, `login --account`, `approval approve|approve-batch|deny` and `holds
   release|enrol|leave` take no `--password` argument and never read one from
-  the environment. Without a terminal they refuse and send nothing.
+  the environment. Without a terminal they refuse and send nothing. An
+  Identity provider's client secret is read the same way:
+  `identity-provider create|update --client-secret-file PATH` (`-` = standard
+  input) or `--client-secret-prompt`; `--client-secret VALUE` is refused and
+  nothing is sent.
 - **Retry keys.** A write verb that maps to a keyed operation takes
   `--idempotency-key KEY` (16-128 characters) and sends it as the
   `Idempotency-Key` header. Retry an uncertain write with the SAME key and
@@ -94,7 +108,13 @@ Run `relayhall --help` (or `relayhall <verb> --help`) for the full flag list;
   the reported figures (each token counted once by translation and provider),
   with the part whose convention is unknown named. `--json` prints the board's
   answer re-encoded with every non-ASCII
-  character escaped, refusals included.
+  character escaped, refusals included. `--whose mine|all` on `presence` and
+  `sessions` (card 89796bca) is sent only when given; the board's default is
+  `mine` (your Account). `all` reads more only in a `relayhall login` session
+  of an `admin` or `orchestrator` Account: credentials are never issued with
+  root, so with `RELAYHALL_TOKEN` `all` prints the same rows as `mine`. The
+  header line names the set the board answered (`whose mine` or `whose all`),
+  and in the wide view each row names its owning account.
 - **Error text.** Whatever the board (or anything else on the wire) writes
   into a refusal or an error (message, code, suggestion, rule, file and
   notFileable hints, names listed beside a refusal, an exception's message)
@@ -112,7 +132,7 @@ Run `relayhall --help` (or `relayhall <verb> --help`) for the full flag list;
 
 | CLI verb | REST route | MCP tool |
 |---|---|---|
-| `list [--status] [--project] [--phase] [--priority] [--tag] [--query] [--include-archived] [--without-usable-verifier]` | `GET /tasks` | `relayhall_task_list` |
+| `list [--status] [--project] [--phase] [--parent] [--priority] [--tag] [--query] [--include-archived] [--without-usable-verifier]` | `GET /tasks` | `relayhall_task_list` |
 | `get ID` | `GET /tasks/{id}` | `relayhall_task_get` |
 | `task-graph [filters]` | `GET /tasks/graph` | `relayhall_task_graph` |
 | `task-agent-writes ID... [--json]` | `GET /tasks/agent-writes` | `relayhall_task_agent_writes_list` |
@@ -120,10 +140,11 @@ Run `relayhall --help` (or `relayhall <verb> --help`) for the full flag list;
 | `task-sessions ID [--active-only] [--limit N] [--offset N] [--json]` | `GET /tasks/{id}/sessions` | `relayhall_task_sessions_get` |
 | `create TITLE [--idempotency-key] [--service ...] [--warrant] [--role-grant-expires-at [--role-grant-zone]]` | `POST /tasks` | `relayhall_task_create` |
 | `update ID [--idempotency-key] [fields]` | `PATCH /tasks/{id}` | `relayhall_task_update` |
-| `move ID STATUS [--notes] [--idempotency-key]` | `POST /tasks/{id}/notes`, then `PATCH /tasks/{id}` | `relayhall_task_move` |
+| `move ID STATUS [--notes] [--idempotency-key]` | `PATCH /tasks/{id}` (atomic `feedback`) | `relayhall_task_move` |
 | `task-arm ID --idempotency-key` / `task-park ID --idempotency-key` | `PATCH /tasks/{id}` (`autoStart`) | `relayhall_task_arm` / `relayhall_task_park` |
 | `archive ID` / `unarchive ID` | `POST /tasks/{id}/archive` / `unarchive` | `relayhall_task_archive` / `relayhall_task_restore` |
 | `bulk-archive ID... [--reason] [--idempotency-key]` (mints and prints a key when none is given; the same key resumes a partial batch; exit 1 when the read-back finds drift) | `POST /tasks/bulk-archive` | `relayhall_task_archive_bulk` |
+| `bulk-unarchive ID... [--reason] [--idempotency-key]` (mints and prints a key when none is given; the same key resumes a partial batch; exit 1 when the read-back finds drift) | `POST /tasks/bulk-unarchive` | `relayhall_task_unarchive_bulk` |
 | `set-subtask ID SUBTASK_ID STATUS` | `PATCH /tasks/{id}/subtasks/by-id/{n}/status` | `relayhall_subtask_set` |
 | `add-subtask ID TEXT [--position N] [--status S] [--idempotency-key]` | `POST /tasks/{id}/subtasks` | `relayhall_subtask_create` |
 | `reorder-subtasks ID SUBTASK_ID... [--idempotency-key]` | `POST /tasks/{id}/subtasks/reorder` | `relayhall_subtask_reorder` |
@@ -131,6 +152,7 @@ Run `relayhall --help` (or `relayhall <verb> --help`) for the full flag list;
 | `task-success-criteria ID (--criterion ... \| --criteria \| --criteria-file)` | `PATCH /tasks/{id}/success-criteria` | `relayhall_task_success_criteria_set` |
 | `task-stream ID` | `GET /tasks/{id}/stream` | `relayhall_task_stream_list` |
 | `task-timeline ID [--filter] [--before] [--limit]` | `GET /tasks/{id}/timeline` | `relayhall_task_timeline_get` |
+| `task-invoker ID [--run-id] [--ttl] [--decode]` | `POST /tasks/{id}/invoker-assertion` | `relayhall_task_invoker_assertion_get` |
 | `task-append ID --content [--referenced-entry] [--idempotency-key]` | `POST /tasks/{id}/stream` | `relayhall_task_stream_append` |
 | `task-reports ID [--scope] [--limit] [--cursor] [--pinned] [--all] [--report]` | `GET /tasks/{id}/reports[/{report}]` | `relayhall_task_report_list` / `relayhall_task_report_get` |
 | `task-report ID --idempotency-key [--reconcile]` | `POST /tasks/{id}/reports`, `GET /tasks/{id}/report-operations/{key}` | `relayhall_task_report_save` / `relayhall_task_report_reconcile` |
@@ -148,8 +170,8 @@ Run `relayhall --help` (or `relayhall <verb> --help`) for the full flag list;
 | `native-execution ID ACTION [--execution-id] [--payload-file]` | `/tasks/{id}/native-executions[/{execution}/{action}]` | `relayhall_task_native_execution` |
 | `native-review ID ACTION [--review-id] [--payload-file]` | `/tasks/{id}/native-reviews[/inputs \| /{review}/{action}]` | `relayhall_task_native_review` |
 | `brief ID` / `phase brief ID` / `project brief P` / `session-brief` | `POST /tasks/{id}/brief`, `/phases/{id}/brief`, `/projects/{id}/brief`, `/principals/me/brief` | `relayhall_brief_compile` |
-| `report list\|search [--limit] [--offset] [--status] [--updated-since] [--sort] [--order]` | `GET /reports` | `relayhall_report_search` |
-| `report get\|create\|update` (`create` takes `--idempotency-key`) | `GET`/`POST`/`PATCH /reports` | `relayhall_report_get` / `relayhall_report_create` / `relayhall_report_update` |
+| `report list\|search [--limit] [--offset] [--status] [--updated-since] [--sort] [--order] [--include-deleted]` | `GET /reports` | `relayhall_report_search` |
+| `report get\|create\|update\|restore` (`create` takes `--idempotency-key`; `get` takes `--include-deleted`; `restore` takes `--json`) | `GET`/`POST`/`PATCH /reports`, `POST /reports/{id}/restore` | `relayhall_report_get` / `relayhall_report_create` / `relayhall_report_update` / `relayhall_report_restore` |
 | `project list\|get\|create\|update\|archive\|unarchive\|context` (`create` takes `--idempotency-key`) | `/projects...` | `relayhall_project_*` |
 | `project resource list\|get\|add-*\|edit\|archive\|restore\|replace` (`add-*` take `--idempotency-key`) | `/projects/{id}/resources...` | `relayhall_project_resource_*` |
 | `charter get` | `GET /projects/{id}/charter` | `relayhall_charter_get` |
@@ -160,27 +182,44 @@ Run `relayhall --help` (or `relayhall <verb> --help`) for the full flag list;
 | `knowledge search\|get` | `POST /knowledge-queries`, `GET /knowledge-contents` | `relayhall_knowledge_source_search` / `relayhall_knowledge_source_get` |
 | `knowledge open HANDLE` (prints the note's full-page reader link, `<dashboard>/knowledge/read?s=SOURCE&h=HANDLE`; the one read is the `get` read, so a handle you cannot read gets the same refusal; needs `RELAYHALL_DASHBOARD_URL` or a derivable dashboard address) | `GET /knowledge-contents` | none: the link is the dashboard's; agents read the note with `relayhall_knowledge_source_get` |
 | `knowledge propose\|preview\|commit` (`commit` requires `--idempotency-key`) | `POST /knowledge-writes/propose\|preview\|commit` | `relayhall_knowledge_note_*` / `relayhall_knowledge_document_preview` / `relayhall_knowledge_document_commit` |
-| `knowledge upload FILE [--target ...] [--attached-to HANDLE] [--commit]` | `PUT /knowledge-writes/documents/propose` (streaming), optional `POST /knowledge-writes/commit` | CLI/REST streaming upload; review/commit via `relayhall_knowledge_document_preview` / `_commit` |
-| `knowledge download HANDLE -o FILE` | `GET /knowledge-contents` (256 KiB windows; verifies whole-file SHA-256 against `contentHash` before writing `-o FILE`) | none (document bytes never travel over MCP) |
+| `knowledge upload FILE [--target ... \| --group UUID] [--attached-to HANDLE] [--commit]` | `PUT /knowledge-writes/documents/propose` (streaming), optional `POST /knowledge-writes/commit` | `relayhall_knowledge_document_upload` (base64 up to 4 MiB decoded); CLI/REST for larger files; review/commit via `relayhall_knowledge_document_preview` / `_commit` |
+| `knowledge download HANDLE -o FILE` | `GET /knowledge-contents` (256 KiB windows; verifies whole-file SHA-256 against `contentHash` before writing `-o FILE`) | none for the whole verified file; `relayhall_knowledge_source_get` reads the same authorized 256 KiB windows (uploads above 4 MiB stay on CLI/REST) |
 | `knowledge status HANDLE [--source UUID]` | `POST /knowledge-sources/{id}/documents/status` | `relayhall_knowledge_document_status` |
+| `knowledge resolve SHA256 [--source UUID]` | `POST /knowledge-sources/{id}/documents/resolve` | `relayhall_knowledge_document_resolve` |
+| `knowledge retire HANDLE [--kind {note,document}] [--source UUID] [--task UUID] [--nonce N]` | `POST /knowledge-writes/propose` (`kind: "document", action: "retire"` or note retire) | `relayhall_knowledge_document_retire` / `relayhall_knowledge_note_propose` |
 | `shared-writers list` | `GET /knowledge-shared-writers` | `relayhall_knowledge_shared_writers_list` |
 | `knowledge-access SOURCE [--json]` | `GET /knowledge-source-access/{id}` | `relayhall_knowledge_access_get` |
 | `knowledge-access [--json]` (no source: the sources you can use, why, and your own searches; E622) | `GET /knowledge-sources`, then `GET /knowledge-source-status/{id}` per source | `relayhall_knowledge_access_get` without `source` |
 | `knowledge-statistics [--json]` | `GET /knowledge-source-statistics` | `relayhall_knowledge_statistics_get` |
-| `telemetry presence [--window-days] [--limit] [--json]` | `GET /telemetry/presence` | `relayhall_telemetry_presence_list` |
-| `telemetry sessions [--connector] [--product] [--include-short] [--offset] [--window-days] [--limit] [--json]` | `GET /telemetry/sessions` | `relayhall_telemetry_sessions_list` |
+| `knowledge-content-statistics SOURCE [--json]` | `GET /knowledge-source-content-statistics/{id}` | `relayhall_knowledge_content_statistics_get` |
+| `telemetry presence [--whose mine\|all] [--window-days] [--limit] [--json]` | `GET /telemetry/presence` | `relayhall_telemetry_presence_list` |
+| `telemetry sessions [--whose mine\|all] [--connector] [--product] [--include-short] [--offset] [--window-days] [--limit] [--json]` | `GET /telemetry/sessions` | `relayhall_telemetry_sessions_list` |
 | `telemetry session REF --connector ID --product P [--events] [--json]` | `GET /telemetry/sessions/{ref}` | `relayhall_telemetry_session_get` |
-| `telemetry stats [--window-days] [--limit] [--json]` | `GET /telemetry/stats` | `relayhall_telemetry_stats_get` |
+| `telemetry stats [--window-days] [--limit] [--account ID]... [--group ID]... [--connector ID] [--model M] [--harness H] [--json]` | `GET /telemetry/stats` | `relayhall_telemetry_stats_get` |
+| `telemetry series [--range] [--by] [--metric] [--account ID]... [--group ID]... [--connector ID] [--model M] [--harness H] [--json]` (`--by account\|group` and `--account`/`--group` for administrators) | `GET /telemetry/stats/series` | `relayhall_telemetry_series_get` |
+| `stats subjects [--json]` | `GET /stats/subjects` | `relayhall_stats_subjects_list` |
+| `stats work [--range R] [--by B] [--account ID]... [--group ID]... [--connector ID] [--project ID] [--action TOOL] [--json]` (`--by account\|group` and `--account`/`--group` for administrators) | `GET /stats/work` | `relayhall_stats_work_get` |
+| `stats compare --subject TYPE:ID [--subject TYPE:ID]... [--range R] [--json]` (administrators; 2–6 `account:<uuid>`/`group:<uuid>` subjects) | `GET /stats/compare` | `relayhall_stats_compare_get` |
+| `quotas report --file F [--json]` (one `rh.usage-quota/1` snapshot as the file holds it, `--file -` reads stdin; stored for the credential's own Connector; `conflict` prints and exits 5; F7-QUOTA S1) | `POST /telemetry/quotas` | `relayhall_usage_quota_report` |
+| `quotas list [--json]` (the usage quotas reported for the Account at the head of the credential's chain; the core never enforces them, and no verb sets a limit) | `GET /telemetry/quotas` | `relayhall_usage_quota_list` |
+| `limits get [PRINCIPAL] [--json]` (effective limits and headroom: each quota's limit, source `override`/`warrant`/`default`, window, used and left; your own by default; F7-QUOTA S2) | `GET /principals/me/quotas`, `GET /principals/{id}/quotas` | `relayhall_quota_get` |
+| `limits set PRINCIPAL QUOTA LIMIT --reason R [--expires-at T] [--json]` (login session only, an `rh_` credential is refused before sending; a raise above the default is an administrator's, with a password step-up for `quota.override.set` on `PRINCIPAL:QUOTA`) | `PUT /principals/{id}/quotas/{quota}` | none (V-F7Q-1; an agent files `relayhall_access_request` with `principal.quota`) |
+| `limits clear PRINCIPAL QUOTA [--json]` (login session; the owning Account or an administrator) | `DELETE /principals/{id}/quotas/{quota}` | none (V-F7Q-1) |
+| `telemetry backfill [--product claude-code|codex|all] [--path] [--since] [--until] [--dry-run] [--reset-watermarks] [--json]` | `POST /telemetry/events/batch?mode=backfill` | none (connector/CLI historical backfill) |
 | `knowledge-status SOURCE [--json]` | `GET /knowledge-source-status/{id}` | `relayhall_knowledge_source_status_get` (or `relayhall_knowledge_statistics_get` with `source`) |
 | `knowledge-sources admin [--json]` (administrator: login session, or an administrator credential, E612; starts with the built-in default connector's status and next step, and tags its row `[default]`, E543) | `GET /knowledge-source-administration` | `relayhall_knowledge_source_administration_list` |
+| `knowledge-digestion [--json]` (read-only administrator view of deployment embeddings, OCR, and transcription settings + honest badges; configuration edits stay on Administration -> Digestion in the dashboard, E1259) | `GET /knowledge-digestion-settings` | none (read-only via `relayhall_knowledge_source_administration_list` / source descriptor) |
 | `knowledge-source-registrations list\|show ID\|return-bundle ID [--json]` (administrator: login session, or an administrator credential, E612; `list` starts with the built-in default connector's status, and with no registration yet prints its six set-up steps, E543) | `GET /knowledge-source-registrations[/{id}[/return-bundle]]` | `relayhall_knowledge_source_registration_list` / `_registration_get` / `relayhall_knowledge_source_return_bundle_get` |
 | `whoami`, `principals [--limit N] [--offset N \| --cursor C] [--json]` (bare = the whole list) | `GET /principals/me`, `GET /principals` | `relayhall_principal_whoami`, `relayhall_principal_list` |
 | `connectors list\|object-access ID (--all\|--none\|--project UUID\|--rules-file)` (login session; step-up on widening) | `GET /principals/me/connectors`, `PATCH /principals/me/connectors/{id}` | none (owner-plane session act; file via `connector.object_cap`) |
+| `connectors create --name N [--slug] [--description] [--scopes] [--transport any\|mcp\|api] [--owner ACCOUNT] [--automation\|--person] [--json]` (named-Account session, `login --account`; the credential is shown once; default scopes = the dashboard's harness set) | `POST /services` (kind `connector`, `issueCredential`; registration and credential commit together) | none (a login-session act, like the Connect your agent wizard) |
+| `connectors pair CONNECTOR --harness H [--platform P] [--from-credential ID] [--scopes] [--board ORIGIN] [--json]` (named-Account session, `login --account`; an `rh_` credential is refused; prints the pairing code once, inside the agent's setup prompt; see [Pairing a computer](#pairing-a-computer-from-the-cli)) | `GET /connectors/pairing/policy`, `GET /connectors/client/status`, `GET /principals/me/connectors`, `GET /principals/me`, `POST /connectors/{id}/pairing` (and `DELETE /connectors/{id}/pairing/{reservation}` when confirmation is off) | none (credential issuance stays off MCP) |
+| `connectors pairing list CONNECTOR [--json]`, `connectors pairing approve CONNECTOR RESERVATION` (interactive terminal only; shows the device name and three words first; no step-up), `connectors pairing deny CONNECTOR RESERVATION [--json]` (named-Account session; an `rh_` credential is refused) | `GET /connectors/{id}/pairing`, `POST /connectors/{id}/pairing/{reservation}/approve`, `POST /connectors/{id}/pairing/{reservation}/deny` | none (credential issuance stays off MCP) |
 | `access preview [--resource-type] [--limit] [--after]` | `GET /principals/me/effective-access` | `relayhall_access_preview` |
 | `actions [list] [--kind] [--json]` (read only) | `GET /notifications/actions/owner` | `relayhall_action_items_list` |
 | `access-request preview\|file\|status\|withdraw\|collect` | `/delegation/access-requests...` | `relayhall_access_request` |
 | `access request preview\|file\|status\|withdraw` (login session, `login --account`) | `/approvals/requests[/preview]`, `/approvals[/{id}]`, `/approvals/{id}/withdraw` | `relayhall_access_request` (the bearer door) |
-| `approval list\|show\|approve\|deny [--lifetime --revert-at]` (login session; deciding takes a password step-up typed at a hidden prompt on a terminal; see also `approvals`, the hand-off form) | `/approvals[/{id}]`, `/approvals/{id}/approve\|deny` | none (deciding stays off MCP by design) |
+| `approval list\|show\|approve\|approve-batch\|deny [--lifetime --revert-at]` (login session; deciding takes a password step-up typed at a hidden prompt on a terminal; `approve-batch` approves 1–10 class `L`/`B` requests with one prompt and stored `session.json` + deterministic `User-Agent` parity, failing fast on SSO-only Accounts; see also `approvals`, the hand-off form) | `/approvals[/{id}]`, `/auth/step-up` (`approval.decide_batch`), `/approvals/{id}/approve\|deny` | none (deciding stays off MCP by design) |
 | `approvals list [--status] [--kind]` / `approvals show ID` (a read hand-off you confirm in your browser; see also `approval`, the login-session form) | `POST /auth/cli-handoffs` (`approvals.read`), then `GET /approvals`, `GET /approvals/{id}` | none (hand-offs are off MCP by design) |
 | `approvals decide ID approve [--edits-file] [--change-file] [--lifetime --revert-at]` / `approvals decide ID deny [--reason]` (hand-off; `--edits-file` is a JSON object of the drawer's edited fields, any other key refused before anything is sent) | `POST /approvals/{id}/approve`, `POST /approvals/{id}/deny` through `/auth/cli-handoffs` | none |
 | `grant remove ID` (hand-off) | `DELETE /grants/{id}` through `/auth/cli-handoffs` | none (grant mutation is off MCP) |
@@ -205,6 +244,17 @@ verb, and REST (the act's route and the hand-off routes); the act runs the
 same handler with the same authority on each, and a target the person may not
 read is the same not-found everywhere.
 
+### Verifier changes and the Verifier role profile
+
+`relayhall task-roles ID --verifier P` (also `--clear-verifier` and
+`--verification-none true`) and `relayhall project|phase set-default-verifier`
+print one `Verifier profile followed: ...` line when the server answers
+`warnings[]` `VERIFIER_PROFILE_FOLLOWED`: a person's Verifier change moved the
+Verifier role profile's Connector to the new Verifier, or cleared it, with
+model and effort kept. The full element stays in the JSON. An Agent's change
+is refused, and the server's message says a person can make it (see
+[authorization.md](authorization.md)).
+
 ## The local connector
 
 `relayhall connector install | check | status | uninstall | mcp | run | collect | telemetry` is
@@ -226,6 +276,38 @@ See [connector-onboarding.md](connector-onboarding.md#the-local-connector),
 [the usage-quota collector](connector-onboarding.md#the-usage-quota-collector),
 [the ring](connector-onboarding.md#the-ring-wake-catch-up-and-runs) and
 [telemetry export](connector-onboarding.md#telemetry-export-claude-code-and-the-loopback-relay).
+
+## Pairing a computer from the CLI
+
+`relayhall connectors pair` is the CLI form of the dashboard's agent-first
+setup (Connect your agent, and My connections > Pair a computer). Sign in with
+`relayhall login --account <handle>` in your own terminal, then run
+`relayhall connectors pair <connector id> --harness claude-code`. The verb
+makes a pairing code for that connection and prints the setup prompt to paste
+into the agent's chat on the computer to pair. It never prints a token.
+
+- **When it makes a code.** Only when "Confirm each new device" is on and the
+  board serves a signed client for `--platform` (default `windows-x64`).
+  Otherwise it says which one is missing and reserves nothing. If the board's
+  answer says confirmation was switched off meanwhile, the code is cancelled
+  and not shown.
+- **What the new computer gets.** The connection's current credential scopes,
+  limited to the harness set and to what you may pass on now. A scope added
+  with a step-up check (`tasks:verify`) is never copied. With several live
+  credentials, `--from-credential` says which one to start from. The first
+  computer stays connected; the connection then has one token per computer.
+- **Who approves.** You do. When the installer on that computer prints three
+  words, run `relayhall connectors pairing approve <connector> <reservation>`
+  in your own terminal. It runs only when standard input and standard output
+  are both a terminal, prints the device name and the three words first, and
+  sends the approval only after you type `yes`. It asks for no step-up. The
+  setup prompt tells the agent to show you the words and never to approve the
+  device itself.
+- **No agent credential.** Every pairing verb refuses an `rh_` credential
+  (`RELAYHALL_TOKEN` or `--token`) before anything is sent: pairing is the
+  person's act, so run it where `RELAYHALL_TOKEN` is not set.
+- `connectors pairing list` shows the codes and any device waiting with its
+  words; `connectors pairing deny` cancels a code or turns a device away.
 
 ## Identity providers: the SCIM heartbeat
 
@@ -258,3 +340,10 @@ clear `project_id` on `PATCH /reports/{id}` (`Q14 ★A`).
   - `relayhall gateway me links|unlink`
   - `relayhall gateway access-check [--obo-token ...]`
   - `relayhall gateway verify-confirm ...`
+
+
+### CodeMap repository step-up hand-offs (`RM-5`)
+
+- `relayhall knowledge repos rebuild <id>` -> `POST /knowledge-repositories/{id}/rebuild` (`knowledge.repository.rebuild`)
+- `relayhall knowledge repos attach <id> --target-type group|project --target-id <uuid>` -> `POST /knowledge-repositories/{id}/attachments` (`knowledge.repository.attach`)
+- `relayhall knowledge repos unregister <id>` -> `POST /knowledge-repositories/{id}/unregister` (`knowledge.repository.unregister`)

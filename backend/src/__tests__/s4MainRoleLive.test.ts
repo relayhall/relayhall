@@ -335,14 +335,15 @@ describe('d9 & m12–m14: Main task-lifecycle role (mainAccountRole, E696) over 
     expect((await call(ownerSess, 'PATCH', `/tasks/${foreignTaskId}/subtasks/0/status`, { status: 'review' })).status).toBe(200);
     expect((await call(ownerSess, 'PATCH', `/tasks/${foreignTaskId}/subtasks/1/status`, { status: 'review' })).status).toBe(200);
 
-    // 1. REST subtask reject (by-id and by-index)
+    // 1. REST subtask reject (E1113 moved subtask reject from orchestrator to independent Verifier only)
     const rejById = await call(
       mainConn,
       'POST',
       `/tasks/${foreignTaskId}/subtasks/by-id/${subtasks[0].id}/reject`,
       { reason: 'Needs more test coverage' },
     );
-    expect(rejById.status).toBe(200);
+    expect(rejById.status).toBe(403);
+    expect(rejById.json.error).toContain('Only an independent Verifier identity can reject subtasks.');
 
     const rejByIdx = await call(
       mainConn,
@@ -350,14 +351,8 @@ describe('d9 & m12–m14: Main task-lifecycle role (mainAccountRole, E696) over 
       `/tasks/${foreignTaskId}/subtasks/1/reject`,
       { reason: 'Rejected by index' },
     );
-    expect(rejByIdx.status).toBe(200);
-
-    // Verify attributed audit row for task.subtask.reject (resource_id is the subtask ID)
-    const rejAudit = await pool.query(
-      `SELECT count(*)::int AS n FROM audit_events WHERE action = 'task.subtask.reject' AND resource_id = $1 AND actor_principal_id = $2`,
-      [subtasks[0].id, mainConn.principalId],
-    );
-    expect(rejAudit.rows[0].n).toBeGreaterThanOrEqual(1);
+    expect(rejByIdx.status).toBe(403);
+    expect(rejByIdx.json.error).toContain('Only an independent Verifier identity can reject subtasks.');
 
     // 2. REST subtask skip (by-id and by-index)
     const skipById = await call(
@@ -741,13 +736,15 @@ describe('d9 & m12–m14: Main task-lifecycle role (mainAccountRole, E696) over 
     expect(ownCtrl).toBe(adminAcct.id);
 
     expect((await call(adminMain, 'PATCH', `/tasks/${ownTaskId}/subtasks/0/status`, { status: 'review' })).status).toBe(200);
+    // Q3c (E1417 option C): an appointed Main Connector does NOT substitute for the Verifier assignment.
     const ownSubComplete = await call(
       adminMain,
       'PATCH',
       `/tasks/${ownTaskId}/subtasks/by-id/${ownSubtaskId}/status`,
       { status: 'completed' },
     );
-    expect(ownSubComplete.status).toBe(200);
+    expect(ownSubComplete.status).toBe(403);
+    expect(ownSubComplete.json.code).toBe('TASK_COMPLETION_FORBIDDEN');
 
     const ownTaskComplete = await call(
       adminMain,
@@ -756,8 +753,19 @@ describe('d9 & m12–m14: Main task-lifecycle role (mainAccountRole, E696) over 
       { status: 'completed' },
       { 'Idempotency-Key': idem('d9b-own-complete') },
     );
-    expect(ownTaskComplete.status).toBe(200);
-    expect(ownTaskComplete.json.task.status).toBe('completed');
+    expect(ownTaskComplete.status).toBe(403);
+    expect(ownTaskComplete.json.code).toBe('TASK_COMPLETION_FORBIDDEN');
+
+    // Moving ownTask to review and assigning an independent Verifier (reviewerAcct) grants completion ONLY to that Verifier.
+    expect((await call(adminMain, 'PATCH', `/tasks/${ownTaskId}`, { status: 'review' }, { 'Idempotency-Key': idem('d9b-own-review') })).status).toBe(200);
+    await pool.query(`UPDATE tasks SET verifier_principal_id = $2 WHERE id = $1`, [ownTaskId, reviewerAcct.id]);
+    const ownAfterMainTry = await call(adminMain, 'PATCH', `/tasks/${ownTaskId}`, { status: 'completed' }, { 'Idempotency-Key': idem('d9b-own-main-blocked') });
+    expect(ownAfterMainTry.status).toBe(403);
+    expect(ownAfterMainTry.json.code).toBe('TASK_COMPLETION_FORBIDDEN');
+    expect((await call(reviewerSess, 'POST', `/tasks/${ownTaskId}/subtasks/by-id/${ownSubtaskId}/approve`, {})).status).toBe(200);
+    const verTaskComplete = await call(reviewerSess, 'PATCH', `/tasks/${ownTaskId}`, { status: 'completed' }, { 'Idempotency-Key': idem('d9b-own-ver-complete') });
+    expect(verTaskComplete.status).toBe(200);
+    expect(verTaskComplete.json.task.status).toBe('completed');
 
     // ── m13: Blueprint publish/reject/retire refuses Admin Main with 403 BLUEPRINT_AGENT_ADMIN_REFUSED ──
     const bpDoc = {
@@ -859,16 +867,22 @@ describe('d13: Real webhook delivery, worker mint under Warrant from derived cei
         String(pubDesc.service.revision),
         adminAcct.id,
       );
+      const prevLoopback = process.env.RELAYHALL_ALLOW_LOOPBACK_WEBHOOKS_TEST;
+      process.env.RELAYHALL_ALLOW_LOOPBACK_WEBHOOKS_TEST = 'true';
+      process.env.TEST_S4_HOOK_SECRET = hookSecret;
       await serviceRegistry.updateOwnerPlane(
         serviceId,
         {
           deliveryMode: 'webhook',
           deliveryEndpoint: `http://127.0.0.1:${hookPort}/hook`,
-          deliverySecret: hookSecret,
+          deliverySecretEnv: 'TEST_S4_HOOK_SECRET',
         },
         String(pubSvc.revision),
         adminAcct.id,
       );
+      if (prevLoopback === undefined) delete process.env.RELAYHALL_ALLOW_LOOPBACK_WEBHOOKS_TEST;
+      else process.env.RELAYHALL_ALLOW_LOOPBACK_WEBHOOKS_TEST = prevLoopback;
+      process.env.RELAYHALL_ALLOW_LOOPBACK_WEBHOOKS_TEST = 'true';
 
       // Seed WebhookDeliveryWorker at the current feed head
       const worker = new WebhookDeliveryWorker(pool, { ...DEFAULT_DELIVERY_CONFIG, claimLeaseSeconds: 0 });
@@ -903,7 +917,8 @@ describe('d13: Real webhook delivery, worker mint under Warrant from derived cei
       await grantObject(verifierAcct.id, 'task', workTaskId, ['read', 'write', 'admin'], adminAcct.id);
       await grantObject(adminAcct.id, 'task', workTaskId, ['read', 'write', 'admin'], adminAcct.id);
 
-      // Complete depTask via adminSess (owner disposition) so `task.ready` is announced for workTaskId
+      // Complete depTask via adminSess (the human Account Owner's direct disposition, kept by E1417 Q3c
+      // option C) so `task.ready` is announced for workTaskId
       const depComplete = await call(
         adminSess,
         'PATCH',

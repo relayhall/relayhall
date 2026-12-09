@@ -28,6 +28,7 @@ import jwt from 'jsonwebtoken';
 import { PluginLoader, PluginProxyRoute } from '../services/PluginLoader';
 import { getJwtSecret } from '../config/secrets';
 import { lookupPrincipalBounded, verifyActiveDashboardToken } from '../utils/dashboardToken';
+import { logCaughtFailure } from '../utils/secretSafeLog';
 
 /** Upstream socket budget. Without this a stalled plugin pins a socket forever. */
 const PROXY_TIMEOUT_MS = 30_000;
@@ -364,22 +365,29 @@ export function createPluginProxy(pluginLoader: PluginLoader) {
       }
     );
 
-    const failUpstream = (label: string, detail: string) => {
-      console.error(`🔌 Proxy ${label} for ${route.pluginName}: ${detail}`);
+    const sendUpstreamUnavailable = (errorId?: string) => {
       if (res.headersSent) {
         // Headers are out: only an incomplete transfer is honest now.
         res.destroy();
         return;
       }
       // Generic body: the upstream error string can disclose internal topology.
-      res.status(502).json({ error: 'Plugin unavailable', plugin: route.pluginName });
+      res.status(502).json({
+        error: 'Plugin unavailable',
+        plugin: route.pluginName,
+        ...(errorId ? { errorId } : {}),
+      });
     };
 
     proxyReq.on('timeout', () => {
       proxyReq.destroy();
-      failUpstream('timeout', `no response within ${PROXY_TIMEOUT_MS}ms`);
+      console.error(`🔌 Proxy timeout for ${route.pluginName}: no response within ${PROXY_TIMEOUT_MS}ms`);
+      sendUpstreamUnavailable();
     });
-    proxyReq.on('error', (err) => failUpstream('error', err.message));
+    proxyReq.on('error', (err) => {
+      const errorId = logCaughtFailure(`🔌 Proxy error for ${route.pluginName}`, err);
+      sendUpstreamUnavailable(errorId);
+    });
 
     // Abandon the upstream socket when the client goes away.
     res.on('close', () => proxyReq.destroy());

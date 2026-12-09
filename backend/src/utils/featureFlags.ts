@@ -13,3 +13,7 @@ export function isFlagOn(envName: string): boolean {
 
 export const FLAG_AUTH_REQUIRE_PRINCIPAL = 'RELAYHALL_AUTH_REQUIRE_PRINCIPAL';
 export const FLAG_SESSIONS = 'RELAYHALL_SESSIONS';
+export const FLAG_BULK_CHANGE_REQUESTS = 'RELAYHALL_BULK_CHANGE_REQUESTS';
+export function bulkChangeRequestsOn(): boolean {
+  return isFlagOn(FLAG_BULK_CHANGE_REQUESTS);
+}

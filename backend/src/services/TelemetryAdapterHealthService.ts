@@ -23,7 +23,7 @@
  * payload byte, never a producer string.
  */
 import type { Pool } from 'pg';
-import { pool as defaultPool } from '../db/connection';
+import { pool as defaultPool, telemetryReadPool } from '../db/connection';
 import { telemetryAcceptedMajorsAdvertisement } from '../utils/telemetryEnvelopeValidator';
 import { connectorRegistryPredicateSql } from '../utils/connectorRegistry';
 import { MAX_CHAIN_DEPTH } from './DelegationService';
@@ -63,11 +63,51 @@ export const TELEMETRY_DECLARATION_REFUSALS: readonly string[] = [
   'TELEMETRY_PRODUCT_NOT_DECLARED', 'OTLP_PRODUCT_NOT_DECLARED', 'UNSUPPORTED_SCHEMA_MAJOR',
 ];
 
+/**
+ * Expected Tier-0 OTLP translation skips (untranslated optional events, metrics
+ * or Codex start-up prewarm records). Counted in `counts['rejected.<CODE>']`
+ * for diagnostics, but never a connector degradation.
+ */
+export const TELEMETRY_BENIGN_SKIP_CODES: readonly string[] = [
+  'OTLP_EVENT_NOT_TRANSLATED',
+  'OTLP_METRIC_NOT_TRANSLATED',
+  'OTLP_CHANNEL_NOT_TRANSLATED',
+  'OTLP_NO_TRANSLATION',
+  'OTLP_TEMPORALITY_NOT_TRANSLATED',
+  'OTLP_CODEX_PREWARM',
+];
+
 /** How long a row keeps naming its last refusal after it recovered. */
 export const TELEMETRY_HEALTH_LAST_ERROR_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** The collector health envelope's refusal marker: `connector.collector.refused.<CODE>`. */
 export const COLLECTOR_REFUSED_PREFIX = 'connector.collector.refused.';
+
+/**
+ * Card 802d42a3 (owner ruling E1216): the Connector DECLARES that it collects
+ * no plan quota for a product (its collector is not configured). A declared
+ * state, never a refusal: the collector row reads `not-collected`, which does
+ * not degrade the Connector, and its plan-window snapshots stop counting.
+ */
+export const COLLECTOR_NOT_CONFIGURED_MARKER = 'connector.collector.not_configured';
+
+/** The reason code a `not-collected` collector row carries. */
+export const COLLECTOR_NOT_CONFIGURED_CODE = 'COLLECTOR_NOT_CONFIGURED';
+
+/** The status the API names a declared not-collected collector row with (stored as `unavailable`). */
+export const COLLECTOR_NOT_COLLECTED = 'not-collected';
+
+/**
+ * Card 802d42a3: a collector row, or a quota snapshot's error, older than this
+ * has aged out. A configured collector reports every five minutes and a
+ * declared not-collected one every hour, so two hours of silence means the
+ * collector is gone: the row reads `stale` and degrades nothing, and the
+ * snapshot error stops counting.
+ */
+export const TELEMETRY_COLLECTOR_STALE_MS = 2 * 60 * 60 * 1000;
+
+/** Adapter statuses that do NOT degrade a Connector. */
+const NON_DEGRADING_STATUSES: readonly string[] = ['healthy', COLLECTOR_NOT_COLLECTED, 'stale'];
 
 export interface TelemetryAdapterHealthReport {
   source: TelemetryAdapterSource;
@@ -92,8 +132,12 @@ export interface TelemetryAdapterHealthReport {
  * degraded: everything this request carried was refused.
  */
 export function adapterStatusFor(
-  report: Pick<TelemetryAdapterHealthReport, 'accepted' | 'rejected'> & { reasonCode?: string | null },
+  report: Pick<TelemetryAdapterHealthReport, 'accepted' | 'rejected'> & { reasonCode?: string | null; benignSkipsOnly?: boolean },
 ): 'healthy' | 'degraded' {
+  if (report.benignSkipsOnly) return 'healthy';
+  if (report.rejected > 0 && report.reasonCode && TELEMETRY_BENIGN_SKIP_CODES.includes(report.reasonCode) && report.accepted === 0) {
+    return 'healthy';
+  }
   if (report.rejected > 0 && report.accepted === 0) return 'degraded';
   // A declaration or schema refusal degrades a MIXED request too.
   if (report.rejected > 0 && report.reasonCode && TELEMETRY_DECLARATION_REFUSALS.includes(report.reasonCode)) {
@@ -104,7 +148,7 @@ export function adapterStatusFor(
 
 /** One product's collector state, as `safe_details.products[product]` holds it. */
 export interface CollectorProductHealth {
-  status: 'healthy' | 'degraded';
+  status: 'healthy' | 'degraded' | 'not-collected';
   reasonCode: string | null;
   checkedAt: string;
   lastErrorCode: string | null;
@@ -117,6 +161,12 @@ export interface TelemetryConnectorHealth {
   connectorHandle: string | null;
   connectorDisplayName: string | null;
   status: 'healthy' | 'degraded' | 'unknown';
+  /**
+   * Card 802d42a3: whether plan quota windows are read for this Connector —
+   * `collected` (a recent collector row), `not-collected` (declared off),
+   * `stale` (the collector stopped reporting) or `none` (never reported).
+   */
+  quotaCollection: 'collected' | 'not-collected' | 'stale' | 'none';
   adapters: Array<{
     source: string;
     adapterVersion: string | null;
@@ -143,9 +193,10 @@ export interface TelemetryConnectorHealth {
  */
 export function collectorHealthOf(record: {
   kind?: string | null; outcomeStatus?: string | null; errorType?: string | null;
-}): { code: string | null } | undefined {
+}): { code: string | null; notCollected?: true } | undefined {
   if (record.kind !== 'health') return undefined;
   const errorType = record.errorType ?? '';
+  if (errorType === COLLECTOR_NOT_CONFIGURED_MARKER) return { code: null, notCollected: true };
   const marked = errorType.startsWith(COLLECTOR_REFUSED_PREFIX)
     ? errorType.slice(COLLECTOR_REFUSED_PREFIX.length) : null;
   if (marked !== null) return { code: TELEMETRY_HEALTH_CODE_RE.test(marked) ? marked : 'COLLECTOR_ERROR' };
@@ -154,7 +205,12 @@ export function collectorHealthOf(record: {
 }
 
 export class TelemetryAdapterHealthService {
-  constructor(private readonly pool: Pool = defaultPool) {}
+  // Item 25: `record` writes on the main pool; the health READ goes to the
+  // separate small telemetry read pool. An injected pool (tests) serves both.
+  constructor(
+    private readonly pool: Pool = defaultPool,
+    private readonly readPool: Pool = pool === defaultPool ? (telemetryReadPool ?? defaultPool) : pool,
+  ) {}
 
   async record(report: TelemetryAdapterHealthReport, now: Date = new Date()): Promise<void> {
     const counts: Record<string, number> = {};
@@ -169,8 +225,20 @@ export class TelemetryAdapterHealthService {
     const declaration = report.rejected > 0
       ? TELEMETRY_DECLARATION_REFUSALS.find((code) => (counts[`rejected.${code}`] ?? 0) > 0) ?? null
       : null;
-    const reasonCode = declaration ?? report.reasonCode;
-    const lastErrorCode = report.rejected > 0 && reasonCode && TELEMETRY_HEALTH_CODE_RE.test(reasonCode)
+    const rejectedCodes = Object.entries(counts)
+      .filter(([key, val]) => key.startsWith('rejected.') && val > 0)
+      .map(([key]) => key.slice('rejected.'.length));
+    const nonBenignCountCode = rejectedCodes.find((code) => !TELEMETRY_BENIGN_SKIP_CODES.includes(code)) ?? null;
+    const reportReasonIsBenign = Boolean(report.reasonCode && TELEMETRY_BENIGN_SKIP_CODES.includes(report.reasonCode));
+    const benignSkipsOnly = report.rejected > 0
+      && declaration === null
+      && nonBenignCountCode === null
+      && (rejectedCodes.length > 0 || reportReasonIsBenign)
+      && (report.reasonCode === null || reportReasonIsBenign);
+    const reasonCode = benignSkipsOnly
+      ? null
+      : declaration ?? (reportReasonIsBenign ? nonBenignCountCode : report.reasonCode);
+    const lastErrorCode = !benignSkipsOnly && report.rejected > 0 && reasonCode && TELEMETRY_HEALTH_CODE_RE.test(reasonCode)
       ? reasonCode : null;
     const details = {
       schemaFamily: advertisement.schemaFamily,
@@ -184,7 +252,7 @@ export class TelemetryAdapterHealthService {
       ...(lastErrorCode ? { lastErrorCode, lastErrorAt: now.toISOString() } : {}),
       counts,
     };
-    const status = adapterStatusFor({ ...report, reasonCode });
+    const status = adapterStatusFor({ ...report, reasonCode, benignSkipsOnly });
     await this.pool.query(
       `INSERT INTO session_adapter_health (
          source, source_instance, adapter_version, status, reason_code,
@@ -213,8 +281,8 @@ export class TelemetryAdapterHealthService {
         status,
         status === 'degraded' ? reasonCode : null,
         report.lastSourceAt,
-        report.accepted > 0 ? now : null,
-        report.rejected > 0 ? now : null,
+        report.accepted > 0 || benignSkipsOnly ? now : null,
+        report.rejected > 0 && !benignSkipsOnly ? now : null,
         now,
         JSON.stringify(details),
       ],
@@ -232,14 +300,17 @@ export class TelemetryAdapterHealthService {
    * code and clears once every product is healthy; `lastErrorCode` stays.
    */
   async recordCollector(
-    input: { connectorId: string; product: string; code: string | null; adapterVersion: string },
+    input: { connectorId: string; product: string; code: string | null; adapterVersion: string; notCollected?: boolean },
     now: Date = new Date(),
   ): Promise<void> {
     if (!HEALTH_PRODUCT_RE.test(input.product)) throw new Error('collector health products follow the ingest product grammar');
-    const code = input.code === null ? null : (TELEMETRY_HEALTH_CODE_RE.test(input.code) ? input.code : 'COLLECTOR_ERROR');
+    // Card 802d42a3: a declared not-collected state is never a refusal, whatever code rode with it.
+    const notCollected = input.notCollected === true;
+    const code = notCollected || input.code === null
+      ? null : (TELEMETRY_HEALTH_CODE_RE.test(input.code) ? input.code : 'COLLECTOR_ERROR');
     const entry: Record<string, unknown> = {
-      status: code === null ? 'healthy' : 'degraded',
-      reasonCode: code,
+      status: notCollected ? COLLECTOR_NOT_COLLECTED : code === null ? 'healthy' : 'degraded',
+      reasonCode: notCollected ? COLLECTOR_NOT_CONFIGURED_CODE : code,
       checkedAt: now.toISOString(),
       ...(code === null ? {} : { lastErrorCode: code, lastErrorAt: now.toISOString() }),
     };
@@ -249,7 +320,8 @@ export class TelemetryAdapterHealthService {
       acceptedMajors: advertisement.acceptedMajors,
       products: { [input.product]: entry },
       ...(code === null ? {} : { lastErrorCode: code, lastErrorAt: now.toISOString() }),
-      counts: code === null ? { 'collector.ok': 1 } : { [`rejected.${code}`]: 1 },
+      counts: notCollected ? { 'collector.not_configured': 1 }
+        : code === null ? { 'collector.ok': 1 } : { [`rejected.${code}`]: 1 },
     };
     // The merged product map, written once as SQL and used three times.
     const MERGED_PRODUCTS = `(COALESCE(session_adapter_health.safe_details->'products', '{}'::jsonb)
@@ -264,11 +336,21 @@ export class TelemetryAdapterHealthService {
        ON CONFLICT (source, source_instance) DO UPDATE SET
          adapter_version = EXCLUDED.adapter_version,
          status = CASE WHEN EXISTS (SELECT 1 FROM jsonb_each(${MERGED_PRODUCTS}) AS p(k, v)
-                                     WHERE p.v->>'status' <> 'healthy')
-                       THEN 'degraded' ELSE 'healthy' END,
-         reason_code = (SELECT p.v->>'reasonCode' FROM jsonb_each(${MERGED_PRODUCTS}) AS p(k, v)
-                         WHERE p.v->>'status' <> 'healthy'
-                         ORDER BY p.v->>'checkedAt' DESC, p.k LIMIT 1),
+                                     WHERE p.v->>'status' = 'degraded')
+                       THEN 'degraded'
+                       -- Card 802d42a3: every product declared not collected. Stored as the
+                       -- schema's 'unavailable'; the read names it not-collected.
+                       WHEN NOT EXISTS (SELECT 1 FROM jsonb_each(${MERGED_PRODUCTS}) AS p(k, v)
+                                         WHERE p.v->>'status' IS DISTINCT FROM 'not-collected')
+                       THEN 'unavailable'
+                       ELSE 'healthy' END,
+         reason_code = COALESCE(
+           (SELECT p.v->>'reasonCode' FROM jsonb_each(${MERGED_PRODUCTS}) AS p(k, v)
+             WHERE p.v->>'status' = 'degraded'
+             ORDER BY p.v->>'checkedAt' DESC, p.k LIMIT 1),
+           CASE WHEN NOT EXISTS (SELECT 1 FROM jsonb_each(${MERGED_PRODUCTS}) AS p(k, v)
+                                  WHERE p.v->>'status' IS DISTINCT FROM 'not-collected')
+                THEN '${COLLECTOR_NOT_CONFIGURED_CODE}' END),
          last_success_at = COALESCE(EXCLUDED.last_success_at, session_adapter_health.last_success_at),
          last_error_at = COALESCE(EXCLUDED.last_error_at, session_adapter_health.last_error_at),
          checked_at = EXCLUDED.checked_at,
@@ -286,9 +368,9 @@ export class TelemetryAdapterHealthService {
         TELEMETRY_ADAPTER_SOURCES.collector,
         input.connectorId,
         input.adapterVersion,
-        code === null ? 'healthy' : 'degraded',
-        code,
-        code === null ? now : null,
+        notCollected ? 'unavailable' : code === null ? 'healthy' : 'degraded',
+        notCollected ? COLLECTOR_NOT_CONFIGURED_CODE : code,
+        code === null && !notCollected ? now : null,
         code === null ? null : now,
         input.product,
         JSON.stringify(details),
@@ -318,7 +400,7 @@ export class TelemetryAdapterHealthService {
     const owner = renderTelemetryScopeSql(viewerScope, 'head.head_principal_id', params.length + 1);
     params.push(...owner.params);
     params.push(limit);
-    const connectors = await this.pool.query(
+    const connectors = await this.readPool.query(
       `WITH RECURSIVE registry AS (
          SELECT p.id, p.handle, p.display_name
            FROM principals p
@@ -344,7 +426,7 @@ export class TelemetryAdapterHealthService {
     );
     const ids = connectors.rows.map((row) => String(row.connector_id));
     if (ids.length === 0) return [];
-    const health = await this.pool.query(
+    const health = await this.readPool.query(
       `SELECT source_instance, source, adapter_version, status, reason_code,
               last_success_at, last_error_at, checked_at, safe_details
          FROM session_adapter_health
@@ -352,10 +434,10 @@ export class TelemetryAdapterHealthService {
         ORDER BY source_instance, source`,
       [ids],
     );
-    const quotas = await this.pool.query(
+    const quotas = await this.readPool.query(
       `SELECT q.connector_id::text AS connector_id, q.provider,
               q.snapshot->>'status' AS status, q.snapshot->>'errorCode' AS error_code,
-              q.snapshot->>'checkedAt' AS checked_at
+              q.snapshot->>'checkedAt' AS checked_at, q.received_at
          FROM usage_quota_snapshots q
         WHERE q.connector_id = ANY($1::uuid[])
           AND q.snapshot->>'errorCode' IS NOT NULL
@@ -371,6 +453,10 @@ export class TelemetryAdapterHealthService {
       typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
     const recent = (at: string | null): boolean =>
       at !== null && now.getTime() - new Date(at).getTime() < TELEMETRY_HEALTH_LAST_ERROR_WINDOW_MS;
+    const fresh = (at: string | null): boolean => {
+      const ms = at === null ? Number.NaN : new Date(at).getTime();
+      return Number.isFinite(ms) && now.getTime() - ms < TELEMETRY_COLLECTOR_STALE_MS;
+    };
     return connectors.rows.map((row): TelemetryConnectorHealth => {
       const connectorId = String(row.connector_id);
       const adapters = health.rows.filter((h) => String(h.source_instance) === connectorId).map((h) => {
@@ -382,7 +468,8 @@ export class TelemetryAdapterHealthService {
           if (!HEALTH_PRODUCT_RE.test(product) || !value || typeof value !== 'object') continue;
           const productErrorAt = textOf(value.lastErrorAt);
           products[product] = {
-            status: value.status === 'degraded' ? 'degraded' : 'healthy',
+            status: value.status === 'degraded' ? 'degraded'
+              : value.status === COLLECTOR_NOT_COLLECTED ? COLLECTOR_NOT_COLLECTED : 'healthy',
             reasonCode: textOf(value.reasonCode),
             checkedAt: textOf(value.checkedAt) ?? '',
             lastErrorCode: recent(productErrorAt) ? textOf(value.lastErrorCode) : null,
@@ -394,31 +481,68 @@ export class TelemetryAdapterHealthService {
         for (const [key, value] of Object.entries(countsIn)) {
           if (COUNTER_KEY_RE.test(key) && Number.isFinite(Number(value))) counts[key] = Number(value);
         }
+        // Card 802d42a3: a collector row is the collector's own word, so it ages out
+        // when the collector stops speaking; a declared not-collected row is named so.
+        const checkedAt = isoOrNull(h.checked_at);
+        let status = String(h.status);
+        let reasonCode = textOf(h.reason_code);
+        if (String(h.source) === TELEMETRY_ADAPTER_SOURCES.collector) {
+          if (status === 'unavailable' && reasonCode === COLLECTOR_NOT_CONFIGURED_CODE) status = COLLECTOR_NOT_COLLECTED;
+          if (!fresh(checkedAt)) { status = 'stale'; reasonCode = null; }
+        } else if (
+          (String(h.source) === TELEMETRY_ADAPTER_SOURCES.otlpHttp || String(h.source) === TELEMETRY_ADAPTER_SOURCES.otlpGrpc)
+          && status === 'degraded'
+          && reasonCode !== null
+          && TELEMETRY_BENIGN_SKIP_CODES.includes(reasonCode)
+        ) {
+          status = 'healthy';
+          reasonCode = null;
+        }
+        const rawLastError = recent(lastErrorAt) ? textOf(details.lastErrorCode) : null;
+        const surfacedLastError = rawLastError && TELEMETRY_BENIGN_SKIP_CODES.includes(rawLastError) ? null : rawLastError;
         return {
           source: String(h.source),
           adapterVersion: textOf(h.adapter_version),
-          status: String(h.status),
-          reasonCode: textOf(h.reason_code),
+          status,
+          reasonCode,
           lastSuccessAt: isoOrNull(h.last_success_at),
           lastErrorAt: isoOrNull(h.last_error_at),
-          lastErrorCode: recent(lastErrorAt) ? textOf(details.lastErrorCode) : null,
-          checkedAt: isoOrNull(h.checked_at),
+          lastErrorCode: surfacedLastError,
+          checkedAt,
           products,
           counts,
         };
       });
-      const quotaRows = quotas.rows.filter((q) => String(q.connector_id) === connectorId).map((q) => ({
-        provider: String(q.provider),
-        status: textOf(q.status),
-        errorCode: textOf(q.error_code),
-        checkedAt: textOf(q.checked_at),
-      }));
-      const degraded = adapters.some((a) => a.status !== 'healthy') || quotaRows.length > 0;
+      const collector = adapters.find((a) => a.source === TELEMETRY_ADAPTER_SOURCES.collector);
+      const quotaCollection: TelemetryConnectorHealth['quotaCollection'] = !collector ? 'none'
+        : collector.status === COLLECTOR_NOT_COLLECTED ? 'not-collected'
+          : collector.status === 'stale' ? 'stale' : 'collected';
+      // Card 802d42a3: a snapshot error keeps naming the Connector only while it is
+      // fresh and quota is still collected; a declared-off or silent collector's
+      // last error is history, not a live degradation.
+      const quotaRows = quotaCollection === 'not-collected' ? [] : quotas.rows
+        // `checkedAt` is optional in a snapshot: without a readable one, the server's
+        // own received time dates the error, so it still shows while it is fresh.
+        .filter((q) => {
+          if (String(q.connector_id) !== connectorId) return false;
+          const stated = textOf(q.checked_at);
+          return fresh(stated !== null && Number.isFinite(Date.parse(stated)) ? stated : isoOrNull(q.received_at));
+        })
+        .map((q) => ({
+          provider: String(q.provider),
+          status: textOf(q.status),
+          errorCode: textOf(q.error_code),
+          checkedAt: textOf(q.checked_at),
+        }));
+      const degraded = adapters.some((a) => !NON_DEGRADING_STATUSES.includes(a.status)) || quotaRows.length > 0;
       return {
         connectorId,
         connectorHandle: textOf(row.handle),
         connectorDisplayName: textOf(row.display_name),
-        status: adapters.length === 0 && quotaRows.length === 0 ? 'unknown' : degraded ? 'degraded' : 'healthy',
+        // A Connector whose only rows have aged out says nothing live: unknown, as one that never reported.
+        status: adapters.every((a) => a.status === 'stale') && quotaRows.length === 0
+          ? 'unknown' : degraded ? 'degraded' : 'healthy',
+        quotaCollection,
         adapters,
         quotas: quotaRows,
       };

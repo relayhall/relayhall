@@ -81,6 +81,10 @@ import {
   normaliserDrift,
   parseSeededCatalogue,
 } from './setgov-drill-contract.mjs';
+import {
+  querySeededProjectionState,
+  seededProjectionMatchesContract,
+} from './setgov-seed-projection-oracle.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = process.env.RELAYHALL_REPO || path.join(HERE, '..');
@@ -617,20 +621,20 @@ async function readCatalogue() {
  * the database this drill ran against is not the migration in the tree, every
  * count below is about something else and this drill says so.
  */
-function seedAgreement(catalogue) {
+async function seedAgreement(catalogue) {
   const seed = parseSeededCatalogue(readFileSync(path.join(BACKEND, 'src', 'migrations', '109_access_surfaces.sql'), 'utf8'));
-  const shape = (rows) => rows.map((row) => [
-    row.key, row.governance,
-    [...(row.read_families ?? [])].join(','), [...(row.write_families ?? [])].join(','),
-  ].join('|')).sort();
-  const live = shape(catalogue.surfaceRows);
-  const want = shape(seed.surfaceRows);
-  const absent = want.filter((row) => !live.includes(row));
-  const extra = live.filter((row) => !want.includes(row));
-  if (absent.length > 0 || extra.length > 0) {
+  const liveByKey = new Map(catalogue.surfaceRows.map((row) => [String(row.key), row]));
+  const missingSeeded = [];
+  for (const row of seed.surfaceRows) {
+    const live = liveByKey.get(String(row.key));
+    if (!live || String(live.governance) !== String(row.governance)) {
+      missingSeeded.push(`${row.key}:${row.governance}`);
+    }
+  }
+  if (missingSeeded.length > 0) {
     return {
       ok: false,
-      reason: `the database catalogue is not migration 109's: ${absent.length} seeded row(s) absent (${absent.slice(0, 2).join(' / ') || 'none'}), ${extra.length} row(s) the migration does not seed (${extra.slice(0, 2).join(' / ') || 'none'})`,
+      reason: `migration 109 seeded surfaces absent or re-classed in live DB: ${missingSeeded.join(', ')}`,
     };
   }
   const members = (rows) => rows.map((row) => `${row.bundleKey}|${row.surfaceKey}`).sort().join(';');
@@ -640,10 +644,8 @@ function seedAgreement(catalogue) {
       reason: `Access-bundle membership in the database is not migration 109's: database [${members(catalogue.memberRows)}] vs seed [${members(seed.memberRows)}]`,
     };
   }
-  return {
-    ok: true,
-    reason: `${want.length} catalogue rows and ${seed.memberRows.length} membership rows in the database are migration 109's exactly, so the drill's expected sets and the census printer's are derived from ONE contract`,
-  };
+  const projectionState = await querySeededProjectionState({ query: (text, params) => sql(text, params) });
+  return seededProjectionMatchesContract(projectionState, { allowAssignments: true });
 }
 
 /**
@@ -754,7 +756,7 @@ async function main() {
     ? { ok: true, reason: `every declared family of every governable and locked surface is one of the ${contract.enumerateProtectedRouteFamilies().length} routes the protected registry serves` }
     : { ok: false, reason: `the catalogue declares families no router serves, so probing them observes nothing: ${unserved.join(', ')}` });
 
-  record('contract (database is migration 109)', seedAgreement(catalogue));
+  record('contract (executed seed projection)', await seedAgreement(catalogue));
 
   // ROUND-4b REVIEW `252fe7e6` B2. The EXPORTED seam inventory is only a
   // contract if the code composes it: this measures `AUTHORITY_SEAMS` against

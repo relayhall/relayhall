@@ -246,6 +246,9 @@ function scriptHealthyConnectorRequest(): void {
     if (/SELECT revoked_at, expires_at, grace_until FROM principal_credentials/.test(text)) {
       return { rows: [{ revoked_at: null, expires_at: null, grace_until: null }] };
     }
+    if (/SELECT\s+t\.id::text AS id\s+FROM tasks t/i.test(text) && Array.isArray(params?.[0]) && params[0].includes(TASK)) {
+      return { rows: [{ id: TASK }] };
+    }
     if (/SELECT status FROM tasks/.test(text)) return { rows: [{ status: 'todo' }] };
     // T2 at filing (card 785e1eed P1-C) reads the requesting credential's scopes.
     if (/SELECT scopes(?:, narrowed_scopes, metadata)? FROM principal_credentials/.test(text)) return { rows: [{ scopes: '["tasks:read","tasks:write"]' }] };
@@ -535,6 +538,16 @@ describe('mintUnderWarrant (T4/T17/T18/T23 shapes)', () => {
   it('the warrant row is taken FOR UPDATE (the T18 serialization mechanism)', async () => {
     await mint(warrantRow({ status: 'revoked' })).catch(() => undefined);
     expect(db.queries.some((q) => /FROM warrants WHERE id = \$1 FOR UPDATE/.test(q.text))).toBe(true);
+  });
+
+  it('locks the minting Connector principal row FOR NO KEY UPDATE before reading run_daily quota limits and before locking the Warrant (V-200)', async () => {
+    await mint(warrantRow({ status: 'revoked' })).catch(() => undefined);
+    const lockIdx = db.queries.findIndex((q) => /SELECT 1 FROM principals WHERE id = \$1::uuid FOR NO KEY UPDATE/.test(q.text));
+    const quotaIdx = db.queries.findIndex((q) => /FROM principal_quota_overrides/.test(q.text));
+    const warrantIdx = db.queries.findIndex((q) => /FROM warrants WHERE id = \$1 FOR UPDATE/.test(q.text));
+    expect(lockIdx).toBeGreaterThan(-1);
+    expect(quotaIdx).toBeGreaterThan(lockIdx);
+    expect(warrantIdx).toBeGreaterThan(quotaIdx);
   });
 
   it('auto-select refuses on multiplicity (review M8) — the error names AMBIGUOUS_WARRANT', async () => {

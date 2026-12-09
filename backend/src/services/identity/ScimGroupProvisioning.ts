@@ -95,21 +95,81 @@ function publicApiBase(): string | null {
   }
 }
 
+/**
+ * The ONLY two Group filters this rung answers, enumerated (RFC 7644
+ * §3.4.2.2), for the reason `parseUserFilter` gives: a partial grammar that
+ * silently matched the wrong subset would hand a client a wrong answer.
+ *
+ * These two are what a provisioning client issues before it creates or
+ * updates a Group: it looks the group up by `displayName` (the default
+ * matching attribute of the most common directory) or by `externalId`, and
+ * then PATCHes whatever it found. Answering such a lookup with EVERY Group
+ * (the defect this replaces) let the client bind its second group to the
+ * first group's resource and overwrite its members.
+ *
+ * Case rules follow the attribute definitions this endpoint publishes in
+ * `/Schemas` (RFC 7643 §2.2, §7): `displayName` is `caseExact: false`, so it
+ * is compared case-insensitively; `externalId` is `caseExact: true`, so it is
+ * compared byte-exactly. The attribute name and the `eq` operator are
+ * case-insensitive (RFC 7644 §3.4.2.2: "Attribute names and attribute
+ * operators used in filters are case insensitive").
+ */
+const GROUP_DISPLAY_NAME_FILTER = /^displayName\s+eq\s+"((?:[^"\\]|\\.)*)"$/i;
+const GROUP_EXTERNAL_ID_FILTER = /^externalId\s+eq\s+"((?:[^"\\]|\\.)*)"$/i;
+
+export interface ScimGroupFilter {
+  attribute: 'displayName' | 'externalId';
+  value: string;
+}
+
+export function parseGroupFilter(filter: string): ScimGroupFilter {
+  const trimmed = filter.trim();
+  const byDisplayName = GROUP_DISPLAY_NAME_FILTER.exec(trimmed);
+  if (byDisplayName) return { attribute: 'displayName', value: byDisplayName[1].replace(/\\(.)/g, '$1') };
+  const byExternalId = GROUP_EXTERNAL_ID_FILTER.exec(trimmed);
+  if (byExternalId) return { attribute: 'externalId', value: byExternalId[1].replace(/\\(.)/g, '$1') };
+  throw new ScimError(
+    400,
+    'invalidFilter',
+    'this endpoint answers `displayName eq "..."` and `externalId eq "..."` only; no other filter expression is supported',
+  );
+}
+
+/**
+ * RFC 7644 §3.4.2.5 `excludedAttributes`, for the one attribute it is worth
+ * honouring here: `members`. A client reconciling a large Group asks for the
+ * resource WITHOUT its members; every other attribute this rung renders is
+ * either `returned: always` or a single short string, so excluding it saves
+ * nothing and is ignored, which §3.4.2.5 permits for attributes the server
+ * does not choose to omit.
+ */
+export function excludesMembers(excludedAttributes: unknown): boolean {
+  const values = Array.isArray(excludedAttributes) ? excludedAttributes : [excludedAttributes];
+  return values.some((value) => typeof value === 'string'
+    && value.split(',').some((name) => {
+      const folded = name.trim().toLowerCase();
+      return folded === 'members' || folded === `${SCIM_GROUP_SCHEMA.toLowerCase()}:members`;
+    }));
+}
+
 /** RFC 7643 §4.2 — the resource as a conforming client reads it. */
-export function scimGroupResource(record: ScimGroupRecord): Record<string, unknown> {
+export function scimGroupResource(
+  record: ScimGroupRecord,
+  options: { excludeMembers?: boolean } = {},
+): Record<string, unknown> {
   const base = publicApiBase();
   const resource: Record<string, unknown> = {
     schemas: [SCIM_GROUP_SCHEMA],
     id: record.id,
     displayName: record.displayName ?? record.externalGroupRef,
-    members: record.members.map((value) => ({
+    ...(options.excludeMembers ? {} : { members: record.members.map((value) => ({
       value,
       type: 'User',
       // `$ref` and `.display` are RENDERED on read and IGNORED on write: a
       // client that echoes them back is not making a second assertion about
       // the member, and treating it as one would refuse conforming clients.
       ...(base ? { $ref: `${base}${SCIM_BASE_PATH}/Users/${value}` } : {}),
-    })),
+    })) }),
     meta: {
       resourceType: 'Group',
       created: record.firstSeenAt,
@@ -135,6 +195,7 @@ export function scimGroupResource(record: ScimGroupRecord): Record<string, unkno
  */
 function asScimError(error: unknown): unknown {
   if (!(error instanceof DirectoryCarriageError)) return error;
+  if (error.status === 404) return new ScimError(404, null, error.message);
   const scimType = error.status === 409 ? 'uniqueness'
     : error.status === 413 ? 'tooMany'
       : 'invalidValue';
@@ -253,10 +314,14 @@ export class ScimGroupProvisioningService {
    * the same sentence here on purpose, because distinguishing them would make
    * this endpoint an existence oracle for the board's Accounts.
    */
-  async requireProvisionedMembers(provider: IdentityProvider, values: readonly string[]): Promise<string[]> {
+  async requireProvisionedMembers(
+    provider: IdentityProvider,
+    values: readonly string[],
+    queryable: { query: (text: string, params?: unknown[]) => Promise<{ rows: any[] }> } = pool,
+  ): Promise<string[]> {
     const distinct = [...new Set(values)];
     if (distinct.length === 0) return [];
-    const found = await pool.query(
+    const found = await queryable.query(
       `SELECT account_principal_id FROM directory_provisioned_accounts
         WHERE identity_provider_id = $1 AND account_principal_id::text = ANY($2::text[])`,
       [provider.id, distinct],
@@ -299,6 +364,7 @@ export class ScimGroupProvisioningService {
     const applied = await throughSeam(() => directoryCarriageService.applyReferenceCarriage(
       provider.id, ref, members, 'scim', actor,
       { displayName: optionalString(body, 'displayName'), scimExternalId: optionalString(body, 'externalId') },
+      { mode: 'create_only' },
     ));
     return { ...applied.reference, members: await directoryCarriageService.membersOf(applied.reference.id) };
   }
@@ -321,26 +387,28 @@ export class ScimGroupProvisioningService {
     id: string,
     body: Record<string, unknown>,
   ): Promise<ScimGroupRecord> {
-    const current = await this.require(provider, id);
     const declared = optionalString(body, provider.scimGroupRefAttribute);
-    if (declared !== null && declared !== current.externalGroupRef) {
-      throw new ScimError(
-        400,
-        'mutability',
-        `"${provider.scimGroupRefAttribute}" carries this Group's reference and is immutable after creation: `
-          + 'it is the key the board matches byte-exactly against the OIDC groups claim, and against which '
-          + 'an administrator may already have bound a Group. Delete this resource and create the new one.',
-      );
-    }
     const members = await this.requireProvisionedMembers(provider, readMembers(body));
+    const displayName = optionalString(body, 'displayName');
+    const scimExternalId = optionalString(body, 'externalId');
     const applied = await throughSeam(() => directoryCarriageService.applyReferenceCarriage(
-      provider.id, current.externalGroupRef, members, 'scim', actor,
+      provider.id, '', members, 'scim', actor,
+      { displayName, scimExternalId },
       {
-        displayName: optionalString(body, 'displayName'),
-        // `externalId` is the client's own identifier and it may legitimately
-        // set one later; it is not the ref unless the provider declared it to
-        // be, and if it did the immutability check above has already run.
-        scimExternalId: optionalString(body, 'externalId'),
+        mode: 'update_by_id',
+        referenceId: id,
+        prepareById: async ({ reference }) => {
+          if (declared !== null && declared !== reference.externalGroupRef) {
+            throw new ScimError(
+              400,
+              'mutability',
+              `"${provider.scimGroupRefAttribute}" carries this Group's reference and is immutable after creation: `
+                + 'it is the key the board matches byte-exactly against the OIDC groups claim, and against which '
+                + 'an administrator may already have bound a Group. Delete this resource and create the new one.',
+            );
+          }
+          return { displayName, scimExternalId, members };
+        },
       },
     ));
     return { ...applied.reference, members: await directoryCarriageService.membersOf(applied.reference.id) };
@@ -360,15 +428,16 @@ export class ScimGroupProvisioningService {
     id: string,
     body: Record<string, unknown>,
   ): Promise<ScimGroupRecord> {
-    const current = await this.require(provider, id);
     const operations = body.Operations;
     if (!Array.isArray(operations) || operations.length === 0) {
       throw new ScimError(400, 'invalidValue', 'a PATCH carries a non-empty Operations array (RFC 7644 §3.5.2)');
     }
 
-    let members = [...current.members];
-    let displayName: string | null = current.displayName;
-
+    const parsedOps: Array<
+      | { kind: 'displayName'; op: string; value: string | null }
+      | { kind: 'members-filtered'; value: string }
+      | { kind: 'members'; op: 'add' | 'remove' | 'replace'; supplied: string[] }
+    > = [];
     for (const raw of operations) {
       const operation = asObject(raw, 'each PATCH operation is an object');
       const op = String(operation.op ?? '').toLowerCase();
@@ -379,10 +448,10 @@ export class ScimGroupProvisioningService {
       const parsed = parsePatchPath(path);
 
       if (parsed.target === 'displayName') {
-        if (op === 'remove') { displayName = null; continue; }
+        if (op === 'remove') { parsedOps.push({ kind: 'displayName', op, value: null }); continue; }
         const value = typeof operation.value === 'string' ? operation.value : null;
         if (value === null) throw new ScimError(400, 'invalidValue', 'displayName must be set to a string');
-        displayName = value;
+        parsedOps.push({ kind: 'displayName', op, value });
         continue;
       }
 
@@ -394,20 +463,39 @@ export class ScimGroupProvisioningService {
             'a members[value eq "…"] path is supported for remove only; add and replace address members as a whole',
           );
         }
-        members = members.filter((value) => value !== parsed.value);
+        parsedOps.push({ kind: 'members-filtered', value: parsed.value! });
         continue;
       }
 
-      // parsed.target === 'members'
       const supplied = readMembers({ members: operation.value });
-      if (op === 'add') members = [...new Set([...members, ...supplied])];
-      else if (op === 'replace') members = supplied;
-      else members = members.filter((value) => !supplied.includes(value));
+      parsedOps.push({ kind: 'members', op: op as 'add' | 'remove' | 'replace', supplied });
     }
 
-    const resolved = await this.requireProvisionedMembers(provider, members);
     const applied = await throughSeam(() => directoryCarriageService.applyReferenceCarriage(
-      provider.id, current.externalGroupRef, resolved, 'scim', actor, { displayName },
+      provider.id, '', [], 'scim', actor, {},
+      {
+        mode: 'update_by_id',
+        referenceId: id,
+        prepareById: async ({ reference, scimMembers }, client) => {
+          let members = [...scimMembers];
+          let displayName: string | null = reference.displayName;
+          for (const op of parsedOps) {
+            if (op.kind === 'displayName') {
+              displayName = op.value;
+            } else if (op.kind === 'members-filtered') {
+              members = members.filter((value) => value !== op.value);
+            } else if (op.op === 'add') {
+              members = [...new Set([...members, ...op.supplied])];
+            } else if (op.op === 'replace') {
+              members = op.supplied;
+            } else {
+              members = members.filter((value) => !op.supplied.includes(value));
+            }
+          }
+          const resolved = await this.requireProvisionedMembers(provider, members, client);
+          return { displayName, members: resolved };
+        },
+      },
     ));
     return { ...applied.reference, members: await directoryCarriageService.membersOf(applied.reference.id) };
   }
@@ -423,8 +511,8 @@ export class ScimGroupProvisioningService {
    * — letting the directory delete a board Group — is NG-2.
    */
   async remove(provider: IdentityProvider, actor: AuditActor, id: string): Promise<void> {
-    await this.require(provider, id);
-    await throughSeam(() => directoryCarriageService.deleteReferenceFromDirectory(provider.id, id, actor));
+    const deleted = await throughSeam(() => directoryCarriageService.deleteReferenceFromDirectory(provider.id, id, actor));
+    if (!deleted) throw new ScimError(404, null, 'no such Group');
   }
 
   async get(provider: IdentityProvider, id: string): Promise<ScimGroupRecord | null> {
@@ -433,18 +521,9 @@ export class ScimGroupProvisioningService {
 
   async list(
     provider: IdentityProvider,
-    page: { startIndex: number; count: number },
+    page: { startIndex: number; count: number; filter?: ScimGroupFilter },
   ): Promise<{ totalResults: number; resources: ScimGroupRecord[] }> {
     return directoryCarriageService.listReferencesForProvider(provider.id, page);
-  }
-
-  /** A reference this Identity provider did not record is INDISTINGUISHABLE
-   *  from one that does not exist — A24's read boundary, exactly as the User
-   *  rung states it. */
-  private async require(provider: IdentityProvider, id: string): Promise<ScimGroupRecord> {
-    const record = await directoryCarriageService.getReferenceForProvider(provider.id, id);
-    if (!record) throw new ScimError(404, null, 'no such Group');
-    return record;
   }
 }
 

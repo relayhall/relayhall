@@ -16,13 +16,16 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { Button } from '../Button';
+import { HelpTip } from '../ui/HelpTip';
 import { IconButton } from '../ui/IconButton';
 import { SegmentedControl, type SegmentedOption } from '../ui/SegmentedControl';
 import { Select } from '../ui/Select';
+import { KnowledgeGraphFiltersPopover } from './KnowledgeGraphFiltersPopover';
+import { KnowledgeNodeViewerRelations } from './KnowledgeNodeViewer';
 import { KnowledgeReader, type KnowledgeReaderItem } from './KnowledgeReader';
 import type { MinimalGraphWorker } from './knowledgeGraphWorkerClient';
 import {
-  compartmentText,
+  compartmentLabel,
   failureMessage,
   noteKey,
   type KnowledgeCompartment,
@@ -30,7 +33,8 @@ import {
   type KnowledgeSource,
 } from './knowledgeModel';
 import { referencePath, referenceProvenanceText } from './knowledgeNotes';
-import { knowledgeReadPath } from './knowledgeRead';
+import { knowledgeReadPath, loadNoteBacklinks } from './knowledgeRead';
+import { cleanKnowledgeTitle, unwrapKnowledgeSentinels } from './knowledgeSentinels';
 import {
   GRAPH_CLUSTER_BATCH_MAX_PAGES,
   GRAPH_CLUSTER_BATCH_SIZE,
@@ -43,15 +47,20 @@ import {
   GRAPH_NOT_AVAILABLE_YET_TEXT,
   GRAPH_OVERVIEW_GROUPS,
   GRAPH_OVERVIEW_NOTES_PAGE,
+  GRAPH_PAIRWISE_CONCURRENCY,
   GRAPH_PARTIAL_TEXT,
   GRAPH_PRE_G6A_BANNER_TEXT,
   GRAPH_TRUNCATED_CLUSTERS_TEXT,
+  buildClusterEdgeBatches,
+  classifyEdgeDirectionForSelection,
   clientPointToSvgViewBox,
   clusterCloudRadius,
   clusterSatellites,
   computeHubContainmentBubble,
+  createDefaultMapLayerFilters,
   cullOverlappingGraphLabels,
-  dedupeHandlesForEdges,
+  edgeMatchesLayerFilter,
+  resolveGraphNodeLabelTier,
   fitCameraToBounds,
   formatGraphReferenceSummary,
   graphNodeVisualKind,
@@ -63,15 +72,19 @@ import {
   loadGraphNeighbourhood,
   loadGraphOverview,
   loadNoteLinks,
+  runBoundedConcurrency,
   sourceDeclaresGraph,
   truncateGraphLabel,
   unescapeGraphDisplayTitle,
   zoomCameraAtCursor,
+  type ClusterKindFilter,
+  type ClusterOrderKind,
   type GraphLabelCandidate,
   type GraphLabelPriorityTier,
   type GraphNodeVisualKind,
   type GraphOverviewPage,
   type GraphReference,
+  type MapLayerFilters,
   type OverviewClusterItem,
   type OverviewGroupKind,
   type OverviewNoteItem,
@@ -86,13 +99,57 @@ const KnowledgeGraphPage = lazy(() => import('../../pages/KnowledgeGraphPage'));
 
 export const GRAPH_MAX_NODES = GRAPH_GALAXY_MAX_NODES;
 
+/**
+ * Card 5d588330 (E1240): a hovered, focused or selected note shows its whole
+ * title (up to the 60-character canvas cap); other shown titles keep 36.
+ */
+export function overviewNoteLabelText(title: string, whole: boolean): string {
+  return whole ? truncateGraphLabel(title) : truncateGraphLabel(title, 36);
+}
+
 export type OverviewRepresentation = 'canvas' | 'list';
 
 const GROUP_OPTIONS: Array<SegmentedOption<OverviewGroupKind>> = [
-  { value: 'compartment', label: 'Compartments' },
-  { value: 'category', label: 'Categories' },
+  { value: 'compartment', label: 'Projects & spaces' },
+  { value: 'category', label: 'Note types' },
   { value: 'moc', label: 'Topic maps' },
 ];
+
+const CLUSTER_ORDER_OPTIONS: ReadonlyArray<{ value: ClusterOrderKind; label: string }> = [
+  { value: 'count_desc', label: 'Size (most notes)' },
+  { value: 'label_asc', label: 'Name (A–Z)' },
+];
+
+const CLUSTER_KIND_OPTIONS: ReadonlyArray<{ value: ClusterKindFilter; label: string }> = [
+  { value: 'all', label: 'All spaces' },
+  { value: 'project', label: 'Projects only' },
+  { value: 'group', label: 'Groups' },
+  { value: 'repository', label: 'Repositories' },
+  { value: 'personal', label: 'Personal' },
+  { value: 'shared', label: 'Shared' },
+];
+
+function groupHeadingLabel(kind: OverviewGroupKind): string {
+  switch (kind) {
+    case 'compartment':
+      return 'Projects & spaces';
+    case 'category':
+      return 'Note types';
+    case 'moc':
+      return 'Topic maps';
+  }
+}
+
+function compartmentKindDisplayLabel(kind?: string): string | null {
+  if (!kind) return null;
+  if (kind === 'project') return 'Project';
+  if (kind === 'personal') return 'Personal';
+  if (kind === 'shared') return 'Shared';
+  if (kind === 'group') return 'Group';
+  if (kind === 'repository') return 'Repository';
+  if (kind === 'base') return 'Shared';
+  return kind;
+}
 
 const VIEW_OPTIONS: Array<SegmentedOption<OverviewRepresentation>> = [
   { value: 'canvas', label: 'Canvas' },
@@ -106,6 +163,16 @@ const ZOOM_MAX = 3.5;
 const ZOOM_STEP = 1.24;
 const PAN_KEY_STEP = 40;
 const GLOBAL_SATELLITE_BUDGET = 480;
+
+const TRAILING_COMPARTMENT_UUID_RE =
+  /\s*\([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\)$/i;
+
+function cleanCompartmentLabel(compartment: KnowledgeCompartment | undefined): string {
+  const raw = compartmentLabel(compartment).trim();
+  if (!raw) return '';
+  const stripped = raw.replace(TRAILING_COMPARTMENT_UUID_RE, '').trim();
+  return stripped || raw;
+}
 
 function groupBadgeLabel(kind: OverviewGroupKind): string {
   switch (kind) {
@@ -135,7 +202,7 @@ type OverviewLoadState =
   | { status: 'notYet' }
   | { status: 'preG6a' }
   | { status: 'failed'; failure: KnowledgeFailure }
-  | { status: 'ready'; page: GraphOverviewPage; loadingMoreNotes: boolean };
+  | { status: 'ready'; page: GraphOverviewPage; loadingMoreNotes: boolean; loadingMoreClusters?: boolean };
 
 interface ClusterExpansionRecord {
   status: 'loading' | 'ready' | 'notYet' | 'failed';
@@ -147,6 +214,7 @@ interface ClusterExpansionRecord {
   partial: boolean;
   loadingMore: boolean;
   mocsLoaded?: boolean;
+  serverExhausted?: boolean;
   bufferedNotes?: OverviewNoteItem[];
   mocNote?: OverviewNoteItem;
 }
@@ -189,6 +257,13 @@ type PopForwardTarget =
   | { kind: 'reference'; key: string }
   | null;
 
+function popTargetKey(target: PopForwardTarget): string | null {
+  if (!target) return null;
+  if (target.kind === 'cluster') return `cluster:${target.clusterId}`;
+  if (target.kind === 'note') return `note:${target.noteId}`;
+  return `reference:${target.key}`;
+}
+
 interface GalaxyContextMenuState {
   target:
     | { kind: 'cluster'; clusterId: string }
@@ -224,22 +299,6 @@ function mergeGraphReferences(
     }
   }
   return merged;
-}
-
-function clusterTooltipText(cluster: OverviewClusterItem, remainingCount?: number): string {
-  const parts = [unescapeGraphDisplayTitle(cluster.label)];
-  if (remainingCount !== undefined) {
-    parts.push(`${remainingCount} inside`);
-  } else if (cluster.noteCount !== undefined) {
-    parts.push(`${cluster.noteCount} notes`);
-  }
-  if (cluster.documentCount !== undefined && cluster.documentCount > 0) {
-    parts.push(`${cluster.documentCount} documents`);
-  }
-  if (cluster.mocCount !== undefined && cluster.mocCount > 0) {
-    parts.push(`${cluster.mocCount} topic maps`);
-  }
-  return parts.join(' · ');
 }
 
 const ORBIT_GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
@@ -372,6 +431,11 @@ export function KnowledgeVaultGraphTab({
   );
   const [viewMode, setViewMode] = useState<OverviewRepresentation>('canvas');
   const [searchQuery, setSearchQuery] = useState('');
+  const [serverClusterQuery, setServerClusterQuery] = useState('');
+  const [clusterOrder, setClusterOrder] = useState<ClusterOrderKind>('count_desc');
+  const [clusterKind, setClusterKind] = useState<ClusterKindFilter>('all');
+  const [drilldownAnnouncement, setDrilldownAnnouncement] = useState('');
+  const [layerFilters, setLayerFilters] = useState<MapLayerFilters>(() => createDefaultMapLayerFilters());
   const [overviewAttempt, setOverviewAttempt] = useState(0);
 
   const [overviewState, setOverviewState] = useState<OverviewLoadState>({ status: 'loading' });
@@ -392,6 +456,11 @@ export function KnowledgeVaultGraphTab({
   const [selection, setSelection] = useState<GalaxySelection>(null);
   const [hoveredTarget, setHoveredTarget] = useState<PopForwardTarget>(null);
   const [pinnedPopTarget, setPinnedPopTarget] = useState<PopForwardTarget>(null);
+  // E1235: keyboard focus shows a node's label like hover does, without opening the pop-forward card.
+  const [focusedTarget, setFocusedTarget] = useState<PopForwardTarget>(null);
+  // E1235: the overview keeps its computed hub layout until the user first drags a hub;
+  // from then on the live force simulation (collision + charge) re-organises that layout.
+  const [physicsArmedLayout, setPhysicsArmedLayout] = useState<unknown>(null);
   const [contextMenu, setContextMenu] = useState<GalaxyContextMenuState | null>(null);
   const [focusState, setFocusState] = useState<GalaxyFocusState | null>(null);
   const [listDrillCluster, setListDrillCluster] = useState<OverviewClusterItem | null>(null);
@@ -403,13 +472,17 @@ export function KnowledgeVaultGraphTab({
   const [quickPeekItem, setQuickPeekItem] = useState<KnowledgeReaderItem | null>(null);
   const [canvasBanner, setCanvasBanner] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [linkProgressText, setLinkProgressText] = useState<string | null>(null);
 
   const graphRootRef = useRef<HTMLElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  /** Keep the graph fitted after Reset or an expansion until the person moves the camera. */
+  const autoFitRef = useRef(false);
   const physicsRef = useRef<LiveGalaxyPhysicsSimulation | null>(null);
   const overviewAbortRef = useRef<AbortController | null>(null);
   const moreNotesAbortRef = useRef<AbortController | null>(null);
+  const moreClustersAbortRef = useRef<AbortController | null>(null);
   const canvasOpAbortRef = useRef<AbortController | null>(null);
   const edgesAbortRef = useRef<AbortController | null>(null);
   const clusterAbortMapRef = useRef<Map<string, AbortController>>(new Map());
@@ -442,6 +515,8 @@ export function KnowledgeVaultGraphTab({
   expandedClustersRef.current = expandedClusters;
   const canvasNotesRef = useRef(canvasNotes);
   canvasNotesRef.current = canvasNotes;
+  const canvasEdgesRef = useRef(canvasEdges);
+  canvasEdgesRef.current = canvasEdges;
   const hubOverridesRef = useRef(hubOverrides);
   hubOverridesRef.current = hubOverrides;
   const selectionRef = useRef(selection);
@@ -466,7 +541,10 @@ export function KnowledgeVaultGraphTab({
   const cacheMocNotes = useCallback(
     (notes: readonly OverviewNoteItem[], fromMocEndpoint = false) => {
       for (const n of notes) {
-        if (fromMocEndpoint || graphNodeVisualKind(n.category, n.contentKind) === 'moc') {
+        if (
+          graphNodeVisualKind(n.category, n.contentKind) === 'moc' ||
+          (fromMocEndpoint && !n.category)
+        ) {
           mocNotesCacheRef.current.set(noteKey(n), n);
         }
       }
@@ -479,6 +557,7 @@ export function KnowledgeVaultGraphTab({
   const supportsList = source?.notes?.list === true;
   const canNeighbourhood = source?.notes?.neighbourhood === true;
   const canLinks = source?.notes?.links === true;
+  const canBacklinks = source?.notes?.backlinks === true;
   const canEdges = source?.notes?.edges === true;
   const canLocalGraph = sourceDeclaresGraph(source);
 
@@ -608,8 +687,12 @@ export function KnowledgeVaultGraphTab({
     lruSeqRef.current = 0;
     setHubOverrides({});
     setExpandedClusters({});
-    setCanvasNotes(new Map());
-    setCanvasEdges(new Map());
+    const emptyNotes = new Map<string, CanvasGalaxyNote>();
+    const emptyEdges = new Map<string, CanvasGalaxyEdge>();
+    canvasNotesRef.current = emptyNotes;
+    canvasEdgesRef.current = emptyEdges;
+    setCanvasNotes(emptyNotes);
+    setCanvasEdges(emptyEdges);
     selectionRef.current = null;
     setSelection(null);
     setHoveredTarget(null);
@@ -622,8 +705,24 @@ export function KnowledgeVaultGraphTab({
     setQuickPeekItem(null);
     setCanvasBanner(null);
     setBusyAction(null);
+    setDrilldownAnnouncement('');
     setCamera({ x: 0, y: 0, scale: 1 });
   }, [abortAllInFlightRequests, activeId, group]);
+
+  // Debounced server-side Stage 1 hub search when source exceeds 60 clusters or a server filter is active.
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      if (serverClusterQuery !== '') setServerClusterQuery('');
+      return undefined;
+    }
+    const isTruncated = overviewState.status === 'ready' && overviewState.page.truncatedClusters;
+    if (!isTruncated && !serverClusterQuery) return undefined;
+    const timer = window.setTimeout(() => {
+      setServerClusterQuery((prev) => (prev === trimmed ? prev : trimmed));
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [overviewState, searchQuery, serverClusterQuery]);
 
   // Abort in-flight cluster/edge/neighbourhood requests when viewMode switches, and on unmount.
   useEffect(() => {
@@ -646,6 +745,8 @@ export function KnowledgeVaultGraphTab({
     overviewAbortRef.current = null;
     moreNotesAbortRef.current?.abort();
     moreNotesAbortRef.current = null;
+    moreClustersAbortRef.current?.abort();
+    moreClustersAbortRef.current = null;
     if (!activeId) return undefined;
     if (!supportsList) {
       setOverviewState({ status: 'listUnsupported' });
@@ -656,7 +757,15 @@ export function KnowledgeVaultGraphTab({
     overviewAbortRef.current = controller;
     setOverviewState({ status: 'loading' });
 
-    void loadGraphOverview({ sourceId: activeId, group, signal: controller.signal }).then((outcome) => {
+    void loadGraphOverview({
+      sourceId: activeId,
+      group,
+      clustersOnly: true,
+      clusterOrder,
+      ...(group === 'compartment' && clusterKind !== 'all' ? { clusterKind } : {}),
+      ...(serverClusterQuery ? { clusterQuery: serverClusterQuery } : {}),
+      signal: controller.signal,
+    }).then((outcome) => {
       if (controller.signal.aborted) return;
       if (outcome.ok) {
         cacheMocNotes(outcome.page.notes);
@@ -677,8 +786,9 @@ export function KnowledgeVaultGraphTab({
     return () => {
       controller.abort();
       moreNotesAbortRef.current?.abort();
+      moreClustersAbortRef.current?.abort();
     };
-  }, [activeId, group, overviewAttempt, supportsList]);
+  }, [activeId, clusterKind, clusterOrder, group, overviewAttempt, serverClusterQuery, supportsList]);
 
   const baseLayoutPoints = useMemo(
     () =>
@@ -780,8 +890,13 @@ export function KnowledgeVaultGraphTab({
   useEffect(() => {
     const sim = physicsRef.current;
     if (!sim || overviewState.status !== 'ready' || baseLayoutPoints.length === 0) return;
-    // Keep single-Constellation overview positions exact until notes are expanded or Focus View is active
-    if (canvasNotesRef.current.size === 0 && !focusState) {
+    // Keep single-Constellation overview positions exact until notes are expanded, Focus View is
+    // active, or the user drags a hub in this layout (E1235: dragging re-organises the others).
+    if (
+      canvasNotesRef.current.size === 0 &&
+      !focusState &&
+      physicsArmedLayout !== baseLayoutPoints
+    ) {
       prevExpandedClusterKeyRef.current = expandedClusterKey;
       sim.stop();
       setPhysicsRunning(false);
@@ -853,6 +968,7 @@ export function KnowledgeVaultGraphTab({
     expandedClusterKey,
     focusState,
     overviewState,
+    physicsArmedLayout,
     structuralEdgeKey,
     structuralNoteKey,
   ]);
@@ -916,15 +1032,19 @@ export function KnowledgeVaultGraphTab({
       const evictedIds = new Set<string>();
       const neededToEvict = next.size + newIncomingKeys.size - GRAPH_MAX_NODES;
       if (neededToEvict > 0) {
-        const tier1: Array<{ id: string; seq: number }> = [];
-        const tier2: Array<{ id: string; seq: number }> = [];
-        const tier3: Array<{ id: string; seq: number }> = [];
+        const tier1: Array<{ id: string; seq: number; isMoc: number }> = [];
+        const tier2: Array<{ id: string; seq: number; isMoc: number }> = [];
+        const tier3: Array<{ id: string; seq: number; isMoc: number }> = [];
         for (const [id, node] of next) {
           if (protectedIds.has(id)) continue;
           const inProtectedCluster = node.clusterIds.some((cid) => protectedClusters.has(cid));
           const inActiveExpandCluster =
             activeExpandClusterId !== null && node.clusterIds.includes(activeExpandClusterId);
-          const item = { id, seq: noteAccessSeqRef.current.get(id) ?? 0 };
+          const item = {
+            id,
+            seq: noteAccessSeqRef.current.get(id) ?? 0,
+            isMoc: node.visualKind === 'moc' ? 1 : 0,
+          };
           if (!inProtectedCluster) {
             tier1.push(item);
           } else if (!inActiveExpandCluster) {
@@ -933,11 +1053,13 @@ export function KnowledgeVaultGraphTab({
             tier3.push(item);
           }
         }
-        const byOldest = (a: { id: string; seq: number }, b: { id: string; seq: number }) =>
-          a.seq - b.seq;
-        tier1.sort(byOldest);
-        tier2.sort(byOldest);
-        tier3.sort(byOldest);
+        const byOldestLeafFirst = (
+          a: { id: string; seq: number; isMoc: number },
+          b: { id: string; seq: number; isMoc: number },
+        ) => a.isMoc - b.isMoc || a.seq - b.seq;
+        tier1.sort(byOldestLeafFirst);
+        tier2.sort(byOldestLeafFirst);
+        tier3.sort(byOldestLeafFirst);
         for (const cand of [...tier1, ...tier2, ...tier3]) {
           if (evictedIds.size >= neededToEvict) break;
           next.delete(cand.id);
@@ -1007,7 +1129,8 @@ export function KnowledgeVaultGraphTab({
         const id = noteKey(item);
         const isFirstSeen = !seenIncoming.has(id);
         seenIncoming.add(id);
-        const cleanTitle = unescapeGraphDisplayTitle(item.title);
+        const cleanTitle = cleanKnowledgeTitle(item.title);
+        const cleanSnippet = item.snippet !== undefined ? unwrapKnowledgeSentinels(item.snippet) : undefined;
         const vKind = graphNodeVisualKind(item.category, item.contentKind);
         const existing = next.get(id);
         if (existing) {
@@ -1025,7 +1148,7 @@ export function KnowledgeVaultGraphTab({
             contentKind: item.contentKind,
             category: item.category,
             compartment: item.compartment,
-            ...(item.snippet !== undefined ? { snippet: item.snippet } : {}),
+            ...(cleanSnippet !== undefined ? { snippet: cleanSnippet } : {}),
             visualKind: vKind,
             clusterIds,
           });
@@ -1044,7 +1167,7 @@ export function KnowledgeVaultGraphTab({
             contentKind: item.contentKind,
             category: item.category,
             compartment: item.compartment,
-            ...(item.snippet !== undefined ? { snippet: item.snippet } : {}),
+            ...(cleanSnippet !== undefined ? { snippet: cleanSnippet } : {}),
             visualKind: vKind,
             clusterIds: clusterId ? [clusterId] : [],
             x: pos.x,
@@ -1089,6 +1212,7 @@ export function KnowledgeVaultGraphTab({
               }
             }
           }
+          canvasEdgesRef.current = nextEdges;
           return nextEdges;
         });
       }
@@ -1196,14 +1320,15 @@ export function KnowledgeVaultGraphTab({
         existing?.status !== 'loading';
       const needsReload = emptyNeedsReload || evictedNeedsReload;
       const needsMocs =
-        isBatchMode &&
         (cluster.mocCount ?? 0) > 0 &&
         cluster.kind !== 'moc' &&
         !existing?.mocsLoaded;
 
       if (!isBatchMode) {
         if (inFlightMode) return;
-        if (!reset && !afterCursor && existing?.status === 'ready' && !hasBuffered && !needsReload) return;
+        if (!reset && !afterCursor && existing?.status === 'ready' && !hasBuffered && !needsMocs && !needsReload) {
+          return;
+        }
         if (existing?.loadingMore) return;
       } else {
         // If already running an equal/larger batch on this cluster, do not duplicate;
@@ -1277,6 +1402,7 @@ export function KnowledgeVaultGraphTab({
               partial: curr?.partial ?? false,
               loadingMore: false,
               mocsLoaded: curr?.mocsLoaded ?? false,
+              ...(curr?.serverExhausted ? { serverExhausted: true } : {}),
               bufferedNotes: remainingBuffer,
               ...(curr?.mocNote ? { mocNote: curr.mocNote } : {}),
             },
@@ -1526,89 +1652,38 @@ export function KnowledgeVaultGraphTab({
           return;
         }
 
-        if (!isBatchMode) {
-          const pageOutcome = await fetchOneClusterPage(
-            shouldReset ? undefined : afterCursor,
-            !isContinuation || shouldReset,
-          );
-          if (!pageOutcome || controller.signal.aborted) {
-            if (clusterAbortMapRef.current.get(cluster.clusterId) === controller) {
-              rollbackClusterLoading(cluster.clusterId);
+        const isMocItem = (item: OverviewNoteItem): boolean =>
+          graphNodeVisualKind(item.category, item.contentKind) === 'moc';
+
+        const latestRec = expandedClustersRef.current[cluster.clusterId] ?? existing;
+        const targetCount = isBatchMode
+          ? (requestedTarget ?? GRAPH_CLUSTER_BATCH_SIZE)
+          : GRAPH_OVERVIEW_NOTES_PAGE;
+        const maxPages = isBatchMode
+          ? Math.max(
+              GRAPH_CLUSTER_BATCH_MAX_PAGES,
+              Math.ceil(targetCount / GRAPH_OVERVIEW_NOTES_PAGE) + 2,
+            )
+          : 1;
+
+        const mocCollected: OverviewNoteItem[] = [];
+        const leafCollected: OverviewNoteItem[] = [];
+        const collectedKeys = new Set<string>(
+          shouldReset ? [] : [...(latestRec?.noteIds ?? [])],
+        );
+        if (!shouldReset && latestRec?.bufferedNotes?.length) {
+          for (const buffered of latestRec.bufferedNotes) {
+            const k = noteKey(buffered);
+            if (collectedKeys.has(k)) continue;
+            collectedKeys.add(k);
+            if (isMocItem(buffered)) {
+              mocCollected.push(buffered);
+            } else {
+              leafCollected.push(buffered);
             }
-            return;
           }
-          if (!pageOutcome.ok) {
-            setClusterTerminalFailure(
-              pageOutcome.code,
-              pageOutcome.failure,
-              shouldReset && !keepExistingOnEvictReset ? [] : existing?.noteIds ?? [],
-              activeMoc ?? undefined,
-            );
-            return;
-          }
-          const directedFrom = activeMoc
-            ? { sourceId: noteKey(activeMoc), direction: 'out' as const }
-            : undefined;
-          const { addedIds, droppedCount } = addNotesAroundAnchor(
-            cluster.clusterId,
-            anchorX,
-            anchorY,
-            anchorR,
-            pageOutcome.notes,
-            directedFrom,
-          );
-          setExpandedClusters((prev) => {
-            const curr = prev[cluster.clusterId];
-            const prevIds =
-              shouldReset && !keepExistingOnEvictReset
-                ? []
-                : (curr?.noteIds ?? []).filter((id) => canvasNotesRef.current.has(id));
-            const mergedIds = [...prevIds];
-            for (const id of addedIds) {
-              if (!mergedIds.includes(id)) mergedIds.push(id);
-            }
-            const stillEvicted = isContinuation
-              ? Boolean(curr?.evicted) || droppedCount > 0
-              : droppedCount > 0;
-            const next = {
-              ...prev,
-              [cluster.clusterId]: {
-                status: 'ready' as const,
-                noteIds: mergedIds,
-                truncated:
-                  pageOutcome.truncated ||
-                  droppedCount > 0 ||
-                  (stillEvicted && !pageOutcome.after),
-                evicted: stillEvicted,
-                ...(pageOutcome.after ? { after: pageOutcome.after } : {}),
-                partial: (shouldReset ? false : curr?.partial ?? false) || pageOutcome.partial,
-                loadingMore: false,
-                mocsLoaded: cluster.kind === 'moc' ? true : curr?.mocsLoaded ?? false,
-                bufferedNotes: curr?.bufferedNotes ?? [],
-                ...(activeMoc ? { mocNote: activeMoc } : {}),
-              },
-            };
-            expandedClustersRef.current = next;
-            return next;
-          });
-          return;
         }
 
-        // Hierarchical Progressive Bubble Expansion (+50, +100, +200, Load all up to 1,000; MOCs first when mocCount > 0)
-        const latestRec = expandedClustersRef.current[cluster.clusterId] ?? existing;
-        const targetCount = requestedTarget ?? GRAPH_CLUSTER_BATCH_SIZE;
-        const maxPages = Math.max(
-          GRAPH_CLUSTER_BATCH_MAX_PAGES,
-          Math.ceil(targetCount / GRAPH_OVERVIEW_NOTES_PAGE) + 2,
-        );
-        const collected: OverviewNoteItem[] = shouldReset
-          ? []
-          : [...(latestRec?.bufferedNotes ?? [])];
-        const collectedKeys = new Set<string>(
-          shouldReset
-            ? []
-            : [...(latestRec?.noteIds ?? []), ...collected.map((n) => noteKey(n))],
-        );
         let mocsLoaded =
           cluster.kind === 'moc'
             ? true
@@ -1618,40 +1693,56 @@ export function KnowledgeVaultGraphTab({
         let nextCursor = shouldReset ? undefined : afterCursor ?? latestRec?.after;
         let hasMorePages =
           !shouldReset && latestRec && latestRec.noteIds.length > 0
-            ? Boolean(latestRec.truncated)
+            ? Boolean(afterCursor) || (Boolean(latestRec.truncated) && !latestRec.serverExhausted)
             : true;
         let anyPartial = shouldReset ? false : latestRec?.partial ?? false;
         let pagesFetched = 0;
 
+        // Always drain ALL relaybrain:note-moc hub notes in the cluster first before spending slots on leaf notes.
         if (!mocsLoaded && (cluster.mocCount ?? 0) > 0 && cluster.kind !== 'moc') {
-          const mocRes = await loadClusterNotes({
-            sourceId: activeId,
-            cluster,
-            noteType: 'moc',
-            signal: controller.signal,
-          });
-          if (controller.signal.aborted) {
-            if (clusterAbortMapRef.current.get(cluster.clusterId) === controller) {
-              rollbackClusterLoading(cluster.clusterId);
+          const maxMocPages = Math.max(20, Math.ceil(GRAPH_LOAD_ALL_MAX_BATCH / GRAPH_OVERVIEW_NOTES_PAGE));
+          let mocCursor: string | undefined;
+          let mocHasMore = true;
+          let mocPagesFetched = 0;
+          while (mocHasMore && mocPagesFetched < maxMocPages && mocCollected.length < GRAPH_LOAD_ALL_MAX_BATCH) {
+            const mocRes = await loadClusterNotes({
+              sourceId: activeId,
+              cluster,
+              ...(mocCursor ? { after: mocCursor } : {}),
+              noteType: 'moc',
+              signal: controller.signal,
+            });
+            if (controller.signal.aborted) {
+              if (clusterAbortMapRef.current.get(cluster.clusterId) === controller) {
+                rollbackClusterLoading(cluster.clusterId);
+              }
+              return;
             }
-            return;
-          }
-          mocsLoaded = true;
-          if (mocRes.ok) {
+            mocPagesFetched += 1;
+            if (!mocRes.ok) {
+              mocHasMore = false;
+              break;
+            }
             anyPartial = anyPartial || mocRes.page.partial;
             cacheMocNotes(mocRes.page.notes, true);
             for (const n of mocRes.page.notes) {
               const k = noteKey(n);
-              if (!collectedKeys.has(k)) {
-                collectedKeys.add(k);
-                collected.push(n);
+              if (collectedKeys.has(k)) continue;
+              collectedKeys.add(k);
+              if (isMocItem(n)) {
+                mocCollected.push(n);
+              } else {
+                leafCollected.push(n);
               }
             }
+            mocHasMore = Boolean(mocRes.page.truncated && mocRes.page.after);
+            mocCursor = mocHasMore ? mocRes.page.after : undefined;
           }
+          mocsLoaded = true;
         }
 
         while (
-          collected.length < targetCount &&
+          mocCollected.length + leafCollected.length < targetCount &&
           pagesFetched < maxPages &&
           hasMorePages
         ) {
@@ -1669,7 +1760,10 @@ export function KnowledgeVaultGraphTab({
           pagesFetched += 1;
 
           if (!pageOutcome.ok) {
-            if (collected.length === 0 && (shouldReset || (latestRec?.noteIds.length ?? 0) === 0)) {
+            if (
+              mocCollected.length + leafCollected.length === 0 &&
+              (shouldReset || (latestRec?.noteIds.length ?? 0) === 0)
+            ) {
               setClusterTerminalFailure(
                 pageOutcome.code,
                 pageOutcome.failure,
@@ -1684,9 +1778,12 @@ export function KnowledgeVaultGraphTab({
           anyPartial = anyPartial || pageOutcome.partial;
           for (const n of pageOutcome.notes) {
             const k = noteKey(n);
-            if (!collectedKeys.has(k)) {
-              collectedKeys.add(k);
-              collected.push(n);
+            if (collectedKeys.has(k)) continue;
+            collectedKeys.add(k);
+            if (isMocItem(n)) {
+              mocCollected.push(n);
+            } else {
+              leafCollected.push(n);
             }
           }
           hasMorePages = pageOutcome.truncated && Boolean(pageOutcome.after);
@@ -1694,8 +1791,14 @@ export function KnowledgeVaultGraphTab({
           if (!hasMorePages) break;
         }
 
-        const batchToRender = collected.slice(0, targetCount);
-        const remainingBuffer = collected.slice(targetCount);
+        // Place ALL green MOC hubs first; leaf notes only fill remaining batch slots.
+        const remainingLeafSlots = Math.max(0, targetCount - mocCollected.length);
+        const batchToRender = [
+          ...mocCollected,
+          ...leafCollected.slice(0, remainingLeafSlots),
+        ];
+        const remainingBuffer = leafCollected.slice(remainingLeafSlots);
+        const collected = batchToRender;
         const directedFrom = activeMoc
           ? { sourceId: noteKey(activeMoc), direction: 'out' as const }
           : undefined;
@@ -1707,7 +1810,7 @@ export function KnowledgeVaultGraphTab({
           batchToRender,
           directedFrom,
         );
-        const serverHasMore = Boolean(hasMorePages && nextCursor);
+        const serverHasMore = Boolean(hasMorePages && (nextCursor || pagesFetched === 0));
         if (
           isLoadAll &&
           collected.length >= targetCount &&
@@ -1743,6 +1846,7 @@ export function KnowledgeVaultGraphTab({
                 (stillEvicted && !serverHasMore),
               evicted: stillEvicted,
               ...(serverHasMore && nextCursor ? { after: nextCursor } : {}),
+              serverExhausted: !serverHasMore,
               partial: anyPartial,
               loadingMore: false,
               mocsLoaded,
@@ -1753,6 +1857,7 @@ export function KnowledgeVaultGraphTab({
           expandedClustersRef.current = next;
           return next;
         });
+        if (addedIds.length > 0) autoFitRef.current = true;
       } finally {
         releaseSlot();
         if (clusterAbortMapRef.current.get(cluster.clusterId) === controller) {
@@ -1824,9 +1929,11 @@ export function KnowledgeVaultGraphTab({
             const next = new Map(prev);
             const cur = next.get(note.id);
             if (cur) {
+              const nextHandle =
+                noteKey(res.data.start) === note.id ? res.data.start.handle : cur.handle;
               next.set(note.id, {
                 ...cur,
-                handle: res.data.start.handle,
+                handle: nextHandle,
                 linksExpanded: true,
                 linksTruncated: res.data.truncated || droppedCount > 0,
                 linksAfter: res.data.truncated ? res.data.after : undefined,
@@ -1854,6 +1961,7 @@ export function KnowledgeVaultGraphTab({
                 }
               }
             }
+            canvasEdgesRef.current = next;
             return next;
           });
           if (res.data.partial) setCanvasBanner(GRAPH_PARTIAL_TEXT);
@@ -1915,75 +2023,381 @@ export function KnowledgeVaultGraphTab({
   );
 
   const handleDiscoverClusterEdges = useCallback(
-    async (noteIds: readonly string[]) => {
-      if (!canEdges || busyAction || noteIds.length < 2) return;
+    async (noteIds: readonly string[], cluster?: OverviewClusterItem | null) => {
+      const canProbeOneHop = canNeighbourhood || canLinks || canBacklinks;
+      if ((!canEdges && !canProbeOneHop) || busyAction) return;
       const candidates = noteIds
         .map((id) => canvasNotesRef.current.get(id))
         .filter((n): n is CanvasGalaxyNote => Boolean(n));
-      if (candidates.length < 2) return;
+      if (candidates.length === 0) return;
 
-      const { handles, handleToId } = dedupeHandlesForEdges(
-        candidates.map((n) => ({
-          id: n.id,
-          handle: n.handle,
-          noteId: n.noteId,
-          title: n.title,
-          contentKind: n.contentKind,
-          category: n.category,
-          compartment: n.compartment,
-          visualKind: n.visualKind,
-          isDocumentLeaf: false,
-          hop: 1,
-          parentId: null,
-          references: n.references,
-          expandedOnce: false,
-          truncated: false,
-          seenCursors: new Set(),
-          x: n.x,
-          y: n.y,
-          pinned: n.pinned,
-        })),
-      );
-      if (handles.length < 2) return;
+      const mocTargets = candidates
+        .filter((n) => n.visualKind === 'moc' && !n.linksExpanded)
+        .slice(0, 50);
+      const mocTargetSet = new Set(mocTargets.map((n) => n.id));
+      const degreeById = new Map<string, number>();
+      for (const edge of canvasEdgesRef.current.values()) {
+        degreeById.set(edge.fromId, (degreeById.get(edge.fromId) ?? 0) + 1);
+        degreeById.set(edge.toId, (degreeById.get(edge.toId) ?? 0) + 1);
+      }
+      const extraHubQuota = mocTargets.length < 12 ? Math.min(6, Math.max(0, 12 - mocTargets.length)) : 0;
+      const extraHubTargets =
+        extraHubQuota > 0
+          ? candidates
+              .filter(
+                (n) =>
+                  !mocTargetSet.has(n.id) &&
+                  !n.linksExpanded &&
+                  n.visualKind !== 'document',
+              )
+              .sort((a, b) => {
+                const aRank = a.visualKind === 'decision' ? 0 : 1;
+                const bRank = b.visualKind === 'decision' ? 0 : 1;
+                return (
+                  aRank - bRank ||
+                  (degreeById.get(b.id) ?? 0) - (degreeById.get(a.id) ?? 0)
+                );
+              })
+              .slice(0, extraHubQuota)
+          : [];
+      const hubTargets = canProbeOneHop ? [...mocTargets, ...extraHubTargets] : [];
+
+      if (hubTargets.length === 0 && (!canEdges || candidates.length < 2)) return;
 
       edgesAbortRef.current?.abort();
       const controller = new AbortController();
       edgesAbortRef.current = controller;
       setBusyAction('edges');
+      setLinkProgressText(null);
       setCanvasBanner(null);
-      try {
-        const res = await loadGraphEdges({ handles, signal: controller.signal });
-        if (controller.signal.aborted) return;
-        if (!res.ok) {
-          setCanvasBanner(
-            res.code === 'not_available_yet' ? GRAPH_NOT_AVAILABLE_YET_TEXT : failureMessage(res.failure),
-          );
-          return;
+
+      const scannedNoteIds = new Set<string>(candidates.map((n) => n.id));
+      const knownEdges = new Map<string, CanvasGalaxyEdge>(canvasEdgesRef.current);
+      let anyPartial = false;
+      let anySuccess = false;
+      let firstFailureText: string | null = null;
+
+      const recordEdge = (targetMap: Map<string, CanvasGalaxyEdge>, fromId: string, toId: string) => {
+        if (!fromId || !toId || fromId === toId) return;
+        const k = `${fromId}\u0000${toId}`;
+        if (!targetMap.has(k) && targetMap.size < GRAPH_MAX_EDGES) {
+          targetMap.set(k, { key: k, fromId, toId });
         }
-        const byHandle = new Map(handleToId);
-        for (const n of canvasNotesRef.current.values()) byHandle.set(n.handle, n.id);
-        setCanvasEdges((prev) => {
-          const next = new Map(prev);
-          for (const edge of res.data.edges) {
-            const fromId = byHandle.get(edge.from);
-            const toId = byHandle.get(edge.to);
-            if (!fromId || !toId || fromId === toId) continue;
-            const k = `${fromId}\u0000${toId}`;
-            if (!next.has(k) && next.size < GRAPH_MAX_EDGES) {
-              next.set(k, { key: k, fromId, toId });
+      };
+
+      try {
+        // Phase 1: automatically fetch 1-hop outgoing + backlinks for loaded green MOCs and bounded top hubs.
+        if (hubTargets.length > 0) {
+          let hubsDone = 0;
+          const totalHubs = hubTargets.length;
+          const updateHubProgress = () => {
+            const label = `Linking ${hubsDone}/${totalHubs}…`;
+            setLinkProgressText(label);
+            setCanvasBanner(label);
+          };
+          updateHubProgress();
+
+          await runBoundedConcurrency(hubTargets, GRAPH_PAIRWISE_CONCURRENCY, async (hubNote) => {
+            if (controller.signal.aborted) return false;
+            let expandedViaNeighbourhood = false;
+            if (canNeighbourhood) {
+              const res = await loadGraphNeighbourhood({
+                handle: hubNote.handle,
+                depth: 1,
+                signal: controller.signal,
+              });
+              if (controller.signal.aborted) return false;
+              if (res.ok) {
+                expandedViaNeighbourhood = true;
+                anySuccess = true;
+                if (res.data.partial) anyPartial = true;
+                const incomingNotes: OverviewNoteItem[] = res.data.nodes.map((n) => ({
+                  handle: n.handle,
+                  ...(n.noteId ? { noteId: n.noteId } : {}),
+                  title: n.title,
+                  contentKind: n.contentKind,
+                  category: n.category,
+                  compartment: n.compartment,
+                }));
+                for (const item of incomingNotes) {
+                  scannedNoteIds.add(noteKey(item));
+                }
+                const { droppedCount } = addNotesAroundAnchor(
+                  hubNote.clusterIds[0] ?? focusStateRef.current?.clusterId ?? null,
+                  hubNote.x,
+                  hubNote.y,
+                  18,
+                  incomingNotes,
+                  undefined,
+                  new Set([hubNote.id, ...scannedNoteIds]),
+                );
+                setCanvasNotes((prev) => {
+                  const next = new Map(prev);
+                  const cur = next.get(hubNote.id);
+                  if (cur) {
+                    const nextHandle =
+                      noteKey(res.data.start) === hubNote.id ? res.data.start.handle : cur.handle;
+                    next.set(hubNote.id, {
+                      ...cur,
+                      handle: nextHandle,
+                      linksExpanded: true,
+                      linksTruncated: res.data.truncated || droppedCount > 0,
+                      linksAfter: res.data.truncated ? res.data.after : undefined,
+                      references: mergeGraphReferences(cur.references, res.data.start.references ?? []),
+                    });
+                  }
+                  canvasNotesRef.current = next;
+                  return next;
+                });
+                for (const entry of res.data.nodes) {
+                  const targetId = noteKey(entry);
+                  if (!canvasNotesRef.current.has(targetId) || !canvasNotesRef.current.has(hubNote.id)) continue;
+                  if (entry.linked) recordEdge(knownEdges, hubNote.id, targetId);
+                  if (entry.backlinked) recordEdge(knownEdges, targetId, hubNote.id);
+                }
+                setCanvasEdges((prev) => {
+                  const next = new Map(prev);
+                  for (const entry of res.data.nodes) {
+                    const targetId = noteKey(entry);
+                    if (!canvasNotesRef.current.has(targetId) || !canvasNotesRef.current.has(hubNote.id)) continue;
+                    if (entry.linked) recordEdge(next, hubNote.id, targetId);
+                    if (entry.backlinked) recordEdge(next, targetId, hubNote.id);
+                  }
+                  canvasEdgesRef.current = next;
+                  return next;
+                });
+              } else if (res.code !== 'not_supported') {
+                firstFailureText ??=
+                  res.code === 'not_available_yet'
+                    ? GRAPH_NOT_AVAILABLE_YET_TEXT
+                    : failureMessage(res.failure);
+              }
+            }
+
+            if (!expandedViaNeighbourhood && (canLinks || canBacklinks)) {
+              const anchorCluster = hubNote.clusterIds[0] ?? focusStateRef.current?.clusterId ?? null;
+              let anyHopOk = false;
+              let latestHandle = hubNote.handle;
+              let anyTruncated = false;
+              let nextAfter: string | undefined;
+
+              if (canLinks) {
+                const linksRes = await loadNoteLinks({
+                  handle: hubNote.handle,
+                  signal: controller.signal,
+                });
+                if (controller.signal.aborted) return false;
+                if (linksRes.ok) {
+                  anyHopOk = true;
+                  anySuccess = true;
+                  if (linksRes.data.partial) anyPartial = true;
+                  if (noteKey(linksRes.data.start) === hubNote.id) {
+                    latestHandle = linksRes.data.start.handle;
+                  }
+                  const outItems: OverviewNoteItem[] = linksRes.data.links.map((n) => ({
+                    handle: n.handle,
+                    ...(n.noteId ? { noteId: n.noteId } : {}),
+                    title: n.title,
+                    contentKind: n.contentKind,
+                    category: n.category,
+                    compartment: n.compartment,
+                  }));
+                  for (const item of outItems) {
+                    const targetId = noteKey(item);
+                    scannedNoteIds.add(targetId);
+                    if (canvasNotesRef.current.has(hubNote.id) || scannedNoteIds.has(hubNote.id)) {
+                      recordEdge(knownEdges, hubNote.id, targetId);
+                    }
+                  }
+                  const { droppedCount } = addNotesAroundAnchor(
+                    anchorCluster,
+                    hubNote.x,
+                    hubNote.y,
+                    18,
+                    outItems,
+                    { sourceId: hubNote.id, direction: 'out' },
+                    new Set([hubNote.id, ...scannedNoteIds]),
+                  );
+                  if (linksRes.data.truncated || droppedCount > 0) anyTruncated = true;
+                  if (linksRes.data.truncated && linksRes.data.after) nextAfter = linksRes.data.after;
+                } else {
+                  firstFailureText ??=
+                    linksRes.code === 'not_available_yet'
+                      ? GRAPH_NOT_AVAILABLE_YET_TEXT
+                      : failureMessage(linksRes.failure);
+                }
+              }
+
+              if (canBacklinks) {
+                const backlinksRes = await loadNoteBacklinks({
+                  handle: hubNote.handle,
+                  signal: controller.signal,
+                });
+                if (controller.signal.aborted) return false;
+                if (backlinksRes.ok) {
+                  anyHopOk = true;
+                  anySuccess = true;
+                  if (backlinksRes.page.partial) anyPartial = true;
+                  const backItems: OverviewNoteItem[] = backlinksRes.page.backlinks.map((n) => ({
+                    handle: n.handle,
+                    ...(n.noteId ? { noteId: n.noteId } : {}),
+                    title: n.title,
+                    contentKind: n.contentKind || 'docs',
+                    category: n.category,
+                    compartment: n.compartment,
+                  }));
+                  for (const item of backItems) {
+                    const targetId = noteKey(item);
+                    scannedNoteIds.add(targetId);
+                    if (canvasNotesRef.current.has(hubNote.id) || scannedNoteIds.has(hubNote.id)) {
+                      recordEdge(knownEdges, targetId, hubNote.id);
+                    }
+                  }
+                  const { droppedCount } = addNotesAroundAnchor(
+                    anchorCluster,
+                    hubNote.x,
+                    hubNote.y,
+                    18,
+                    backItems,
+                    { sourceId: hubNote.id, direction: 'in' },
+                    new Set([hubNote.id, ...scannedNoteIds]),
+                  );
+                  if (backlinksRes.page.truncated || droppedCount > 0) anyTruncated = true;
+                } else {
+                  firstFailureText ??=
+                    backlinksRes.code === 'not_available_yet'
+                      ? GRAPH_NOT_AVAILABLE_YET_TEXT
+                      : failureMessage(backlinksRes.failure);
+                }
+              }
+
+              if (anyHopOk) {
+                setCanvasNotes((prev) => {
+                  const next = new Map(prev);
+                  const cur = next.get(hubNote.id);
+                  if (cur) {
+                    next.set(hubNote.id, {
+                      ...cur,
+                      handle: latestHandle,
+                      linksExpanded: true,
+                      linksTruncated: anyTruncated,
+                      linksAfter: nextAfter,
+                    });
+                  }
+                  canvasNotesRef.current = next;
+                  return next;
+                });
+              }
+            }
+
+            hubsDone += 1;
+            updateHubProgress();
+            return !controller.signal.aborted;
+          });
+          if (controller.signal.aborted) return;
+        }
+
+        // Phase 2: chunk pairwise POST /knowledge-contents/edges across ALL loaded cluster notes (no 25/150 truncation).
+        if (canEdges) {
+          const allEdgeCandidates = [...scannedNoteIds]
+            .map((id) => canvasNotesRef.current.get(id))
+            .filter((n): n is CanvasGalaxyNote => Boolean(n));
+          const batches = buildClusterEdgeBatches(allEdgeCandidates);
+          if (batches.length > 0) {
+            let batchesDone = 0;
+            const totalBatches = batches.length;
+            const updateBatchProgress = () => {
+              const label = `Linking ${batchesDone}/${totalBatches}…`;
+              setLinkProgressText(label);
+              setCanvasBanner(label);
+            };
+            updateBatchProgress();
+
+            await runBoundedConcurrency(batches, GRAPH_PAIRWISE_CONCURRENCY, async (batch) => {
+              if (controller.signal.aborted) return false;
+              const res = await loadGraphEdges({
+                handles: batch.handles,
+                signal: controller.signal,
+              });
+              if (controller.signal.aborted) return false;
+              if (!res.ok) {
+                firstFailureText ??=
+                  res.code === 'not_available_yet'
+                    ? GRAPH_NOT_AVAILABLE_YET_TEXT
+                    : failureMessage(res.failure);
+              } else {
+                anySuccess = true;
+                if (res.data.partial) anyPartial = true;
+                const byHandle = new Map(batch.handleToId);
+                for (const n of canvasNotesRef.current.values()) byHandle.set(n.handle, n.id);
+                for (const edge of res.data.edges) {
+                  const fromId = byHandle.get(edge.from);
+                  const toId = byHandle.get(edge.to);
+                  if (fromId && toId) recordEdge(knownEdges, fromId, toId);
+                }
+                setCanvasEdges((prev) => {
+                  const next = new Map(prev);
+                  for (const edge of res.data.edges) {
+                    const fromId = byHandle.get(edge.from);
+                    const toId = byHandle.get(edge.to);
+                    if (fromId && toId) recordEdge(next, fromId, toId);
+                  }
+                  canvasEdgesRef.current = next;
+                  return next;
+                });
+              }
+              batchesDone += 1;
+              updateBatchProgress();
+              return !controller.signal.aborted;
+            });
+            if (controller.signal.aborted) return;
+          }
+        }
+
+        const matchedEdges = [...knownEdges.values()].filter(
+          (edge) => scannedNoteIds.has(edge.fromId) && scannedNoteIds.has(edge.toId),
+        );
+        const clusterComp = cluster?.compartment ?? null;
+        const connectedHubIds = new Set<string>();
+        for (const edge of matchedEdges) {
+          for (const endpointId of [edge.fromId, edge.toId]) {
+            const node = canvasNotesRef.current.get(endpointId);
+            if (!node) continue;
+            const isBridge =
+              clusterComp !== null &&
+              compartmentIdOf(node.compartment) !== clusterComp;
+            if (node.visualKind === 'moc' || isBridge) {
+              connectedHubIds.add(endpointId);
             }
           }
-          return next;
-        });
-        if (res.data.partial) setCanvasBanner(GRAPH_PARTIAL_TEXT);
+        }
+
+        if (matchedEdges.length > 0) {
+          const linkWord = matchedEdges.length === 1 ? 'link' : 'links';
+          const noteWord = scannedNoteIds.size === 1 ? 'note' : 'notes';
+          const hubCount = connectedHubIds.size;
+          const hubWord = hubCount === 1 ? 'hub' : 'hubs';
+          setCanvasBanner(
+            `Found ${matchedEdges.length} ${linkWord} across ${scannedNoteIds.size} ${noteWord} (${hubCount} connected ${hubWord})`,
+          );
+        } else if (!anySuccess && firstFailureText) {
+          setCanvasBanner(firstFailureText);
+        } else {
+          setCanvasBanner(
+            anyPartial
+              ? `No links found for the currently loaded notes · ${GRAPH_PARTIAL_TEXT}`
+              : 'No links found for the currently loaded notes',
+          );
+        }
       } finally {
         if (edgesAbortRef.current === controller) {
           edgesAbortRef.current = null;
+          setLinkProgressText(null);
           setBusyAction(null);
         }
       }
     },
-    [busyAction, canEdges],
+    [addNotesAroundAnchor, busyAction, canBacklinks, canEdges, canLinks, canNeighbourhood],
   );
 
   const handleMoreMocNotes = useCallback(() => {
@@ -2032,6 +2446,68 @@ export function KnowledgeVaultGraphTab({
       });
     });
   }, [activeId, cacheMocNotes, group, overviewState]);
+
+  const handleLoadMoreClusters = useCallback(() => {
+    if (
+      overviewState.status !== 'ready' ||
+      !overviewState.page.truncatedClusters ||
+      !overviewState.page.clusterAfter ||
+      overviewState.loadingMoreClusters
+    ) {
+      return;
+    }
+    const cursor = overviewState.page.clusterAfter;
+    const current = overviewState;
+    moreClustersAbortRef.current?.abort();
+    const controller = new AbortController();
+    moreClustersAbortRef.current = controller;
+    setOverviewState({ ...current, loadingMoreClusters: true });
+
+    void loadGraphOverview({
+      sourceId: activeId,
+      group,
+      clustersOnly: true,
+      clusterOrder,
+      ...(group === 'compartment' && clusterKind !== 'all' ? { clusterKind } : {}),
+      ...(serverClusterQuery ? { clusterQuery: serverClusterQuery } : {}),
+      clusterAfter: cursor,
+      signal: controller.signal,
+    }).then((outcome) => {
+      if (controller.signal.aborted) return;
+      if (!outcome.ok) {
+        setOverviewState({ ...current, loadingMoreClusters: false });
+        return;
+      }
+      const seenIds = new Set(current.page.clusters.map((c) => c.clusterId));
+      const mergedClusters = [
+        ...current.page.clusters,
+        ...outcome.page.clusters.filter((c) => !seenIds.has(c.clusterId)),
+      ];
+      const existingEdges = current.page.clusterEdges ?? [];
+      const seenEdges = new Set(existingEdges.map((e) => `${e.from}\u0000${e.to}`));
+      const mergedEdges = [
+        ...existingEdges,
+        ...(outcome.page.clusterEdges ?? []).filter((e) => !seenEdges.has(`${e.from}\u0000${e.to}`)),
+      ];
+      setOverviewState({
+        status: 'ready',
+        loadingMoreNotes: current.loadingMoreNotes,
+        loadingMoreClusters: false,
+        page: {
+          ...current.page,
+          clusters: mergedClusters,
+          clusterEdges: mergedEdges,
+          truncatedClusters: outcome.page.truncatedClusters,
+          totalClusters: outcome.page.totalClusters ?? current.page.totalClusters,
+          clusterAfter: outcome.page.clusterAfter,
+          partial: current.page.partial || outcome.page.partial,
+        },
+      });
+      setDrilldownAnnouncement(
+        `Loaded ${mergedClusters.length}${outcome.page.totalClusters ? ` of ${outcome.page.totalClusters}` : ''} readable hubs.`,
+      );
+    });
+  }, [activeId, clusterKind, clusterOrder, group, overviewState, serverClusterQuery]);
 
   const zoomBy = useCallback((factor: number) => {
     setCamera((cam) =>
@@ -2107,7 +2583,7 @@ export function KnowledgeVaultGraphTab({
     }
   }, [isWorkspaceMaximized, onToggleWorkspaceMaximized, workspaceMaximized]);
 
-  const fitGalaxyToView = useCallback(() => {
+  const fitGalaxyToView = useCallback((onlyZoomOut = false) => {
     if (layoutPoints.length === 0) {
       setCamera({ x: 0, y: 0, scale: 1 });
       return;
@@ -2135,8 +2611,24 @@ export function KnowledgeVaultGraphTab({
       setCamera({ x: 0, y: 0, scale: 1 });
       return;
     }
-    setCamera(fitCameraToBounds({ minX, maxX, minY, maxY }, OVERVIEW_WIDTH, OVERVIEW_HEIGHT, ZOOM_MIN, ZOOM_MAX));
+    setCamera((prev) =>
+      fitCameraToBounds(
+        { minX, maxX, minY, maxY },
+        OVERVIEW_WIDTH,
+        OVERVIEW_HEIGHT,
+        ZOOM_MIN,
+        onlyZoomOut ? Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, prev.scale)) : ZOOM_MAX,
+      ),
+    );
   }, [focusState, layoutPoints]);
+
+  // Card 5d588330 (E1240): after Reset or after a hub's notes land, keep the
+  // whole graph in view (zooming out only, never past 100 %) while the layout
+  // settles, until the person points, scrolls or types inside the canvas.
+  useEffect(() => {
+    if (!autoFitRef.current) return;
+    fitGalaxyToView(true);
+  }, [canvasNotes, fitGalaxyToView]);
 
   const resetGalaxyView = useCallback(() => {
     setCamera({ x: 0, y: 0, scale: 1 });
@@ -2144,7 +2636,10 @@ export function KnowledgeVaultGraphTab({
     focusStateRef.current = null;
     setFocusState(null);
     setContextMenu(null);
-  }, []);
+    // Reset fits the graph (never past 100 %), so no hub or title is left outside.
+    autoFitRef.current = true;
+    fitGalaxyToView(true);
+  }, [fitGalaxyToView]);
 
   const focusHubInCamera = useCallback(
     (clusterId: string) => {
@@ -2202,13 +2697,19 @@ export function KnowledgeVaultGraphTab({
         void expandClusterNotes(cluster, { batchSize: GRAPH_CLUSTER_BATCH_SIZE });
       } else if (
         existing.status !== 'loading' &&
-        (needsReset || existing.truncated || (existing.bufferedNotes?.length ?? 0) > 0)
+        (needsReset ||
+          existing.truncated ||
+          (existing.bufferedNotes?.length ?? 0) > 0 ||
+          (!existing.mocsLoaded && (cluster.mocCount ?? 0) > 0 && cluster.kind !== 'moc'))
       ) {
         void expandClusterNotes(cluster, {
           batchSize: GRAPH_CLUSTER_BATCH_SIZE,
           ...(needsReset ? { reset: true } : {}),
         });
       }
+      setDrilldownAnnouncement(
+        `Opened ${unescapeGraphDisplayTitle(cluster.label)} graph${cluster.noteCount !== undefined ? `: ${cluster.noteCount} notes` : ''}.`,
+      );
       physicsRef.current?.reheat(0.45);
     },
     [expandClusterNotes, focusHubInCamera, touchNoteIds],
@@ -2254,8 +2755,9 @@ export function KnowledgeVaultGraphTab({
     setFocusState(null);
     setContextMenu(null);
     setCamera({ x: 0, y: 0, scale: 1 });
+    setDrilldownAnnouncement(`Returned to ${groupHeadingLabel(group)} overview.`);
     physicsRef.current?.reheat(0.32);
-  }, []);
+  }, [group]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
@@ -2380,6 +2882,7 @@ export function KnowledgeVaultGraphTab({
           if (Math.hypot(dxScreen, dyScreen) < 4) return;
           nodeDrag.moved = true;
           physicsRef.current?.dragStart(nodeDrag.kind, nodeDrag.id, nodeDrag.origX, nodeDrag.origY);
+          if (nodeDrag.kind === 'hub') setPhysicsArmedLayout(baseLayoutPoints);
           try {
             svgRef.current?.setPointerCapture?.(nodeDrag.pointerId);
           } catch {
@@ -2482,7 +2985,7 @@ export function KnowledgeVaultGraphTab({
       const dy = dyScreen * ratio;
       setCamera((cam) => ({ ...cam, x: pan.camX + dx, y: pan.camY + dy }));
     },
-    [camera.scale, canvasEdges, pointByClusterId, svgScaleRatio],
+    [baseLayoutPoints, camera.scale, canvasEdges, pointByClusterId, svgScaleRatio],
   );
 
   const handleStagePointerEnd = useCallback((event: React.PointerEvent<SVGSVGElement>) => {
@@ -2560,6 +3063,7 @@ export function KnowledgeVaultGraphTab({
     [activeId, source?.name],
   );
 
+  // Stage 1: single-clicking a hub selects it in the Hub Inspector without dumping leaf notes onto the macro canvas.
   const handleSelectCluster = useCallback(
     (cluster: OverviewClusterItem) => {
       if (suppressClickIdRef.current === cluster.clusterId) {
@@ -2573,47 +3077,16 @@ export function KnowledgeVaultGraphTab({
       if (existing?.noteIds.length) {
         touchNoteIds(existing.noteIds);
       }
-      const needsReset = Boolean(
-        existing &&
-          !existing.after &&
-          existing.status !== 'loading' &&
-          (existing.evicted ||
-            (existing.noteIds.length === 0 &&
-              (cluster.noteCount === undefined || cluster.noteCount > 0))),
-      );
-      if (needsReset) {
-        void expandClusterNotes(cluster, { reset: true });
-      } else {
-        void expandClusterNotes(cluster);
-      }
     },
-    [expandClusterNotes, touchNoteIds],
+    [touchNoteIds],
   );
 
+  // Stage 1 -> Stage 2: double-clicking a hub enters its single-project Focus workspace.
   const handleDoubleClickCluster = useCallback(
     (cluster: OverviewClusterItem) => {
-      const nextSel: GalaxySelection = { kind: 'cluster', clusterId: cluster.clusterId };
-      selectionRef.current = nextSel;
-      setSelection(nextSel);
-      const existing = expandedClustersRef.current[cluster.clusterId];
-      if (existing?.noteIds.length) {
-        touchNoteIds(existing.noteIds);
-      }
-      const needsReset = Boolean(
-        existing &&
-          !existing.after &&
-          existing.status !== 'loading' &&
-          (existing.evicted ||
-            (existing.noteIds.length === 0 &&
-              (cluster.noteCount === undefined || cluster.noteCount > 0))),
-      );
-      void expandClusterNotes(cluster, {
-        batchSize: GRAPH_CLUSTER_BATCH_SIZE,
-        ...(needsReset ? { reset: true } : {}),
-      });
-      focusHubInCamera(cluster.clusterId);
+      enterClusterFocus(cluster);
     },
-    [expandClusterNotes, focusHubInCamera, touchNoteIds],
+    [enterClusterFocus],
   );
 
   // Requirement 6: Single-clicking a Note/Document/MOC node on the canvas opens <KnowledgeReader> Quick-Peek directly (and selects it in the inspector).
@@ -2704,7 +3177,16 @@ export function KnowledgeVaultGraphTab({
     return deg;
   }, [canvasEdges]);
 
+  const canvasEdgeDirectionSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const edge of canvasEdges.values()) {
+      set.add(`${edge.fromId}->${edge.toId}`);
+    }
+    return set;
+  }, [canvasEdges]);
+
   const noteReferenceNodes = useMemo(() => {
+    if (!layerFilters.kinds.reference) return [];
     const items: Array<{
       key: string;
       ref: GraphReference;
@@ -2734,9 +3216,38 @@ export function KnowledgeVaultGraphTab({
       });
     }
     return items;
-  }, [canvasNotes, focusState, pointByClusterId]);
+  }, [canvasNotes, focusState, layerFilters.kinds.reference, pointByClusterId]);
 
   const activePopTarget = pinnedPopTarget ?? hoveredTarget;
+
+  // E1235: direct neighbours of the selected note or reference keep their labels on. A selected
+  // hub adds none: expanding a hub selects it, and labelling all its notes would bring the overlap back.
+  const selectionNeighbours = useMemo(() => {
+    const noteIds = new Set<string>();
+    const refKeys = new Set<string>();
+    if (selection?.kind === 'note') {
+      for (const edge of canvasEdges.values()) {
+        if (edge.fromId === selection.noteId) noteIds.add(edge.toId);
+        if (edge.toId === selection.noteId) noteIds.add(edge.fromId);
+      }
+      for (const item of noteReferenceNodes) {
+        if (item.parentNote.id === selection.noteId) refKeys.add(item.key);
+      }
+    } else if (selection?.kind === 'reference') {
+      noteIds.add(selection.parentNoteId);
+    }
+    noteIds.delete(selection?.kind === 'note' ? selection.noteId : '');
+    return { noteIds, refKeys };
+  }, [canvasEdges, noteReferenceNodes, selection]);
+
+  // E1235: hovered, touch-tapped (pinned) or keyboard-focused nodes show their label highlighted.
+  const isActiveLabelTarget = useCallback(
+    (target: NonNullable<PopForwardTarget>): boolean => {
+      const key = popTargetKey(target);
+      return popTargetKey(activePopTarget) === key || popTargetKey(focusedTarget) === key;
+    },
+    [activePopTarget, focusedTarget],
+  );
 
   // Requirement 5: Screen-space AABB priority label collision culling.
   const labelCullResult = useMemo(() => {
@@ -2760,8 +3271,7 @@ export function KnowledgeVaultGraphTab({
         });
       }
 
-      const isHovered =
-        activePopTarget?.kind === 'cluster' && activePopTarget.clusterId === cluster.clusterId;
+      const isHovered = isActiveLabelTarget({ kind: 'cluster', clusterId: cluster.clusterId });
       const isSelected =
         selection?.kind === 'cluster' && selection.clusterId === cluster.clusterId;
       const isMatch = hasSearch && matchingClusterIds.has(cluster.clusterId);
@@ -2785,26 +3295,20 @@ export function KnowledgeVaultGraphTab({
 
     for (const note of canvasNotes.values()) {
       if (focusState && !note.clusterIds.includes(focusState.clusterId)) continue;
-      const isHovered = activePopTarget?.kind === 'note' && activePopTarget.noteId === note.id;
-      const isSelected = selection?.kind === 'note' && selection.noteId === note.id;
-      const isMatch = hasSearch && matchingNoteIds.has(note.id);
       const deg = noteDegrees.get(note.id) ?? 0;
-      const tier: GraphLabelPriorityTier = isHovered
-        ? 'hovered'
-        : isSelected
-          ? 'selected'
-          : isMatch
-            ? 'match'
-            : note.visualKind === 'moc' || note.visualKind === 'decision'
-              ? 'moc'
-              : deg >= 2 || note.references.length > 0
-                ? 'highDegree'
-                : 'leaf';
+      // E1235: note titles are hidden by default (see resolveGraphNodeLabelTier).
+      const tier = resolveGraphNodeLabelTier({
+        hovered: isActiveLabelTarget({ kind: 'note', noteId: note.id }),
+        selected: selection?.kind === 'note' && selection.noteId === note.id,
+        match: hasSearch && matchingNoteIds.has(note.id),
+        neighbourOfSelection: selectionNeighbours.noteIds.has(note.id),
+      });
+      if (tier === null) continue;
       const r = note.visualKind === 'moc' ? 11 : 8.5;
       const labelY = Math.max(r + 13, Math.round(18 / Math.max(0.25, camera.scale)));
       candidates.push({
         id: `note:${note.id}`,
-        text: truncateGraphLabel(note.title, 36),
+        text: overviewNoteLabelText(note.title, tier === 'hovered' || tier === 'selected'),
         worldX: note.x,
         worldY: note.y + labelY,
         tier,
@@ -2813,8 +3317,12 @@ export function KnowledgeVaultGraphTab({
     }
 
     for (const item of noteReferenceNodes) {
-      const isHovered = activePopTarget?.kind === 'reference' && activePopTarget.key === item.key;
-      const isSelected = selection?.kind === 'reference' && selection.key === item.key;
+      const refTier = resolveGraphNodeLabelTier({
+        hovered: isActiveLabelTarget({ kind: 'reference', key: item.key }),
+        selected: selection?.kind === 'reference' && selection.key === item.key,
+        neighbourOfSelection: selectionNeighbours.refKeys.has(item.key),
+      });
+      if (refTier === null) continue;
       const shortLabel =
         item.ref.kind === 'task' && item.ref.subtaskCount !== undefined
           ? `${truncateGraphLabel(item.ref.title || 'Task', 20)} (${item.ref.completedSubtaskCount ?? 0}/${item.ref.subtaskCount})`
@@ -2828,7 +3336,7 @@ export function KnowledgeVaultGraphTab({
         text: shortLabel,
         worldX: item.x,
         worldY: item.y + labelY,
-        tier: isHovered ? 'hovered' : isSelected ? 'selected' : 'highDegree',
+        tier: refTier,
         weight: item.ref.subtaskCount ?? 1,
       });
     }
@@ -2836,6 +3344,8 @@ export function KnowledgeVaultGraphTab({
     return cullOverlappingGraphLabels(candidates, camera, OVERVIEW_WIDTH, OVERVIEW_HEIGHT);
   }, [
     activePopTarget,
+    isActiveLabelTarget,
+    selectionNeighbours,
     camera,
     canvasNotes,
     expandedClusters,
@@ -2898,7 +3408,8 @@ export function KnowledgeVaultGraphTab({
     ) : null;
 
   const renderNoteCard = (note: OverviewNoteItem, clusterLabel?: string) => {
-    const cleanTitle = unescapeGraphDisplayTitle(note.title);
+    const cleanTitle = cleanKnowledgeTitle(note.title);
+    const cleanSnippet = note.snippet ? unwrapKnowledgeSentinels(note.snippet) : '';
     return (
       <li key={note.handle} className="knowledge-vault-graph-card">
         <div className="knowledge-vault-graph-card-head">
@@ -2906,9 +3417,9 @@ export function KnowledgeVaultGraphTab({
           <span className="knowledge-vault-graph-badge">{note.category}</span>
         </div>
         <span className="knowledge-vault-graph-meta">
-          {note.contentKind} · {compartmentText(note.compartment)}
+          {note.contentKind} · {cleanCompartmentLabel(note.compartment)}
         </span>
-        {note.snippet && <p className="knowledge-vault-graph-snippet">{note.snippet}</p>}
+        {cleanSnippet && <p className="knowledge-vault-graph-snippet">{cleanSnippet}</p>}
         <div className="knowledge-vault-graph-actions">
           <button
             type="button"
@@ -3010,6 +3521,20 @@ export function KnowledgeVaultGraphTab({
     return ids;
   }, [canvasEdges, focusState?.subnodeId]);
 
+  const focusedConnectedBridgeIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!focusState) return ids;
+    const nativeIds = new Set<string>();
+    for (const note of canvasNotes.values()) {
+      if (note.clusterIds.includes(focusState.clusterId)) nativeIds.add(note.id);
+    }
+    for (const edge of canvasEdges.values()) {
+      if (nativeIds.has(edge.fromId) && !nativeIds.has(edge.toId)) ids.add(edge.toId);
+      if (nativeIds.has(edge.toId) && !nativeIds.has(edge.fromId)) ids.add(edge.fromId);
+    }
+    return ids;
+  }, [canvasEdges, canvasNotes, focusState]);
+
   const rootSectionClass = isWorkspaceMaximized
     ? 'knowledge-vault-graph knowledge-vault-graph--maximized'
     : 'knowledge-vault-graph';
@@ -3067,7 +3592,7 @@ export function KnowledgeVaultGraphTab({
               onClick={() => enterClusterFocus(cluster)}
             >
               <Compass size={16} aria-hidden="true" />
-              <span>Enter node</span>
+              <span>{cluster.kind === 'compartment' ? 'Open project graph' : 'Open hub graph'}</span>
             </button>
             {firstNote && (
               <>
@@ -3115,7 +3640,7 @@ export function KnowledgeVaultGraphTab({
               </span>
               <span className="knowledge-vault-graph-badge">{note.category}</span>
               <span className="knowledge-vault-graph-badge">
-                {compartmentText(note.compartment)}
+                {cleanCompartmentLabel(note.compartment)}
               </span>
               {taskRef?.status && (
                 <span className="knowledge-vault-graph-badge">{taskRef.status}</span>
@@ -3616,14 +4141,23 @@ export function KnowledgeVaultGraphTab({
     >
       <header className="knowledge-vault-graph-head">
         <div className="knowledge-vault-graph-title-row">
-          <h2 id="knowledge-vault-graph-heading" className="knowledge-vault-graph-heading">
-            Graph overview
-          </h2>
+          <span className="kv-graph-heading-inline">
+            <h2 id="knowledge-vault-graph-heading" className="knowledge-vault-graph-heading">
+              Graph overview
+            </h2>
+            <HelpTip
+              label="Help: Knowledge relationship map"
+              title="Reader-scoped relationship map"
+              docPath="/docs/knowledge-search#graph"
+            >
+              Shows notes, topic maps, and links within your active Compartments. Hidden or unshared notes never appear in paths or counts.
+            </HelpTip>
+          </span>
           {source && <span className="knowledge-vault-graph-badge">{source.name}</span>}
         </div>
         <p className="knowledge-vault-graph-subtitle">
-          Explore your Second Brain galaxy across readable saves, categories and topic maps.
-          Double-click any hub to expand +50 notes, or click any note for Quick peek.
+          Explore your Second Brain across Projects &amp; spaces, Note types, and Topic maps.
+          Click any hub to inspect it, double-click to open its scoped graph, or click any note for Quick peek.
         </p>
 
         <div className="knowledge-vault-graph-controls" role="toolbar" aria-label="Overview controls">
@@ -3646,12 +4180,57 @@ export function KnowledgeVaultGraphTab({
             </div>
           )}
 
-          <SegmentedControl<OverviewGroupKind>
-            ariaLabel="Group overview clusters by"
-            options={GROUP_OPTIONS}
-            value={group}
-            onChange={setGroup}
-          />
+          <div className="kv-galaxy-grouping-row">
+            <SegmentedControl<OverviewGroupKind>
+              ariaLabel="Group overview clusters by"
+              options={GROUP_OPTIONS}
+              value={group}
+              onChange={setGroup}
+            />
+            <HelpTip
+              label="Help: Graph grouping"
+              title="Projects & spaces vs Note types"
+              docPath="/docs/knowledge-search#graph"
+            >
+              Projects &amp; spaces lists every readable Project, personal space, and shared area. Note types groups notes by front-matter schema label (such as project or decision).
+            </HelpTip>
+          </div>
+
+          <div className="knowledge-vault-graph-field">
+            <label className="knowledge-vault-graph-label" htmlFor="kv-galaxy-cluster-order">
+              Sort hubs
+            </label>
+            <Select
+              id="kv-galaxy-cluster-order"
+              value={clusterOrder}
+              onChange={(e) => setClusterOrder(e.target.value as ClusterOrderKind)}
+            >
+              {CLUSTER_ORDER_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </Select>
+          </div>
+
+          {group === 'compartment' && (
+            <div className="knowledge-vault-graph-field">
+              <label className="knowledge-vault-graph-label" htmlFor="kv-galaxy-cluster-kind">
+                Space kind
+              </label>
+              <Select
+                id="kv-galaxy-cluster-kind"
+                value={clusterKind}
+                onChange={(e) => setClusterKind(e.target.value as ClusterKindFilter)}
+              >
+                {CLUSTER_KIND_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          )}
 
           <div className="kv-galaxy-search-wrap">
             <Search size={16} className="kv-galaxy-search-icon" aria-hidden="true" />
@@ -3680,6 +4259,12 @@ export function KnowledgeVaultGraphTab({
             options={VIEW_OPTIONS}
             value={viewMode}
             onChange={setViewMode}
+          />
+
+          <KnowledgeGraphFiltersPopover
+            filters={layerFilters}
+            onChange={setLayerFilters}
+            showClusterLayer
           />
         </div>
       </header>
@@ -3723,12 +4308,45 @@ export function KnowledgeVaultGraphTab({
         </div>
       )}
 
+      {drilldownAnnouncement && (
+        <p className="sr-only" aria-live="polite">
+          {drilldownAnnouncement}
+        </p>
+      )}
+
       {overviewState.status === 'ready' && (
         <>
+          {group === 'compartment' &&
+            clusterKind !== 'all' &&
+            overviewState.page.clusters.length > 0 &&
+            overviewState.page.clusters.every((c) => !c.compartmentKind) && (
+              <p className="knowledge-vault-graph-banner" role="status">
+                Space kind filtering requires the source update — showing all readable spaces.
+              </p>
+            )}
           {overviewState.page.truncatedClusters && (
-            <p className="knowledge-vault-graph-banner" role="status">
-              {GRAPH_TRUNCATED_CLUSTERS_TEXT}
-            </p>
+            overviewState.page.clusterAfter ? (
+              <div className="kv-galaxy-pagination-bar" role="status">
+                <span>
+                  Showing {overviewState.page.clusters.length}
+                  {overviewState.page.totalClusters !== undefined
+                    ? ` of ${overviewState.page.totalClusters}`
+                    : ''} readable hubs
+                </span>
+                <Button
+                  variant="secondary"
+                  size="compact"
+                  disabled={overviewState.loadingMoreClusters}
+                  onClick={handleLoadMoreClusters}
+                >
+                  {overviewState.loadingMoreClusters ? 'Loading…' : 'Load next 60'}
+                </Button>
+              </div>
+            ) : (
+              <p className="knowledge-vault-graph-banner" role="status">
+                {GRAPH_TRUNCATED_CLUSTERS_TEXT}
+              </p>
+            )
           )}
           {overviewState.page.partial && (
             <p className="knowledge-vault-graph-banner" role="status">
@@ -3754,7 +4372,7 @@ export function KnowledgeVaultGraphTab({
                   onClick={exitFocusView}
                 >
                   <ArrowLeft size={16} aria-hidden="true" />
-                  <span>All Galaxy</span>
+                  <span>All {groupHeadingLabel(group)}</span>
                 </button>
                 {focusedClusterObj && (
                   <>
@@ -3772,6 +4390,9 @@ export function KnowledgeVaultGraphTab({
                     ) : (
                       <span className="knowledge-vault-graph-crumb-current">
                         {unescapeGraphDisplayTitle(focusedClusterObj.label)}
+                        {focusedClusterObj.noteCount !== undefined
+                          ? ` (${focusedClusterObj.noteCount} notes)`
+                          : ''}
                       </span>
                     )}
                   </>
@@ -3787,14 +4408,32 @@ export function KnowledgeVaultGraphTab({
                   </>
                 )}
               </div>
-              <button
-                type="button"
-                className="kv-galaxy-action-btn"
-                onClick={exitFocusView}
-              >
-                <X size={16} aria-hidden="true" />
-                <span>Exit focus</span>
-              </button>
+              <div className="kv-galaxy-focus-switcher">
+                {overviewState.page.clusters.length > 1 && focusedClusterObj && (
+                  <Select
+                    aria-label="Switch hub"
+                    value={focusedClusterObj.clusterId}
+                    onChange={(e) => {
+                      const next = overviewState.page.clusters.find((c) => c.clusterId === e.target.value);
+                      if (next) enterClusterFocus(next);
+                    }}
+                  >
+                    {overviewState.page.clusters.map((c) => (
+                      <option key={c.clusterId} value={c.clusterId}>
+                        {unescapeGraphDisplayTitle(c.label)}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+                <button
+                  type="button"
+                  className="kv-galaxy-action-btn"
+                  onClick={exitFocusView}
+                >
+                  <X size={16} aria-hidden="true" />
+                  <span>Exit focus</span>
+                </button>
+              </div>
             </nav>
           )}
 
@@ -3808,6 +4447,15 @@ export function KnowledgeVaultGraphTab({
                 ref={stageRef}
                 className="knowledge-vault-graph-stage"
                 onKeyDown={handleStageKeyDown}
+                onPointerDownCapture={() => {
+                  autoFitRef.current = false;
+                }}
+                onWheelCapture={() => {
+                  autoFitRef.current = false;
+                }}
+                onKeyDownCapture={() => {
+                  autoFitRef.current = false;
+                }}
                 onPointerLeave={() => setHoveredTarget(null)}
               >
                 <div className="kv-galaxy-canvas-bar">
@@ -3861,7 +4509,7 @@ export function KnowledgeVaultGraphTab({
                     <IconButton
                       icon={<Maximize2 size={16} aria-hidden="true" />}
                       ariaLabel="Fit graph in view"
-                      onClick={fitGalaxyToView}
+                      onClick={() => fitGalaxyToView()}
                     />
                     <IconButton
                       icon={<RotateCcw size={16} aria-hidden="true" />}
@@ -3958,7 +4606,7 @@ export function KnowledgeVaultGraphTab({
                     })}
 
                     {/* Inter-hub emerald links from clusterEdges */}
-                    {(overviewState.page.clusterEdges ?? []).map((edge) => {
+                    {(layerFilters.edges.cluster ? (overviewState.page.clusterEdges ?? []) : []).map((edge) => {
                       const p1 = pointByClusterId.get(edge.from);
                       const p2 = pointByClusterId.get(edge.to);
                       if (!p1 || !p2) return null;
@@ -4050,6 +4698,26 @@ export function KnowledgeVaultGraphTab({
                       const from = canvasNotes.get(edge.fromId);
                       const to = canvasNotes.get(edge.toId);
                       if (!from || !to) return null;
+                      const focusNodeId =
+                        selection?.kind === 'note' ? selection.noteId : focusState?.subnodeId ?? null;
+                      const edgeRole = classifyEdgeDirectionForSelection(
+                        edge,
+                        focusNodeId,
+                        canvasEdgeDirectionSet.has(`${edge.toId}->${edge.fromId}`),
+                      );
+                      if (!edgeMatchesLayerFilter(edgeRole, layerFilters.edges)) return null;
+                      const fromSelectedOrFocused =
+                        (selection?.kind === 'note' && selection.noteId === from.id) ||
+                        focusState?.subnodeId === from.id;
+                      const toSelectedOrFocused =
+                        (selection?.kind === 'note' && selection.noteId === to.id) ||
+                        focusState?.subnodeId === to.id;
+                      if (
+                        (!fromSelectedOrFocused && !layerFilters.kinds[from.visualKind]) ||
+                        (!toSelectedOrFocused && !layerFilters.kinds[to.visualKind])
+                      ) {
+                        return null;
+                      }
                       if (
                         focusState &&
                         !from.clusterIds.includes(focusState.clusterId) &&
@@ -4072,11 +4740,14 @@ export function KnowledgeVaultGraphTab({
                       return (
                         <line
                           key={edge.key}
-                          className={
-                            isActive
-                              ? 'kv-galaxy-note-edge kv-galaxy-note-edge--active'
-                              : 'kv-galaxy-note-edge'
-                          }
+                          className={[
+                            'kv-galaxy-note-edge',
+                            isActive ? 'kv-galaxy-note-edge--active' : '',
+                            edgeRole === 'backlink' ? 'kv-galaxy-note-edge--backlink' : '',
+                            edgeRole === 'mutual' ? 'kv-galaxy-note-edge--mutual' : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' ')}
                           x1={x1}
                           y1={y1}
                           x2={x2}
@@ -4116,8 +4787,13 @@ export function KnowledgeVaultGraphTab({
                         cluster.noteCount !== undefined
                           ? Math.max(0, cluster.noteCount - expCount)
                           : undefined;
+                      const isHubActive = isActiveLabelTarget({
+                        kind: 'cluster',
+                        clusterId: cluster.clusterId,
+                      });
                       const hubCls = [
                         'knowledge-vault-graph-cluster',
+                        isHubActive ? 'knowledge-vault-graph-cluster--active' : '',
                         isSelected ? 'knowledge-vault-graph-cluster--selected' : '',
                         isMatch ? 'knowledge-vault-graph-cluster--match' : '',
                         isDimmed ? 'knowledge-vault-graph-cluster--dimmed' : '',
@@ -4153,6 +4829,10 @@ export function KnowledgeVaultGraphTab({
                           onPointerEnter={() =>
                             setHoveredTarget({ kind: 'cluster', clusterId: cluster.clusterId })
                           }
+                          onFocus={() =>
+                            setFocusedTarget({ kind: 'cluster', clusterId: cluster.clusterId })
+                          }
+                          onBlur={() => setFocusedTarget(null)}
                           onPointerDown={(e) => startNodeDrag('hub', cluster.clusterId, x, y, e)}
                           onClick={() => handleSelectCluster(cluster)}
                           onDoubleClick={(e) => {
@@ -4175,7 +4855,6 @@ export function KnowledgeVaultGraphTab({
                             }
                           }}
                         >
-                          <title>{clusterTooltipText(cluster, remainingCount)}</title>
                           <circle
                             className="kv-galaxy-hub-aura"
                             r={Math.round(radius * 1.9)}
@@ -4214,159 +4893,224 @@ export function KnowledgeVaultGraphTab({
                       );
                     })}
 
-                    {/* Real Interactive Note Nodes inside the Galaxy */}
-                    {[...canvasNotes.values()].map((note) => {
-                      const isSelected = selection?.kind === 'note' && selection.noteId === note.id;
-                      const isMatch = hasSearch && matchingNoteIds.has(note.id);
-                      const isFocusHidden =
-                        focusState !== null && !note.clusterIds.includes(focusState.clusterId);
-                      const isSubnodeDimmed =
-                        focusState?.subnodeId !== undefined && !focusedSubnodePeers.has(note.id);
-                      const isDimmed = (hasSearch && !isMatch) || isSubnodeDimmed;
-                      const noteCls = [
-                        'kv-galaxy-note-node',
-                        isSelected ? 'kv-galaxy-note-node--selected' : '',
-                        isMatch ? 'kv-galaxy-note-node--match' : '',
-                        isDimmed ? 'kv-galaxy-note-node--dimmed' : '',
-                        isFocusHidden ? 'kv-galaxy-note-node--focus-hidden' : '',
-                      ]
-                        .filter(Boolean)
-                        .join(' ');
-                      const discCls =
-                        note.visualKind === 'moc'
-                          ? 'kv-galaxy-note-disc kv-galaxy-note-disc--moc'
-                          : note.visualKind === 'decision'
-                            ? 'kv-galaxy-note-disc kv-galaxy-note-disc--decision'
-                            : note.visualKind === 'document'
-                              ? 'kv-galaxy-note-disc kv-galaxy-note-disc--doc'
-                              : 'kv-galaxy-note-disc';
-                      const r = note.visualKind === 'moc' ? 11 : 8.5;
-                      const showLabel = labelCullResult.visibleIds.has(`note:${note.id}`);
-                      const noteBox = labelCullResult.boxesById.get(`note:${note.id}`);
-                      const labelY = Math.max(
-                        r + 13,
-                        Math.round(18 / Math.max(0.25, camera.scale)),
-                      );
+                    {/* Real Interactive Note Nodes + Reference Nodes + Top-Most Label Layer (A11, A12) */}
+                    {(() => {
+                      const galaxyLabels: Array<{ key: string; priority: number; el: JSX.Element }> = [];
+                      const noteElements = [...canvasNotes.values()].map((note) => {
+                        const isSelected = selection?.kind === 'note' && selection.noteId === note.id;
+                        const isKindHidden =
+                          !isSelected &&
+                          focusState?.subnodeId !== note.id &&
+                          !layerFilters.kinds[note.visualKind];
+                        if (isKindHidden) return null;
+                        const isMatch = hasSearch && matchingNoteIds.has(note.id);
+                        const isFocusHidden =
+                          focusState !== null &&
+                          !note.clusterIds.includes(focusState.clusterId) &&
+                          !focusedConnectedBridgeIds.has(note.id);
+                        const isCrossProjectBridge = Boolean(
+                          focusState &&
+                          focusedClusterObj?.kind === 'compartment' &&
+                          focusedClusterObj.compartment &&
+                          compartmentIdOf(note.compartment) !== focusedClusterObj.compartment,
+                        );
+                        const isSubnodeDimmed =
+                          focusState?.subnodeId !== undefined && !focusedSubnodePeers.has(note.id);
+                        const isDimmed = (hasSearch && !isMatch) || isSubnodeDimmed;
+                        const isNoteActive = isActiveLabelTarget({ kind: 'note', noteId: note.id });
+                        const noteCls = [
+                          'kv-galaxy-note-node',
+                          isNoteActive ? 'kv-galaxy-note-node--active' : '',
+                          isSelected ? 'kv-galaxy-note-node--selected' : '',
+                          isMatch ? 'kv-galaxy-note-node--match' : '',
+                          isDimmed ? 'kv-galaxy-note-node--dimmed' : '',
+                          isFocusHidden ? 'kv-galaxy-note-node--focus-hidden' : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' ');
+                        const discCls =
+                          note.visualKind === 'moc'
+                            ? 'kv-galaxy-note-disc kv-galaxy-note-disc--moc'
+                            : note.visualKind === 'decision'
+                              ? 'kv-galaxy-note-disc kv-galaxy-note-disc--decision'
+                              : note.visualKind === 'document'
+                                ? 'kv-galaxy-note-disc kv-galaxy-note-disc--doc'
+                                : 'kv-galaxy-note-disc';
+                        const r = note.visualKind === 'moc' ? 11 : 8.5;
+                        const showLabel = labelCullResult.visibleIds.has(`note:${note.id}`);
+                        const noteBox = labelCullResult.boxesById.get(`note:${note.id}`);
+                        const labelY = Math.max(
+                          r + 13,
+                          Math.round(18 / Math.max(0.25, camera.scale)),
+                        );
 
-                      return (
-                        <g
-                          key={note.id}
-                          className={noteCls}
-                          transform={`translate(${note.x}, ${note.y})`}
-                          role="button"
-                          tabIndex={isFocusHidden ? -1 : 0}
-                          aria-label={`${note.title} (${graphNodeVisualLabel(note.visualKind)})`}
-                          aria-pressed={isSelected}
-                          onPointerEnter={() =>
-                            setHoveredTarget({ kind: 'note', noteId: note.id })
-                          }
-                          onPointerDown={(e) => startNodeDrag('note', note.id, note.x, note.y, e)}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleSelectNote(note, true);
-                          }}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            openContextMenuAt(
-                              { kind: 'note', noteId: note.id },
-                              e.clientX,
-                              e.clientY,
-                            );
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
+                        if (showLabel) {
+                          const labelCls = [
+                            'kv-galaxy-note-label',
+                            isNoteActive ? 'kv-galaxy-note-label--active' : '',
+                            isSelected ? 'kv-galaxy-note-label--selected' : '',
+                            isDimmed ? 'kv-galaxy-note-label--dimmed' : '',
+                            isFocusHidden ? 'kv-galaxy-note-label--focus-hidden' : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' ');
+                          const priority = isNoteActive ? 3 : isSelected ? 2 : 0;
+                          galaxyLabels.push({
+                            key: `label:note:${note.id}`,
+                            priority,
+                            el: (
+                              <text
+                                key={`label:note:${note.id}`}
+                                className={labelCls}
+                                data-note-id={note.id}
+                                x={note.x}
+                                y={note.y + labelY}
+                                data-priority-tier={noteBox?.tier}
+                                data-aabb={
+                                  noteBox
+                                    ? `${noteBox.minX},${noteBox.minY},${noteBox.maxX},${noteBox.maxY}`
+                                    : undefined
+                                }
+                              >
+                                {overviewNoteLabelText(note.title, isNoteActive || isSelected)}
+                              </text>
+                            ),
+                          });
+                        }
+
+                        return (
+                          <g
+                            key={note.id}
+                            className={noteCls}
+                            transform={`translate(${note.x}, ${note.y})`}
+                            role="button"
+                            tabIndex={isFocusHidden ? -1 : 0}
+                            aria-label={`${note.title} (${graphNodeVisualLabel(note.visualKind)})`}
+                            aria-pressed={isSelected}
+                            onPointerEnter={() =>
+                              setHoveredTarget({ kind: 'note', noteId: note.id })
+                            }
+                            onFocus={() => setFocusedTarget({ kind: 'note', noteId: note.id })}
+                            onBlur={() => setFocusedTarget(null)}
+                            onPointerDown={(e) => startNodeDrag('note', note.id, note.x, note.y, e)}
+                            onClick={(e) => {
                               e.stopPropagation();
                               handleSelectNote(note, true);
-                            }
-                          }}
-                        >
-                          <title>{`${note.title} (${note.category})`}</title>
-                          <circle className="kv-galaxy-note-halo" r={r + 4} />
-                          {note.visualKind === 'document' ? (
-                            <rect
-                              className={discCls}
-                              x={-r}
-                              y={-r}
-                              width={r * 2}
-                              height={r * 2}
-                              rx={3}
-                            />
-                          ) : (
-                            <circle className={discCls} r={r} />
-                          )}
-                          {showLabel && (
-                            <text
-                              className="kv-galaxy-note-label"
-                              y={labelY}
-                              data-priority-tier={noteBox?.tier}
-                              data-aabb={
-                                noteBox
-                                  ? `${noteBox.minX},${noteBox.minY},${noteBox.maxX},${noteBox.maxY}`
-                                  : undefined
-                              }
-                            >
-                              {truncateGraphLabel(note.title, 36)}
-                            </text>
-                          )}
-                        </g>
-                      );
-                    })}
-
-                    {/* Authorized Board Task & Report Reference Nodes */}
-                    {noteReferenceNodes.map((item) => {
-                      const isSel = selection?.kind === 'reference' && selection.key === item.key;
-                      const refCls = [
-                        'kv-galaxy-ref-node',
-                        item.ref.kind === 'report' ? 'kv-galaxy-ref-node--report' : '',
-                        isSel ? 'kv-galaxy-ref-node--selected' : '',
-                      ]
-                        .filter(Boolean)
-                        .join(' ');
-                      const shortLabel =
-                        item.ref.kind === 'task' && item.ref.subtaskCount !== undefined
-                          ? `${truncateGraphLabel(item.ref.title || 'Task', 20)} (${item.ref.completedSubtaskCount ?? 0}/${item.ref.subtaskCount})`
-                          : truncateGraphLabel(
-                              item.ref.title || (item.ref.kind === 'task' ? 'Task' : 'Report'),
-                              24,
-                            );
-                      const showRefLabel = labelCullResult.visibleIds.has(`ref:${item.key}`);
-                      const refBox = labelCullResult.boxesById.get(`ref:${item.key}`);
-                      const labelY = Math.max(
-                        21,
-                        Math.round(20 / Math.max(0.25, camera.scale)),
-                      );
-
-                      return (
-                        <g
-                          key={item.key}
-                          className={refCls}
-                          transform={`translate(${item.x}, ${item.y})`}
-                          role="button"
-                          tabIndex={0}
-                          aria-label={formatGraphReferenceSummary(item.ref)}
-                          aria-pressed={isSel}
-                          onPointerEnter={() =>
-                            setHoveredTarget({ kind: 'reference', key: item.key })
-                          }
-                          onPointerDown={(e) => {
-                            if (e.pointerType === 'touch') {
-                              setPinnedPopTarget({ kind: 'reference', key: item.key });
-                            }
-                          }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelection({
-                              kind: 'reference',
-                              key: item.key,
-                              ref: item.ref,
-                              parentNoteId: item.parentNote.id,
-                            });
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
+                            }}
+                            onContextMenu={(e) => {
                               e.preventDefault();
+                              e.stopPropagation();
+                              openContextMenuAt(
+                                { kind: 'note', noteId: note.id },
+                                e.clientX,
+                                e.clientY,
+                              );
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                handleSelectNote(note, true);
+                              }
+                            }}
+                          >
+                            <circle className="kv-galaxy-note-halo" r={r + 4} />
+                            {isCrossProjectBridge && (
+                              <circle className="kv-galaxy-bridge-ring" r={r + 7} />
+                            )}
+                            {note.visualKind === 'document' ? (
+                              <rect
+                                className={discCls}
+                                x={-r}
+                                y={-r}
+                                width={r * 2}
+                                height={r * 2}
+                                rx={3}
+                              />
+                            ) : (
+                              <circle className={discCls} r={r} />
+                            )}
+                          </g>
+                        );
+                      });
+
+                      const refElements = noteReferenceNodes.map((item) => {
+                        const isSel = selection?.kind === 'reference' && selection.key === item.key;
+                        const isRefActive = isActiveLabelTarget({ kind: 'reference', key: item.key });
+                        const refCls = [
+                          'kv-galaxy-ref-node',
+                          isRefActive ? 'kv-galaxy-ref-node--active' : '',
+                          item.ref.kind === 'report' ? 'kv-galaxy-ref-node--report' : '',
+                          isSel ? 'kv-galaxy-ref-node--selected' : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' ');
+                        const shortLabel =
+                          item.ref.kind === 'task' && item.ref.subtaskCount !== undefined
+                            ? `${truncateGraphLabel(item.ref.title || 'Task', 20)} (${item.ref.completedSubtaskCount ?? 0}/${item.ref.subtaskCount})`
+                            : truncateGraphLabel(
+                                item.ref.title || (item.ref.kind === 'task' ? 'Task' : 'Report'),
+                                24,
+                              );
+                        const showRefLabel = labelCullResult.visibleIds.has(`ref:${item.key}`);
+                        const refBox = labelCullResult.boxesById.get(`ref:${item.key}`);
+                        const labelY = Math.max(
+                          21,
+                          Math.round(20 / Math.max(0.25, camera.scale)),
+                        );
+
+                        if (showRefLabel) {
+                          const refLabelCls = [
+                            'kv-galaxy-ref-label',
+                            isRefActive ? 'kv-galaxy-ref-label--active' : '',
+                            isSel ? 'kv-galaxy-ref-label--selected' : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' ');
+                          const priority = isRefActive ? 3 : isSel ? 2 : 0;
+                          galaxyLabels.push({
+                            key: `label:ref:${item.key}`,
+                            priority,
+                            el: (
+                              <text
+                                key={`label:ref:${item.key}`}
+                                className={refLabelCls}
+                                data-ref-key={item.key}
+                                x={item.x}
+                                y={item.y + labelY}
+                                data-priority-tier={refBox?.tier}
+                                data-aabb={
+                                  refBox
+                                    ? `${refBox.minX},${refBox.minY},${refBox.maxX},${refBox.maxY}`
+                                    : undefined
+                                }
+                              >
+                                {shortLabel}
+                              </text>
+                            ),
+                          });
+                        }
+
+                        return (
+                          <g
+                            key={item.key}
+                            className={refCls}
+                            transform={`translate(${item.x}, ${item.y})`}
+                            role="button"
+                            tabIndex={0}
+                            aria-label={formatGraphReferenceSummary(item.ref)}
+                            aria-pressed={isSel}
+                            onPointerEnter={() =>
+                              setHoveredTarget({ kind: 'reference', key: item.key })
+                            }
+                            onFocus={() => setFocusedTarget({ kind: 'reference', key: item.key })}
+                            onBlur={() => setFocusedTarget(null)}
+                            onPointerDown={(e) => {
+                              if (e.pointerType === 'touch') {
+                                setPinnedPopTarget({ kind: 'reference', key: item.key });
+                              }
+                            }}
+                            onClick={(e) => {
                               e.stopPropagation();
                               setSelection({
                                 kind: 'reference',
@@ -4374,28 +5118,37 @@ export function KnowledgeVaultGraphTab({
                                 ref: item.ref,
                                 parentNoteId: item.parentNote.id,
                               });
-                            }
-                          }}
-                        >
-                          <title>{formatGraphReferenceSummary(item.ref)}</title>
-                          <rect className="kv-galaxy-ref-pill" x={-9} y={-9} width={18} height={18} rx={4} />
-                          {showRefLabel && (
-                            <text
-                              className="kv-galaxy-ref-label"
-                              y={labelY}
-                              data-priority-tier={refBox?.tier}
-                              data-aabb={
-                                refBox
-                                  ? `${refBox.minX},${refBox.minY},${refBox.maxX},${refBox.maxY}`
-                                  : undefined
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setSelection({
+                                  kind: 'reference',
+                                  key: item.key,
+                                  ref: item.ref,
+                                  parentNoteId: item.parentNote.id,
+                                });
                               }
-                            >
-                              {shortLabel}
-                            </text>
-                          )}
-                        </g>
+                            }}
+                          >
+                            <rect className="kv-galaxy-ref-pill" x={-9} y={-9} width={18} height={18} rx={4} />
+                          </g>
+                        );
+                      });
+
+                      galaxyLabels.sort((a, b) => a.priority - b.priority);
+
+                      return (
+                        <>
+                          {noteElements}
+                          {refElements}
+                          <g className="kv-galaxy-label-layer" aria-hidden="true">
+                            {galaxyLabels.map((item) => item.el)}
+                          </g>
+                        </>
                       );
-                    })}
+                    })()}
                   </g>
                 </svg>
 
@@ -4441,11 +5194,18 @@ export function KnowledgeVaultGraphTab({
                           </div>
                           <div className="knowledge-vault-graph-actions">
                             <Button
+                              variant="primary"
+                              size="compact"
+                              onClick={() => enterClusterFocus(cluster)}
+                            >
+                              {cluster.kind === 'compartment' ? 'Open project graph' : 'Open hub graph'}
+                            </Button>
+                            <Button
                               variant="secondary"
                               size="compact"
                               onClick={() => handleSelectCluster(cluster)}
                             >
-                              Open hub
+                              Inspect hub
                             </Button>
                             <Button
                               variant="secondary"
@@ -4471,9 +5231,16 @@ export function KnowledgeVaultGraphTab({
                       <h3 className="kv-galaxy-inspector-heading">
                         {unescapeGraphDisplayTitle(selectedClusterObj.label)}
                       </h3>
-                      <span className="knowledge-vault-graph-badge">
-                        {groupBadgeLabel(selectedClusterObj.kind)}
-                      </span>
+                      <div className="kv-galaxy-stats-row">
+                        <span className="knowledge-vault-graph-badge">
+                          {groupBadgeLabel(selectedClusterObj.kind)}
+                        </span>
+                        {compartmentKindDisplayLabel(selectedClusterObj.compartmentKind) && (
+                          <span className="knowledge-vault-graph-badge">
+                            {compartmentKindDisplayLabel(selectedClusterObj.compartmentKind)}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     <div className="kv-galaxy-stats-row">
@@ -4498,9 +5265,21 @@ export function KnowledgeVaultGraphTab({
                           {selectedClusterObj.mocCount} topic maps
                         </span>
                       )}
+                      {selectedClusterObj.lastUpdatedAt && (
+                        <span className="knowledge-vault-graph-badge">
+                          Updated {selectedClusterObj.lastUpdatedAt}
+                        </span>
+                      )}
                     </div>
 
                     <div className="knowledge-vault-graph-actions">
+                      <Button
+                        variant="primary"
+                        size="compact"
+                        onClick={() => enterClusterFocus(selectedClusterObj)}
+                      >
+                        {selectedClusterObj.kind === 'compartment' ? 'Open project graph' : 'Open hub graph'}
+                      </Button>
                       <Button
                         variant="secondary"
                         size="compact"
@@ -4528,23 +5307,22 @@ export function KnowledgeVaultGraphTab({
                           ? 'Load +50 more'
                           : 'Expand +50'}
                       </Button>
-                      <Button
-                        variant="secondary"
-                        size="compact"
-                        onClick={() => enterClusterFocus(selectedClusterObj)}
-                      >
-                        Enter node
-                      </Button>
-                      {canEdges && selectedClusterNotes.length >= 2 && (
+                      {selectedClusterNotes.length > 0 &&
+                        ((canEdges && selectedClusterNotes.length >= 2) ||
+                          ((canNeighbourhood || canLinks || canBacklinks) &&
+                            selectedClusterNotes.some((n) => n.visualKind === 'moc'))) && (
                         <Button
                           variant="secondary"
                           size="compact"
                           disabled={busyAction !== null}
                           onClick={() =>
-                            void handleDiscoverClusterEdges(selectedClusterRecord?.noteIds ?? [])
+                            void handleDiscoverClusterEdges(
+                              selectedClusterRecord?.noteIds ?? [],
+                              selectedClusterObj,
+                            )
                           }
                         >
-                          {busyAction === 'edges' ? 'Linking…' : 'Find links'}
+                          {busyAction === 'edges' ? (linkProgressText || 'Linking…') : 'Find links'}
                         </Button>
                       )}
                       <Button
@@ -4610,7 +5388,7 @@ export function KnowledgeVaultGraphTab({
                                   className="kv-galaxy-inspector-item-btn"
                                   onClick={() => handleSelectNote(n, false)}
                                 >
-                                  <span>{n.title}</span>
+                                  <span>{cleanKnowledgeTitle(n.title)}</span>
                                   <span className="knowledge-vault-graph-badge">{n.category}</span>
                                 </button>
                                 <div className="knowledge-vault-graph-actions">
@@ -4638,8 +5416,8 @@ export function KnowledgeVaultGraphTab({
                                       onClick={() =>
                                         setEmbeddedFocusNote({
                                           handle: n.handle,
-                                          title: n.title,
-                                          clusterLabel: unescapeGraphDisplayTitle(selectedClusterObj.label),
+                                          title: cleanKnowledgeTitle(n.title),
+                                          clusterLabel: cleanKnowledgeTitle(selectedClusterObj.label),
                                         })
                                       }
                                     >
@@ -4670,14 +5448,48 @@ export function KnowledgeVaultGraphTab({
 
                 {selection?.kind === 'note' && selectedNoteObj && (
                   <>
-                    <h3 className="kv-galaxy-inspector-heading">{selectedNoteObj.title}</h3>
+                    <h3 className="kv-galaxy-inspector-heading">{cleanKnowledgeTitle(selectedNoteObj.title)}</h3>
                     <p className="knowledge-vault-graph-meta">
                       {graphNodeVisualLabel(selectedNoteObj.visualKind)} · {selectedNoteObj.category} ·{' '}
-                      {compartmentText(selectedNoteObj.compartment)}
+                      {cleanCompartmentLabel(selectedNoteObj.compartment)}
                     </p>
-                    {selectedNoteObj.snippet && (
-                      <p className="knowledge-vault-graph-snippet">{selectedNoteObj.snippet}</p>
-                    )}
+                    {focusState &&
+                      focusedClusterObj?.kind === 'compartment' &&
+                      focusedClusterObj.compartment &&
+                      compartmentIdOf(selectedNoteObj.compartment) !== focusedClusterObj.compartment && (() => {
+                        const targetId = compartmentIdOf(selectedNoteObj.compartment);
+                        const targetLabel = cleanCompartmentLabel(selectedNoteObj.compartment);
+                        const bridgeCluster = overviewState.status === 'ready'
+                          ? overviewState.page.clusters.find(
+                              (c) => c.kind === 'compartment' && c.compartment === targetId,
+                            )
+                          : undefined;
+                        return (
+                          <div className="kv-galaxy-bridge-card">
+                            <span className="kv-galaxy-bridge-kicker">Bridge from another project</span>
+                            <span className="kv-galaxy-bridge-title" title={targetLabel}>
+                              {targetLabel}
+                            </span>
+                            {bridgeCluster && (
+                              <Button
+                                variant="secondary"
+                                size="compact"
+                                onClick={() => enterClusterFocus(bridgeCluster)}
+                              >
+                                Open project
+                              </Button>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    {(() => {
+                      const cleanSnippet = selectedNoteObj.snippet
+                        ? unwrapKnowledgeSentinels(selectedNoteObj.snippet)
+                        : '';
+                      return cleanSnippet ? (
+                        <p className="knowledge-vault-graph-snippet">{cleanSnippet}</p>
+                      ) : null;
+                    })()}
 
                     <div className="knowledge-vault-graph-actions">
                       <button
@@ -4719,7 +5531,7 @@ export function KnowledgeVaultGraphTab({
                             onClick={() =>
                               setEmbeddedFocusNote({
                                 handle: selectedNoteObj.handle,
-                                title: selectedNoteObj.title,
+                                title: cleanKnowledgeTitle(selectedNoteObj.title),
                               })
                             }
                           >
@@ -4747,53 +5559,33 @@ export function KnowledgeVaultGraphTab({
                         )}
                     </div>
 
-                    {selectedNoteObj.references.length > 0 && (
-                      <>
-                        <p className="kv-galaxy-inspector-subhead">Tasks and reports</p>
-                        <ul className="kv-galaxy-inspector-list">
-                          {selectedNoteObj.references.map((ref) => {
-                            const path = referencePath(ref);
-                            const summary = formatGraphReferenceSummary(ref);
-                            const provenance = referenceProvenanceText(ref);
-                            return (
-                              <li
-                                key={`${ref.kind}:${ref.id}:${ref.revision}`}
-                                className="kv-galaxy-inspector-item"
-                              >
-                                <span className="knowledge-vault-graph-card-title">{summary}</span>
-                                <span className="knowledge-vault-graph-meta">{provenance}</span>
-                                {path && (
-                                  <Link className="knowledge-vault-graph-link" to={path}>
-                                    <ExternalLink size={16} aria-hidden="true" />
-                                    <span>{ref.kind === 'task' ? 'Open task' : 'Open report'}</span>
-                                  </Link>
-                                )}
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      </>
-                    )}
-
-                    {selectedNoteConnections.length > 0 && (
-                      <>
-                        <p className="kv-galaxy-inspector-subhead">Connected notes</p>
-                        <ul className="kv-galaxy-inspector-list">
-                          {selectedNoteConnections.map((rel) => (
-                            <li key={rel.peer.id} className="kv-galaxy-inspector-item">
-                              <span className="knowledge-vault-graph-meta">{rel.dir}</span>
-                              <button
-                                type="button"
-                                className="kv-galaxy-inspector-item-btn"
-                                onClick={() => handleSelectNote(rel.peer, false)}
-                              >
-                                <span>{rel.peer.title}</span>
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      </>
-                    )}
+                    <KnowledgeNodeViewerRelations
+                      sourceId={activeId}
+                      nodeHandle={selectedNoteObj.handle}
+                      supportsLinks={canLinks}
+                      supportsBacklinks={canBacklinks}
+                      references={selectedNoteObj.references}
+                      shownConnections={selectedNoteConnections.map((rel) => ({
+                        id: rel.peer.id,
+                        handle: rel.peer.handle,
+                        title: rel.peer.title,
+                        direction: rel.dir,
+                      }))}
+                      shownConnectionsTitle="Connected notes"
+                      linkState={linkState}
+                      onSelectShownNode={(item) => {
+                        const peer = canvasNotes.get(item.id);
+                        if (peer) handleSelectNote(peer, false);
+                      }}
+                      onQuickPeekPeer={(peer) =>
+                        setQuickPeekItem({
+                          handle: peer.handle,
+                          title: peer.title,
+                          sourceLabel: source?.name ?? '',
+                          sourceId: activeId,
+                        })
+                      }
+                    />
                   </>
                 )}
 
@@ -4863,6 +5655,11 @@ export function KnowledgeVaultGraphTab({
                         <span className="knowledge-vault-graph-badge">
                           {groupBadgeLabel(cluster.kind)}
                         </span>
+                        {compartmentKindDisplayLabel(cluster.compartmentKind) && (
+                          <span className="knowledge-vault-graph-badge">
+                            {compartmentKindDisplayLabel(cluster.compartmentKind)}
+                          </span>
+                        )}
                         {cluster.noteCount !== undefined && (
                           <span className="knowledge-vault-graph-badge">
                             {cluster.noteCount} notes
@@ -4879,6 +5676,16 @@ export function KnowledgeVaultGraphTab({
                       <span className="knowledge-vault-graph-meta">{cluster.category}</span>
                     )}
                     <div className="knowledge-vault-graph-actions">
+                      <Button
+                        variant="primary"
+                        size="compact"
+                        onClick={() => {
+                          setViewMode('canvas');
+                          enterClusterFocus(cluster);
+                        }}
+                      >
+                        {cluster.kind === 'compartment' ? 'Open project graph' : 'Open hub graph'}
+                      </Button>
                       <Button
                         variant="secondary"
                         size="compact"

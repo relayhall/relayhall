@@ -7,6 +7,7 @@ import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { authenticatedFetch } from '../utils/auth';
 import {
+  hasActiveWorkSession,
   expireTaskSessionActivity,
   readTaskSessionActivity,
   readTaskSessions,
@@ -67,6 +68,13 @@ describe('which cards read and show session activity', () => {
     expect(sessionLineApplies('in-progress', empty)).toBe(false);
     expect(sessionLineApplies('in-progress', undefined)).toBe(false);
     expect(sessionLineApplies('todo', active)).toBe(false);
+    const passiveRead = { ...row(id, [{ ...session('active', 10), linkSource: 'mcp_read' }]), activeCount: 1 } as unknown as TaskSessionActivity;
+    const passiveReported = { ...row(id, [{ ...session('active', 10), linkSource: 'envelope_correlation' }]), activeCount: 1 } as unknown as TaskSessionActivity;
+    expect(hasActiveWorkSession(active)).toBe(true);
+    expect(hasActiveWorkSession(passiveRead)).toBe(false);
+    expect(hasActiveWorkSession(passiveReported)).toBe(false);
+    expect(sessionLineApplies('review', passiveRead)).toBe(false);
+    expect(sessionLineApplies('stuck', passiveReported)).toBe(false);
   });
 });
 
@@ -271,6 +279,29 @@ describe('one Task\'s sessions (GET /tasks/{id}/sessions)', () => {
     vi.mocked(authenticatedFetch).mockResolvedValueOnce(response(page({ taskId: other })));
     await expect(readTaskSessions(id, {})).rejects.toThrow(/Invalid/);
     vi.mocked(authenticatedFetch).mockResolvedValueOnce(response(page({ total: -1 })));
+    await expect(readTaskSessions(id, {})).rejects.toThrow(/Invalid/);
+  });
+
+  test('parses optional lastTaskActivityAt and isFocusedTask while rejecting malformed values', async () => {
+    const validRow = row(id);
+    const validBase = validRow.sessions[0] as Record<string, unknown>;
+    validRow.sessions[0] = {
+      ...validBase,
+      lastTaskActivityAt: OBSERVED,
+      isFocusedTask: false,
+    };
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce(response(page(validRow)));
+    const parsed = await readTaskSessions(id, {});
+    expect(parsed.sessions[0]).toMatchObject({ lastTaskActivityAt: OBSERVED, isFocusedTask: false });
+
+    const badFocus = row(id);
+    badFocus.sessions[0] = { ...(badFocus.sessions[0] as Record<string, unknown>), isFocusedTask: 'yes' };
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce(response(page(badFocus)));
+    await expect(readTaskSessions(id, {})).rejects.toThrow(/Invalid/);
+
+    const badTime = row(id);
+    badTime.sessions[0] = { ...(badTime.sessions[0] as Record<string, unknown>), lastTaskActivityAt: 'not-a-time' };
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce(response(page(badTime)));
     await expect(readTaskSessions(id, {})).rejects.toThrow(/Invalid/);
   });
 });

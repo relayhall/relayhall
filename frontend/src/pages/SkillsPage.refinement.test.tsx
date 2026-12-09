@@ -37,6 +37,35 @@ test('retains useful rows during filtering and only the latest response settles 
   expect(location).toBe('/skills/Latest%20skill');
 });
 
+// Triage row 8a: the server filters by category and tag, so choices derived from
+// its answer shrank to the picked one. They come from the unfiltered list now.
+test('picking a category or tag keeps every other category and tag on offer', async () => {
+  const all = [
+    { ...skill('Deploy helper'), category: 'automation', tags: ['ops'] },
+    { ...skill('Review helper'), category: 'review', tags: ['quality'] },
+  ];
+  const requests: string[] = [];
+  listOnly(async input => {
+    const url = new URL(String(input), 'http://x'); requests.push(url.search);
+    const category = url.searchParams.get('category'); const tag = url.searchParams.get('tag');
+    const skills = all.filter(item => (!category || item.category === category) && (!tag || item.tags.includes(tag)));
+    return new Response(JSON.stringify({ success: true, skills }), { status: 200 });
+  });
+  const user = userEvent.setup(); render(<MemoryRouter><SkillsPage /></MemoryRouter>);
+  expect(await screen.findByRole('button', { name: /Review helper/ })).toBeInTheDocument();
+  const select = screen.getByRole('combobox', { name: 'Filter by category' });
+  await user.selectOptions(select, 'automation');
+  await waitFor(() => expect(screen.queryByRole('button', { name: /Review helper/ })).not.toBeInTheDocument());
+  expect(requests.at(-1)).toBe('?category=automation');
+  const options = () => Array.from((select as HTMLSelectElement).options).map(option => option.value);
+  expect(options()).toEqual(['', 'automation', 'review']);
+  await user.click(screen.getByRole('button', { name: 'Filters' }));
+  await user.click(screen.getByRole('button', { name: 'ops' }));
+  await waitFor(() => expect(requests.at(-1)).toBe('?category=automation&tag=ops'));
+  expect(screen.getByRole('button', { name: 'quality' })).toBeInTheDocument();
+  expect(options()).toEqual(['', 'automation', 'review']);
+});
+
 test('a failed request settles with retry feedback instead of an empty success state', async () => {
   let first = true;
   listOnly(async () => {

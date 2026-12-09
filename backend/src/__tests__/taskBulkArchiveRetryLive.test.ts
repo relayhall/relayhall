@@ -160,6 +160,7 @@ async function completedTask(owner: Who, projectName: string): Promise<string> {
   const created = await rest(owner, 'POST', '/tasks', { title: `Bulk retry ${tag()}`, project: projectName });
   expect(created.status).toBe(201);
   const id = String(created.json.task.id);
+  await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [id, owner.id]);
   expect((await rest(owner, 'PATCH', `/tasks/${id}`, { status: 'completed' })).status).toBe(200);
   return id;
 }
@@ -177,6 +178,20 @@ async function recordsFor(idempotencyKey: string): Promise<Array<{ operation: st
   return (await pool.query(
     'SELECT operation, state, response_body FROM operation_idempotency_records WHERE idempotency_key = $1', [idempotencyKey],
   )).rows.map((row: any) => ({ operation: row.operation, state: row.state, body: row.response_body ? JSON.parse(row.response_body) : null }));
+}
+
+/** Fail unarchiveTask for the named Task ids, once each, and count every call by id. */
+function injectUnarchiveFailures(failIds: string[]): { calls: string[]; restore: () => void } {
+  const original = taskManagerDB.unarchiveTask.bind(taskManagerDB);
+  const pending = new Set(failIds);
+  const calls: string[] = [];
+  const spy = jest.spyOn(taskManagerDB, 'unarchiveTask').mockImplementation(async (...args: any[]) => {
+    const id = String(args[0]);
+    calls.push(id);
+    if (pending.delete(id)) throw new Error(`Injected mid-batch unarchive fault for ${id}`);
+    return original(...args);
+  });
+  return { calls, restore: () => spy.mockRestore() };
 }
 
 /** Fail archiveTask for the named Task ids, once each, and count every call by id. */
@@ -518,6 +533,37 @@ describe('(e) MCP and the CLI', () => {
     }
     expect([await statusOf(c1), await statusOf(c2)]).toEqual(['archived', 'archived']);
     expect(await archiveHistoryRows(c2)).toBe(1);
+  });
+
+  it('MCP bulk-unarchive requires idempotencyKey, resumes partial failures with carried:true, and verifies readBack', async () => {
+    const [u1, u2] = [await completedTask(owner, projectName), await completedTask(owner, projectName)];
+    const archived = await mcp(main, 'relayhall_task_archive_bulk', { taskIds: [u1, u2], idempotencyKey: key() });
+    expect(archived.isError).toBe(false);
+    expect(codes(archived.value)).toEqual(['ARCHIVED', 'ARCHIVED']);
+
+    const missing = await mcp(main, 'relayhall_task_unarchive_bulk', { taskIds: [u1, u2] });
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain('idempotencyKey');
+    expect([await statusOf(u1), await statusOf(u2)]).toEqual(['archived', 'archived']);
+
+    const retryKey = key();
+    const injected = injectUnarchiveFailures([u1]);
+    try {
+      const first = await mcp(main, 'relayhall_task_unarchive_bulk', { taskIds: [u1, u2], reason: 'reopen batch', idempotencyKey: retryKey });
+      expect(first.isError).toBe(false);
+      expect(first.value.results.map((row: any) => row.code)).toEqual(['ERROR', 'UNARCHIVED']);
+      expect(first.value.readBack).toEqual({ checked: 2, clean: true, drift: [] });
+
+      injected.calls.length = 0;
+      const retry = await mcp(main, 'relayhall_task_unarchive_bulk', { taskIds: [u1, u2], reason: 'reopen batch', idempotencyKey: retryKey });
+      expect(retry.isError).toBe(false);
+      expect(retry.value.results.map((row: any) => [row.code, row.carried === true])).toEqual([['UNARCHIVED', false], ['UNARCHIVED', true]]);
+      expect(retry.value.readBack).toEqual({ checked: 2, clean: true, drift: [] });
+      expect(injected.calls).toEqual([u1]);
+    } finally {
+      injected.restore();
+    }
+    expect([await statusOf(u1), await statusOf(u2)]).toEqual(['completed', 'completed']);
   });
 });
 

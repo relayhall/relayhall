@@ -7,6 +7,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GROUP_CHANGE_ACTS, RequestGroupChangeButton, groupChangeBody } from './RequestGroupChangeDialog';
 import { changeTargetLabel } from './ChangeRequestDetail';
+import { chooseIdentityValue } from '../principals/identityPickerTestUtils';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -60,7 +61,7 @@ describe('the Group-plane change request (design section 9.4, T3 S7)', () => {
     const dialog = screen.getByRole('dialog', { name: 'Request a change' });
     expect(dialog.textContent).toContain('the directory never removes it');
     expect(screen.getByRole('button', { name: 'File the request' })).toBeDisabled();
-    await user.selectOptions(screen.getByLabelText('Account'), ACCOUNT);
+    chooseIdentityValue(screen.getByLabelText('Account'), ACCOUNT);
     await user.type(screen.getByLabelText(/^Reason/), 'The crew needs this person on the rota.');
     const results = await axe.run(dialog, { rules: { 'color-contrast': { enabled: false } } });
     expect(results.violations).toEqual([]);
@@ -82,7 +83,7 @@ describe('the Group-plane change request (design section 9.4, T3 S7)', () => {
     renderEntry();
     await user.click(screen.getByRole('button', { name: 'Request a change' }));
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('REQUEST_STANDING_NONE'));
-    await user.selectOptions(screen.getByLabelText('Account'), ACCOUNT);
+    chooseIdentityValue(screen.getByLabelText('Account'), ACCOUNT);
     await user.type(screen.getByLabelText(/^Reason/), 'The crew needs this person on the rota.');
     await user.click(screen.getByRole('button', { name: 'File the request' }));
     await waitFor(() => expect(screen.getAllByRole('alert').some((node) => node.textContent?.includes('No standing.'))).toBe(true));

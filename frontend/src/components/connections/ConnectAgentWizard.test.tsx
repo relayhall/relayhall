@@ -70,6 +70,9 @@ afterEach(cleanup);
 
 const renderWizard = () => render(<ConnectAgentWizard />);
 
+/** The per-client copy blocks: inside the manual disclosure when the pane has one (card 008d6ef1). */
+const manualScope = (): ParentNode => document.querySelector('[data-testid="manual-setup"]') ?? document;
+
 describe('step 1 — what is it for', () => {
   it('offers the six choices of the owner record plus Antigravity, in the table order', async () => {
     renderWizard();
@@ -305,7 +308,10 @@ describe('creating the connection', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Create connection' }));
     await waitFor(() => expect(screen.getByText(/Paste this into your agent/)).toBeInTheDocument());
 
-    const block = () => document.querySelector('.conn-copyblock-body')!.textContent ?? '';
+    // Card 008d6ef1: the harness pane now numbers install line, token and
+    // bootstrap prompt first; the per-client blocks are inside the manual
+    // disclosure, which is where this reads them.
+    const block = () => manualScope().querySelector('.conn-copyblock-body')!.textContent ?? '';
     // Claude Code is the template's tab and is already selected.
     expect(block()).toBe(JSON.stringify(PACK.mcpConfig.claudeCode, null, 2));
 
@@ -353,7 +359,7 @@ describe('creating the connection', () => {
   };
 
   /** Every copy block currently on screen, as one string per block. */
-  const blocks = () => Array.from(document.querySelectorAll('.conn-copyblock-body'))
+  const blocks = () => Array.from(manualScope().querySelectorAll('.conn-copyblock-body'))
     .map((node) => node.textContent ?? '');
   const sightings = (text: string) => text.split(REAL_TOKEN).length - 1;
 

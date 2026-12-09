@@ -49,6 +49,7 @@ import {
   aabbOverlaps,
   cullOverlappingGraphLabels,
   labelPriorityRank,
+  resolveGraphNodeLabelTier,
   GRAPH_GALAXY_MAX_NODES,
   GRAPH_LOAD_ALL_MAX_BATCH,
   GRAPH_CLUSTER_BATCH_SIZE,
@@ -67,6 +68,11 @@ import {
   createLiveGalaxyPhysicsSimulation,
   GALAXY_PHYSICS_ALPHA_MIN,
   GRAPH_LAYOUT_MAX_TICKS,
+} from './knowledgeGraphLayout';
+import {
+  createLocalGraphDragSimulation,
+  LOCAL_DRAG_ALPHA_MIN,
+  LOCAL_DRAG_MAX_FRAMES,
 } from './knowledgeGraphLayout';
 import {
   KnowledgeGraphWorkerClient,
@@ -1384,5 +1390,297 @@ describe('KV-G10: membership-aware expanded-bubble boundary push-out physics & n
     expect(Math.hypot(bigBubbleB.cx - bigBubbleA.cx, bigBubbleB.cy - bigBubbleA.cy)).toBeGreaterThanOrEqual(
       bigBubbleA.radius + bigBubbleB.radius + 20,
     );
+  });
+
+  it('unwraps BEGIN_UNTRUSTED_* and truncated END_UNTR sentinels in overview, neighbourhood, and links parsers', async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://board.invalid');
+      if (url.pathname.endsWith('/knowledge-notes')) {
+        return new Response(
+          JSON.stringify({
+            status: 'list',
+            sourceId: 'src-1',
+            clusters: [
+              {
+                clusterId: 'cluster:compartment:c1',
+                kind: 'compartment',
+                label: 'BEGIN_UNTRUSTED_rb_11223344 Shared \u2014 Cluster END_UNTRUSTED_rb_11223344',
+                category: null,
+                compartment: 'c1',
+                noteCount: 1,
+              },
+            ],
+            notes: [
+              {
+                handle: 'kh.ov.1',
+                title: 'BEGIN_UNTRUSTED_DATA_aabbccdd Note \u2014 Alpha END_UNTR',
+                contentKind: 'docs',
+                category: 'kf:shared',
+                compartment: COMPARTMENT,
+                snippet: 'BEGIN_UNTRUSTED_rb_deadbeef\n<img src=x onerror=alert(1)> Clean snippet\nEND_UNTRUSTED_rb_deadbeef',
+              },
+            ],
+            truncated: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname.endsWith('/knowledge-contents/neighbourhood')) {
+        return new Response(
+          JSON.stringify({
+            sourceId: 'src-1',
+            start: {
+              handle: 'kh.seed.1',
+              title: 'BEGIN_UNTRUSTED_rb_01234567 Seed Title END_UNTRUSTED_rb_01234567',
+              contentKind: 'docs',
+              category: 'relaybrain:note-moc',
+              compartment: COMPARTMENT,
+              references: [
+                {
+                  kind: 'task',
+                  id: 'task-1',
+                  revision: 1,
+                  title: 'BEGIN_UNTRUSTED_DATA_89abcdef Ref Task END_UNTR',
+                },
+              ],
+            },
+            nodes: [
+              {
+                handle: 'kh.nbr.1',
+                title: 'BEGIN_UNTRUSTED_rb_fedcba98 Neighbour Title END_UNTR',
+                contentKind: 'docs',
+                category: 'kf:shared',
+                compartment: COMPARTMENT,
+                depth: 1,
+                linked: true,
+                backlinked: false,
+              },
+            ],
+            truncated: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname.endsWith('/knowledge-contents/links')) {
+        return new Response(
+          JSON.stringify({
+            sourceId: 'src-1',
+            start: {
+              handle: 'kh.seed.1',
+              title: 'BEGIN_UNTRUSTED_rb_01234567 Seed Title END_UNTRUSTED_rb_01234567',
+              contentKind: 'docs',
+              category: 'relaybrain:note-moc',
+              compartment: COMPARTMENT,
+            },
+            links: [
+              {
+                handle: 'kh.lnk.1',
+                title: 'BEGIN_UNTRUSTED_DATA_55667788 Linked Note END_UNTRUSTED_DATA_55667788',
+                contentKind: 'docs',
+                category: 'kf:shared',
+                compartment: COMPARTMENT,
+              },
+            ],
+            truncated: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url.pathname}`);
+    });
+
+    const ov = await loadGraphOverview({ sourceId: 'src-1', group: 'compartment' });
+    expect(ov.ok).toBe(true);
+    if (ov.ok) {
+      expect(ov.page.clusters[0].label).toBe('Shared — Cluster');
+      expect(ov.page.notes[0].title).toBe('Note — Alpha');
+      expect(ov.page.notes[0].snippet).toBe('<img src=x onerror=alert(1)> Clean snippet');
+    }
+
+    const nb = await loadGraphNeighbourhood({ handle: 'kh.seed.1', depth: 1 });
+    expect(nb.ok).toBe(true);
+    if (nb.ok) {
+      expect(nb.data.start.title).toBe('Seed Title');
+      expect(nb.data.start.references?.[0].title).toBe('Ref Task');
+      expect(nb.data.nodes[0].title).toBe('Neighbour Title');
+    }
+
+    const lk = await loadNoteLinks({ handle: 'kh.seed.1' });
+    expect(lk.ok).toBe(true);
+    if (lk.ok) {
+      expect(lk.data.start.title).toBe('Seed Title');
+      expect(lk.data.links[0].title).toBe('Linked Note');
+    }
+  });
+});
+
+describe('E1235 graph view: labels hidden by default, drag re-organises, reduced motion settles statically', () => {
+  it('hides a note label by default and shows it on hover/tap/focus, selection, search match or as a neighbour of the selection', () => {
+    expect(resolveGraphNodeLabelTier({})).toBeNull();
+    expect(
+      resolveGraphNodeLabelTier({ hovered: false, focused: false, selected: false, match: false, neighbourOfSelection: false }),
+    ).toBeNull();
+    expect(resolveGraphNodeLabelTier({ hovered: true })).toBe('hovered');
+    expect(resolveGraphNodeLabelTier({ focused: true })).toBe('hovered');
+    expect(resolveGraphNodeLabelTier({ selected: true })).toBe('selected');
+    expect(resolveGraphNodeLabelTier({ match: true })).toBe('match');
+    expect(resolveGraphNodeLabelTier({ neighbourOfSelection: true })).toBe('neighbour');
+    // Hover/focus outranks selection, selection outranks being a neighbour
+    expect(resolveGraphNodeLabelTier({ hovered: true, selected: true })).toBe('hovered');
+    expect(resolveGraphNodeLabelTier({ selected: true, neighbourOfSelection: true })).toBe('selected');
+
+    expect(labelPriorityRank('match')).toBeGreaterThan(labelPriorityRank('neighbour'));
+    expect(labelPriorityRank('neighbour')).toBeGreaterThan(labelPriorityRank('hub'));
+
+    // A neighbour label never displaces the selected label at the same spot
+    const res = cullOverlappingGraphLabels(
+      [
+        { id: 'nb', text: 'Neighbour Label', worldX: 400, worldY: 300, tier: 'neighbour' },
+        { id: 'sel', text: 'Selected Label', worldX: 400, worldY: 300, tier: 'selected' },
+      ],
+      { x: 0, y: 0, scale: 0.5 },
+    );
+    expect([...res.visibleIds]).toEqual(['sel']);
+  });
+
+  const hubs = [
+    { id: 'cluster:a', x: 470, y: 280, radius: 24, cloudRadius: 12 },
+    { id: 'cluster:b', x: 520, y: 280, radius: 24, cloudRadius: 12 },
+    { id: 'cluster:c', x: 600, y: 330, radius: 24, cloudRadius: 12 },
+  ];
+
+  it('dragging a hub onto another pushes the other away (collision) and the layout settles to rest', () => {
+    const sim = createLiveGalaxyPhysicsSimulation({ prefersReducedMotion: true });
+    sim.syncGraph({ hubs, notes: [], hubEdges: [], noteEdges: [], width: 960, height: 560 });
+    const before = sim.getSnapshot().hubPositions.get('cluster:b')!;
+
+    const a0 = sim.getSnapshot().hubPositions.get('cluster:a')!;
+    sim.dragStart('hub', 'cluster:a', a0.x, a0.y);
+    const during = sim.dragMove('hub', 'cluster:a', before.x, before.y);
+    const pushed = during.hubPositions.get('cluster:b')!;
+    // The dragged hub sits where B was; B has been pushed clear of it
+    expect(Math.hypot(pushed.x - before.x, pushed.y - before.y)).toBeGreaterThan(20);
+    const dragged = during.hubPositions.get('cluster:a')!;
+    expect(dragged.x).toBeCloseTo(before.x, 1);
+    expect(dragged.y).toBeCloseTo(before.y, 1);
+
+    const rest = sim.dragEnd('hub', 'cluster:a');
+    expect(rest.running).toBe(false);
+    expect(sim.getAlpha()).toBeLessThan(GALAXY_PHYSICS_ALPHA_MIN);
+  });
+
+  it('under prefers-reduced-motion a drag re-organises with a static settle and never schedules an animation frame', () => {
+    let frames = 0;
+    const sim = createLiveGalaxyPhysicsSimulation({
+      prefersReducedMotion: true,
+      requestFrame: () => {
+        frames += 1;
+        return frames;
+      },
+    });
+    sim.syncGraph({ hubs, notes: [], hubEdges: [], noteEdges: [], width: 960, height: 560 });
+    const b = sim.getSnapshot().hubPositions.get('cluster:b')!;
+    sim.dragStart('hub', 'cluster:a', 470, 280);
+    const moved = sim.dragMove('hub', 'cluster:a', b.x, b.y);
+    expect(moved.running).toBe(false);
+    expect(moved.alpha).toBe(0);
+    sim.dragEnd('hub', 'cluster:a');
+    expect(frames).toBe(0);
+    expect(sim.isRunning()).toBe(false);
+  });
+
+  it('with motion allowed a drag re-heats briefly and the animation stops on its own within a short budget', () => {
+    const queued: FrameRequestCallback[] = [];
+    const sim = createLiveGalaxyPhysicsSimulation({
+      prefersReducedMotion: false,
+      requestFrame: (cb) => {
+        queued.push(cb);
+        return queued.length;
+      },
+      cancelFrame: () => {},
+    });
+    sim.syncGraph({ hubs, notes: [], hubEdges: [], noteEdges: [], width: 960, height: 560 });
+    sim.dragStart('hub', 'cluster:a', 470, 280);
+    sim.dragMove('hub', 'cluster:a', 515, 285);
+    sim.dragEnd('hub', 'cluster:a');
+    expect(sim.isRunning()).toBe(true);
+    let frames = 0;
+    while (queued.length > 0 && frames < 500) {
+      queued.shift()!(frames * 16);
+      frames += 1;
+    }
+    expect(sim.isRunning()).toBe(false);
+    // Settles in well under ~1.5 s of 60 fps frames
+    expect(frames).toBeLessThan(90);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Card 5d588330 (E1235 / E1240): the per-note layout on a graph of her size,
+// and the drag simulation that makes the Canvas repel and re-organise.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('E1240 per-note layout and drag repel', () => {
+  function hubFixture() {
+    const nodes = [{ id: 'seed', x: 0, y: 0, pinned: true }];
+    for (let i = 0; i < 48; i += 1) {
+      const a = (2 * Math.PI * i) / 48 - Math.PI / 2;
+      const r = 96 + Math.floor(i / 12) * 38;
+      nodes.push({ id: `n${i}`, x: Math.cos(a) * r, y: Math.sin(a) * r, pinned: false });
+    }
+    const edges = Array.from({ length: 48 }, (_, i) => ({ source: 'seed', target: `n${i}` }));
+    for (let i = 0; i < 47; i += 1) edges.push({ source: `n${i}`, target: `n${(i * 7 + 3) % 48}` });
+    return { nodes, edges };
+  }
+
+  it('spreads a 49-note, 95-link neighbourhood (wider gap and a wider-than-tall cloud than the base)', () => {
+    const { positions } = computeKnowledgeGraphLayout(hubFixture());
+    const nearest = positions.map((p) =>
+      Math.min(...positions.filter((q) => q.id !== p.id).map((q) => Math.hypot(p.x - q.x, p.y - q.y))),
+    );
+    const xs = positions.map((p) => p.x);
+    const ys = positions.map((p) => p.y);
+    // Measured on this fixture: base 446fb70f gives a nearest gap of 91.6 and a
+    // 644 x 637 cloud; this change gives 99.7 and 741 x 650.
+    expect(Math.min(...nearest)).toBeGreaterThan(96);
+    expect(Math.max(...xs) - Math.min(...xs)).toBeGreaterThan(1.08 * (Math.max(...ys) - Math.min(...ys)));
+  });
+
+  it('dragging one note pushes its neighbours away and re-organises the graph (same forces as the layout)', () => {
+    const { positions } = computeKnowledgeGraphLayout(hubFixture());
+    const settled = new Map(positions.map((p) => [p.id, p]));
+    const edges = hubFixture().edges;
+    const target = settled.get('n5')!;
+    const sim = createLocalGraphDragSimulation({ nodes: positions, edges, draggedId: 'seed' });
+    // Drag the seed onto n5's spot.
+    sim.moveDragged(target.x, target.y);
+    const after = new Map(sim.settle().map((p) => [p.id, p]));
+    expect(after.get('seed')).toMatchObject({ x: target.x, y: target.y });
+    // n5 is pushed out of the dragged note's way, and the graph moves as a whole.
+    expect(Math.hypot(after.get('n5')!.x - target.x, after.get('n5')!.y - target.y)).toBeGreaterThan(40);
+    const moved = positions.filter((p) => p.id !== 'seed' && Math.hypot(after.get(p.id)!.x - p.x, after.get(p.id)!.y - p.y) > 5);
+    expect(moved.length).toBeGreaterThan(24);
+    // It cools within the hard frame cap.
+    const sim2 = createLocalGraphDragSimulation({ nodes: positions, edges, draggedId: 'n1' });
+    sim2.moveDragged(0, 0);
+    let frames = 0;
+    while (sim2.alpha() >= LOCAL_DRAG_ALPHA_MIN && frames < LOCAL_DRAG_MAX_FRAMES) {
+      sim2.tick(1);
+      frames += 1;
+    }
+    expect(frames).toBeLessThan(LOCAL_DRAG_MAX_FRAMES);
+
+    // Charge and collide forces repel an unlinked neighbour even with zero links.
+    const unlinkedSim = createLocalGraphDragSimulation({
+      nodes: [
+        { id: 'a', x: 0, y: 0 },
+        { id: 'b', x: 180, y: 0 },
+      ],
+      edges: [],
+      draggedId: 'a',
+    });
+    unlinkedSim.moveDragged(170, 0);
+    const repelled = new Map(unlinkedSim.settle().map((p) => [p.id, p]));
+    expect(repelled.get('a')).toMatchObject({ x: 170, y: 0 });
+    expect(repelled.get('b')!.x).toBeGreaterThan(200);
   });
 });

@@ -44,6 +44,10 @@ version it was validated against; retiring a version stops new consumers
 while existing pins keep resolving, and dispatch against a retired pin fails
 closed at the execution-profile paths.
 
+See [descriptor-convention.md](descriptor-convention.md) for the published
+`model`/`effort` convention, `availableWhen` conditional settings, optional
+`personality: "ignored"` hint, unit roles, and publish shape checks.
+
 ## Lifecycle and authority
 
 Services use the `draft · published · retired` subset of the registry
@@ -97,6 +101,15 @@ relayhall service publish-descriptor <service> --file <file> --revision <revisio
 relayhall service descriptor <service>
 relayhall service descriptor <service> --version <version>
 relayhall service versions <service>
+relayhall service options-history <service>
+relayhall service options-history <service> --status all
+relayhall service descriptor-diff <service>
+relayhall service descriptor-diff <service> --from 1 --to <version>
+relayhall drift
+relayhall drift --connector <service>
+relayhall drift --group <group-key> --limit 50
+relayhall drift remap --connector <service> --address <address> --action replace --value <value> --dry-run
+relayhall drift remap --connector <service> --address <address> --action replace --value <value> --expect <preview-hash> --idempotency-key <key>
 relayhall service retire <service> --revision <revision>
 relayhall service retire-descriptor-version <service> <version>
 relayhall service delete <service>
@@ -115,12 +128,97 @@ REST:
 - `GET /services/{id}/descriptor` — the current version
 - `PUT /services/{id}/descriptor` — publish a new immutable version (`If-Match`)
 - `GET /services/{id}/descriptor/versions` (+`/{version}`)
+- `GET /services/{id}/descriptor/history` — every version (publisher, time,
+  added / withdrawn / changed counts) and the withdrawn-option catalog: each
+  withdrawn model, effort, option, value or unit keeps its last label and the
+  version and time that withdrew it; derived from the immutable versions
+- `GET /services/{id}/descriptor/diff?from=&to=` — what one version added,
+  withdrew and changed against another (default: previous → current)
+- A publish (and its `?dryRun=true`) answers `diff` against the previous
+  version and `impact`: how many open Task roles and Project/Phase defaults it
+  would put into Needs adjustment, counted only over what the caller may read
+  (Blueprint drafts are not counted yet; `impact.notComputed` says so). Every Connector publish leaves the audit row
+  `service.descriptor_publish`.
+- **Needs adjustment** is computed on read, never stored. A Task read and its
+  Brief carry `executionNeedsAdjustment` and, per drifted role,
+  `needsAdjustment.<role>` with its classes (`CHOICE_WITHDRAWN`,
+  `UNIT_WITHDRAWN`, `CHOICE_UNAVAILABLE`, `REQUIRED_MISSING`,
+  `VERSION_RETIRED`, `NEVER_OFFERED`, `ESTIMATE_WITHDRAWN`, `PIN_BEHIND`) and
+  `blocksAutoRun`; the held choices, their last labels and the version that
+  withdrew them are shown only to a caller who can read the Connector. A role
+  whose drift holds runs is refused `409 ROLE_NEEDS_ADJUSTMENT` at arm, re-arm,
+  claim, Agent mint and native execution, its wakes are held, and a Task created
+  armed with one is created parked. Writes are never refused, and a run already
+  started is never stopped. `NEVER_OFFERED` holds runs only while the
+  execution-choices switch is on; `ESTIMATE_WITHDRAWN` and `PIN_BEHIND` never do.
+- Task **list** and **board** items carry the same Task-level
+  `executionNeedsAdjustment` flag and nothing else about the drift: no role,
+  class, label or version (the Task read says which role and why). The
+  Project and Phase **default role profiles** read
+  (`GET /projects/{id}/default-role-profiles`, `/phases/{id}/…`) answers
+  `needsAdjustment.<role>` for a drifted default Shepherd or Verifier profile,
+  with the same per-reader rule. A Blueprint **draft or review** version read
+  (and every draft save) answers `needsAdjustment`: each role entry whose
+  choices are not in its Connector's current version, by builder field;
+  role entries whose Connector reference uses `{{…}}` substitution are `checkedAtSetup` (substituted choice values on a concrete Connector are skipped while concrete choices on that role stay judged), a Connector the
+  caller cannot read is not judged, and no held value is returned.
+- **Affected assignments** (`GET /drift`, ceiling `tasks:read`, and
+  `GET /services/{id}/drift`, ceiling `services:read`): the open Task roles,
+  Project and Phase defaults and Blueprint drafts whose saved choice has
+  drifted, grouped by (Connector, withdrawn option address) with counts per
+  holder kind; `?group=` lists one group's holders, keyset-paged (`cursor`,
+  `limit` 1-200). Each holder is admitted by the caller's own authority before
+  it is judged or counted (read for a Task, Project or Phase; write for a
+  Blueprint draft), so an unreadable holder is neither listed nor counted.
+  Where the caller cannot read the Connector, its holders are grouped by class
+  only (`concealed|CLASS`), with no Connector, address, label, version, date or
+  held value; a free unit input's value is in no group key or item. The
+  Action Center lists the kind `adjust`: one item per readable Connector on
+  which holders the caller may change hold drift that blocks automatic runs,
+  linking to the Connector's Affected assignments; it takes a seen mark like
+  the other kinds.
+- **Bulk remap** (`POST /services/{id}/drift/remap`, ceiling `services:read`):
+  one address of one group, one action (`replace`, `clear`, `useDefault`, or
+  `repin` for a `pin:N` address). With `?dryRun=true` it previews each holder
+  the caller can read (before, after, the settings a re-pin would clear,
+  eligibility, the pending change requests it makes stale) and a
+  `previewHash`, writing nothing. The apply is a login-session act (dashboard
+  or `relayhall login`) with an `Idempotency-Key` (operation
+  `connector.drift.remap`) and `expectedPreviewHash`: a different hash is
+  `409 REMAP_PREVIEW_STALE` and nothing is written. Every item goes through
+  the ordinary writer of its kind (the Task write, the default's writer, the
+  Blueprint draft save) in one all-or-nothing transaction of at most 200
+  items; an item the caller may read but not change is `not_yours`, a
+  Blueprint version in review `not_a_draft`; neither is written. One
+  `connector.drift.remap` audit row per apply; every timeline entry names the
+  batch. A free unit input's value is in no item, hash or audit row.
 - `POST /services/{id}/retire` · `POST /services/{id}/descriptor/versions/{version}/retire`
 - `PATCH /services/{id}/owner-plane` — subscription-class fields, `root` only
+- `GET /services/{id}/invoker-disclosure` · `PUT /services/{id}/invoker-disclosure` —
+  what a Connector is told about the person who invoked a run: the disclosed
+  Group ids, the subject mode (`pairwise` or `direct`), the handle switch and
+  the push switch. The Connector itself, its owner and an administrator read
+  them (ids only); anyone else gets the concealed `404`. Changing them is a
+  login-session act. Widening (a Group added, `pairwise` to `direct`, the
+  handle on) is an administrator's, with step-up
+  (`service.invoker_disclosure.widen`); the owner files a
+  `connector.invoker_disclosure` change request instead. Narrowing (a Group
+  removed, `direct` to `pairwise`, the handle off, push off) is the owner's or
+  an administrator's and takes effect at once. Turning push back on is refused
+  for now (`INVOKER_DISCLOSURE_PUSH_ON_UNDECIDED`). Every change is audited as
+  `service.invoker_disclosure.changed` with counts and switches, never the
+  Group list. CLI: `relayhall service invoker-disclosure <connector>` and
+  `relayhall service set-invoker-disclosure <connector> [--groups …]
+  [--subject-mode …] [--handle on|off] [--push off]`. MCP read:
+  `relayhall_service_invoker_disclosure_get`.
 - Mutating routes accept `?dryRun=true`
 
-MCP exposes a read-only pair — `relayhall_service_list` and
-`relayhall_service_get`; registry mutation stays on CLI/REST behind
+MCP exposes read-only introspection tools — `relayhall_service_list`,
+`relayhall_service_get`, `relayhall_service_descriptor_get`,
+`relayhall_service_descriptor_history`, `relayhall_service_descriptor_diff`,
+`relayhall_connector_drift_list`, `relayhall_connector_drift_remap_preview` (the
+remap's dry run; the apply stays off MCP), and
+`relayhall_service_selectability_settings_get`; registry mutation stays on CLI/REST behind
 `services:write` and `services:admin`.
 
 ## Registering a connector: the contract
@@ -171,6 +269,29 @@ the telemetry tier is stored, consumed by the Phase-3 ingest; the visibility
 tier is stored, enforced by the Phase-2 shared authorization predicate.
 Descriptor text shown to agents renders as delimited, provenance-labelled
 data — never in instruction position.
+
+## Enforcement switches
+
+The Services page exposes two platform-wide enforcement switches under
+**Platform enforcement switches** (both require administrator sign-in with
+single-use step-up verification):
+
+### Connector selectability enforcement
+
+Restricts Project defaults and Task role assignments to Connectors marked
+selectable for that role. Before enabling this switch, the Services page runs a
+preflight check listing any defaults or open Task namings that would be cleared
+and any open Tasks left without an effective owner or Verifier so operators can
+review each bucket in advance.
+
+### Execution choices enforcement
+
+Requires Tasks and Blueprints to use governed Automation Connectors and valid
+execution profile choices instead of legacy free-form runs. Turning this switch
+on enforces governed execution choices for future work without removing
+existing assignees.
+
+<a id="knowledge-sources"></a>
 
 ## Registering a knowledge source from an installer bundle
 
@@ -505,3 +626,9 @@ not audited, by design, because it changes nothing:
   it carries Ed25519 (OKP) public keys only and answers 503
   `RETURN_BUNDLE_KEY_UNSUPPORTED` for a key of any other type rather than
   cutting it down
+## Gateway borders
+
+Controls external chat workspace installations (Slack, Discord, and Teams),
+per-venue clearance scopes, identity links between chat handles and RelayHall
+Accounts, and outbound dead-letter recovery. See [Gateway Border](gateway-border.md)
+for the core/plugin contract.

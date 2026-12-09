@@ -9,7 +9,7 @@ function fixture(name:string,availableService=false){
  const doc=validateBlueprintDocument(JSON.parse(fs.readFileSync(path.join(folder,name+'.json'),'utf8')),{limit:102400});
  const values=Object.fromEntries(doc.parameters.map(p=>[p.key,
   p.type==='principal-ref'?p.key:p.type==='project-ref'?'example-project':p.type==='integer'?p.default ?? 4:p.type==='enum'?p.constraints.enum[0]:p.type==='date'?'2026-09-06':p.key==='incident_number'?'INC-42':p.key==='affected_hostname'?'example-host':p.type==='text'?'Reviewed governing record':'Example']));
- const context:BlueprintPlanContext={target:{mode:doc.target.mode,projectId:project},authorize:async()=>true,
+ const context:BlueprintPlanContext={target:{mode:doc.target.mode,projectId:project},authorize:async()=>true,executionChoicesEnforced:async()=>false,
   resolve:async(kind,name)=>kind==='service'&&!availableService?null:{kind,name,id:kind==='project'?project:kind==='service'?'77777777-2222-4333-8444-555555555555':`${kind}-${name}`,version:1,handle:kind==='principal'?name:undefined,
    ...(kind==='service'?{serviceKind:'connector',descriptor:{options:[]}}:{})}};
  return {doc,values,context};

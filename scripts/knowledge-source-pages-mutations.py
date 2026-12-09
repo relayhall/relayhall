@@ -388,7 +388,9 @@ CONTROLS = [
      "authenticatedFetch(`${API}/services`)",
      {T32, T33, T34, T35, T36, T37, T38, T39, T41, T42, T_D1D_PINNED, T_KA4_WHY, T_KA4_REQUEST, T_KA4_EMPTY, T_KA4_ADMIN, T_KA4C_NEW_SOURCE,
       T_DKC_FRESH, T_DKC_PLUGIN, T_DKC_SERVICES, T_DKC_BY_HAND, T_DKC_VIEWER,
-      'an address that is not the Knowledge page own is never rewritten'}),
+      'an address that is not the Knowledge page own is never rewritten',
+      # d412c6cf (ATT-B5): the digestion badges and the admin link come from the administration read only.
+      'shows honest digestion badges ("word search only", "not transcribed (off)", "sent to <provider>") and admin link'}),
     ('link to the settings of an unhealthy plugin', MODEL,
      "    if (plugin.schema_version !== 'rh.plugin/1' || !plugin.healthy) continue;",
      "    if (plugin.schema_version !== 'rh.plugin/1') continue;",

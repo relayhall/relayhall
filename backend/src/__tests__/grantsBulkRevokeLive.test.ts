@@ -132,12 +132,15 @@ async function stepUp(who: Caller, action: string, targetId: string): Promise<st
 
 /** A Task created through the real route by ROOT, then re-owned in place. */
 async function taskOwnedBy(owner: string, fields: Record<string, unknown> = {}): Promise<string> {
-  const created = await call(ROOT, 'POST', '/tasks', { title: `E413 task ${tag()}`, status: 'todo' });
+  const creatorId = typeof fields.creator === 'string' ? fields.creator : owner;
+  const creatorCaller = creatorId === USER_A.principalId ? USER_A : creatorId === USER_B.principalId ? USER_B : ROOT;
+  const created = await call(creatorCaller, 'POST', '/tasks', { title: `E413 task ${tag()}`, status: 'todo' });
   expect(created.status).toBe(201);
   const id = String(created.json.task.id);
   await pool.query(
-    `UPDATE tasks SET account_owner_principal_id = $2, creator_principal_id = $3, visibility = 'private', project_id = NULL WHERE id = $1`,
-    [id, owner, fields.creator ?? owner]);
+    `UPDATE tasks SET account_owner_principal_id = $2, owner_principal_id = NULL, shepherd_principal_id = NULL, visibility = 'private', project_id = NULL WHERE id = $1`,
+    [id, owner]);
+  await pool.query("DELETE FROM grants WHERE resource_type = 'task' AND resource_id = $1", [id]);
   return id;
 }
 /** A Report created through the real route by ROOT, then re-owned in place. */

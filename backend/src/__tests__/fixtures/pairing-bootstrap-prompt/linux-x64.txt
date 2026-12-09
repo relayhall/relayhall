@@ -1,0 +1,9 @@
+Set up my RelayHall VS Code connection to http://localhost:8082 and verify it is working:
+Read only the board, through this MCP server, and this connector's own folders (its MCP entry, its local connection skill and its state folder); never the owner's private working set, other sessions' scratchpads or other hosts.
+1. Download the RelayHall client from http://localhost:8082/connectors/client/linux-x64/relayhall-connector-1.9.0-linux-x64.tar.gz, verify its SHA-256 checksum with sha256sum equals 1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd, and extract the archive into a folder.
+2. Before installing, run: <folder>/relayhall connector status. If it lists a connector with harness vscode and board http://localhost:8082, stop here, change nothing, and ask me what to do.
+3. Run (piping the pairing code via stdin only, never as a command argument): printf '%s\n' 'RH-7788-99AA-BBCC' | <folder>/relayhall connector install --harness vscode --board http://localhost:8082 --pair-stdin --instance-key abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234 --name "build-box"
+4. The installer then prints three words and waits for approval. Show me the three words. I approve this device myself on the RelayHall page; never approve it yourself.
+5. Confirm setup with: relayhall connector check
+6. Open the "relayhall" MCP server, call relayhall_brief_compile with {"session": true}, and give me a compact readiness matrix with real ids and any remaining gaps.
+Do not arm or claim unrelated work.

@@ -135,6 +135,20 @@ describe('test 1: census rows (the target is in every list that binds it)', () =
       'identity.platform_link_revoke',
       // CodeMap v2 RM-1b (E961(b), migration 202): restated after 200.
       'knowledge.repository_rebuild',
+      // F9 Tool Registry Slice 1 (E1053, migration 207): restated after 202.
+      'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner', 'tool.manager_group.set',
+      // F8 v1.1 (E1116, migration 215): restated after 202; 216 unions both.
+      'gateway.broker_audience',
+      'gateway.watchdog_override',
+      // SD-C1 (E1298, migration 219): restated after 216.
+      'task.connector_selection',
+      'service.selectability_share',
+      // Execution Options v3.8 X5 (E1368/E1369, migration 228): restated after 219.
+      'task.execution_settings',
+      // F7-QUOTA S2 (card 5908f92c, migration 232): restated after 228.
+      'principal.quota',
+      // Runner identity S1 (card 7ad3f3f0, migration 234): restated after 232.
+      'connector.invoker_disclosure',
     ]);
     expect(vocabularyOf(MIGRATION_189)).toEqual(CHANGE_TARGET_TYPES.filter((type: string) => !post189Targets.has(type)));
     expect(fs.readFileSync(path.join(__dirname, '..', 'migrations', 'RESERVED'), 'utf8')).toMatch(/^189\s+\S*c1694c88/m);
@@ -276,7 +290,7 @@ describe('test 11 (pure half): the one producer of a signed order', () => {
       .rejects.toMatchObject(refused);
     await expect(signKnowledgeErasureOrder({ applyContext: undefined as any, issuer, sourceId: SOURCE, refSha256: REF_SHA }))
       .rejects.toMatchObject(refused);
-    const other = issueKnowledgeErasureApplyContext({ targetType: 'knowledge.repository_erase', approvalId: APPROVAL, client });
+    const other = issueKnowledgeErasureApplyContext({ targetType: 'knowledge.unknown_erase', approvalId: APPROVAL, client });
     await expect(signKnowledgeErasureOrder({ applyContext: other, issuer, sourceId: SOURCE, refSha256: REF_SHA }))
       .rejects.toMatchObject(refused);
     expect(client.statements).toEqual([]);

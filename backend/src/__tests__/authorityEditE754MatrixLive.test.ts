@@ -702,7 +702,7 @@ describe('E754/E768: the revert of a Main record whose key no longer derives (th
  * written out by hand from the rulings, never computed by `expected()`,
  * `viewOf()` or `holdsOf()`, so an edit that changes the rule and its oracle
  * together cannot pass here. The owner is a `user` Account: its role base is
- * the 29 delegable non-admin scopes, and the key is registered with the four
+ * the 31 delegable non-admin scopes, and the key is registered with the four
  * BASE_SCOPES (tasks:read, tasks:write, projects:read, principals:read).
  */
 describe('E754/E768/E755 hand-written rows (literal expected lists)', () => {
@@ -712,7 +712,7 @@ describe('E754/E768/E755 hand-written rows (literal expected lists)', () => {
     'knowledge-contents:read', 'knowledge-contents:write', 'knowledge-documents:write', 'knowledge-repositories:read', 'knowledge-repositories:write',
     'metrics:read', 'personalities:read', 'personalities:write', 'phases:read', 'phases:write', 'projects:write',
     'reports:read', 'reports:write', 'services:invoke', 'services:read', 'services:write', 'skills:read', 'skills:use',
-    'skills:write', 'telemetry:write',
+    'skills:write', 'tasks:shepherd', 'tasks:verify', 'telemetry:write',
   ];
 
   async function userKey(kind: 'a' | 'b' | 'c'): Promise<Key> {
@@ -741,7 +741,7 @@ describe('E754/E768/E755 hand-written rows (literal expected lists)', () => {
         'audit:read', 'blueprints:read', 'blueprints:use', 'blueprints:write', 'directory-provisioning:write',
         'knowledge-contents:read', 'knowledge-contents:write', 'knowledge-documents:write', 'knowledge-repositories:read', 'knowledge-repositories:write',
         'metrics:read', 'personalities:read', 'personalities:write', 'projects:write', 'reports:read', 'reports:write',
-        'services:invoke', 'services:read', 'services:write', 'skills:read', 'skills:use', 'skills:write', 'tasks:write',
+        'services:invoke', 'services:read', 'services:write', 'skills:read', 'skills:use', 'skills:write', 'tasks:shepherd', 'tasks:verify', 'tasks:write',
         'telemetry:write',
       ],
     });
@@ -757,7 +757,7 @@ describe('E754/E768/E755 hand-written rows (literal expected lists)', () => {
       'knowledge-contents:read', 'knowledge-contents:write', 'knowledge-documents:write', 'knowledge-repositories:read', 'knowledge-repositories:write',
       'metrics:read', 'personalities:read', 'personalities:write', 'phases:read', 'phases:write', 'principals:read',
       'projects:read', 'projects:write', 'reports:read', 'reports:write', 'services:invoke', 'services:read',
-      'services:write', 'skills:read', 'skills:use', 'skills:write', 'tasks:read', 'tasks:write', 'telemetry:write',
+      'services:write', 'skills:read', 'skills:use', 'skills:write', 'tasks:read', 'tasks:shepherd', 'tasks:verify', 'tasks:write', 'telemetry:write',
     ];
     const answer = await patch(target, USER_BASE, 'widening');
     expect([answer.status, answer.json?.code, answer.json?.edit?.direction]).toEqual([200, undefined, 'widening']);
@@ -778,7 +778,7 @@ describe('E754/E768/E755 hand-written rows (literal expected lists)', () => {
         'knowledge-contents:read', 'knowledge-contents:write', 'knowledge-documents:write', 'knowledge-repositories:read', 'knowledge-repositories:write',
         'metrics:read', 'personalities:read', 'personalities:write', 'phases:read', 'phases:write', 'projects:write',
         'reports:read', 'reports:write', 'services:invoke', 'services:read', 'services:write', 'skills:read', 'skills:use',
-        'skills:write', 'tasks:write', 'telemetry:write',
+        'skills:write', 'tasks:shepherd', 'tasks:verify', 'tasks:write', 'telemetry:write',
       ],
     });
     await setSwitch('off');
@@ -807,7 +807,7 @@ describe('E754/E768/E755 hand-written rows (literal expected lists)', () => {
         'personalities:admin', 'personalities:read', 'personalities:write', 'phases:admin', 'phases:read', 'phases:write',
         'principals:admin', 'projects:admin', 'projects:write', 'reports:admin', 'reports:read', 'reports:write',
         'services:admin', 'services:invoke', 'services:read', 'services:write', 'skills:admin', 'skills:read',
-        'skills:use', 'skills:write', 'tasks:admin', 'telemetry:write',
+        'skills:use', 'skills:write', 'tasks:admin', 'tasks:shepherd', 'tasks:verify', 'telemetry:write',
       ],
     });
     for (const m of MODES) {

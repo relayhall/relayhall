@@ -5,6 +5,7 @@ import { VERIFIER_FLAG_SENTENCES } from '../../utils/approvalBatch';
 import { approvalKind, approvalKindLabel, type ApprovalItem } from './approvals';
 import { changeTargetLabel } from './ChangeRequestDetail';
 import './StepUpRequestView.css';
+import { ScrollTable } from '../ui/ScrollTable';
 
 /**
  * W95 (design v1.4 G7a and section 4.2; owner ruling E988): ONE request shown
@@ -42,6 +43,7 @@ export function StepUpRequestView({ approval }: { approval: ApprovalItem }) {
         </p>
       ))}
       {change && (
+        <ScrollTable caption="Before and after">
         <table className="stepup-request-diff">
           <caption>Before and after</caption>
           <thead><tr><th scope="col">Field</th><th scope="col">Before</th><th scope="col">After</th></tr></thead>
@@ -53,6 +55,7 @@ export function StepUpRequestView({ approval }: { approval: ApprovalItem }) {
               ))}
           </tbody>
         </table>
+        </ScrollTable>
       )}
       {access && (
         <>

@@ -141,6 +141,50 @@ describe('composing a Task\'s sessions (M-LINK-3)', () => {
     expect([none.state, none.needsAttention, none.totals.wallClockMs]).toEqual(['none', false, 0]);
   });
 
+  it('lastTaskActivityAt keeps task-local lastEventAt while isFocusedTask drops >3s after handoff and stays true for envelope_correlation', () => {
+    const tTaskEvent = minutes(10);
+    const tWithin3s = new Date(Date.parse(tTaskEvent) + 3_000).toISOString();
+    const tOver3s = new Date(Date.parse(tTaskEvent) + 3_001).toISOString();
+
+    const mcpFocused: SessionTaskLinkRow = {
+      ...link(R1, tTaskEvent),
+      linkSource: 'mcp_write',
+      lastWriteAt: tTaskEvent,
+      globalLastEventAt: tWithin3s,
+    };
+    const mcpHandedOff: SessionTaskLinkRow = {
+      ...link(R2, tTaskEvent),
+      linkSource: 'mcp_write',
+      lastWriteAt: tTaskEvent,
+      globalLastEventAt: tOver3s,
+    };
+    const correlatedMulti: SessionTaskLinkRow = {
+      ...link(R3, tTaskEvent),
+      linkSource: 'envelope_correlation',
+      globalLastEventAt: now.toISOString(),
+    };
+
+    const row = composeTaskSessions({
+      taskId: T1,
+      links: [mcpFocused, mcpHandedOff, correlatedMulti],
+      summaries,
+      names,
+      detail: false,
+      now,
+    });
+
+    expect(row.sessions.map((s) => ({
+      linkSource: s.linkSource,
+      lastTaskActivityAt: s.lastTaskActivityAt,
+      lastSeenAt: s.lastSeenAt,
+      isFocusedTask: s.isFocusedTask,
+    }))).toEqual([
+      { linkSource: 'mcp_write', lastTaskActivityAt: tTaskEvent, lastSeenAt: minutes(1), isFocusedTask: true },
+      { linkSource: 'mcp_write', lastTaskActivityAt: tTaskEvent, lastSeenAt: tTaskEvent, isFocusedTask: false },
+      { linkSource: 'envelope_correlation', lastTaskActivityAt: tTaskEvent, lastSeenAt: tTaskEvent, isFocusedTask: true },
+    ]);
+  });
+
   it('decimal sums are exact, never floating point', () => {
     expect(addDecimalStrings('0.1', '0.2')).toBe('0.3');
     expect(addDecimalStrings('12345678901234567890.5', '0.5')).toBe('12345678901234567891');

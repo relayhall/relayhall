@@ -39,11 +39,13 @@ import { auditService, type AuditActor } from './AuditService';
 import { auditChainFor } from '../utils/auditChain';
 import { principalService } from './PrincipalService';
 import {
-  accessProfileService, assertGovernableSurfaceSelectors, assertProjectBoundedSelectors,
+  AccessProfileError, accessProfileService, assertGovernableSurfaceSelectors, assertProjectBoundedSelectors,
   validateRules, type ProfileRule,
 } from './AccessProfileService';
 import {
+  AGENT_CREDENTIAL_DEFAULT_MAX_AGE_HOURS,
   agentMintService,
+  mintRoleIsShepherd,
   normalizeMintRole,
   type MintAuthorityRequest, type MintedAgentPack,
 } from './AgentMintService';
@@ -53,9 +55,14 @@ import {
 import { isMintableScope } from '../utils/scopeMap';
 import { randomUUID } from 'crypto';
 import { accessVehicleService, AssignmentAccessError } from './AccessVehicleService';
+import { rolePermissionService } from './RolePermissionService';
 import { delegationService } from './DelegationService';
 import type { AuthorizationActor } from './AuthorizationService';
 import type { AuthorizedTaskNarrowing } from '../middleware/sharedAuthorization';
+import { quotaResolver, recordQuotaRefusal, runDailyRefusalDetail, runDailyStanding } from './QuotaResolver';
+import {
+  QuotaOverrideError, admissibleAgentQuota, agentQuotaRaises, quotaRaiseNeedsAdministrator, storedAgentQuota, type AgentQuota,
+} from './QuotaOverrideService';
 
 /**
  * RH-P3.AZ-S7 (ruling 7440b579 R4 / AZ-A2 par.4): the idle grace a warrant
@@ -74,13 +81,55 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const ADMINISTRATOR_ROLES = new Set(['admin', 'orchestrator']);
 
 export class WarrantError extends Error {
-  constructor(public readonly status: number, public readonly code: string, message: string) {
+  constructor(
+    public readonly status: number,
+    public readonly code: string,
+    message: string,
+    /** F7-QUOTA: what a quota refusal names (quota, limit, used, window, source); empty otherwise. */
+    public readonly detail: Record<string, unknown> = {},
+  ) {
     super(message);
     this.name = 'WarrantError';
   }
 }
 
+/** A quota refusal raised by the shared validators, in the Warrant surface's own error class. */
+export function warrantQuotaError(e: unknown): unknown {
+  return e instanceof QuotaOverrideError ? new WarrantError(e.status, e.code, e.message, e.detail) : e;
+}
+
+/**
+ * F7-QUOTA S3 (design 2.3 and 4, C1): a Warrant's `agentQuota` on creation.
+ * Validated by the same bounds and keys as an override; a value above the
+ * deployment default is an administrator's act (root, or an administrator
+ * login session decided from the authentication by the route).
+ */
+export function creationAgentQuota(raw: unknown, creator: { isRoot: boolean; administrator?: boolean }): AgentQuota {
+  let agentQuota: AgentQuota;
+  try {
+    agentQuota = raw === undefined ? {} : admissibleAgentQuota(raw);
+    const raised = agentQuotaRaises({}, agentQuota);
+    if (raised.length > 0 && !creator.isRoot && creator.administrator !== true) throw quotaRaiseNeedsAdministrator(raised);
+  } catch (e) {
+    throw warrantQuotaError(e);
+  }
+  return agentQuota;
+}
+
 const err = (status: number, code: string, message: string) => new WarrantError(status, code, message);
+
+/**
+ * Delta v2 section 3.2: a requested Agent life only ever SHORTENS it. The bound
+ * is the Warrant's own limit, or the board default (24 h) when the Warrant has
+ * none; the Agent lives the lesser of that bound and the request. (Verifier
+ * V-53 B1: a Warrant without a limit must never let a request lengthen an
+ * Agent's life past the default, for any role.)
+ */
+export function shortestAge(warrantHours: number | undefined, requestedHours: number | undefined): number | undefined {
+  if (requestedHours === undefined) return warrantHours;
+  const bound = warrantHours ?? AGENT_CREDENTIAL_DEFAULT_MAX_AGE_HOURS;
+  return Math.min(bound, requestedHours);
+}
 
 export type AnchorType = 'task' | 'phase' | 'project';
 
@@ -107,6 +156,8 @@ export interface WarrantRecord {
   agentMaxAgeHours: number | null;
   maxConcurrent: number | null;
   maxTotal: number | null;
+  /** F7-QUOTA: the limits an Agent minted under this Warrant takes when it has no override of its own. */
+  agentQuota: AgentQuota;
   mintedTotal: number;
   liveMinted: number;
   suspendedReason: string | null;
@@ -141,6 +192,7 @@ function mapWarrant(row: any, anchors: any[], liveMinted: number): WarrantRecord
     agentMaxAgeHours: row.agent_max_age_hours === null || row.agent_max_age_hours === undefined ? null : Number(row.agent_max_age_hours),
     maxConcurrent: row.max_concurrent === null || row.max_concurrent === undefined ? null : Number(row.max_concurrent),
     maxTotal: row.max_total === null || row.max_total === undefined ? null : Number(row.max_total),
+    agentQuota: storedAgentQuota(row.agent_quota),
     mintedTotal: Number(row.minted_total ?? 0),
     liveMinted,
     suspendedReason: row.suspended_reason ?? null,
@@ -276,7 +328,8 @@ export class WarrantService {
     agentMaxAgeHours?: unknown;
     maxConcurrent?: unknown;
     maxTotal?: unknown;
-  }, creator: { principalId: string; isRoot: boolean; sessionScopes?: string[] | null; stepUp: { tokenId: string; method: string } | null }, _actor: AuditActor) {
+    agentQuota?: unknown;
+  }, creator: { principalId: string; isRoot: boolean; administrator?: boolean; sessionScopes?: string[] | null; stepUp: { tokenId: string; method: string } | null }, _actor: AuditActor) {
     const name = typeof input.name === 'string' ? input.name.trim() : '';
     if (!name || name.length > 120) throw err(422, 'INVALID_WARRANT_VALUE', 'name must be a non-empty string of at most 120 characters');
     const description = typeof input.description === 'string' ? input.description : '';
@@ -333,9 +386,10 @@ export class WarrantService {
       if (problem) throw err(403, 'CEILING_EXCEEDS_CREATOR', problem.creatorMessage);
     }
     const agentMaxAgeHours = authority.intOrNull(input.agentMaxAgeHours, 'agentMaxAgeHours', 168);
+    const agentQuota = creationAgentQuota(input.agentQuota, creator);
 
     return { name, description, anchors, expiresAt, hasProfile, ceilingProfileVersionId, ceilingRulesForCheck,
-      ceilingScopes, transportPin, agentMaxAgeHours, maxConcurrent, maxTotal };
+      ceilingScopes, transportPin, agentMaxAgeHours, maxConcurrent, maxTotal, agentQuota };
   }
 
   /**
@@ -411,7 +465,12 @@ export class WarrantService {
       ceilingProfileVersionId = String(profile.rows[0].published_version_id);
       ceilingRulesForCheck = await this.rulesOfVersion(ceilingProfileVersionId);
     } else {
-      ceilingRulesForCheck = validateRules(input.ceilingRules);
+      try {
+        ceilingRulesForCheck = validateRules(input.ceilingRules);
+      } catch (e) {
+        if (e instanceof AccessProfileError) throw err(e.status, e.code, e.message);
+        throw e;
+      }
     }
     let ceilingScopes: string[] | null = null;
     if (input.ceilingScopes !== undefined && input.ceilingScopes !== null) {
@@ -492,11 +551,12 @@ export class WarrantService {
     agentMaxAgeHours?: unknown;
     maxConcurrent?: unknown;
     maxTotal?: unknown;
-  }, creator: { principalId: string; isRoot: boolean; sessionScopes?: string[] | null; stepUp: { tokenId: string; method: string } | null;
+    agentQuota?: unknown;
+  }, creator: { principalId: string; isRoot: boolean; administrator?: boolean; sessionScopes?: string[] | null; stepUp: { tokenId: string; method: string } | null;
     /** Extra ledger fields on the warrant.create audit row (the decision of an approved warrant.create change, E325 section 7.1). */
     auditMetadata?: Record<string, unknown> }, actor: AuditActor, transactionClient?: PoolClient): Promise<WarrantRecord> {
     let { name, description, anchors, expiresAt, hasProfile, ceilingProfileVersionId, ceilingRulesForCheck,
-      ceilingScopes, transportPin, agentMaxAgeHours, maxConcurrent, maxTotal } = await this.prepareCreate(input, creator, actor);
+      ceilingScopes, transportPin, agentMaxAgeHours, maxConcurrent, maxTotal, agentQuota } = await this.prepareCreate(input, creator, actor);
     const client = transactionClient ?? await pool.connect();
     try {
       if (!transactionClient) await client.query('BEGIN');
@@ -515,14 +575,14 @@ export class WarrantService {
         `INSERT INTO warrants
            (name, description, holder_principal_id, created_by_principal_id,
             ceiling_profile_version_id, ceiling_rules, ceiling_scopes, expires_at,
-            transport_pin, agent_max_age_hours, max_concurrent, max_total)
-         VALUES ($1, $2, $3, $4, $5, NULL, $6::jsonb, $7, $8, $9, $10, $11)
+            transport_pin, agent_max_age_hours, max_concurrent, max_total, agent_quota)
+         VALUES ($1, $2, $3, $4, $5, NULL, $6::jsonb, $7, $8, $9, $10, $11, $12::jsonb)
          RETURNING id`,
         [
           name, description, input.holderPrincipalId, creator.principalId,
           ceilingProfileVersionId,
           ceilingScopes ? JSON.stringify(ceilingScopes) : null,
-          expiresAt, transportPin, agentMaxAgeHours, maxConcurrent, maxTotal,
+          expiresAt, transportPin, agentMaxAgeHours, maxConcurrent, maxTotal, JSON.stringify(agentQuota),
         ],
       );
       const warrantId = String(created.rows[0].id);
@@ -543,6 +603,7 @@ export class WarrantService {
           holderPrincipalId: input.holderPrincipalId, anchors,
           ceilingProfileVersionId, ceilingScopes, expiresAt: expiresAt?.toISOString() ?? null,
           transportPin, maxConcurrent, maxTotal, stepUp: creator.stepUp,
+          ...(Object.keys(agentQuota).length > 0 ? { agentQuota } : {}),
           chain: await auditChainFor(client, String(input.holderPrincipalId)),
           ...(creator.auditMetadata ?? {}),
         },
@@ -837,14 +898,19 @@ export class WarrantService {
     // this design's whole delivery model is the latter. It runs on the
     // WARRANT'S client, inside the warrant's transaction, so a surface retired
     // concurrently cannot slip between the check and the write.
-    await assertGovernableSurfaceSelectors(rules, client, actor);
-    // The project-bounded half of the same closure, on the WARRANT'S client for
-    // two reasons: `AccessProfileService.createVersion` is not on this path
-    // (regression `3b9ff322` is the type case for what one missed write surface
-    // costs), so the sibling validator is called at both coordinates or the
-    // closure is not one; and the `FOR KEY SHARE` lock it takes must be held by
-    // the transaction that writes the rule, not by a stray connection.
-    await assertProjectBoundedSelectors(rules, client);
+    try {
+      await assertGovernableSurfaceSelectors(rules, client, actor);
+      // The project-bounded half of the same closure, on the WARRANT'S client for
+      // two reasons: `AccessProfileService.createVersion` is not on this path
+      // (regression `3b9ff322` is the type case for what one missed write surface
+      // costs), so the sibling validator is called at both coordinates or the
+      // closure is not one; and the `FOR KEY SHARE` lock it takes must be held by
+      // the transaction that writes the rule, not by a stray connection.
+      await assertProjectBoundedSelectors(rules, client);
+    } catch (e) {
+      if (e instanceof AccessProfileError) throw err(e.status, e.code, e.message);
+      throw e;
+    }
 
     const suffix = randomUUID().slice(0, 8);
     const profileName = `Warrant ceiling — ${warrantName}`.slice(0, 100) + ` (${suffix})`;
@@ -995,14 +1061,37 @@ export class WarrantService {
     authority: MintAuthorityRequest;
     role?: 'implementer' | 'verifier' | 'shepherd';
     label?: string | null;
+    /** Delta v2 section 3.2: a requested Agent life; it only ever shortens the Warrant's. */
+    maxAgeHours?: number;
   }, actor: AuditActor): Promise<MintedAgentPack> {
+    // TRM Shepherd execution delta v2 section 3.2: the role named, or the one
+    // `normalizeMintRole` derives, decides the shepherd conditions below.
+    const shepherdMint = mintRoleIsShepherd(input.role, input.authority.scopes);
     // Selection happens OUTSIDE the lock; every fact that matters is
     // re-validated under the lock below.
+    // RB3 (§8.3, §18 row 17): when the Task role names a Warrant, mint MUST
+    // honor THAT Warrant, refuse a different Warrant, and NEVER fall back to
+    // Auto silently (including when the named Warrant is revoked/suspended/expired).
+    const lookupRole = input.role ?? (
+      input.authority.scopes.includes('tasks:verify')
+        ? 'verifier'
+        : (shepherdMint ? 'shepherd' : 'implementer')
+    );
+    const roleNamedWarrantId = await rolePermissionService.getNamedRoleWarrantId(pool, input.targetTaskId, lookupRole);
     let warrantId = input.warrantId ?? null;
     if (warrantId && !UUID_PATTERN.test(warrantId)) {
       throw err(404, 'WARRANT_NOT_FOUND', 'No such warrant');
     }
-    if (!warrantId) {
+    if (roleNamedWarrantId) {
+      if (warrantId && warrantId.toLowerCase() !== roleNamedWarrantId) {
+        throw err(
+          409,
+          'ROLE_WARRANT_MISMATCH',
+          `the ${lookupRole} role on this Task names a specific Warrant; minting under a different Warrant is refused (§8.3)`,
+        );
+      }
+      warrantId = roleNamedWarrantId;
+    } else if (!warrantId) {
       const candidates = await this.candidateWarrantIds(input.actingPrincipalId, input.targetTaskId);
       if (candidates.length === 0) {
         throw err(409, 'NO_CONTAINING_WARRANT', 'no live warrant of this holder contains the target task (§6.3)');
@@ -1018,11 +1107,37 @@ export class WarrantService {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      // F7-QUOTA S3 (design 3.2, C2; V-200 lock order): lock the minting
+      // Connector's own principal row FIRST inside the transaction, BEFORE
+      // reading `quotaResolver.limit(..., 'run_daily', client)` and BEFORE the
+      // Warrant row lock below (one lock order, no deadlock against the Warrant
+      // path or QuotaOverrideService), so override writes and sibling mints
+      // under different Warrants serialize cleanly without read-then-lock skew.
+      // FOR NO KEY UPDATE preserves mutual exclusion between lockers without
+      // blocking foreign-key inserts referencing that principal.
+      await client.query('SELECT 1 FROM principals WHERE id = $1::uuid FOR NO KEY UPDATE', [input.actingPrincipalId]);
+      if ((await quotaResolver.limit(input.actingPrincipalId, 'run_daily', client)).limit !== null) {
+        const runs = await runDailyStanding(input.actingPrincipalId, client);
+        if (runs.exceeded) {
+          recordQuotaRefusal('run_daily', 'RUN_RATE_EXCEEDED');
+          throw new WarrantError(429, 'RUN_RATE_EXCEEDED',
+            `this Connector has minted ${runs.used} Agents in the last 24 hours, its run_daily limit (${String(runs.limit.limit)}, ${runs.limit.source}); work already running is not stopped`,
+            runDailyRefusalDetail(runs));
+        }
+      }
       // AZ-33b/T18: the row lock serializes mint-vs-revoke and sibling
       // mints; cap counting below happens under this lock.
       const locked = await client.query(`SELECT * FROM warrants WHERE id = $1 FOR UPDATE`, [warrantId]);
       if (locked.rows.length === 0) throw err(404, 'WARRANT_NOT_FOUND', 'No such warrant');
       const warrant = locked.rows[0];
+      const liveRoleNamedWarrantId = await rolePermissionService.getNamedRoleWarrantId(client, input.targetTaskId, lookupRole);
+      if (liveRoleNamedWarrantId && liveRoleNamedWarrantId !== String(warrant.id).toLowerCase()) {
+        throw err(
+          409,
+          'ROLE_WARRANT_MISMATCH',
+          `the ${lookupRole} role on this Task names a specific Warrant; minting under a different Warrant is refused (§8.3)`,
+        );
+      }
 
       if (warrant.status === 'revoked') throw err(409, 'WARRANT_REVOKED', 'this warrant is revoked (§6.4): no new mints');
       if (warrant.status === 'expired') throw err(409, 'WARRANT_EXPIRED', 'this warrant is expired (§6.2): expiry is one-way');
@@ -1041,10 +1156,30 @@ export class WarrantService {
         // missing one.
         throw err(404, 'WARRANT_NOT_FOUND', 'No such warrant');
       }
+      // Delta v2 section 3.2 condition 3: a shepherd Agent's Warrant is held by
+      // the minter itself, never by its parent Account (the same concealment).
+      if (shepherdMint && holderId !== input.actingPrincipalId) {
+        throw err(404, 'WARRANT_NOT_FOUND', 'No such warrant');
+      }
 
       // Containment (T4): the named target inside the anchor union.
       if (!(await this.anchorsContainTask(client, String(warrant.id), input.targetTaskId))) {
         throw err(409, 'ANCHOR_CONTAINMENT_FAILED', 'the target task lies outside this warrant\'s anchor union (§6.3, T4)');
+      }
+      if (shepherdMint) {
+        // Delta v2 section 3.2 condition 4: the minter is a live Connector.
+        const minter = actingRow.rows[0];
+        const minterLive = await client.query(
+          `SELECT 1 FROM principals WHERE id = $1 AND kind = 'service' AND status = 'active'`, [input.actingPrincipalId]);
+        if (!minter || minterLive.rows.length === 0) {
+          throw err(422, 'SHEPHERD_MINTER_NOT_CONNECTOR', 'a shepherd Agent is minted by a live Connector');
+        }
+        // Condition 2: the minter is the Task's CURRENT Shepherd, read in this transaction.
+        const shepherd = await client.query(
+          'SELECT shepherd_principal_id FROM tasks WHERE id = $1 FOR SHARE', [input.targetTaskId]);
+        if (String(shepherd.rows[0]?.shepherd_principal_id ?? '') !== input.actingPrincipalId) {
+          throw err(409, 'NOT_THE_SHEPHERD', 'only the Task\'s current Shepherd mints its shepherd Agent');
+        }
       }
 
       // Creator live-cap (AZ-31a): failure AUTO-SUSPENDS loudly and refuses.
@@ -1076,11 +1211,34 @@ export class WarrantService {
         throw err(403, 'CEILING_EXCEEDED',
           `requested object authority exceeds the warrant ceiling (§6.2): ${JSON.stringify(requestedCheck.failing)}`);
       }
-      const scopeCheck = scopesWithin(parseJsonColumn<string[]>(warrant.ceiling_scopes), input.authority.scopes);
+      const rawCeilingScopes = parseJsonColumn<string[]>(warrant.ceiling_scopes);
+      // Delta v2 section 3.2 condition 5: for a shepherd Agent the Warrant's
+      // scope ceiling must name tasks:shepherd; a NULL ceiling (which
+      // `scopesWithin` treats as unbounded) is refused for this role only.
+      if (shepherdMint && (rawCeilingScopes === null || !Array.isArray(rawCeilingScopes)
+        || !rawCeilingScopes.includes('tasks:shepherd'))) {
+        throw err(403, 'SHEPHERD_WARRANT_SCOPE_REQUIRED', 'a shepherd Agent needs a Warrant whose scope ceiling names tasks:shepherd');
+      }
+      const cutoverRow = await client.query<{ cutover_at: string | null }>(
+        `SELECT COALESCE((SELECT executed_at FROM schema_migrations WHERE name = '214_task_role_model.sql' LIMIT 1), clock_timestamp())::text AS cutover_at`,
+      );
+      const cutoverMs = cutoverRow.rows[0]?.cutover_at ? new Date(cutoverRow.rows[0].cutover_at).getTime() : Date.now();
+      const warrantCreatedMs = warrant.created_at ? new Date(warrant.created_at).getTime() : cutoverMs;
+      const allowGrandfatheredWriteVerifier = warrant.status === 'active'
+        && warrantCreatedMs < cutoverMs
+        && Array.isArray(rawCeilingScopes)
+        && rawCeilingScopes.includes('tasks:write')
+        && !rawCeilingScopes.includes('tasks:verify');
+      const effectiveCeilingScopes = rawCeilingScopes === null
+        ? null
+        : (input.role === 'verifier' && allowGrandfatheredWriteVerifier
+          ? [...new Set([...rawCeilingScopes, 'tasks:verify'])]
+          : rawCeilingScopes);
+      const scopeCheck = scopesWithin(effectiveCeilingScopes, input.authority.scopes);
       if (!scopeCheck.within) {
         throw err(403, 'CEILING_EXCEEDED', `requested scopes exceed the warrant scope ceiling: ${scopeCheck.exceeding.join(', ')}`);
       }
-      const mintRole = normalizeMintRole(input.role, input.authority.scopes);
+      const mintRole = normalizeMintRole(input.role, input.authority.scopes, { allowGrandfatheredWriteVerifier });
       const chain = await delegationService.resolveChain(input.actingPrincipalId, client);
       if (!chain.alive) throw err(409, 'REQUESTER_CHAIN_DEAD', 'mint requester chain is not live');
       const assigner: AuthorizationActor = {
@@ -1107,21 +1265,26 @@ export class WarrantService {
       // The full shared validation (§8.1): requester live, task mintable,
       // writer slot, mint-time ⊆ against the requester's CURRENT authority.
       await agentMintService.assertRequesterLive(input.actingPrincipalId, null);
-      await agentMintService.assertTaskMintable(client, input.targetTaskId);
-      await agentMintService.assertWriterSlotFree(client, input.targetTaskId, input.authority.scopes, input.role);
+      await agentMintService.assertTaskMintable(client, input.targetTaskId, {
+        role: mintRole,
+        actor: { ...assigner, scopes: input.actingCredentialScopes },
+        warrantId: String(warrant.id),
+      });
+      await agentMintService.assertWriterSlotFree(client, input.targetTaskId, input.authority.scopes, input.role ?? null, { allowGrandfatheredWriteVerifier });
       agentMintService.assertScopesWithinEffective(input.actingCredentialScopes, input.authority.scopes);
       await agentMintService.assertObjectAuthorityCovers(input.actingPrincipalId, input.authority.rules, client);
 
       const pack = await agentMintService.executeMint(client, {
         targetTaskId: input.targetTaskId,
         authority: input.authority,
-        role: input.role,
+        role: input.role ?? null,
+        allowGrandfatheredWriteVerifier,
         // AZ-RT5: the parent is ALWAYS the acting credential's principal,
         // never the warrant holder.
         parentPrincipalId: input.actingPrincipalId,
         mintedUnderWarrantId: String(warrant.id),
         transport: warrant.transport_pin,
-        maxAgeHours: warrant.agent_max_age_hours ? Number(warrant.agent_max_age_hours) : undefined,
+        maxAgeHours: shortestAge(warrant.agent_max_age_hours ? Number(warrant.agent_max_age_hours) : undefined, input.maxAgeHours),
         label: input.label ?? null,
       }, actor);
       await client.query('UPDATE warrants SET minted_total = minted_total + 1, updated_at = NOW() WHERE id = $1', [warrant.id]);

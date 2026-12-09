@@ -1,7 +1,12 @@
 import { resourceAccountControl } from './AccountControlService';
 import type { TaskActor } from './TaskHistoryService';
 import { ForbiddenFault, ProjectTargetNotFoundFault } from '../utils/httpErrors';
-import { isReportsProjectAccessEnabled } from './AuthorizationService';
+import { authorizationService, isReportsProjectAccessEnabled, type AuthorizationActor } from './AuthorizationService';
+import { admittedBy, authorizationRepository, type AuthorizationListScope } from './AuthorizationRepository';
+import { boundAgentContextIsLive, delegationService } from './DelegationService';
+import { resolveActorRole } from '../utils/taskAutomationRole';
+import { scopesForRole } from '../utils/identityScopes';
+import { ROOT_SCOPE, scopesSatisfy } from '../utils/scopeMap';
 import type { AuthorizedProjectTarget } from '../middleware/sharedAuthorization';
 import { auditService, type AuditActor } from './AuditService';
 import { blueprintProvenanceOf, type BlueprintProvenanceFields } from '../utils/blueprintProvenance';
@@ -15,6 +20,7 @@ import { SUPERSEDES_REPORT_METADATA_KEY } from '../utils/reportSupersession';
 import { feedEventService, feedActorFields, type FeedActorRef } from './FeedEventService';
 import { creationFeedActor, creationTransactionOf, type CreationWriter } from '../db/creationWriter';
 import { currentGatewayOboContext, gatewayViaSummary } from '../utils/gatewayOboContext';
+import { computeOperationDigest, gatewayConfirmationService } from './gateway/GatewayConfirmationService';
 
 /** One Report as the bounded Task Report context sees it: metadata, no body. */
 export interface ReportContextRow {
@@ -129,6 +135,62 @@ export interface ReportListOptions {
   status?: 'active' | 'archived';
   /** Opt-in: include archived rows in the default (no status filter) listing. */
   include_archived?: boolean;
+  /**
+   * E1191 (S-PERF-REPORTS): `'summary'` leaves the Report BODY (`content`) out
+   * of every list item: the dashboard's Reports index shows the title and the
+   * summary, and a page of ten full bodies was most of its payload. The point
+   * read (`GET /reports/:id`) is unchanged and always carries the body.
+   */
+  fields?: 'summary';
+}
+
+/**
+ * THE LIST'S VISIBILITY, DECIDED IN THE QUERY (E1191, S-PERF-REPORTS).
+ *
+ * `conjunct` appends its parameters to `params` and returns ONE SQL conjunct
+ * over the Report row aliased `r`; the COUNT and the page both carry it, so
+ * the total and the page are decided by one predicate in one place, instead
+ * of reading every matching Report's id into Node, authorizing the whole set
+ * and binding it back as a 3,000-element `ANY()` on every page and every
+ * "Load more". `executor` is what the COUNT and the page run on
+ * (`ReportVisibility.reportRead`: read only, JIT off, row 2086773).
+ */
+export interface ReportRestoreActor {
+  principalId?: string | null;
+  handle: string;
+  authMethod?: AuditActor['authMethod'];
+  credentialId?: string | null;
+  sessionId?: string;
+  authorization?: AuthorizationActor;
+  legacyDashboard?: boolean;
+}
+
+export interface ReportRestoreReader {
+  principalId: string;
+  kind: string;
+  handle: string;
+  displayName: string | null;
+  role: string | null;
+  retainedAccessWhileDeleted: boolean;
+}
+
+export type ReportRestoreResult =
+  | { status: 'not-found' | 'concealed' | 'forbidden' | 'not-deleted' }
+  | {
+    status: 'restored';
+    report: Report;
+    readers: ReportRestoreReader[];
+    readAccess: {
+      visibility: string;
+      projectId: string | null;
+      totalCount: number;
+      regainedCount: number;
+    };
+  };
+
+export interface ReportListVisibility {
+  conjunct(params: unknown[]): string;
+  executor?: { query(text: string, params?: any[]): Promise<{ rows: any[] }> };
 }
 
 export interface ReportCreateData {
@@ -216,6 +278,9 @@ export interface StructuredHandoverReport {
   title: string;
   status: 'active' | 'archived';
   handover: ReportHandover;
+  auto_promoted?: boolean;
+  source_task_id?: string | null;
+  source_outpost_visibility_tier?: string | null;
 }
 
 /**
@@ -340,13 +405,14 @@ export class ReportManager {
    */
   async list(
     opts: ReportListOptions = {},
-    narrowVisibility?: (rows: Array<{
+    narrowVisibility?: ((rows: Array<{
       id: string;
       auto_promoted: boolean;
       source_task_id: string | null;
       source_outpost_visibility_tier: string | null;
-    }>) => Promise<Array<{ id: string }>>,
+    }>) => Promise<Array<{ id: string }>>) | ReportListVisibility,
   ): Promise<ReportListResult> {
+    const inQuery = typeof narrowVisibility === 'object' ? narrowVisibility : null;
     const limit = Math.min(Math.max(opts.limit || 10, 1), 100);
     const offset = Math.max(opts.offset || 0, 0);
 
@@ -381,6 +447,10 @@ export class ReportManager {
       conditions.push(`r.project_id = $${paramIndex}`);
       params.push(opts.project_id);
       paramIndex++;
+    } else if (!opts.include_archived && opts.status !== 'archived') {
+      conditions.push(
+        `(r.project_id IS NULL OR NOT EXISTS (SELECT 1 FROM projects archived_proj WHERE archived_proj.id = r.project_id AND archived_proj.status = 'archived'))`,
+      );
     }
 
     // Pinned filter
@@ -440,7 +510,11 @@ export class ReportManager {
     // source page afterwards strands readable rows beyond hidden candidates
     // and makes totals describe only one page. Use the caller's shared rule,
     // including source-Task and outpost restrictions, without restating it.
-    if (narrowVisibility) {
+    if (inQuery) {
+      // E1191: the visibility is a conjunct of the COUNT and of the page.
+      conditions.push(inQuery.conjunct(params));
+      paramIndex = params.length + 1;
+    } else if (typeof narrowVisibility === 'function') {
       const candidateWhere = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
       const candidates = await this.pool.query(
         `SELECT r.id, r.auto_promoted, r.source_task_id, r.source_outpost_visibility_tier
@@ -477,8 +551,58 @@ export class ReportManager {
       ? `ORDER BY ${sortColumn} ${sortDirection}, r.id ${sortDirection}`
       : 'ORDER BY r.pinned DESC, r.created_at DESC, r.id DESC';
 
+    const columns = opts.fields === 'summary' ? await this.summaryColumns() : 'r.*';
+    const finish = (rows: any[], total: number): ReportListResult => ({
+      reports: rows.map((row: any) => {
+        const report = this.mapRow(row);
+        if (opts.fields === 'summary') delete (report as Partial<Report>).content;
+        return report;
+      }),
+      total,
+      hasMore: offset + limit < total,
+    });
+
+    if (inQuery) {
+      // E1191 (S-PERF-REPORTS): ONE statement. `matched` evaluates every
+      // filter and the visibility conjunct once (the text match included,
+      // row 2086755: a body is matched once per search), carrying only the
+      // sort keys; the total counts it and the page joins only its own rows
+      // back for the full columns. A page past the end still answers the
+      // total: the count row is kept by the LEFT JOIN with a NULL page row.
+      const pageOrder = orderClause.replace(/\br\./g, 'm.');
+      const outerOrder = orderClause.replace(/\br\./g, 'page.');
+      const result = await (inQuery.executor ?? this.pool).query(
+        `WITH matched AS MATERIALIZED (
+            SELECT r.id, r.pinned, r.created_at, r.updated_at FROM reports r ${whereClause}
+          )
+          SELECT list_total.total AS list_total_count, page.*
+            FROM (SELECT COUNT(*) AS total FROM matched) list_total
+            LEFT JOIN LATERAL (
+              SELECT ${columns}, p.name as project_name,
+                     ap.display_name AS author_actor_display_name,
+                     ap.handle AS author_actor_handle,
+                     gwc.slug AS via_gateway_slug,
+                     gwu.slug AS last_updated_via_gateway_slug
+                FROM matched m
+                JOIN reports r ON r.id = m.id
+                LEFT JOIN projects p ON r.project_id = p.id
+                LEFT JOIN principals ap ON ap.id = r.author_principal_id
+                LEFT JOIN services gwc ON gwc.id = r.via_gateway_service_id
+                LEFT JOIN services gwu ON gwu.id = r.last_updated_via_gateway_service_id
+                ${pageOrder}
+                LIMIT $${paramIndex} OFFSET $${paramIndex + 1}
+            ) page ON TRUE
+           ${outerOrder}`,
+        [...params, limit, offset],
+      );
+      const total = result.rows.length > 0 ? parseInt(result.rows[0].list_total_count, 10) : 0;
+      return finish(result.rows.filter((row: any) => row.id != null), total);
+    }
+
+    const reader = this.pool;
+
     // Get total count
-    const countResult = await this.pool.query(
+    const countResult = await reader.query(
       `SELECT COUNT(*) as total FROM reports r ${whereClause}`,
       params
     );
@@ -486,8 +610,8 @@ export class ReportManager {
 
     // Get paginated results with project name join
     const dataParams = [...params, limit, offset];
-    const dataResult = await this.pool.query(
-      `SELECT r.*, p.name as project_name,
+    const dataResult = await reader.query(
+      `SELECT ${columns}, p.name as project_name,
               ap.display_name AS author_actor_display_name,
               ap.handle AS author_actor_handle,
               gwc.slug AS via_gateway_slug,
@@ -503,13 +627,30 @@ export class ReportManager {
       dataParams
     );
 
-    const reports = dataResult.rows.map((row: any) => this.mapRow(row));
+    return finish(dataResult.rows, total);
+  }
 
-    return {
-      reports,
-      total,
-      hasMore: offset + limit < total,
-    };
+  private summaryColumnList: Promise<string> | null = null;
+
+  /**
+   * Every column of `reports` except the body, as `r.<column>` (E1191). Read
+   * from the catalogue once per process, so a column added later is listed
+   * without anyone remembering this list; only `content` is left out.
+   */
+  private summaryColumns(): Promise<string> {
+    if (!this.summaryColumnList) {
+      this.summaryColumnList = this.pool.query(
+        `SELECT column_name FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'reports' AND column_name <> 'content'
+          ORDER BY ordinal_position`,
+      ).then((result) => {
+        const names = result.rows.map((row: { column_name: string }) => row.column_name);
+        if (!names.includes('id')) throw new Error('REPORTS_COLUMNS_UNREADABLE');
+        return names.map((name: string) => `r.${'"' + name.replace(/"/g, '""') + '"'}`).join(', ');
+      });
+      this.summaryColumnList.catch(() => { this.summaryColumnList = null; });
+    }
+    return this.summaryColumnList;
   }
 
   /**
@@ -617,17 +758,32 @@ export class ReportManager {
   async getStructuredHandoversForTask(
     taskId: string,
     projectId: string,
+    readable: ReportListVisibility | AuthorizationListScope<'report'>,
   ): Promise<{ reports: StructuredHandoverReport[]; omitted: number }> {
-    const result = await this.pool.query(
-      `SELECT id, title, status, handover, COUNT(*) OVER() AS total_count
-       FROM reports
-       WHERE $1::uuid = ANY(task_ids)
-         AND project_id = $2::uuid
-         AND deleted_at IS NULL
-         AND handover IS NOT NULL
-       ORDER BY updated_at DESC, id DESC
+    // Card bb88d00b: when passed ReportListVisibility, all three Report
+    // visibility narrowings (read scope + auto_promoted source task +
+    // assigned-only outpost tier) run in the query on the read executor
+    // before the 50-row window and total_count.
+    const params: unknown[] = [taskId, projectId];
+    const inQuery = 'conjunct' in readable ? readable : null;
+    const alias = inQuery ? 'r' : 'hr';
+    const admitted = inQuery ? inQuery.conjunct(params) : admittedBy(readable as AuthorizationListScope<'report'>, 'hr.id', params);
+    const executor = inQuery?.executor ?? this.pool;
+    const result = await executor.query(
+      `SELECT ${alias}.id, ${alias}.title, ${alias}.status, ${alias}.handover,
+              COALESCE(${alias}.auto_promoted, FALSE) AS auto_promoted,
+              ${alias}.source_task_id::text AS source_task_id,
+              ${alias}.source_outpost_visibility_tier,
+              COUNT(*) OVER() AS total_count
+       FROM reports ${alias}
+       WHERE $1::uuid = ANY(${alias}.task_ids)
+         AND ${alias}.project_id = $2::uuid
+         AND ${alias}.deleted_at IS NULL
+         AND ${alias}.handover IS NOT NULL
+         AND ${admitted}
+       ORDER BY ${alias}.updated_at DESC, ${alias}.id DESC
        LIMIT 50`,
-      [taskId, projectId],
+      params,
     );
     const rows = result.rows;
     return {
@@ -636,6 +792,9 @@ export class ReportManager {
         title: row.title,
         status: row.status === 'archived' ? 'archived' : 'active',
         handover: normalizeReportHandover(row.handover)!,
+        auto_promoted: Boolean(row.auto_promoted),
+        source_task_id: row.source_task_id ?? null,
+        source_outpost_visibility_tier: row.source_outpost_visibility_tier ?? null,
       })),
       omitted: rows.length === 0 ? 0 : Math.max(0, Number(rows[0].total_count) - rows.length),
     };
@@ -681,9 +840,37 @@ export class ReportManager {
     try {
       if (!transaction) await client.query('BEGIN');
       const gwCtx = currentGatewayOboContext();
+      let createdByPrincipalId: string | null = data.author_principal_id || null;
+      let requestSourcePrincipalId: string | null = null;
+      let operationConfirmationId: string | null = null;
+      if (gwCtx) {
+        const digest = computeOperationDigest('report.create', {
+          title: data.title,
+          content: data.content,
+          project_id: data.project_id || null,
+        });
+        const confirmed = await gatewayConfirmationService.consumeMatchingConfirmation(
+          client,
+          gwCtx,
+          'report.create',
+          digest,
+        );
+        requestSourcePrincipalId = gwCtx.subjectAccountId;
+        if (confirmed) {
+          createdByPrincipalId = gwCtx.subjectAccountId;
+          operationConfirmationId = confirmed.confirmationId;
+        } else {
+          createdByPrincipalId = gwCtx.gatewayPrincipalId;
+        }
+      }
       const result = await client.query(
-        `INSERT INTO reports (title, content, content_hash, summary, tags, project_id, task_ids, author, author_actor_id, author_principal_id, origin, visibility, handover, pinned, via_gateway_service_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15)
+        `INSERT INTO reports (
+           title, content, content_hash, summary, tags, project_id, task_ids,
+           author, author_actor_id, author_principal_id, origin, visibility,
+           handover, pinned, via_gateway_service_id,
+           created_by_principal_id, request_source_principal_id, operation_confirmation_id
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18)
          RETURNING id, project_id, author_principal_id`,
         [
           data.title,
@@ -710,6 +897,9 @@ export class ReportManager {
           data.handover == null ? null : JSON.stringify(data.handover),
           data.pinned || false,
           gwCtx?.gatewayServiceId ?? null,
+          createdByPrincipalId,
+          requestSourcePrincipalId,
+          operationConfirmationId,
         ]
       );
       createdId = result.rows[0].id;
@@ -733,7 +923,12 @@ export class ReportManager {
           },
           resourceType: 'report',
           resourceId: createdId,
-          metadata: { origin: data.origin || 'gateway', viaGateway: gatewayViaSummary(gwCtx) },
+          metadata: {
+            origin: data.origin || 'gateway',
+            viaGateway: gatewayViaSummary(gwCtx),
+            createdByPrincipalId,
+            operationConfirmationId,
+          },
         }, client);
       }
       if (!transaction) await client.query('COMMIT');
@@ -809,7 +1004,6 @@ export class ReportManager {
       return existing;
     }
 
-    params.push(id);
     // RH-P3.C1: same-transaction feed emission, riding the status-qualified
     // atomic gate below.
     const client = outer ?? await this.pool.connect();
@@ -833,11 +1027,35 @@ export class ReportManager {
           }
         }
       }
+      let updateConfirmationId: string | null = null;
+      if (gwCtx) {
+        const digest = computeOperationDigest('report.update', {
+          id,
+          title: data.title,
+          content: data.content,
+          summary: data.summary,
+          project_id: data.project_id,
+        });
+        const confirmed = await gatewayConfirmationService.consumeMatchingConfirmation(
+          client,
+          gwCtx,
+          'report.update',
+          digest,
+        );
+        if (confirmed) {
+          updateConfirmationId = confirmed.confirmationId;
+        }
+      }
+      const updateFields = [
+        ...fields,
+        `operation_confirmation_id = COALESCE($${paramIndex}, operation_confirmation_id)`,
+      ];
+      const updateParams = [...params, updateConfirmationId, id];
       result = await client.query(
-        `UPDATE reports SET ${fields.join(', ')}
-         WHERE id = $${paramIndex} AND deleted_at IS NULL AND status = 'active'
+        `UPDATE reports SET ${updateFields.join(', ')}
+         WHERE id = $${paramIndex + 1} AND deleted_at IS NULL AND status = 'active'
          RETURNING project_id, author_principal_id`,
-        params
+        updateParams
       );
       if ((result.rowCount ?? 0) > 0) {
         await feedEventService.emit(client, {
@@ -861,7 +1079,7 @@ export class ReportManager {
             },
             resourceType: 'report',
             resourceId: id,
-            metadata: { viaGateway: gatewayViaSummary(gwCtx) },
+            metadata: { viaGateway: gatewayViaSummary(gwCtx), operationConfirmationId: updateConfirmationId },
           }, client);
         }
       }
@@ -965,6 +1183,336 @@ export class ReportManager {
     }
     console.log('[ReportManager] Unarchived report:', id);
     return this.getById(id);
+  }
+
+  /**
+   * Owner ruling E1375: restore a soft-deleted Report for its owner (author,
+   * account owner, Account behind a Connector/Agent author per E1252) or an
+   * administrator, returning the exact principals who can read it afterwards.
+   */
+  async restore(id: string, actor?: ReportRestoreActor): Promise<ReportRestoreResult> {
+    const client = await this.pool.connect();
+    let oldDeletedAt: unknown = null;
+    let restoredRow: Record<string, any> | null = null;
+    let readers: ReportRestoreReader[] = [];
+    try {
+      await client.query('BEGIN');
+      await client.query('SET LOCAL jit = off');
+      const locked = await client.query(
+        `SELECT id, project_id, author_principal_id, account_owner_principal_id,
+                status, deleted_at, visibility, auto_promoted, source_task_id,
+                source_outpost_visibility_tier
+           FROM reports
+          WHERE id = $1::uuid
+          FOR UPDATE`,
+        [id],
+      );
+      if (locked.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return { status: 'not-found' };
+      }
+      const current = locked.rows[0];
+      let canRestore = false;
+      if (actor?.authorization) {
+        const { from, resource } = authorizationRepository.sqlResource('report');
+        const cond = authorizationService.reportRestoreCondition(actor.authorization, resource, 2);
+        const check = await client.query(
+          `SELECT 1 FROM ${from} WHERE ${resource.id} = $1::uuid AND ${cond.sql} LIMIT 1`,
+          [id, ...cond.params],
+        );
+        canRestore = check.rows.length > 0;
+      } else if (actor?.legacyDashboard === true) {
+        canRestore = true;
+      }
+
+      if (!canRestore) {
+        let readable = current.deleted_at === null;
+        if (!readable && actor?.authorization) {
+          readable = (await authorizationRepository.authorizedIds(actor.authorization, 'report', [id], 'read', client)).has(id);
+        }
+        await client.query('ROLLBACK');
+        return { status: readable ? 'forbidden' : 'concealed' };
+      }
+      if (current.deleted_at === null) {
+        await client.query('ROLLBACK');
+        return { status: 'not-deleted' };
+      }
+
+      oldDeletedAt = current.deleted_at;
+      const updated = await client.query(
+        `UPDATE reports
+            SET deleted_at = NULL, updated_at = NOW()
+          WHERE id = $1::uuid AND deleted_at IS NOT NULL
+          RETURNING id, project_id, author_principal_id, account_owner_principal_id,
+                    status, visibility, auto_promoted, source_task_id, source_outpost_visibility_tier`,
+        [id],
+      );
+      if (updated.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return { status: 'not-deleted' };
+      }
+      const restored = updated.rows[0];
+      restoredRow = restored;
+      const callerIsRoot = Boolean(actor?.authorization?.scopes?.includes(ROOT_SCOPE)) || actor?.legacyDashboard === true;
+      readers = await this.listReportReadersAfterRestore(client, restored, oldDeletedAt, callerIsRoot);
+
+      await feedEventService.emit(client, {
+        name: 'report.updated',
+        objectType: 'report',
+        objectId: id,
+        ...feedActorFields(actor ? { principalId: actor.principalId, handle: actor.handle } : undefined),
+        projectId: restored.project_id ?? null,
+        ownerPrincipalId: this.ownerPrincipalId(restored),
+        payload: { status: restored.status, restored: true },
+      });
+      await auditService.record(
+        {
+          action: 'report.restore',
+          actor: actor
+            ? {
+                principalId: actor.principalId ?? null,
+                handle: actor.handle,
+                authMethod: actor.authMethod ?? 'unknown',
+                credentialId: actor.credentialId ?? null,
+              }
+            : {
+                principalId: null,
+                handle: 'unknown',
+                authMethod: 'unknown',
+                credentialId: null,
+              },
+          resourceType: 'report',
+          resourceId: id,
+          metadata: {
+            projectId: restored.project_id ?? null,
+            status: restored.status,
+            visibility: restored.visibility,
+            readerIds: readers.map((r) => r.principalId),
+            regainedReaderIds: readers.filter((r) => !r.retainedAccessWhileDeleted).map((r) => r.principalId),
+          },
+        },
+        client,
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+
+    const report = await this.getById(id);
+    if (!report) return { status: 'not-found' };
+    const regainedCount = readers.filter((r) => !r.retainedAccessWhileDeleted).length;
+    console.log('[ReportManager] Restored report:', id, 'readers:', readers.length, 'regained:', regainedCount);
+    return {
+      status: 'restored',
+      report,
+      readers,
+      readAccess: {
+        visibility: String(restoredRow?.visibility ?? report.visibility ?? 'default'),
+        projectId: restoredRow?.project_id ? String(restoredRow.project_id) : null,
+        totalCount: readers.length,
+        regainedCount,
+      },
+    };
+  }
+
+  private collectCredentialReadScopes(
+    chain: Awaited<ReturnType<typeof delegationService.resolveChain>>,
+    creds: Array<{ scopes: unknown; narrowed_scopes?: unknown; metadata?: unknown }>,
+    accountRole: string | null,
+  ): { hasReadScope: boolean; scopes: string[] } {
+    const matchingScopes = new Set<string>();
+    let hasReadScope = false;
+    for (const cred of creds) {
+      const forced = delegationService.scopesInForce(chain, cred, accountRole).scopes;
+      if (scopesSatisfy(forced, 'reports:read')) {
+        hasReadScope = true;
+        for (const s of forced) matchingScopes.add(s);
+      }
+    }
+    return { hasReadScope, scopes: [...matchingScopes] };
+  }
+
+  private async listReportReadersAfterRestore(
+    client: PoolClient,
+    restoredRow: Record<string, any>,
+    oldDeletedAt: unknown,
+    callerIsRoot: boolean,
+  ): Promise<ReportRestoreReader[]> {
+    const reportId = String(restoredRow.id);
+    const principalsRes = await client.query(
+      `SELECT p.id::text AS id, p.kind, p.handle, p.display_name, p.role,
+              p.parent_principal_id::text AS parent_principal_id,
+              p.legacy_identity,
+              COALESCE((p.metadata->>'hidden_until_configured')::boolean, false) AS hidden_until_configured
+         FROM principals p
+        WHERE p.kind IN ('human', 'service', 'agent')
+          AND p.status = 'active'
+        ORDER BY p.kind ASC, p.handle ASC, p.id ASC`,
+    );
+    const credsRes = await client.query(
+      `SELECT principal_id::text AS principal_id, scopes, narrowed_scopes, metadata
+         FROM principal_credentials
+        WHERE revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > clock_timestamp())
+          AND (grace_until IS NULL OR grace_until > clock_timestamp())`,
+    );
+    const credsByPrincipal = new Map<string, Array<{ scopes: unknown; narrowed_scopes?: unknown; metadata?: unknown }>>();
+    for (const row of credsRes.rows) {
+      const pid = String(row.principal_id);
+      const list = credsByPrincipal.get(pid) ?? [];
+      list.push(row);
+      credsByPrincipal.set(pid, list);
+    }
+
+    const sourceTaskId = restoredRow.auto_promoted && restoredRow.source_task_id
+      ? String(restoredRow.source_task_id)
+      : null;
+    const assignedOnly = Boolean(
+      restoredRow.auto_promoted
+      && restoredRow.source_outpost_visibility_tier === 'assigned-only'
+      && sourceTaskId,
+    );
+    const assignedPrincipals = new Set<string>();
+    if (assignedOnly && sourceTaskId) {
+      const assignRes = await client.query(
+        `SELECT claimant_principal_id::text AS c, shepherd_principal_id::text AS s, verifier_principal_id::text AS v
+           FROM task_assignments
+          WHERE task_id = $1::uuid`,
+        [sourceTaskId],
+      );
+      for (const row of assignRes.rows) {
+        if (row.c) assignedPrincipals.add(String(row.c));
+        if (row.s) assignedPrincipals.add(String(row.s));
+        if (row.v) assignedPrincipals.add(String(row.v));
+      }
+    }
+
+    const admitted: Array<{ row: Record<string, any>; actor: AuthorizationActor }> = [];
+    for (const row of principalsRes.rows) {
+      if (!callerIsRoot && row.hidden_until_configured === true) continue;
+      const pid = String(row.id);
+      const handle = String(row.handle);
+      const resolvedRole = resolveActorRole({
+        handle,
+        principalRole: row.role ? String(row.role) : null,
+        sessionRole: null,
+      });
+
+      let actor: AuthorizationActor | null = null;
+      let effectiveScopes: string[] = [];
+      if (!row.parent_principal_id && !row.legacy_identity) {
+        if (row.kind === 'human') {
+          effectiveScopes = scopesForRole(resolvedRole);
+        } else {
+          const creds = credsByPrincipal.get(pid) ?? [];
+          if (creds.length === 0) continue;
+          const chain = await delegationService.resolveChain(pid, client);
+          if (!chain.alive) continue;
+          const collected = this.collectCredentialReadScopes(chain, creds, resolvedRole);
+          if (!collected.hasReadScope) continue;
+          effectiveScopes = collected.scopes;
+        }
+        if (!scopesSatisfy(effectiveScopes, 'reports:read')) continue;
+        actor = {
+          principalId: pid,
+          handle,
+          role: resolvedRole,
+          scopes: effectiveScopes,
+          authenticated: true,
+          delegation: null,
+        };
+      } else if (row.parent_principal_id) {
+        const creds = credsByPrincipal.get(pid) ?? [];
+        if (creds.length === 0) continue;
+        const chain = await delegationService.resolveChain(pid, client);
+        if (!chain.alive || !(await boundAgentContextIsLive(chain.links[0], client))) continue;
+        const accountRole = chain.links[chain.links.length - 1]?.role ?? null;
+        const collected = this.collectCredentialReadScopes(chain, creds, accountRole);
+        if (!collected.hasReadScope) continue;
+        effectiveScopes = collected.scopes;
+        actor = {
+          principalId: pid,
+          handle,
+          role: resolvedRole,
+          scopes: [],
+          authenticated: true,
+          delegation: {
+            links: chain.links.map((link) => ({
+              principalId: link.principalId,
+              kind: link.kind,
+              role: link.role,
+              parentPrincipalId: link.parentPrincipalId,
+              boundTaskId: link.boundTaskId,
+              boundTaskRole: link.boundTaskRole,
+              legacyIdentity: link.legacyIdentity,
+              ownExpression: link.ownExpression,
+            })),
+          },
+        };
+      } else {
+        // Legacy rootless identity
+        effectiveScopes = scopesForRole(resolvedRole);
+        if (!scopesSatisfy(effectiveScopes, 'reports:read')) {
+          const creds = credsByPrincipal.get(pid) ?? [];
+          if (creds.length === 0) continue;
+          const chain = await delegationService.resolveChain(pid, client);
+          if (!chain.alive) continue;
+          const collected = this.collectCredentialReadScopes(chain, creds, resolvedRole);
+          if (!collected.hasReadScope) continue;
+          effectiveScopes = collected.scopes;
+        }
+        if (!scopesSatisfy(effectiveScopes, 'reports:read')) continue;
+        actor = {
+          principalId: pid,
+          handle,
+          role: resolvedRole,
+          scopes: effectiveScopes,
+          authenticated: true,
+          delegation: null,
+        };
+      }
+
+      if (!(await authorizationRepository.authorizedIds(actor, 'report', [reportId], 'read', client)).has(reportId)) {
+        continue;
+      }
+      if (sourceTaskId) {
+        if (!(await authorizationRepository.authorizedIds(actor, 'task', [sourceTaskId], 'read', client)).has(sourceTaskId)) {
+          continue;
+        }
+        if (assignedOnly && !scopesSatisfy(effectiveScopes, ROOT_SCOPE) && !assignedPrincipals.has(pid)) {
+          continue;
+        }
+      }
+      admitted.push({ row, actor });
+    }
+
+    const retainedSet = new Set<string>();
+    if (admitted.length > 0 && oldDeletedAt !== null) {
+      await client.query('SAVEPOINT pre_restore_read_check');
+      try {
+        await client.query('UPDATE reports SET deleted_at = $2 WHERE id = $1::uuid', [reportId, oldDeletedAt]);
+        for (const item of admitted) {
+          if ((await authorizationRepository.authorizedIds(item.actor, 'report', [reportId], 'read', client)).has(reportId)) {
+            retainedSet.add(String(item.row.id));
+          }
+        }
+      } finally {
+        await client.query('ROLLBACK TO SAVEPOINT pre_restore_read_check');
+        await client.query('RELEASE SAVEPOINT pre_restore_read_check');
+      }
+    }
+
+    return admitted.map(({ row }) => ({
+      principalId: String(row.id),
+      kind: String(row.kind),
+      handle: String(row.handle),
+      displayName: row.display_name ? String(row.display_name) : null,
+      role: row.role ? String(row.role) : null,
+      retainedAccessWhileDeleted: retainedSet.has(String(row.id)),
+    }));
   }
 
   /**
@@ -1216,7 +1764,9 @@ export class ReportManager {
       // same question about the same population, or one of them is wrong.
       `SELECT id, auto_promoted, source_task_id, source_outpost_visibility_tier
          FROM reports
-        WHERE deleted_at IS NULL AND status = 'active'`,
+        WHERE deleted_at IS NULL
+          AND status = 'active'
+          AND (project_id IS NULL OR NOT EXISTS (SELECT 1 FROM projects archived_proj WHERE archived_proj.id = reports.project_id AND archived_proj.status = 'archived'))`,
     );
     return result.rows.map((row: any) => ({
       id: String(row.id),

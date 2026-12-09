@@ -79,8 +79,7 @@ describe('BlueprintSettings route', () => {
     fetcher.mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.includes('/blueprints/bp-1/versions/1') && init?.method === 'PATCH') {
-        const parsed = JSON.parse(String(init.body)) as { document: BlueprintDocument };
-        currentDoc = parsed.document;
+        currentDoc = JSON.parse(String(init.body)) as BlueprintDocument; // S-BP-SAVE: the PATCH body is the bare document
         patches.push(currentDoc);
         return json({ success: true, blueprint: sampleDetail(currentDoc) });
       }

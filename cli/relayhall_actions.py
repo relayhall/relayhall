@@ -1,7 +1,8 @@
 """`relayhall actions`: the Action Center queue, READ ONLY (owner ruling E467).
 
 For a person's own Connector, or an Agent under it, the board answers with the
-items waiting on the owning Account (Decision, Verify, Stuck, Skill review) as
+items waiting on the owning Account (Decision, Verify, Stuck, Skill review,
+Connector needing adjustment) as
 well as the caller's own; for any other credential, with the caller's own
 items. The server decides what the caller may read: an item whose object the
 caller cannot read arrives as its kind and id only, and this command prints it
@@ -11,7 +12,7 @@ changes anything: acting on an item stays on the board.
 import argparse
 import json
 
-KINDS = ('decision', 'verify', 'stuck', 'skill')
+KINDS = ('decision', 'verify', 'stuck', 'skill', 'adjust')
 ROUTE = '/notifications/actions/owner'
 
 
@@ -50,6 +51,9 @@ def line(item):
     parts = [f'{item.get("kind", "?"):<8} {obj.get("id", "?")}', title]
     if project:
         parts.append(f'proj {project}')
+    counts = (item.get('detail') or {}).get('counts') if item.get('kind') == 'adjust' else None
+    if counts:
+        parts.append(f'{counts.get("total", 0)} to adjust')
     parts += [f'waiting {waited(item.get("waitedSeconds"))}', 'seen' if item.get('seen') else 'unseen', on, str(item.get('href') or '')]
     return '  '.join(parts)
 

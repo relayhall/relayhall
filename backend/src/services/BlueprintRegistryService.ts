@@ -3,10 +3,12 @@ import { pool } from '../db/connection';
 import { authorizationRepository } from './AuthorizationRepository';
 import { authorizationService, type AuthorizationActor, type AuthorizationAction } from './AuthorizationService';
 import { auditService, type AuditActor } from './AuditService';
+import { executionDriftService, type BlueprintDraftNeedsAdjustment } from './ExecutionDriftService';
 import { BlueprintError, blueprintDigests, validateBlueprintDocument, stableBlueprintJson,
   type BlueprintBodyConfiguration, type BlueprintDocument } from '../utils/blueprintDocument';
 import { scopesNamedByDenial, type RequiredScope } from '../utils/scopeMap';
 import { groupOwnershipStandingTest, groupTransferAuditFields, type GroupTransferStanding } from './GroupOwnershipTransfer';
+import { ownerKindOf, type OwnerKind } from '../utils/ownerFacts';
 
 export interface BlueprintReader {
   actor: AuthorizationActor;
@@ -14,6 +16,37 @@ export interface BlueprintReader {
   rootSession: boolean;
 }
 type Queryable = Pick<PoolClient, 'query'>;
+/** One Blueprint draft or review version with role entries that need adjustment (card e8abb985 OL-3). */
+export interface BlueprintDriftHolder {
+  blueprintId: string;
+  key: string;
+  versionId: string;
+  version: number;
+  status: 'draft' | 'review';
+  name: string;
+  marks: BlueprintDraftNeedsAdjustment[];
+}
+async function draftDriftFields(
+  q: Queryable,
+  document: BlueprintDocument,
+  actor: AuthorizationActor,
+): Promise<{
+  needsAdjustment: BlueprintDraftNeedsAdjustment[];
+  needsAdjustmentTruncated?: true;
+  needsAdjustmentRefCap?: number;
+  needsAdjustmentWarning?: string;
+}> {
+  const judgment = await executionDriftService.judgeBlueprintDocumentWithMeta(q, document, actor);
+  return {
+    needsAdjustment: judgment.marks,
+    ...(judgment.truncated ? {
+      needsAdjustmentTruncated: true as const,
+      needsAdjustmentRefCap: judgment.cap,
+      needsAdjustmentWarning: `Blueprint connector drift check evaluated the first ${judgment.cap} of ${judgment.totalRefCount} distinct connector references; remaining references were not checked.`,
+    } : {}),
+  };
+}
+
 export function blueprintScope(caller: BlueprintReader, scope: RequiredScope): boolean {
   return authorizationService.authorizeRoute(caller.actor, scope).allowed;
 }
@@ -27,6 +60,20 @@ export function requireBlueprintScope(caller: BlueprintReader, scope: RequiredSc
     scopesNamedByDenial(scope, decision.denial));
 }
 export function blueprintNotFound(): never { throw new BlueprintError(404, 'BLUEPRINT_NOT_FOUND', 'Blueprint not found'); }
+const BLUEPRINT_OWNER_SELECT = `bp_owner.kind AS owner_kind, COALESCE(NULLIF(BTRIM(bp_owner_group.name), ''), NULLIF(BTRIM(bp_owner.display_name), ''), bp_owner.handle) AS owner_display_name`;
+const BLUEPRINT_OWNER_JOIN = `LEFT JOIN principals bp_owner ON bp_owner.id = b.owner_principal_id LEFT JOIN groups bp_owner_group ON bp_owner_group.id = bp_owner.id AND bp_owner.kind = 'group'`;
+
+function resolveBlueprintOwnerFields(
+  ownerPrincipalId: string | null,
+  row: { owner_kind?: unknown; owner_display_name?: unknown } | undefined,
+): { ownerKind: OwnerKind | null; ownerDisplayName: string | null } {
+  if (!ownerPrincipalId) return { ownerKind: null, ownerDisplayName: null };
+  const rawName = typeof row?.owner_display_name === 'string' ? row.owner_display_name.trim() : '';
+  return {
+    ownerKind: ownerKindOf(row?.owner_kind),
+    ownerDisplayName: rawName || null,
+  };
+}
 async function lineageAccount(principalId: string, queryable: Queryable = pool): Promise<string> {
   const found = await queryable.query(
     `WITH RECURSIVE up AS (
@@ -97,13 +144,38 @@ export class BlueprintRegistryService {
     if (adminIds) return adminIds.has(blueprintId);
     return (await authorizationRepository.authorizedIds(caller.actor, 'blueprint', [blueprintId], 'admin', queryable)).has(blueprintId);
   }
+  /**
+   * Card 1528ae7b: for a READ, an instantiation counts only when its root
+   * Project is one THIS caller may read - the shared Project read predicate
+   * (`listScope`, the one GET /projects narrows by), behind the projects:read
+   * ceiling every Project read rides. An instantiation in a Project the
+   * caller cannot read is ABSENT from `instantiationCount`, `canDelete`,
+   * `deleteBlockedReason` and the `delete` action. The predicate is on
+   * `bi.root_project_id`; its placeholders start at `paramOffset`.
+   *
+   * The delete itself (`delete` below) still counts EVERY instantiation and
+   * refuses with BLUEPRINT_HAS_INSTANTIATIONS, whose message neither names
+   * nor counts them, so a hidden instantiation still blocks the delete.
+   */
+  private instantiationVisibility(caller: BlueprintReader, paramOffset: number): { sql: string; params: unknown[] } {
+    if (!blueprintScope(caller, 'projects:read')) return { sql: 'FALSE', params: [] };
+    const scope = authorizationRepository.listScope(caller.actor, 'project', 'read');
+    const condition = scope.render(paramOffset);
+    return { sql: `bi.root_project_id IN (SELECT ${scope.id} FROM ${scope.from} WHERE ${condition.sql})`, params: condition.params };
+  }
   private async deleteState(
     blueprintId: string,
     publishedVersionId: string | null,
     queryable: Queryable = pool,
+    /** Given for a read: count only instantiations this caller may see. Omitted for the delete act. */
+    viewer?: BlueprintReader,
   ): Promise<{ instantiationCount: number; hasPublishedVersion: boolean }> {
+    const visibility = viewer ? this.instantiationVisibility(viewer, 2) : null;
     const [instRes, pubRes] = await Promise.all([
-      queryable.query('SELECT COUNT(*)::int AS count FROM blueprint_instantiations WHERE blueprint_id = $1', [blueprintId]),
+      queryable.query(
+        `SELECT COUNT(*)::int AS count FROM blueprint_instantiations bi
+          WHERE bi.blueprint_id = $1${visibility ? ` AND ${visibility.sql}` : ''}`,
+        [blueprintId, ...(visibility?.params ?? [])]),
       publishedVersionId !== null
         ? Promise.resolve({ rows: [{ has_published: true }] })
         : queryable.query("SELECT EXISTS (SELECT 1 FROM blueprint_versions WHERE blueprint_id = $1 AND status = 'published') AS has_published", [blueprintId]),
@@ -144,7 +216,7 @@ export class BlueprintRegistryService {
     } else if (version.status !== 'published') {
       const parentRow = (await pool.query('SELECT owner_principal_id::text AS owner_principal_id, published_version_id::text AS published_version_id FROM blueprints WHERE id = $1', [parentId])).rows[0];
       if (parentRow && await this.hasDeleteStanding(parentId, parentRow.owner_principal_id ?? null, caller)) {
-        const state = await this.deleteState(parentId, parentRow.published_version_id ?? null);
+        const state = await this.deleteState(parentId, parentRow.published_version_id ?? null, pool, caller);
         if (!state.hasPublishedVersion && state.instantiationCount === 0) actions.push('delete');
       }
     }
@@ -157,22 +229,26 @@ export class BlueprintRegistryService {
   async list(caller: BlueprintReader): Promise<any[]> {
     const read = blueprintScope(caller, 'blueprints:read');
     if (!read) requireBlueprintScope(caller, 'blueprints:use');
+    const ownerSelect = read ? `, ${BLUEPRINT_OWNER_SELECT}` : '';
+    const ownerJoin = read ? ` ${BLUEPRINT_OWNER_JOIN}` : '';
     const scope = authorizationRepository.listScope(caller.actor, 'blueprint', read ? 'read' : 'use');
     const condition = scope.render(1);
-    const found = await pool.query(`SELECT b.id,b.key,b.published_version_id,b.owner_principal_id,v.version,v.status,v.author_principal_id,v.document,
-      COALESCE((SELECT COUNT(*)::int FROM blueprint_instantiations bi WHERE bi.blueprint_id=b.id),0) AS instantiation_count
-      FROM ${scope.from} JOIN blueprint_versions v ON v.id=b.published_version_id
-      WHERE ${condition.sql} AND v.status='published' ORDER BY b.key`, condition.params);
+    const visible = this.instantiationVisibility(caller, condition.params.length + 1);
+    const found = await pool.query(`SELECT b.id,b.key,b.published_version_id,b.owner_principal_id,v.version,v.status,v.author_principal_id,v.document${ownerSelect},
+      COALESCE((SELECT COUNT(*)::int FROM blueprint_instantiations bi WHERE bi.blueprint_id=b.id AND ${visible.sql}),0) AS instantiation_count
+      FROM ${scope.from}${ownerJoin} JOIN blueprint_versions v ON v.id=b.published_version_id
+      WHERE ${condition.sql} AND v.status='published' ORDER BY b.key`, [...condition.params, ...visible.params]);
     let draftsRows: any[] = [];
     if (read && blueprintScope(caller, 'blueprints:write')) {
       const writable = authorizationRepository.listScope(caller.actor, 'blueprint', 'write');
       const writeCondition = writable.render(1);
-      const drafts = await pool.query(`SELECT b.id,b.key,b.owner_principal_id,v.version,v.status,v.author_principal_id,v.document,
-        COALESCE((SELECT COUNT(*)::int FROM blueprint_instantiations bi WHERE bi.blueprint_id=b.id),0) AS instantiation_count,
+      const draftVisible = this.instantiationVisibility(caller, writeCondition.params.length + 1);
+      const drafts = await pool.query(`SELECT b.id,b.key,b.owner_principal_id,v.version,v.status,v.author_principal_id,v.document${ownerSelect},
+        COALESCE((SELECT COUNT(*)::int FROM blueprint_instantiations bi WHERE bi.blueprint_id=b.id AND ${draftVisible.sql}),0) AS instantiation_count,
         EXISTS (SELECT 1 FROM blueprint_versions pv WHERE pv.blueprint_id=b.id AND pv.status='published') AS has_published
-        FROM ${writable.from}
+        FROM ${writable.from}${ownerJoin}
         JOIN LATERAL (SELECT version,status,author_principal_id,document FROM blueprint_versions WHERE blueprint_id=b.id ORDER BY version DESC LIMIT 1) v ON true
-        WHERE b.published_version_id IS NULL AND ${writeCondition.sql} ORDER BY b.key`, writeCondition.params);
+        WHERE b.published_version_id IS NULL AND ${writeCondition.sql} ORDER BY b.key`, [...writeCondition.params, ...draftVisible.params]);
       draftsRows = drafts.rows;
     }
     const allIds = [...found.rows, ...draftsRows].map(r => String(r.id));
@@ -187,9 +263,18 @@ export class BlueprintRegistryService {
       const deleteBlockedReason = standing ? (hasPublished ? 'published' : instantiationCount > 0 ? 'instantiated' : null) : null;
       return { instantiationCount, canDelete, deleteBlockedReason };
     };
-    const published = found.rows.map(r => ({ id: r.id, key: r.key, version: r.version, status: r.status, ownerPrincipalId: read ? (r.owner_principal_id ?? null) : undefined, authorPrincipalId: read ? r.author_principal_id : undefined, ...deleteMeta(r, true), ...this.describe(r.document), projection: read ? 'read' : 'use' }));
+    const mapRow = (r: any, hasPublished: boolean, projection: 'read' | 'use') => ({
+      id: r.id, key: r.key, version: r.version, status: r.status,
+      ownerPrincipalId: read ? (r.owner_principal_id ?? null) : undefined,
+      ...(read ? resolveBlueprintOwnerFields(r.owner_principal_id ?? null, r) : {}),
+      authorPrincipalId: read ? r.author_principal_id : undefined,
+      ...deleteMeta(r, hasPublished),
+      ...this.describe(r.document),
+      projection,
+    });
+    const published = found.rows.map(r => mapRow(r, true, read ? 'read' : 'use'));
     if (!read || !blueprintScope(caller, 'blueprints:write')) return published;
-    return [...published, ...draftsRows.map(r => ({ id: r.id, key: r.key, version: r.version, status: r.status, ownerPrincipalId: read ? (r.owner_principal_id ?? null) : undefined, authorPrincipalId: read ? r.author_principal_id : undefined, ...deleteMeta(r, Boolean(r.has_published)), ...this.describe(r.document), projection: 'read' }))].sort((a,b) => a.key.localeCompare(b.key));
+    return [...published, ...draftsRows.map(r => mapRow(r, Boolean(r.has_published), 'read'))].sort((a,b) => a.key.localeCompare(b.key));
   }
   describe(document: BlueprintDocument) {
     return { name: document.blueprint.name, summary: document.blueprint.summary, tags: document.blueprint.tags,
@@ -212,9 +297,18 @@ export class BlueprintRegistryService {
     let readDeleteMeta: Record<string, unknown> = {};
     let canDelete = false;
     if (read) {
-      const [standing, state] = await Promise.all([
+      const [standing, state, ownerRow] = await Promise.all([
         this.hasDeleteStanding(parent.id, parent.owner_principal_id ?? null, caller),
-        this.deleteState(parent.id, parent.published_version_id ?? null),
+        this.deleteState(parent.id, parent.published_version_id ?? null, pool, caller),
+        parent.owner_principal_id
+          ? pool.query(
+              `SELECT ${BLUEPRINT_OWNER_SELECT}
+                 FROM principals bp_owner
+                 LEFT JOIN groups bp_owner_group ON bp_owner_group.id = bp_owner.id AND bp_owner.kind = 'group'
+                WHERE bp_owner.id = $1`,
+              [parent.owner_principal_id],
+            ).then((res) => res.rows[0])
+          : Promise.resolve(undefined),
       ]);
       canDelete = standing && !state.hasPublishedVersion && state.instantiationCount === 0;
       const deleteBlockedReason = standing
@@ -222,6 +316,7 @@ export class BlueprintRegistryService {
         : null;
       readDeleteMeta = {
         ownerPrincipalId: parent.owner_principal_id ?? null,
+        ...resolveBlueprintOwnerFields(parent.owner_principal_id ?? null, ownerRow),
         statusNote: row.status_note,
         authorPrincipalId: row.author_principal_id,
         instantiationCount: state.instantiationCount,
@@ -233,7 +328,12 @@ export class BlueprintRegistryService {
     return { id: parent.id, key: parent.key, version: row.version, status: row.status,
       contentSha256: row.content_sha256, identitySha256: row.identity_sha256,
       ...readDeleteMeta,
-      ...this.describe(row.document), projection: read ? 'read' : 'use', availableActions: await this.availableActions(parent.id, row, caller, { canDelete }) };
+      ...this.describe(row.document), projection: read ? 'read' : 'use', availableActions: await this.availableActions(parent.id, row, caller, { canDelete }),
+      // Card e8abb985 OL-2c (design §2.3): a draft or review version is a holder; its role
+      // entries are judged against each Connector's current version, for this reader (C2, C3).
+      ...(row.status === 'draft' || row.status === 'review'
+        ? await draftDriftFields(pool, validateBlueprintDocument(row.document, this.bodyConfiguration), caller.actor)
+        : {}) };
   }
   async versions(identifier: string, caller: BlueprintReader) {
     requireBlueprintScope(caller, 'blueprints:read'); const parent = await this.resolve(identifier, caller, 'read');
@@ -244,23 +344,75 @@ export class BlueprintRegistryService {
     return (await pool.query(`SELECT version,status,status_note,content_sha256,identity_sha256,status_changed_at,author_principal_id
       FROM blueprint_versions WHERE blueprint_id=$1 AND ($2 OR status IN ('published','retired')) ORDER BY version DESC`, [parent.id, drafts])).rows;
   }
-  async save(caller: BlueprintReader, input: unknown, identifier?: string, editVersion?: number) {
-    return this.store(caller,input,identifier,editVersion);
+  /**
+   * Card e8abb985 OL-4 (Amendment 1 A4): `options.transaction` runs the draft
+   * save inside the CALLER's transaction (the bulk remap's all-or-nothing);
+   * without it the save keeps its own transaction, as before.
+   */
+  async save(caller: BlueprintReader, input: unknown, identifier?: string, editVersion?: number, options: { transaction?: PoolClient } = {}) {
+    const validatedOut: { document?: BlueprintDocument } = {};
+    const saved = await this.store(caller, input, identifier, editVersion, undefined, false, options.transaction, validatedOut);
+    // Card e8abb985 OL-2c (V-199): judge the validated/stored document identically to `get`.
+    if (saved.status !== 'draft' || !validatedOut.document) return saved;
+    return { ...saved, ...(await draftDriftFields(options.transaction ?? pool, validatedOut.document, caller.actor)) };
+  }
+  /**
+   * Card e8abb985 OL-3 (design v0.2 §2.3, §5): the draft and review versions
+   * this caller may see - `blueprints:write` and write on the Blueprint, the
+   * rule `get` admits a draft by; `admitted` is the caller's own narrowing, so
+   * an unadmitted Blueprint is neither judged nor counted - each judged against
+   * its Connectors' CURRENT versions for this reader (an unreadable Connector is
+   * not judged at all, C2). The document never leaves the registry: only the
+   * role entries' findings do, with no held value (C3). Entries checked at
+   * setup ({{…}}) are not findings.
+   */
+  async driftHolders(
+    q: Queryable,
+    actor: AuthorizationActor,
+    admitted: (blueprintIds: string[]) => Promise<Set<string>>,
+  ): Promise<BlueprintDriftHolder[]> {
+    if (!authorizationService.authorizeRoute(actor, 'blueprints:write').allowed) return [];
+    const found = await q.query(
+      `SELECT b.id::text AS id, b.key, v.id::text AS version_id, v.version, v.status, v.document
+         FROM blueprint_versions v
+         JOIN blueprints b ON b.id = v.blueprint_id
+        WHERE v.status IN ('draft', 'review')
+        ORDER BY b.key, v.version`,
+    );
+    const allowed = await admitted([...new Set(found.rows.map((r) => String(r.id)))]);
+    const out: BlueprintDriftHolder[] = [];
+    for (const row of found.rows) {
+      if (!allowed.has(String(row.id))) continue;
+      const marks = (await executionDriftService.judgeBlueprintDocument(q, row.document, actor))
+        .filter((m) => !m.checkedAtSetup && m.classes.length > 0);
+      if (marks.length === 0) continue;
+      const name = (row.document as { blueprint?: { name?: unknown } } | null)?.blueprint?.name;
+      out.push({
+        blueprintId: String(row.id),
+        key: String(row.key),
+        versionId: String(row.version_id),
+        version: Number(row.version),
+        status: String(row.status) as 'draft' | 'review',
+        name: typeof name === 'string' && name.length > 0 ? name : String(row.key),
+        marks,
+      });
+    }
+    return out;
   }
   async importDocument(caller: BlueprintReader, input: unknown, rename?: string) {
     // Design 2.2 + BP-FIX: preserves document fields except explicit key rename
     // and server-stamped 'imported' provenance. An imported snapshot reached N in
     // its source history; do not fabricate local predecessor rows or reset N.
-    return this.store(caller,input,undefined,undefined,rename,true);
+    return this.store(caller, input, undefined, undefined, rename, true);
   }
-  private async store(caller: BlueprintReader, input: unknown, identifier?: string, editVersion?: number, rename?: string, importedSnapshot = false) {
+  private async store(caller: BlueprintReader, input: unknown, identifier?: string, editVersion?: number, rename?: string, importedSnapshot = false, transaction?: PoolClient, validatedOut?: { document?: BlueprintDocument }) {
     requireBlueprintScope(caller, 'blueprints:write');
     if (!caller.actor.principalId) throw new BlueprintError(403, 'PRINCIPAL_REQUIRED', 'A resolved Principal is required');
     let document = validateBlueprintDocument(input, this.bodyConfiguration);
     if (rename !== undefined) document = validateBlueprintDocument({ ...document, blueprint: { ...document.blueprint, key: rename } }, this.bodyConfiguration);
-    const client = await pool.connect();
+    const client = transaction ?? await pool.connect(); const owns = !transaction;
     try {
-      await client.query('BEGIN');
+      if (owns) await client.query('BEGIN');
       const stampedProvenance = await resolveBlueprintProvenance(caller, client, importedSnapshot);
       if (document.blueprint.provenance !== stampedProvenance) {
         document = validateBlueprintDocument({ ...document, blueprint: { ...document.blueprint, provenance: stampedProvenance } }, this.bodyConfiguration);
@@ -295,9 +447,10 @@ export class BlueprintRegistryService {
       }
       await auditService.record({ action: importedSnapshot ? 'blueprint.import' : editVersion ? 'blueprint.version.edit' : 'blueprint.version.create', actor: caller.audit,
         resourceType: 'blueprint', resourceId: parent.id, metadata: { version: document.blueprint.version } }, client);
-      await client.query('COMMIT');
+      if (owns) await client.query('COMMIT');
+      if (validatedOut) validatedOut.document = document;
       return { id: parent.id, key: parent.key, ownerPrincipalId: parent.owner_principal_id ?? null, version: document.blueprint.version, status: 'draft', ...digest };
-    } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+    } catch (error) { if (owns) await client.query('ROLLBACK'); throw error; } finally { if (owns) client.release(); }
   }
   async transition(identifier: string, version: number, act: 'submit' | 'withdraw' | 'reject' | 'publish' | 'retire', caller: BlueprintReader, note?: string, options: { transaction?: PoolClient; auditMetadata?: Record<string, unknown> } = {}) {
     if (!caller.actor.principalId) throw new BlueprintError(403,'PRINCIPAL_REQUIRED','A resolved Principal is required');

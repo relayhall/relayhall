@@ -258,6 +258,7 @@ describe('amendment v1.5 (SR-S1 + SR-S2): matchView, groupMatchView and console 
     const { container } = render(<KnowledgePage />);
     await searchFor('rrf_fuse score');
 
+    fireEvent.click(screen.getByRole('radio', { name: 'By source' }));
     const firstGroup = screen.getByRole('region', { name: 'Team notes' });
     expect(within(firstGroup).getByText('Read as: code identifier')).toBeInTheDocument();
     expect(within(firstGroup).getByText('R3')).toBeInTheDocument();

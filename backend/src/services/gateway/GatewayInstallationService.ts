@@ -13,6 +13,7 @@ import {
   type GatewayVerificationMode,
   PROVIDER_PATTERN,
   UUID_PATTERN,
+  assertVerificationModeAllowed,
   normalizeVerifyConfigJson,
   redactVerifyConfigJson,
 } from './GatewaySecurity';
@@ -164,6 +165,7 @@ export class GatewayInstallationService {
       throw new GatewayError(422, 'INVALID_VERIFICATION_MODE',
         `verificationMode must be one of: ${GATEWAY_VERIFICATION_MODES.join(', ')}`);
     }
+    assertVerificationModeAllowed(mode as GatewayVerificationMode);
     const verifyConfigJson = normalizeVerifyConfigJson(input.verifyConfigJson);
 
     const svcRes = await client.query(

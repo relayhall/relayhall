@@ -30,6 +30,8 @@ import { dialKnowledgeSource } from '../services/KnowledgeDialClient';
 import { buildOpenApiSpec } from '../openapi/spec';
 import { requiredScopeFor } from '../utils/scopeMap';
 import { toolByName } from '../mcp/registry';
+import * as mcpRest from '../mcp/rest';
+import { BOARD_SEARCH_INDEX_DEFS } from '../services/KnowledgeBoardStatistics';
 import { delegationService } from '../services/DelegationService';
 
 const query = pool.query as jest.Mock;
@@ -38,7 +40,7 @@ const getCallerGroups = callerGroupIds as jest.Mock;
 const dial = dialKnowledgeSource as jest.Mock;
 
 const BOARD_ID = '00000000-0000-4000-8000-0000000000b0';
-const RB_ID = '9540495c-426d-4864-8d1c-fe54efa922aa';
+const RB_ID = '00000000-0000-4000-8000-0000000000c1';
 const HIDDEN_ID = '33333333-0000-4000-8000-0000000000a3';
 const ACCOUNT_ADMIN = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
 const ACCOUNT_READER = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
@@ -52,7 +54,7 @@ const ASSERTION_KEY = (crypto.generateKeyPairSync('ed25519').privateKey
 const SOURCE = (id: string, slug: string) => ({
   id,
   slug,
-  name: slug === 'relaybrain' ? 'RelayBrain PROD' : `Source ${slug}`,
+  name: slug === 'relaybrain' ? 'RelayBrain Primary' : `Source ${slug}`,
   description: '',
   inProcess: slug === 'board',
 });
@@ -271,7 +273,7 @@ beforeEach(async () => {
         return {
           rows: [{
             id, slug: id === RB_ID ? 'relaybrain' : 'hidden',
-            name: id === RB_ID ? 'RelayBrain PROD' : 'Source hidden',
+            name: id === RB_ID ? 'RelayBrain Primary' : 'Source hidden',
             status: 'published', retired_at: null,
             knowledge_query_endpoint: 'https://rb.example.org/gateway/knowledge/search',
             knowledge_get_endpoint: 'https://rb.example.org/gateway/knowledge/get',
@@ -290,6 +292,59 @@ beforeEach(async () => {
       return { rows: [] };
     }
     if (sql.includes('INSERT INTO knowledge_assertion_jti')) return { rows: [{ jti: String(p[0]) }] };
+    if (sql.includes('pg_extension')) return { rows: [{ has_trgm: true }] };
+    if (sql.includes('FROM pg_class c')) {
+      return {
+        rows: BOARD_SEARCH_INDEX_DEFS.map((def) => ({ name: def.name, valid: true })),
+      };
+    }
+    if (sql.includes('AS total_reports') && sql.includes('AS total_tasks')) {
+      return { rows: [{ total_reports: 8, total_tasks: 14, total_skills: 5 }] };
+    }
+    if (sql.includes('pinned_count') && sql.includes('FROM reports')) {
+      return { rows: [{ active_count: 8, archived_count: 2, pinned_count: 3, searchable_count: 7 }] };
+    }
+    if (sql.includes('todo_count') && sql.includes('FROM tasks')) {
+      return {
+        rows: [{
+          active_count: 14,
+          todo_count: 5,
+          in_progress_count: 3,
+          review_count: 2,
+          completed_count: 3,
+          stuck_count: 1,
+          searchable_count: 14,
+        }],
+      };
+    }
+    if (sql.includes('archived_count') && sql.includes('FROM projects')) {
+      return { rows: [{ active_count: 4, archived_count: 1 }] };
+    }
+    if (sql.includes('COUNT(*)::int AS total_count') && sql.includes('FROM skills')) {
+      return { rows: [{ total_count: 5 }] };
+    }
+    if (sql.includes('WITH readable_board AS')) {
+      if (sql.includes('AS prior_baseline')) {
+        return { rows: [{ prior_baseline: 20, bucket_date: null, new_count: 0 }] };
+      }
+      if (sql.includes('u.kind_key AS key')) {
+        return {
+          rows: [
+            { key: 'task', total_count: 14, window_count: 5 },
+            { key: 'report', total_count: 8, window_count: 3 },
+            { key: 'project', total_count: 4, window_count: 1 },
+          ],
+        };
+      }
+      if (sql.includes('MAX(u.author_id) AS author_id')) {
+        return {
+          rows: [{ key: ACCOUNT_ADMIN, author_id: ACCOUNT_ADMIN, label: 'Admin', total_count: 26, window_count: 9 }],
+        };
+      }
+      return {
+        rows: [{ key: '__unassigned__', label: 'Unassigned', total_count: 26, window_count: 9 }],
+      };
+    }
     return { rows: [] };
   });
 
@@ -330,7 +385,7 @@ describe('GET /knowledge-source-content-statistics/:id — audience & concealmen
         success: true,
         schemaVersion: CONTENT_STATISTICS_SCHEMA,
         sourceId: RB_ID,
-        sourceName: 'RelayBrain PROD',
+        sourceName: 'RelayBrain Primary',
         audience: 'estate',
         supported: true,
         broker: { reachable: true, vaultNotes: { total: 10529 } },
@@ -340,7 +395,7 @@ describe('GET /knowledge-source-content-statistics/:id — audience & concealmen
       const sent = dial.mock.calls[0][0] as { url: string; body: string; headers: Record<string, string> };
       expect(sent.url).toBe('https://rb.example.org/gateway/knowledge/stats');
       expect(sent.headers.authorization).toBe('Bearer channel-secret');
-      expect(JSON.parse(sent.body)).toEqual({ protocol_version: 2, audience: 'estate' });
+      expect(JSON.parse(sent.body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 } });
     }
   });
 
@@ -392,19 +447,62 @@ describe('GET /knowledge-source-content-statistics/:id — audience & concealmen
 });
 
 describe('GET /knowledge-source-content-statistics/:id — degradation & fail-closed validation', () => {
-  it('returns supported: false for inProcess board source, 404, or not_supported without faking zeros', async () => {
-    auth = ADMIN_SESSION;
-    const boardRes = await request(`/knowledge-source-content-statistics/${BOARD_ID}`);
-    expect(boardRes.status).toBe(200);
-    expect(boardRes.body).toEqual({
+  it('returns live board KPIs, created_at growth, and Q8 audience-split pg_trgm searchCoverage for inProcess board source', async () => {
+    auth = SESSION('admin', ACCOUNT_ADMIN, {
+      scopes: ['knowledge-contents:read', 'services:read', 'reports:read', 'tasks:read', 'projects:read', 'skills:read'],
+      authorizationActor: {
+        principalId: ACCOUNT_ADMIN,
+        handle: 'u-admin',
+        role: 'admin',
+        scopes: ['knowledge-contents:read', 'services:read', 'reports:read', 'tasks:read', 'projects:read', 'skills:read'],
+        authenticated: true,
+        delegation: null,
+      },
+    });
+    const estateBoardRes = await request(`/knowledge-source-content-statistics/${BOARD_ID}`);
+    expect(estateBoardRes.status).toBe(200);
+    expect(estateBoardRes.body).toMatchObject({
       success: true,
       schemaVersion: CONTENT_STATISTICS_SCHEMA,
       sourceId: BOARD_ID,
       sourceName: 'Source board',
+      inProcess: true,
       audience: 'estate',
-      supported: false,
+      supported: true,
+      board: {
+        available: true,
+        kpis: {
+          reports: { active: 8, archived: 2, pinned: 3 },
+          tasks: { active: 14, todo: 5, inProgress: 3, review: 2, completed: 3, stuck: 1 },
+          projects: { active: 4, archived: 1 },
+          skills: { total: 5 },
+        },
+        searchCoverage: {
+          engine: 'pg_trgm',
+          extensionInstalled: true,
+          overallCoverageRatio: 1,
+        },
+      },
     });
+    expect(estateBoardRes.body.board.searchCoverage.indexes).toHaveLength(BOARD_SEARCH_INDEX_DEFS.length);
+    expect(estateBoardRes.body.board.growth.facets.noteTypes.map((f: any) => f.key)).toContain('task');
     expect(dial).not.toHaveBeenCalled();
+
+    auth = READER_SESSION;
+    const ownBoardRes = await request(`/knowledge-source-content-statistics/${BOARD_ID}`);
+    expect(ownBoardRes.status).toBe(200);
+    expect(ownBoardRes.body.audience).toBe('own');
+    expect(ownBoardRes.body.board.kpis.reports.archived).toBeUndefined();
+    expect(ownBoardRes.body.board.kpis.projects.archived).toBeUndefined();
+    expect(ownBoardRes.body.board.searchCoverage.indexes).toBeUndefined();
+    expect(ownBoardRes.body.board.searchCoverage.overallCoverageRatio).toBeUndefined();
+    for (const comp of ownBoardRes.body.board.searchCoverage.compartments) {
+      expect(comp.totalActiveCount).toBeUndefined();
+      expect(comp.coverageRatio).toBeUndefined();
+    }
+    expect(dial).not.toHaveBeenCalled();
+
+    auth = ADMIN_SESSION;
 
     dial.mockResolvedValueOnce({ ok: true, status: 404, headers: {}, body: '', peerAddress: '93.184.216.34' });
     const fourOhFour = await request(`/knowledge-source-content-statistics/${RB_ID}`);
@@ -488,9 +586,221 @@ describe('GET /knowledge-source-content-statistics/:id — degradation & fail-cl
   });
 });
 
-describe('OpenAPI & MCP contract parity', () => {
-  it('documents GET /knowledge-source-content-statistics/{id} and exposes relayhall_knowledge_content_statistics_get on introspection plane', () => {
+
+  it('supports native RelayBrain stats_version 2 estate response and falls back cleanly on 400 from legacy sources', async () => {
+    auth = ADMIN_SESSION;
+
+    // 1) Legacy source rejects stats_version: 2 with 400 -> Core retries without stats_version and returns byte-identical estate answer.
+    dial
+      .mockResolvedValueOnce({ ok: true, status: 400, headers: {}, body: JSON.stringify({ error: 'invalid_request' }), peerAddress: '93.184.216.34' })
+      .mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify(ESTATE_ANSWER), peerAddress: '93.184.216.34' });
+    const fallbackRes = await request(`/knowledge-source-content-statistics/${RB_ID}`);
+    expect(fallbackRes.status).toBe(200);
+    expect(dial).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(dial.mock.calls[0][0].body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 } });
+    expect(JSON.parse(dial.mock.calls[1][0].body)).toEqual({ protocol_version: 2, stats_version: 2, audience: 'estate' });
+    expect(fallbackRes.body.broker).toEqual(ESTATE_ANSWER.broker);
+    expect(fallbackRes.body.native).toBeUndefined();
+
+    // 2) Standalone RelayBrain native stats_version: 2 payload with broker.reachable: false
+    dial.mockReset();
+    const nativePayload = {
+      protocol_version: 2,
+      stats_version: 2,
+      audience: 'estate',
+      broker: { reachable: false, asOf: null },
+      native: {
+        available: true,
+        notes: {
+          total: 24,
+          mocs: 3,
+          documents: 5,
+          links: 19,
+          orphans: 2,
+          byTier: { shared: 12, public: 2, groups: 4, projects: 3, personal: 3 },
+        },
+        vectors: {
+          available: true,
+          activeGeneration: 'gen-1',
+          modelId: 'bge-m3',
+          dimensions: 1024,
+          indexedItems: 24,
+          chunks: 88,
+          projections: 24,
+        },
+        storage: { casObjects: 5, casBytes: 1048576 },
+      },
+      digestion: { available: true, digested: 5, working: 0, reviewPaused: 0, failed: 0 },
+    };
+    dial.mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify(nativePayload), peerAddress: '93.184.216.34' });
+    const nativeRes = await request(`/knowledge-source-content-statistics/${RB_ID}`);
+    expect(nativeRes.status).toBe(200);
+    expect(nativeRes.body.native).toEqual(nativePayload.native);
+    expect(nativeRes.body.broker).toEqual({ reachable: false, asOf: null });
+  });
+
+describe('E1126 — RelayBrain e5c454f3 exact stats_version: 2 answers (stats_door._handle_estate_v2 / _handle_own_v2)', () => {
+  // Byte-for-byte the JSON RelayBrain's turnkey PG estate emits (json.dumps(..., separators=(",", ":"))),
+  // as pinned by fix-e1126-rb in RelayBrain tests/test_stats_door.py StatsV2ContractTests (#484): the
+  // keyword-only estate answer is exactly the 401 bytes the clean-room gateway logged and Core rejected.
+  const RB_V2_ESTATE_BODY = '{"protocol_version":2,"stats_version":2,"audience":"estate","nativeStore":{"available":true,'
+    + '"asOf":"2026-11-29T03:30:55Z","notes":4,"mocs":1,"documents":2,"wikilinkEdges":3,"compartments":9,'
+    + '"vectors":{"activeGeneration":false,"dimensions":null,"metric":null,"indexed":false,"projectionsCount":0,"coverageRatio":0.0}},'
+    + '"digestion":{"available":true,"working":1,"digested":2,"reviewPaused":0,"failed":0}}';
+  const RB_V2_ESTATE_VECTORS_BODY = '{"protocol_version":2,"stats_version":2,"audience":"estate","nativeStore":{"available":true,'
+    + '"asOf":"2026-11-29T03:30:55Z","notes":24,"mocs":3,"documents":5,"wikilinkEdges":19,"compartments":9,'
+    + '"vectors":{"activeGeneration":true,"dimensions":1024,"metric":"cosine","indexed":true,"projectionsCount":12,"coverageRatio":0.75}},'
+    + '"digestion":{"available":true,"working":1,"digested":4,"reviewPaused":0,"failed":0}}';
+  const RB_V2_ESTATE_NO_PG_BODY = '{"protocol_version":2,"stats_version":2,"audience":"estate","nativeStore":{"available":false},'
+    + '"digestion":{"available":true,"working":3,"digested":3,"reviewPaused":1,"failed":1}}';
+  const RB_V2_ESTATE_NO_PG_NO_DIGEST_BODY = '{"protocol_version":2,"stats_version":2,"audience":"estate",'
+    + '"nativeStore":{"available":false},"digestion":{"available":false}}';
+  const RB_V2_OWN_BODY = '{"protocol_version":2,"stats_version":2,"audience":"own","indexComplete":true,'
+    + '"indexUpdatedAt":"2026-11-29T03:20:01Z","readable":{"notes":5,"mocs":1,"documents":2,"wikilinkEdges":3,"orphans":1,'
+    + '"byTier":{"note":2,"moc":1,"document":2}},"digestion":{"available":true,"working":0,"digested":2,"reviewPaused":0,"failed":0}}';
+  const RB_V2_OWN_EMPTY_BODY = '{"protocol_version":2,"stats_version":2,"audience":"own","indexComplete":true,"indexUpdatedAt":null,'
+    + '"readable":{"notes":0,"mocs":0,"documents":0,"wikilinkEdges":0,"orphans":0,"byTier":{}},'
+    + '"digestion":{"available":true,"working":0,"digested":0,"reviewPaused":0,"failed":0}}';
+  const answer = (body: string, status = 200) => ({ ok: true, status, headers: {}, body, peerAddress: '93.184.216.34' });
+
+  it('accepts the exact turnkey estate answer (no broker block) as native stats instead of 502 SOURCE_PROTOCOL_ERROR', async () => {
+    auth = ADMIN_SESSION;
+    dial.mockReset();
+    expect(Buffer.byteLength(RB_V2_ESTATE_BODY, 'utf8')).toBe(401);
+    dial.mockResolvedValueOnce(answer(RB_V2_ESTATE_BODY));
+    const res = await request(`/knowledge-source-content-statistics/${RB_ID}`);
+    expect(res.status).toBe(200);
+    expect(dial).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(dial.mock.calls[0][0].body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 } });
+    expect(res.body).toEqual({
+      success: true,
+      schemaVersion: CONTENT_STATISTICS_SCHEMA,
+      sourceId: RB_ID,
+      sourceName: 'RelayBrain Primary',
+      supported: true,
+      audience: 'estate',
+      broker: { reachable: false, asOf: null },
+      native: {
+        available: true,
+        asOf: '2026-11-29T03:30:55Z',
+        notes: { total: 4, mocs: 1, documents: 2, links: 3, orphans: null, byTier: null, compartments: 9 },
+        vectors: {
+          available: false,
+          activeGeneration: null,
+          modelId: null,
+          dimensions: null,
+          indexedItems: null,
+          chunks: null,
+          projections: 0,
+          metric: null,
+          coverageRatio: 0,
+        },
+      },
+      digestion: { available: true, digested: 2, working: 1, reviewPaused: 0, failed: 0 },
+    });
+  });
+
+  it('maps indexed vectors and keeps unreported fields null (never faked zeros)', () => {
+    const v = validateEstateStatsResponse(JSON.parse(RB_V2_ESTATE_VECTORS_BODY));
+    expect(v).not.toBeNull();
+    expect(v?.native?.notes).toEqual({ total: 24, mocs: 3, documents: 5, links: 19, orphans: null, byTier: null, compartments: 9 });
+    expect(v?.native?.vectors).toEqual({
+      available: true, activeGeneration: null, modelId: null, dimensions: 1024,
+      indexedItems: null, chunks: null, projections: 12, metric: 'cosine', coverageRatio: 0.75,
+    });
+    expect(v?.digestion).toEqual({ available: true, digested: 4, working: 1, reviewPaused: 0, failed: 0 });
+  });
+
+  it('fails closed on any drift from the exact v2 estate contract', () => {
+    const base = JSON.parse(RB_V2_ESTATE_VECTORS_BODY);
+    const mutate = (fn: (o: any) => void) => { const o = structuredClone(base); fn(o); return validateEstateStatsResponse(o); };
+    expect(mutate((o) => { o.broker = { reachable: false, asOf: null }; })).toBeNull();
+    expect(mutate((o) => { o.native = { available: false }; })).toBeNull();
+    expect(mutate((o) => { o.extra = 1; })).toBeNull();
+    expect(mutate((o) => { o.nativeStore.extra = 1; })).toBeNull();
+    expect(mutate((o) => { o.nativeStore.vectors.extra = 1; })).toBeNull();
+    expect(mutate((o) => { delete o.nativeStore.vectors; })).toBeNull();
+    expect(mutate((o) => { o.nativeStore.notes = -1; })).toBeNull();
+    expect(mutate((o) => { o.nativeStore.compartments = 1.5; })).toBeNull();
+    expect(mutate((o) => { o.nativeStore.vectors.indexed = 'yes'; })).toBeNull();
+    expect(mutate((o) => { o.nativeStore.vectors.coverageRatio = 1.5; })).toBeNull();
+    expect(mutate((o) => { o.nativeStore.vectors.metric = 'cos/ine'; })).toBeNull();
+    expect(mutate((o) => { o.nativeStore.asOf = 'vault/secret.md'; })).toBeNull();
+    expect(mutate((o) => { o.nativeStore = { available: false, notes: 0 }; })).toBeNull();
+    expect(mutate((o) => { o.stats_version = 3; })).toBeNull();
+  });
+
+  it('turnkey v2 answer without a PG store re-asks with the legacy v1 body so kf-broker estate stats stay intact', async () => {
+    auth = ADMIN_SESSION;
+    dial.mockReset();
+    dial
+      .mockResolvedValueOnce(answer(RB_V2_ESTATE_NO_PG_BODY))
+      .mockResolvedValueOnce(answer(JSON.stringify(ESTATE_ANSWER)));
+    const res = await request(`/knowledge-source-content-statistics/${RB_ID}`);
+    expect(res.status).toBe(200);
+    expect(dial).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(dial.mock.calls[0][0].body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 } });
+    expect(JSON.parse(dial.mock.calls[1][0].body)).toEqual({ protocol_version: 2, audience: 'estate' });
+    expect(res.body.broker).toEqual(ESTATE_ANSWER.broker);
+    expect(res.body.native).toBeUndefined();
+
+    // Legacy re-ask failing keeps the honest v2 answer (native unavailable, digestion relayed).
+    dial.mockReset();
+    dial
+      .mockResolvedValueOnce(answer(RB_V2_ESTATE_NO_PG_BODY))
+      .mockResolvedValueOnce(answer(JSON.stringify({ error: 'unavailable' }), 503));
+    const kept = await request(`/knowledge-source-content-statistics/${RB_ID}`);
+    expect(kept.status).toBe(200);
+    expect(kept.body.broker).toEqual({ reachable: false, asOf: null });
+    expect(kept.body.native).toEqual({ available: false });
+    expect(kept.body.digestion).toEqual({ available: true, digested: 3, working: 3, reviewPaused: 1, failed: 1 });
+
+    // RelayBrain's exact no-PG answer (digestion unavailable too) with a legacy source that 400s the v1 re-ask.
+    dial.mockReset();
+    dial
+      .mockResolvedValueOnce(answer(RB_V2_ESTATE_NO_PG_NO_DIGEST_BODY))
+      .mockResolvedValueOnce(answer(JSON.stringify({ error: 'invalid_request' }), 400));
+    const bare = await request(`/knowledge-source-content-statistics/${RB_ID}`);
+    expect(bare.status).toBe(200);
+    expect(bare.body.native).toEqual({ available: false });
+    expect(bare.body.digestion).toEqual({ available: false });
+  });
+
+  it('accepts the exact own v2 answer whose byTier is a note-type map (or {}) as byNoteType', async () => {
+    const own = validateOwnStatsResponse(JSON.parse(RB_V2_OWN_BODY));
+    expect(own).toEqual({
+      audience: 'own',
+      indexComplete: true,
+      indexUpdatedAt: '2026-11-29T03:20:01Z',
+      readable: { notes: 5, mocs: 1, documents: 2, wikilinkEdges: 3, orphans: 1, byTier: null, byNoteType: { note: 2, moc: 1, document: 2 } },
+      digestion: { available: true, digested: 2, working: 0, reviewPaused: 0, failed: 0 },
+    });
+    expect(validateOwnStatsResponse(JSON.parse(RB_V2_OWN_EMPTY_BODY))?.readable)
+      .toEqual({ notes: 0, mocs: 0, documents: 0, wikilinkEdges: 0, orphans: 0, byTier: null, byNoteType: {} });
+
+    // Legacy (no stats_version) answers must still carry all six compartment tiers.
+    const legacy = JSON.parse(RB_V2_OWN_BODY);
+    delete legacy.stats_version;
+    expect(validateOwnStatsResponse(legacy)).toBeNull();
+    // Note-type keys stay slug-bounded; broker/estate keys stay forbidden.
+    const badKey = JSON.parse(RB_V2_OWN_BODY);
+    badKey.readable.byTier = { 'a/b': 1 };
+    expect(validateOwnStatsResponse(badKey)).toBeNull();
+    const withBroker = JSON.parse(RB_V2_OWN_BODY);
+    withBroker.broker = { reachable: false };
+    expect(validateOwnStatsResponse(withBroker)).toBeNull();
+    // v2 vault fallback (no PG source) with all six compartment tiers keeps byTier.
+    const vault = JSON.parse(RB_V2_OWN_BODY);
+    vault.readable.byTier = { shared: 1, public: 0, groups: 0, projects: 1, personal: 1, sources: 0 };
+    expect(validateOwnStatsResponse(vault)?.readable?.byTier).toEqual(vault.readable.byTier);
+    expect(validateOwnStatsResponse(vault)?.readable?.byNoteType).toBeUndefined();
+  });
+});
+
+describe('OpenAPI & MCP contract parity (E537 4 planes)', () => {
+  it('documents /all and /{id} in OpenAPI and exposes relayhall_knowledge_content_statistics_get with default all', async () => {
     const spec = buildOpenApiSpec() as { paths: Record<string, Record<string, unknown>> };
+    expect(spec.paths['/knowledge-source-content-statistics/all']).toBeDefined();
     expect(spec.paths['/knowledge-source-content-statistics/{id}']).toBeDefined();
     expect(Object.keys(spec.paths['/knowledge-source-content-statistics/{id}']).filter((k) => !k.startsWith('x-'))).toEqual(['get']);
 
@@ -498,5 +808,351 @@ describe('OpenAPI & MCP contract parity', () => {
     expect(tool).toBeDefined();
     expect(tool!.plane).toBe('introspection');
     expect(tool!.scope).toBe(requiredScopeFor('GET', `/knowledge-source-content-statistics/${RB_ID}`));
+    expect(tool!.scope).toBe(requiredScopeFor('GET', '/knowledge-source-content-statistics/all'));
+    expect((tool!.inputSchema as { required?: string[] }).required).toEqual([]);
+
+    const captured: Array<{ method: string; path: string }> = [];
+    auth = ADMIN_SESSION;
+    const boardSpy = jest.spyOn(mcpRest, 'board').mockImplementation((async (_ctx: unknown, call: { method: string; path: string }) => {
+      captured.push({ method: call.method, path: call.path });
+      const allRes = await request('/knowledge-source-content-statistics/all');
+      return allRes.body as Record<string, unknown>;
+    }) as never);
+    const text = await tool!.handler(
+      { windowDays: 30, granularity: 'day' },
+      { authorization: 'Bearer mock', toolName: tool!.name },
+    );
+    boardSpy.mockRestore();
+    expect(captured).toEqual([{ method: 'GET', path: '/knowledge-source-content-statistics/all?granularity=day&windowDays=30' }]);
+    expect(text).toContain('All sources [audience: estate]');
+    expect(text).toContain('Source board');
+  });
+});
+
+describe('GET /knowledge-source-content-statistics/all — All sources aggregator (E1549 Slice 2)', () => {
+  it('aggregates board and online external source into 1 aligned overview without N+1 fan-out from client', async () => {
+    auth = SESSION('admin', ACCOUNT_ADMIN, {
+      scopes: ['knowledge-contents:read', 'services:read', 'reports:read', 'tasks:read', 'projects:read', 'skills:read'],
+      authorizationActor: {
+        principalId: ACCOUNT_ADMIN,
+        handle: 'u-admin',
+        role: 'admin',
+        scopes: ['knowledge-contents:read', 'services:read', 'reports:read', 'tasks:read', 'projects:read', 'skills:read'],
+        authenticated: true,
+        delegation: null,
+      },
+    });
+    const res = await request('/knowledge-source-content-statistics/all');
+    expect(res.status).toBe(200);
+    expect(res.body.mode).toBe('all');
+    expect(res.body.audience).toBe('estate');
+    expect(res.body.combined).toMatchObject({
+      sourcesTotal: 3,
+      sourcesOnline: 3,
+      sourcesUnavailable: 0,
+      boardReports: 8,
+      boardTasks: 14,
+      boardProjects: 4,
+      boardSkills: 5,
+      externalNotes: 10529 * 2,
+    });
+    expect(res.body.growth.series).toHaveLength(3);
+    expect(res.body.sources[0].inProcess).toBe(true);
+  });
+
+  it('degrades unavailable external sources honestly (null external totals, status: unavailable) while keeping board live', async () => {
+    auth = READER_SESSION;
+    dial.mockResolvedValue({ ok: false, error: 'connect ECONNREFUSED' });
+    const res = await request('/knowledge-source-content-statistics/all');
+    expect(res.status).toBe(200);
+    expect(res.body.mode).toBe('all');
+    expect(res.body.audience).toBe('own');
+    expect(res.body.combined.externalNotes).toBeNull();
+    expect(res.body.combined.externalDocuments).toBeNull();
+    expect(res.body.combined.externalSourcesUnavailable).toBe(1);
+    const rbEntry = res.body.sources.find((s: any) => s.sourceId === RB_ID);
+    expect(rbEntry.status).toBe('unavailable');
+    expect(rbEntry.summaryCount).toBeNull();
+    const boardEntry = res.body.sources.find((s: any) => s.sourceId === BOARD_ID);
+    expect(boardEntry.status).toBe('ok');
+  });
+
+  it('rejects invalid query values on /all with 400 INVALID_QUERY_VALUE', async () => {
+    auth = ADMIN_SESSION;
+    expect((await request('/knowledge-source-content-statistics/all?windowDays=14')).status).toBe(400);
+    expect((await request('/knowledge-source-content-statistics/all?project=not-a-uuid')).status).toBe(400);
+    expect((await request('/knowledge-source-content-statistics/all?kind=bad/kind')).status).toBe(400);
+  });
+});
+
+describe('67d069c5 (Overview v2) — stats_version: 3 estate, own Q8 isolation, growth filters, and v3->v2->v1 fallback', () => {
+  const COMP_ID = '55555555-5555-4555-8555-555555555555';
+  const GROWTH = {
+    granularity: 'week',
+    windowDays: 365,
+    priorBaselineTotal: 100,
+    buckets: [
+      {
+        bucketDate: '2026-12-01',
+        newNotes: 4,
+        newDocuments: 2,
+        newTotal: 6,
+        cumulativeNotes: 84,
+        cumulativeDocuments: 22,
+        cumulativeTotal: 106,
+      },
+    ],
+    facets: {
+      compartments: [{ id: COMP_ID, label: 'Homelab Infra', kind: 'project', count: 14 }],
+      noteTypes: [{ key: 'moc', label: 'Topic map', category: 'moc', count: 3 }],
+      authors: [{ key: 'u-1', displayName: 'Paulina', count: 14 }],
+    },
+  };
+
+  it('validates and relays full nativeStore v3 estate answer with growth query forwarding', async () => {
+    auth = ADMIN_SESSION;
+    const v3Estate = {
+      protocol_version: 2,
+      stats_version: 3,
+      audience: 'estate',
+      nativeStore: {
+        available: true,
+        asOf: '2026-12-08T22:00:00Z',
+        notes: 120,
+        mocs: 12,
+        documents: 24,
+        wikilinkEdges: 310,
+        orphans: 5,
+        compartments: 8,
+        byTier: { shared: 60, projects: 40, personal: 15, groups: 5 },
+        byNoteType: { note: 84, moc: 12, document: 24 },
+        storage: { casObjects: 148, casBytes: 12_582_912 },
+        vectors: {
+          activeGeneration: '9a2f1e08',
+          modelId: 'bge-m3',
+          dimensions: 1024,
+          metric: 'cosine',
+          indexedItems: 118,
+          chunks: 6840,
+          projectionsCount: 6840,
+          coverageRatio: 0.983,
+        },
+        growth: GROWTH,
+      },
+      digestion: { available: true, digested: 22, working: 1, reviewPaused: 1, failed: 0 },
+    };
+    dial.mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify(v3Estate), peerAddress: '93.184.216.34' });
+
+    const res = await request(`/knowledge-source-content-statistics/${RB_ID}?granularity=week&windowDays=365&compartment=${COMP_ID}&noteType=moc&author=u-1`);
+    expect(res.status).toBe(200);
+    expect(JSON.parse(dial.mock.calls[0][0].body)).toEqual({
+      protocol_version: 2,
+      stats_version: 3,
+      audience: 'estate',
+      growth: {
+        granularity: 'week',
+        windowDays: 365,
+        compartment: COMP_ID,
+        noteType: 'moc',
+        author: 'u-1',
+      },
+    });
+    expect(res.body.native).toMatchObject({
+      available: true,
+      notes: {
+        total: 120,
+        orphans: 5,
+        byTier: { shared: 60, public: 0, groups: 5, projects: 40, personal: 15 },
+        byNoteType: { note: 84, moc: 12, document: 24 },
+      },
+      storage: { casObjects: 148, casBytes: 12_582_912 },
+      vectors: {
+        available: true,
+        activeGeneration: '9a2f1e08',
+        modelId: 'bge-m3',
+        indexedItems: 118,
+        chunks: 6840,
+        coverageRatio: 0.983,
+      },
+      growth: GROWTH,
+    });
+  });
+
+  it('rejects invalid growth query params with 400 INVALID_QUERY_VALUE before dialing', async () => {
+    auth = ADMIN_SESSION;
+    expect((await request(`/knowledge-source-content-statistics/${RB_ID}?granularity=hour`)).status).toBe(400);
+    expect((await request(`/knowledge-source-content-statistics/${RB_ID}?windowDays=14`)).status).toBe(400);
+    expect((await request(`/knowledge-source-content-statistics/${RB_ID}?compartment=not-a-uuid`)).status).toBe(400);
+    expect((await request(`/knowledge-source-content-statistics/${RB_ID}?noteType=bad/type`)).status).toBe(400);
+    expect(dial).not.toHaveBeenCalled();
+  });
+
+  it('falls back through v3 -> 400 -> v2 -> 400 -> v1 legacy estate cleanly', async () => {
+    auth = ADMIN_SESSION;
+    dial
+      .mockResolvedValueOnce({ ok: true, status: 400, headers: {}, body: '{}', peerAddress: '93.184.216.34' })
+      .mockResolvedValueOnce({ ok: true, status: 400, headers: {}, body: '{}', peerAddress: '93.184.216.34' })
+      .mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify(ESTATE_ANSWER), peerAddress: '93.184.216.34' });
+    const res = await request(`/knowledge-source-content-statistics/${RB_ID}`);
+    expect(res.status).toBe(200);
+    expect(dial).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(dial.mock.calls[0][0].body).stats_version).toBe(3);
+    expect(JSON.parse(dial.mock.calls[1][0].body).stats_version).toBe(2);
+    expect(JSON.parse(dial.mock.calls[2][0].body).stats_version).toBeUndefined();
+    expect(res.body.broker).toEqual(ESTATE_ANSWER.broker);
+  });
+
+  it('validates Q8-scoped own v3 readable answer and refuses storage or vectors side-channels on own', async () => {
+    auth = READER_SESSION;
+    const v3Own = {
+      protocol_version: 2,
+      stats_version: 3,
+      audience: 'own',
+      indexComplete: true,
+      indexUpdatedAt: '2026-12-08T22:00:00Z',
+      readable: {
+        notes: 14,
+        mocs: 2,
+        documents: 4,
+        wikilinkEdges: 11,
+        orphans: 1,
+        compartments: 3,
+        byTier: { shared: 6, projects: 5, personal: 3 },
+        byNoteType: { note: 8, moc: 2, document: 4 },
+        growth: GROWTH,
+      },
+      digestion: { available: true, digested: 4, working: 0, reviewPaused: 0, failed: 0 },
+    };
+    dial.mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify(v3Own), peerAddress: '93.184.216.34' });
+
+    const res = await request(`/knowledge-source-content-statistics/${RB_ID}`);
+    expect(res.status).toBe(200);
+    expect(res.body.readable).toMatchObject({
+      notes: 14,
+      compartments: 3,
+      byTier: { shared: 6, public: 0, groups: 0, projects: 5, personal: 3, sources: 0 },
+      byNoteType: { note: 8, moc: 2, document: 4 },
+      growth: GROWTH,
+    });
+
+    // Q8: own response carrying storage or vectors must fail closed.
+    const badStorage = JSON.parse(JSON.stringify(v3Own));
+    badStorage.readable.storage = { casObjects: 1, casBytes: 100 };
+    expect(validateOwnStatsResponse(badStorage)).toBeNull();
+    const badVectors = JSON.parse(JSON.stringify(v3Own));
+    badVectors.readable.vectors = { activeGeneration: '9a2f1e08' };
+    expect(validateOwnStatsResponse(badVectors)).toBeNull();
+  });
+
+  it('46034d41 parity: accepts sparse byTier, repositories/other tiers, group/repository kinds, dotted noteTypes, and GGUF modelId on estate + own', async () => {
+    const compGroup = '66666666-6666-4666-8666-666666666666';
+    const compRepo = '77777777-7777-4777-8777-777777777777';
+    const liveGrowth = {
+      granularity: 'day',
+      windowDays: 90,
+      priorBaselineTotal: 11600,
+      buckets: [
+        {
+          bucketDate: '2026-12-08',
+          newNotes: 41,
+          newDocuments: 14,
+          newTotal: 55,
+          cumulativeNotes: 11641,
+          cumulativeDocuments: 14,
+          cumulativeTotal: 11655,
+        },
+      ],
+      facets: {
+        compartments: [
+          { id: COMP_ID, label: 'Shared Base', kind: 'base', count: 3034 },
+          { id: compGroup, label: 'Ops Team', kind: 'group', count: 42 },
+          { id: compRepo, label: 'RelayHall Repo', kind: 'repository', count: 18 },
+        ],
+        noteTypes: [
+          { key: 'relayhall-report-snapshot', label: 'Report snapshot', category: 'report', count: 120 },
+          { key: 'Release.v2', label: 'Release v2', category: 'release', count: 9 },
+        ],
+        authors: [
+          { key: 'u-1', displayName: 'Paulina', count: 100 },
+        ],
+      },
+    };
+
+    auth = ADMIN_SESSION;
+    const liveEstate = {
+      protocol_version: 2,
+      stats_version: 3,
+      audience: 'estate',
+      nativeStore: {
+        available: true,
+        asOf: '2026-12-09T03:45:00Z',
+        notes: 11655,
+        mocs: 210,
+        documents: 640,
+        wikilinkEdges: 9420,
+        orphans: 12,
+        compartments: 14,
+        byTier: { shared: 3034, personal: 922, projects: 7699 },
+        byNoteType: { canonical: 10, 'document-import': 220, 'relayhall-report-snapshot': 120, 'Release.v2': 9 },
+        storage: { casObjects: 1850, casBytes: 98_000_000 },
+        vectors: {
+          activeGeneration: '3cc9226f',
+          modelId: 'bge-m3-GGUF',
+          dimensions: 1024,
+          metric: 'cosine',
+          indexed: true,
+          indexedItems: 11600,
+          chunks: 84200,
+          projectionsCount: 84200,
+          coverageRatio: 0.995,
+        },
+        growth: liveGrowth,
+      },
+      digestion: { available: true, digested: 635, working: 3, reviewPaused: 1, failed: 1 },
+    };
+    dial.mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify(liveEstate), peerAddress: '93.184.216.34' });
+    const estateRes = await request(`/knowledge-source-content-statistics/${RB_ID}?noteType=Release.v2`);
+    expect(estateRes.status).toBe(200);
+    expect(estateRes.body.native.notes.byTier).toEqual({
+      shared: 3034, public: 0, groups: 0, projects: 7699, personal: 922, repositories: 0, other: 0,
+    });
+    expect(estateRes.body.native.growth.facets.compartments.map((c: any) => c.kind)).toEqual(['base', 'group', 'repository']);
+
+    // Unknown byTier key and unknown compartment kind must still fail closed on estate & own.
+    const badEstateTier = structuredClone(liveEstate);
+    (badEstateTier.nativeStore.byTier as any).rogue = 1;
+    expect(validateEstateStatsResponse(badEstateTier)).toBeNull();
+    const badKind = structuredClone(liveEstate);
+    badKind.nativeStore.growth.facets.compartments[0].kind = 'admin';
+    expect(validateEstateStatsResponse(badKind)).toBeNull();
+
+    // Own v3 with repositories + other + sparse omission + group/repository compartment kinds.
+    auth = READER_SESSION;
+    const liveOwn = {
+      protocol_version: 2,
+      stats_version: 3,
+      audience: 'own',
+      indexComplete: true,
+      indexUpdatedAt: '2026-12-09T03:45:00Z',
+      readable: {
+        notes: 11715,
+        mocs: 210,
+        documents: 640,
+        wikilinkEdges: 9420,
+        orphans: 12,
+        compartments: 14,
+        byTier: { shared: 3034, personal: 922, projects: 7699, repositories: 18, other: 42 },
+        byNoteType: { canonical: 10, 'document-import': 220, 'Release.v2': 9 },
+        growth: liveGrowth,
+      },
+      digestion: { available: true, digested: 635, working: 3, reviewPaused: 1, failed: 1 },
+    };
+    dial.mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify(liveOwn), peerAddress: '93.184.216.34' });
+    const ownRes = await request(`/knowledge-source-content-statistics/${RB_ID}?noteType=Release.v2`);
+    expect(ownRes.status).toBe(200);
+    expect(ownRes.body.readable.byTier).toEqual({
+      shared: 3034, public: 0, groups: 0, projects: 7699, personal: 922, sources: 0, repositories: 18, other: 42,
+    });
+    expect(ownRes.body.readable.growth.facets.compartments.map((c: any) => c.kind)).toEqual(['base', 'group', 'repository']);
   });
 });

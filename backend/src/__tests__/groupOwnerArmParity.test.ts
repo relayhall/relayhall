@@ -69,7 +69,7 @@ const connector: AuthorizationActor = {
 };
 
 const shape = (type: string): AuthorizationSqlResource => authorizationRepository.sqlResource(type as any).resource;
-const SHAPED_TYPES = ['task', 'phase', 'project', 'report', 'blueprint', 'skill', 'personality', 'service'];
+const SHAPED_TYPES = ['task', 'phase', 'project', 'report', 'blueprint', 'skill', 'personality', 'service', 'tool'];
 
 function sources(actor: AuthorizationActor, action: string, resource: AuthorizationSqlResource) {
   return authorizationService.sqlCondition(actor, action as any, resource, 1, { includeSources: true }).sources ?? [];
@@ -98,7 +98,7 @@ describe('T - the tier is chosen from the action', () => {
 
   it('renders the arm only for the Group-ownable types', () => {
     // Card d67e6990 (AZ-A12 build 4, M-c): the Skill owner column joined the four.
-    expect([...GROUP_OWNABLE_TYPES].sort()).toEqual(['blueprint', 'phase', 'project', 'report', 'skill', 'task']);
+    expect([...GROUP_OWNABLE_TYPES].sort()).toEqual(['blueprint', 'phase', 'project', 'report', 'skill', 'task', 'tool']);
     for (const type of SHAPED_TYPES) {
       const rendered = authorizationService.sqlCondition(account, 'read', shape(type), 1).sql.includes(FRAGMENT_MARK);
       expect([type, rendered]).toEqual([type, GROUP_OWNABLE_TYPES.includes(type)]);
@@ -232,7 +232,13 @@ describe('R - restriction and the inherited path (clause 7)', () => {
   it('the Report arm reads its account owner, never its author', () => {
     const arm = sources(account, 'read', shape('report')).find((source) => source.basis === 'group-owner');
     expect(arm?.sql).toContain('owning_group.id = r.account_owner_principal_id');
-    expect(arm?.sql).not.toContain('r.author_principal_id');
+    // Card e48fff86 (E1247): every Report source carries the deleted-Report
+    // gate, which names the author as an OWNER of a tombstone. The arm itself
+    // still never reads the author: the exact gate is removed by name first.
+    const gateStart = ' AND (r.deleted_at IS NULL OR r.author_principal_id = $1 OR r.account_owner_principal_id = $1';
+    const at = arm?.sql?.lastIndexOf(gateStart) ?? -1;
+    expect(at).toBeGreaterThan(0);
+    expect(arm?.sql?.slice(0, at)).not.toContain('r.author_principal_id');
   });
 });
 

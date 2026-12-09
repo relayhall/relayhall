@@ -60,6 +60,7 @@ describe('KnowledgeNoteProperties (KV-8)', () => {
     const time = within(container.querySelector('dl')!).getByText(day);
     expect(time.tagName).toBe('TIME');
     expect(time.getAttribute('dateTime')).toBe('2026-09-06');
+    expect(time.getAttribute('aria-label')).toBe(`${day} (2026-09-06)`);
   });
 
   test('nothing is shown for no block or an empty one', () => {

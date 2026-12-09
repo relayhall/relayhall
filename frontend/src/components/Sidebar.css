@@ -10,7 +10,7 @@
   border-right: 1px solid var(--border-subtle, var(--border-default));
   display: flex;
   flex-direction: column;
-  padding: var(--space-4) var(--space-4) var(--space-6);
+  padding: 0 var(--space-4) var(--space-6);
   overflow-x: hidden;
   overflow-y: auto;
   color: var(--text-primary);
@@ -52,7 +52,7 @@
   gap: var(--space-2);
   min-width: 0;
   margin: 0;
-  padding: 0 0 var(--space-2);
+  padding: var(--space-4) 0 var(--space-2);
   background: var(--bg-app);
   color: var(--text-secondary);
   font-size: var(--text-xs);
@@ -121,6 +121,10 @@
    the only rule drawn in the rail. The host's own geometry is untouched — the
    widget's height is the plugin's to declare (48..240, plugin-host-v1) and the
    legacy circle keeps its 180/128/64px breakpoints. */
+.sidebar-avatar-section:first-child {
+  padding-top: var(--space-4);
+}
+
 .sidebar-avatar-section {
   display: flex;
   flex-direction: column;
@@ -390,8 +394,41 @@
    dimmed by a multiplier that ignores it. See .wordmark--quiet. */
 .sidebar-product-line {
   display: flex;
+  align-items: center;
   justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
   padding: 10px 0 4px;
+}
+
+.sidebar-product-line--below {
+  flex-direction: column;
+  gap: 0;
+}
+
+.sidebar-product-sep {
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.sidebar-product-custom {
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  max-width: 11rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.sidebar-product-custom:hover {
+  color: var(--text-secondary);
+  text-decoration: underline;
+}
+
+.sidebar-compact .sidebar-product-sep,
+.sidebar-compact .sidebar-product-custom {
+  display: none;
 }
 
 .sidebar-product-link {
@@ -572,7 +609,7 @@
 }
 
 .sidebar-nav-link--active:is(.sidebar-nav-link) {
-  background: var(--status-info-soft);
+  background: var(--accent-soft);
   color: var(--text-primary);
 }
 
@@ -660,7 +697,7 @@
 
 .sidebar.sidebar-compact {
   width: 96px;
-  padding: var(--space-4) var(--space-2) var(--space-5);
+  padding: 0 var(--space-2) var(--space-5);
   align-items: center;
 }
 
@@ -801,7 +838,7 @@
     transition: transform var(--transition-base) var(--ease-out);
     width: min(var(--sidebar-width), calc(100vw - 24px));
     max-width: calc(100vw - 24px);
-    padding: var(--space-4) var(--space-4) var(--space-6);
+    padding: 0 var(--space-4) var(--space-6);
     align-items: stretch;
     box-shadow: 0 12px 36px var(--shadow-color);
   }
@@ -974,4 +1011,8 @@
    control at 320px; the handle simply ellipsises sooner. */
 .sidebar-mobile-account--beside-bell {
   padding-right: calc(44px + var(--space-2));
+}
+
+.sidebar-mobile-bar {
+  display: contents;
 }

@@ -38,6 +38,7 @@ import type { DelegationActorLink } from './AuthorizationService';
 import { actingIsAgent, heldConnectorOf, holdsApplying } from '../utils/connectorHoldClassifier';
 import { stepUpRequiredError, stepUpService } from './StepUpService';
 import { auditService, type AuditActor } from './AuditService';
+import { logCaughtFailure } from '../utils/secretSafeLog';
 
 export type Queryable = Pick<Pool, 'query'> | PoolClient;
 
@@ -50,6 +51,8 @@ export const HOLDER_CLEAR_REASONS: readonly string[] = ['reset', 'budget-removed
 /** The most connectors one batch set or clear names (one Account's connectors, all or nothing). */
 export const BATCH_LIMIT = 100;
 export const CONNECTOR_HOLD_SCHEMA = 'rh.connector-hold/1';
+/** The bound on the plugin bridge's held-Connector count (`accountHeldConnections`). */
+export const ACCOUNT_HELD_STATEMENT_TIMEOUT = '2s';
 
 export type HolderKind = 'plugin' | 'account' | 'administrator';
 export type ClosedHow = 'reset' | 'budget-removed' | 'released' | 'expired';
@@ -239,6 +242,38 @@ export class ConnectorHoldService {
         WHERE ${visible} AND h.closed_at IS NULL AND (h.expires_at IS NULL OR h.expires_at > now())
         ORDER BY h.opened_at DESC, h.id DESC LIMIT 500`, params);
     return rows.rows.map(rowOf);
+  }
+
+  /**
+   * The plugin bridge's `holds` member (card 6f981219, design C3, Verifier condition K-B): HOW MANY of one
+   * Account's OWN Connectors have a hold in force, and nothing else. The Account is the only input: there is
+   * no viewer and no administrator branch, so an administrator's login session counts its own Connectors
+   * exactly as anyone else's does (the estate-wide list read above is deliberately not reused). A Connector
+   * is the Account's own when it is a `service` principal whose parent IS the Account; a row naming any other
+   * principal (another Account's Connector, the Account itself) is never counted. The hold Connector is exempt,
+   * as at the gate. One READ ONLY statement under a short timeout, so a slow read fails rather than stalls.
+   */
+  async accountHeldConnections(accountId: string): Promise<number> {
+    const client = await this.db.connect();
+    let broken: Error | undefined;
+    try {
+      await client.query('BEGIN READ ONLY');
+      await client.query(`SET LOCAL statement_timeout = '${ACCOUNT_HELD_STATEMENT_TIMEOUT}'`);
+      const result = await client.query(
+        `SELECT COUNT(DISTINCT h.connector_id)::int AS held
+           FROM connector_holds h
+           JOIN principals c ON c.id = h.connector_id
+          WHERE c.kind = 'service' AND c.parent_principal_id = $1::uuid
+            AND h.closed_at IS NULL AND (h.expires_at IS NULL OR h.expires_at > now())
+            AND ${HOLD_CONNECTOR_EXEMPT}`, [accountId]);
+      await client.query('COMMIT');
+      return Number(result.rows[0]?.held ?? 0);
+    } catch (err) {
+      await client.query('ROLLBACK').catch((rollbackErr: Error) => { broken = rollbackErr; });
+      throw err;
+    } finally {
+      client.release(broken);
+    }
   }
 
   private async event(client: PoolClient, row: { id: string; connectorId: string; accountId: string; reasonCode: string },
@@ -511,3 +546,26 @@ export class ConnectorHoldService {
 }
 
 export const connectorHoldService = new ConnectorHoldService();
+
+/** The plugin bridge's `holds` member (card 6f981219, design C3, Verifier condition K-B). */
+export const PLUGIN_HOLDS_SCHEMA = 'rh.plugin.holds/1';
+
+/**
+ * `holds`: whether any of the caller Account's OWN Connectors has a usage hold in force, and how many.
+ * A count only: no Connector id, name or hold detail ever reaches a plugin. The Account's own Connectors
+ * even for an administrator session (`accountHeldConnections` takes the Account and nothing else). A caller
+ * without Account-wide task reach (the boardMetrics rule on this route: `tasks:read` and full reach) and a read
+ * that fails are answered `held: null`, never `false`: what is not known is not reported as "not held".
+ */
+export async function pluginHolds(accountId: string, reach: boolean): Promise<Record<string, unknown>> {
+  const unknown = (reason: 'caller-reach' | 'unavailable') =>
+    ({schemaVersion:PLUGIN_HOLDS_SCHEMA,held:null,connections:null,observedAt:null,reason});
+  if (!reach) return unknown('caller-reach');
+  try {
+    const connections = await connectorHoldService.accountHeldConnections(accountId);
+    return {schemaVersion:PLUGIN_HOLDS_SCHEMA,held:connections > 0,connections,observedAt:new Date().toISOString()};
+  } catch (err) {
+    logCaughtFailure('[Plugin host] bridge holds read failed',err);
+    return unknown('unavailable');
+  }
+}

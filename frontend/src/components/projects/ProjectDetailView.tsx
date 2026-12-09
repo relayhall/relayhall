@@ -14,10 +14,13 @@ import { ProjectTaskList, taskStatusColor } from './ProjectTaskList';
 import { ProjectOwnerPanel } from './ProjectOwnerPanel';
 import { ObjectPageShell } from '../objectPage/ObjectPageShell';
 import { ShareButton } from '../access/ShareButton';
+import { OpenInAccessMapLink } from '../accessMap/OpenInAccessMapLink';
+import { RequestBulkChangeDrawerButton } from '../approvals/RequestBulkChangeDrawer';
 import { ShareDialog } from '../access/ShareDialog';
 import { RequestChangeButton } from '../approvals/RequestChangeDialog';
 import { ProjectInboxPhaseField } from './ProjectInboxPhaseField';
-import { DefaultVerifierField, canSetDefaultVerifier } from './DefaultVerifierField';
+import { canSetDefaultVerifier } from './DefaultVerifierField';
+import { DefaultRolesSection } from './DefaultRolesSection';
 import { useWebSocket } from '../../hooks/useWebSocket';
 import { ConfirmationModal } from '../ConfirmationModal';
 import { Project } from '../../types/project';
@@ -83,6 +86,7 @@ const OWN_SECTIONS: readonly ProjectSectionKey[] = ['overview', 'work', 'resourc
  */
 export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({ project, section, onUnavailable, children, childPage = false }) => {
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [serverStats, setServerStats] = useState<Project['stats'] | undefined>(project.stats);
   const [sessions, setSessions] = useState<AgentHistoryRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [sessionsLoading, setSessionsLoading] = useState(true);
@@ -142,7 +146,7 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({ project, s
     if (reportsLoaded) return;
     setReportsLoading(true);
     try {
-      const res = await authenticatedFetch(`${API_BASE_URL}/reports?project_id=${project.id}&limit=50`);
+      const res = await authenticatedFetch(`${API_BASE_URL}/reports?project_id=${project.id}&limit=50&fields=summary`);
       if (res.ok) {
         const data = await res.json();
         setProjectReports(data.reports || []);
@@ -155,29 +159,57 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({ project, s
     }
   }, [project.id, reportsLoaded]);
 
-  // Compute stats from actual task data instead of SQL-based project.stats
+  // Fold fresh server stats (including archived completed counts) with live non-archived tasks
+  // so archived task payloads never need to be downloaded into the browser.
   const computedStats = React.useMemo(() => {
-    if (tasks.length === 0 && loading) return project.stats; // fallback while loading
-    const total_tasks = tasks.length;
-    const completed_tasks = tasks.filter(t => t.status === 'completed').length;
+    const baseStats = serverStats ?? project.stats;
+    if (tasks.length === 0 && loading) return baseStats; // fallback while loading
+    const archivedCompleted = baseStats?.archived_tasks ?? 0;
+    const total_tasks = tasks.length + archivedCompleted;
+    const completed_tasks = tasks.filter(t => t.status === 'completed').length + archivedCompleted;
     const in_progress_tasks = tasks.filter(t => t.status === 'in-progress').length;
-    const active_agents = project?.stats?.active_agents ?? 0;
+    const active_agents = baseStats?.active_agents ?? 0;
     // Find last activity
-    let last_activity: string | null = null;
+    let last_activity: string | null = baseStats?.last_activity ?? null;
     for (const t of tasks) {
       const ts = t.completedAt || t.startedAt || t.created;
       if (ts && (!last_activity || ts > last_activity)) last_activity = ts;
     }
-    return { total_tasks, completed_tasks, in_progress_tasks, active_agents, last_activity };
-  }, [tasks, loading, project.stats]);
+    return {
+      total_tasks,
+      completed_tasks,
+      in_progress_tasks,
+      active_agents,
+      last_activity,
+      archived_tasks: archivedCompleted,
+    };
+  }, [tasks, loading, serverStats, project.stats]);
   const stats = computedStats;
 
   useEffect(() => {
+    setServerStats(project.stats);
+  }, [project.id, project.stats]);
+
+  useEffect(() => {
     fetchProjectTasks();
+    fetchProjectStats();
     fetchProjectSessions();
     fetchResourceCount();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project.id]);
+
+  const fetchProjectStats = async () => {
+    try {
+      const response = await authenticatedFetch(`${API_BASE_URL}/projects/${project.id}/stats`);
+      if (!response.ok) return;
+      const data = await response.json();
+      if (data.success && data.stats) {
+        setServerStats(data.stats);
+      }
+    } catch (error) {
+      if (!isIntentionalAbort(error)) console.error('Failed to fetch project stats:', error);
+    }
+  };
 
   const fetchProjectTasks = async () => {
     try {
@@ -562,11 +594,16 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({ project, s
     ? Math.round((stats.completed_tasks / stats.total_tasks) * 100)
     : 0;
 
-  // Compute task breakdown by status
+  // Compute task breakdown by status (including archived completed count from server stats)
+  const archivedBreakdownCount = stats?.archived_tasks ?? 0;
   const taskBreakdown = tasks.reduce((acc, task) => {
     acc[task.status] = (acc[task.status] || 0) + 1;
     return acc;
   }, {} as Record<string, number>);
+  if (archivedBreakdownCount > 0 && !taskBreakdown['archived']) {
+    taskBreakdown['archived'] = archivedBreakdownCount;
+  }
+  const breakdownTotal = Object.values(taskBreakdown).reduce((sum, count) => sum + count, 0);
 
   const statusOrder = ['ideas', 'todo', 'in-progress', 'review', 'stuck', 'completed', 'archived'];
 
@@ -678,6 +715,8 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({ project, s
           <>
             <ContextPreviewTrigger />
             <ShareButton objectType="project" objectId={currentProject.id} objectTitle={currentProject.name} onChanged={() => { void reloadProject(); }} />
+            <OpenInAccessMapLink nodeId={`project:${currentProject.id}`} />
+            {!isArchived && <RequestBulkChangeDrawerButton projectId={currentProject.id} projectName={currentProject.name} />}
             <Button
               variant="secondary"
               size="compact"
@@ -904,20 +943,6 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({ project, s
                   onConflict={() => setProjectConflict(true)}
                   onMessage={showToast}
                 />
-                {/* Card 41e24358: the Verifier new cards inherit. */}
-                <DefaultVerifierField
-                  target="projects"
-                  objectId={currentProject.id}
-                  projectId={currentProject.id}
-                  revision={currentProject.revision}
-                  value={currentProject.defaultVerifierPrincipalId}
-                  canEdit={!isArchived && canSetDefaultVerifier(me, blueprintScopes, currentProject.ownerPrincipalId)}
-                  emptyLabel="No default Verifier"
-                  onSaved={saved => setCurrentProject({ ...currentProject, revision: saved.revision,
-                    defaultVerifierPrincipalId: saved.defaultVerifierPrincipalId })}
-                  onConflict={() => setProjectConflict(true)}
-                  onMessage={showToast}
-                />
                 <div className="overview-fact">
                   <span className="overview-fact-label">Tasks</span>
                   <span className="overview-fact-value">{tasks.length}</span>
@@ -936,6 +961,30 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({ project, s
                 </div>
               </div>
 
+              {/* Unified Default Roles & Execution cards (cards 41e24358 + d7d19694). */}
+              <DefaultRolesSection
+                target="projects"
+                objectId={currentProject.id}
+                projectId={currentProject.id}
+                revision={currentProject.revision}
+                shepherdPrincipalId={currentProject.defaultShepherdPrincipalId}
+                verifierPrincipalId={currentProject.defaultVerifierPrincipalId}
+                canEdit={!isArchived && canSetDefaultVerifier(me, blueprintScopes, currentProject.ownerPrincipalId)}
+                onShepherdSaved={saved => setCurrentProject({
+                  ...currentProject,
+                  revision: saved.revision,
+                  defaultShepherdPrincipalId: saved.defaultShepherdPrincipalId,
+                })}
+                onVerifierSaved={saved => setCurrentProject({
+                  ...currentProject,
+                  revision: saved.revision,
+                  defaultVerifierPrincipalId: saved.defaultVerifierPrincipalId,
+                })}
+                onProfileSaved={saved => setCurrentProject({ ...currentProject, revision: saved.revision })}
+                onConflict={() => setProjectConflict(true)}
+                onMessage={showToast}
+              />
+
               {/* Progress bar */}
               {stats && stats.total_tasks > 0 && (
                 <div className="overview-progress">
@@ -947,13 +996,16 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({ project, s
                     <div className="overview-progress-fill" style={{ width: `${progressPercent}%` }} />
                   </div>
                   <div className="overview-progress-details">
-                    <span>{stats.completed_tasks} of {stats.total_tasks} tasks completed</span>
+                    <span>
+                      {stats.completed_tasks} of {stats.total_tasks} tasks completed
+                      {(stats.archived_tasks ?? 0) > 0 ? ` (${stats.archived_tasks} archived)` : ''}
+                    </span>
                   </div>
                 </div>
               )}
 
               {/* Task status breakdown */}
-              {tasks.length > 0 && (
+              {breakdownTotal > 0 && (
                 <div className="task-breakdown">
                   <h3 className="breakdown-title">Task breakdown</h3>
                   <div className="breakdown-bars">
@@ -970,7 +1022,7 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({ project, s
                           <div
                             className="breakdown-bar-fill"
                             style={{
-                              width: `${(taskBreakdown[status] / tasks.length) * 100}%`,
+                              width: `${(taskBreakdown[status] / breakdownTotal) * 100}%`,
                               backgroundColor: getTaskStatusColor(status)
                             }}
                           />
@@ -984,7 +1036,7 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({ project, s
                         key={status}
                         className="breakdown-stacked-segment"
                         style={{
-                          width: `${(taskBreakdown[status] / tasks.length) * 100}%`,
+                          width: `${(taskBreakdown[status] / breakdownTotal) * 100}%`,
                           backgroundColor: getTaskStatusColor(status)
                         }}
                         title={`${status}: ${taskBreakdown[status]}`}

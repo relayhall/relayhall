@@ -183,7 +183,7 @@ sticky routing for this endpoint first.
 |---|---|---|
 | `implement` | the Task becomes ready (`task.ready`) and is assigned to this Connector: the protocol-1 wake, unchanged | the assigned Connector |
 | `verify` | a Verify item opens for this Connector: the Task is in Review and its Verifier is the Connector or one of its Agents (its principal subtree), or an active native review names that subtree as Verifier | the Verifier |
-| `stuck` | a Stuck item opens for this Connector: it is the item's exact addressee, the Shepherd, else the creator, else the Assignee | the addressee |
+| `stuck` | a Stuck item opens for this Connector: it is the item's exact addressee: the Shepherd, else the effective Owner (the Task's account owner, else its Project's owner, when active), else a Project admin or manager, else a platform admin or operator; never a creator who is none of these (TRM v1.4 Q6 B) | the addressee |
 
 `verify` and `stuck` are the items the Connector's own
 `GET /notifications/actions` lists (scope `tasks:read`; a Connector bearer

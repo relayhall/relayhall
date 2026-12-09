@@ -1,18 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { ChevronLeft, Settings } from 'lucide-react';
+import { ChevronLeft, Maximize2, Minimize2, Settings } from 'lucide-react';
 import { Button } from '../components/Button';
+import { OpenInAccessMapLink } from '../components/accessMap/OpenInAccessMapLink';
 import { Select } from '../components/ui/Select';
 import { TaskForm, type TaskFormValue } from '../components/tasks/TaskForm';
 import type { PhaseOption } from '../components/tasks/PhaseSelect';
 import { useTaskFormOptions } from '../hooks/useTaskFormOptions';
+import { useConnectorDescriptor } from '../hooks/useConnectorOptions';
 import type { BlueprintDetail, BlueprintDocument } from '../types/blueprint';
 import { blueprintDeleteBlockedMessage, blueprintError, blueprintJson, blueprintRequest, BlueprintRequestError } from '../components/blueprints/api';
+import { blueprintDraftSaveRequest } from '../components/blueprints/draftSaveRequest';
 import { BlueprintDeleteDialog } from '../components/blueprints/BlueprintDeleteDialog';
 import { BlueprintMap } from '../components/blueprints/BlueprintMap';
 import { BlueprintGateInspector } from '../components/blueprints/BlueprintGateInspector';
 import { BlueprintReportsEditor } from '../components/blueprints/BlueprintReportsEditor';
 import { BlueprintReferencesPanel } from '../components/blueprints/BlueprintReferencesPanel';
+import { BlueprintDriftFieldNote } from '../components/tasks/RoleNeedsAdjustmentNotice';
 import { FieldMarkAdornment } from '../components/blueprints/FieldMarkAdornment';
 import {
   buildServiceCatalogFromConnectors,
@@ -73,6 +77,10 @@ interface ValidationTarget {
 
 function mapTaskValidationSubField(subField: string): string {
   if (subField === 'verification') return 'roles.verifier';
+  if (subField === 'defaults.effort') return 'thinking';
+  if (subField === 'defaults.executionProfile') return 'defaults.executionProfile.service';
+  const rpMatch = /^roleProfiles\.(implementer|shepherd|verifier)\.executionProfile$/.exec(subField);
+  if (rpMatch) return `roleProfiles.${rpMatch[1]}.service`;
   return subField;
 }
 
@@ -166,6 +174,7 @@ export function BlueprintBuilderPage() {
   const [validationWarnings, setValidationWarnings] = useState<BlueprintValidationIssue[]>([]);
   const [validationUnavailable, setValidationUnavailable] = useState<string | null>(null);
   const [cycleError, setCycleError] = useState<string | null>(null);
+  const [inspectorExpanded, setInspectorExpanded] = useState(false);
   const [pickingArmState, setPickingArmState] = useState<{ gateKey: string; armKey: string } | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
 
@@ -178,6 +187,9 @@ export function BlueprintBuilderPage() {
 
   const basePath = `/blueprints/${encodeURIComponent(id)}/versions/${encodeURIComponent(n)}/build`;
   const selectedNodeKey = routeNodeKey ?? null;
+  useEffect(() => {
+    if (!selectedNodeKey) setInspectorExpanded(false);
+  }, [selectedNodeKey]);
 
   const cancelPendingValidation = useCallback(() => {
     if (validateTimerRef.current !== null) {
@@ -314,16 +326,14 @@ export function BlueprintBuilderPage() {
     setSaveState('saving');
     setSaveError(null);
     try {
-      const data = await blueprintRequest<{ blueprint: BlueprintDetail }>(
-        `/blueprints/${encodeURIComponent(id)}/versions/${encodeURIComponent(n)}`,
-        blueprintJson({ document: documentToSave }, 'PATCH'),
-      );
+      const { path, ...request } = blueprintDraftSaveRequest(id, n, documentToSave);
+      const data = await blueprintRequest<{ blueprint: BlueprintDetail }>(path, request);
       if (data?.blueprint) setDetail(data.blueprint);
       setSaveState('saved');
     } catch (failure) {
       const err = blueprintError(failure);
       setSaveState('error');
-      setSaveError(err.message);
+      setSaveError(err.field ? `${err.field}: ${err.message}` : err.message);
     }
   }, [id, n]);
 
@@ -390,14 +400,47 @@ export function BlueprintBuilderPage() {
     serviceName: activeTaskFormValue?.implementerServiceName ?? null,
   });
 
+  const resolveConnectorId = useCallback(
+    (nameOrSlug: string | undefined) => {
+      if (!nameOrSlug || isPlaceholderString(nameOrSlug)) return null;
+      return formOptions.connectors.find(c => c.name === nameOrSlug || c.slug === nameOrSlug)?.id ?? null;
+    },
+    [formOptions.connectors],
+  );
+
+  const shepherdServiceId = resolveConnectorId(activeTaskFormValue?.shepherdProfile?.serviceName);
+  const verifierServiceId = resolveConnectorId(
+    activeTaskFormValue?.verificationNone ? undefined : activeTaskFormValue?.verifierProfile?.serviceName,
+  );
+  const shepherdDescState = useConnectorDescriptor(shepherdServiceId);
+  const verifierDescState = useConnectorDescriptor(verifierServiceId);
+
   const referenceCatalog = useMemo(
     () =>
       buildServiceCatalogFromConnectors(
         formOptions.connectors,
         activeTaskFormValue?.implementerServiceName,
         formOptions.descriptor,
+        [
+          {
+            serviceName: activeTaskFormValue?.shepherdProfile?.serviceName,
+            descriptor: shepherdDescState.descriptor,
+          },
+          {
+            serviceName: activeTaskFormValue?.verifierProfile?.serviceName,
+            descriptor: verifierDescState.descriptor,
+          },
+        ],
       ),
-    [formOptions.connectors, activeTaskFormValue?.implementerServiceName, formOptions.descriptor],
+    [
+      formOptions.connectors,
+      activeTaskFormValue?.implementerServiceName,
+      activeTaskFormValue?.shepherdProfile?.serviceName,
+      activeTaskFormValue?.verifierProfile?.serviceName,
+      formOptions.descriptor,
+      shepherdDescState.descriptor,
+      verifierDescState.descriptor,
+    ],
   );
 
   const blueprintPhaseOptions = useMemo<PhaseOption[]>(() => {
@@ -598,12 +641,29 @@ export function BlueprintBuilderPage() {
   }, [doc, activePickingArm, readOnly, commitDocument]);
 
   useEffect(() => {
-    if (!doc || readOnly || !formOptions.descriptor || !activeTaskFormValue?.implementerServiceName) return;
+    if (!doc || readOnly) return;
+    const hasLoadedDesc = Boolean(
+      (formOptions.descriptor && activeTaskFormValue?.implementerServiceName) ||
+      (shepherdDescState.descriptor && activeTaskFormValue?.shepherdProfile?.serviceName) ||
+      (verifierDescState.descriptor && activeTaskFormValue?.verifierProfile?.serviceName),
+    );
+    if (!hasLoadedDesc) return;
     const synced = syncDocumentReferences(doc, referenceCatalog);
     if (JSON.stringify(synced.references) !== JSON.stringify(doc.references)) {
       commitDocument(synced);
     }
-  }, [doc, readOnly, formOptions.descriptor, activeTaskFormValue?.implementerServiceName, referenceCatalog, commitDocument]);
+  }, [
+    doc,
+    readOnly,
+    formOptions.descriptor,
+    shepherdDescState.descriptor,
+    verifierDescState.descriptor,
+    activeTaskFormValue?.implementerServiceName,
+    activeTaskFormValue?.shepherdProfile?.serviceName,
+    activeTaskFormValue?.verifierProfile?.serviceName,
+    referenceCatalog,
+    commitDocument,
+  ]);
 
   const handleTaskFormChange = useCallback((nextForm: TaskFormValue) => {
     if (!doc || !activeTask || readOnly) return;
@@ -623,19 +683,25 @@ export function BlueprintBuilderPage() {
 
   const renderTaskFieldAdornment = useCallback((field: string) => {
     if (!doc || activeTaskIndex < 0) return null;
-    const resolveTarget = (): { path: BlueprintPath; label: string; fallbackValue?: unknown } | null => {
+    const resolveTarget = (): { path: BlueprintPath; label: string; fallbackValue?: unknown; descriptor?: typeof formOptions.descriptor; unitRef?: string } | null => {
       if (field === 'title') return { path: ['tasks', activeTaskIndex, 'title'], label: 'Title' };
       if (field === 'status') return { path: ['tasks', activeTaskIndex, 'status'], label: 'Status' };
       if (field === 'priority') return { path: ['tasks', activeTaskIndex, 'priority'], label: 'Priority', fallbackValue: 'normal' };
       if (field === 'phase') return { path: ['tasks', activeTaskIndex, 'phase'], label: 'Phase' };
       if (field === 'tags') return { path: ['tasks', activeTaskIndex, 'tags'], label: 'Tags' };
+      if (field === 'roles.intendedAssignee') {
+        return { path: ['tasks', activeTaskIndex, 'roles', 'intendedAssignee'], label: 'Assignee' };
+      }
       if (field === 'roles.shepherd') {
         if (armOwnership?.controllingGate) return null;
         return { path: ['tasks', activeTaskIndex, 'roles', 'shepherd'], label: 'Shepherd' };
       }
       if (field === 'roles.verifier') return { path: ['tasks', activeTaskIndex, 'roles', 'verifier'], label: 'Verifier' };
       if (field === 'defaults.executionProfile.service') {
-        return { path: ['tasks', activeTaskIndex, 'defaults', 'executionProfile', 'service'], label: 'Implementer' };
+        return { path: ['tasks', activeTaskIndex, 'defaults', 'executionProfile', 'service'], label: 'Assignee Connector' };
+      }
+      if (field === 'defaults.executionProfile.unitRef') {
+        return { path: ['tasks', activeTaskIndex, 'defaults', 'executionProfile', 'unitRef'], label: 'Assignee Unit' };
       }
       if (field === 'defaults.personality') return { path: ['tasks', activeTaskIndex, 'defaults', 'personality'], label: 'Personality' };
       if (field === 'defaults.model') return { path: ['tasks', activeTaskIndex, 'defaults', 'model'], label: 'Model' };
@@ -645,6 +711,70 @@ export function BlueprintBuilderPage() {
       if (field === 'definitionOfDone') return { path: ['tasks', activeTaskIndex, 'definitionOfDone'], label: 'Definition of done' };
       if (field === 'successCriteria') return { path: ['tasks', activeTaskIndex, 'successCriteria'], label: 'Success criteria' };
       if (field === 'constraints') return { path: ['tasks', activeTaskIndex, 'constraints'], label: 'Constraints' };
+
+      const rpMatch = /^roleProfiles\.(implementer|shepherd|verifier)\.(.+)$/.exec(field);
+      if (rpMatch) {
+        const roleKey = rpMatch[1] as 'implementer' | 'shepherd' | 'verifier';
+        const sub = rpMatch[2];
+        const roleName = roleKey === 'implementer' ? 'Assignee' : roleKey === 'shepherd' ? 'Shepherd' : 'Verifier';
+        const roleDescriptor =
+          roleKey === 'implementer'
+            ? formOptions.descriptor
+            : roleKey === 'shepherd'
+              ? shepherdDescState.descriptor
+              : verifierDescState.descriptor;
+
+        if (sub === 'service') return { path: ['tasks', activeTaskIndex, 'roleProfiles', roleKey, 'service'], label: `${roleName} Connector` };
+        if (sub === 'unitRef') return { path: ['tasks', activeTaskIndex, 'roleProfiles', roleKey, 'unitRef'], label: `${roleName} Unit` };
+        if (sub === 'model') return { path: ['tasks', activeTaskIndex, 'roleProfiles', roleKey, 'model'], label: `${roleName} model` };
+        if (sub === 'effort') return { path: ['tasks', activeTaskIndex, 'roleProfiles', roleKey, 'effort'], label: `${roleName} effort` };
+        if (sub === 'personality') return { path: ['tasks', activeTaskIndex, 'roleProfiles', roleKey, 'personality'], label: `${roleName} personality` };
+        if (sub.startsWith('executionProfile.options.')) {
+          const optionKey = sub.slice('executionProfile.options.'.length);
+          const opt = roleDescriptor?.options.find(o => o.key === optionKey);
+          return {
+            path: ['tasks', activeTaskIndex, 'roleProfiles', roleKey, 'executionProfile', 'options', optionKey],
+            label: opt?.label || optionKey,
+            fallbackValue: opt?.default ?? '',
+            descriptor: roleDescriptor,
+          };
+        }
+        if (sub.startsWith('executionProfile.unitInputs.')) {
+          const inputKey = sub.slice('executionProfile.unitInputs.'.length);
+          const rpObj = ((activeTask as Record<string, unknown>).roleProfiles as Record<string, unknown> | undefined)?.[roleKey] as Record<string, unknown> | undefined;
+          const rpExec = rpObj?.executionProfile as Record<string, unknown> | undefined;
+          const roleUnitRef =
+            (typeof rpObj?.unitRef === 'string' && rpObj.unitRef) ||
+            (typeof rpExec?.unitRef === 'string' && rpExec.unitRef) ||
+            '';
+          const unit = roleDescriptor?.units?.find(u => u.unitRef === roleUnitRef);
+          const inp = unit?.inputs?.find(i => i.key === inputKey);
+          return {
+            path: ['tasks', activeTaskIndex, 'roleProfiles', roleKey, 'executionProfile', 'unitInputs', inputKey],
+            label: inp?.label || inputKey,
+            fallbackValue: inp?.default ?? '',
+            descriptor: roleDescriptor,
+            unitRef: roleUnitRef || undefined,
+          };
+        }
+        if (sub.startsWith('executionProfile.parameters.')) {
+          const rest = sub.slice('executionProfile.parameters.'.length);
+          const dotIdx = rest.indexOf('.');
+          if (dotIdx > 0) {
+            const optionKey = rest.slice(0, dotIdx);
+            const paramKey = rest.slice(dotIdx + 1);
+            const param = roleDescriptor?.options
+              .find(o => o.key === optionKey)
+              ?.parameters?.find(p => p.key === paramKey);
+            return {
+              path: ['tasks', activeTaskIndex, 'roleProfiles', roleKey, 'executionProfile', 'parameters', optionKey, paramKey],
+              label: param?.label || paramKey,
+              fallbackValue: param?.default ?? '',
+              descriptor: roleDescriptor,
+            };
+          }
+        }
+      }
 
       const listMatch = /^(definitionOfDone|successCriteria|constraints)\.(\d+)$/.exec(field);
       if (listMatch) {
@@ -679,6 +809,21 @@ export function BlueprintBuilderPage() {
         };
       }
 
+      if (field.startsWith('defaults.executionProfile.unitInputs.')) {
+        const inputKey = field.slice('defaults.executionProfile.unitInputs.'.length);
+        const defExec = ((activeTask as Record<string, unknown>).defaults as Record<string, unknown> | undefined)?.executionProfile as Record<string, unknown> | undefined;
+        const unitRef = typeof defExec?.unitRef === 'string' ? defExec.unitRef : '';
+        const unit = formOptions.descriptor?.units?.find(u => u.unitRef === unitRef);
+        const inp = unit?.inputs?.find(i => i.key === inputKey);
+        return {
+          path: ['tasks', activeTaskIndex, 'defaults', 'executionProfile', 'unitInputs', inputKey],
+          label: inp?.label || inputKey,
+          fallbackValue: inp?.default ?? '',
+          descriptor: formOptions.descriptor,
+          unitRef: unitRef || undefined,
+        };
+      }
+
       if (field.startsWith('defaults.executionProfile.parameters.')) {
         const rest = field.slice('defaults.executionProfile.parameters.'.length);
         const dotIdx = rest.indexOf('.');
@@ -699,21 +844,32 @@ export function BlueprintBuilderPage() {
       return null;
     };
 
+    // Card e8abb985 OL-2c (design §4.4): the drift mark of a role entry, from the server's judgement.
+    const driftNote = (
+      <BlueprintDriftFieldNote
+        marks={detail?.needsAdjustment}
+        taskKey={typeof (activeTask as { key?: unknown } | null)?.key === 'string' ? String((activeTask as { key: string }).key) : undefined}
+        field={field}
+      />
+    );
     const resolved = resolveTarget();
-    if (!resolved) return null;
+    if (!resolved) return driftNote;
     return (
+      <>
       <FieldMarkAdornment
         document={doc}
         path={resolved.path}
         fieldLabel={resolved.label}
         onChangeDocument={commitDocument}
-        context={{ descriptor: formOptions.descriptor }}
+        context={{ descriptor: resolved.descriptor ?? formOptions.descriptor, ...(resolved.unitRef ? { unitRef: resolved.unitRef } : {}) }}
         referenceCatalog={referenceCatalog}
         readOnly={readOnly}
         fallbackValue={resolved.fallbackValue}
       />
+      {driftNote}
+      </>
     );
-  }, [doc, activeTaskIndex, armOwnership, formOptions.descriptor, referenceCatalog, readOnly, commitDocument]);
+  }, [doc, detail?.needsAdjustment, activeTask, activeTaskIndex, armOwnership, formOptions.descriptor, shepherdDescState.descriptor, verifierDescState.descriptor, referenceCatalog, readOnly, commitDocument]);
 
   const canDeleteBuilder = Boolean(detail && (detail.canDelete || detail.availableActions?.includes('delete')));
   const builderDeleteBlocked = detail && !canDeleteBuilder ? blueprintDeleteBlockedMessage(detail.deleteBlockedReason, detail.instantiationCount) : null;
@@ -767,6 +923,7 @@ export function BlueprintBuilderPage() {
           ) : null}
         </div>
         <div className="blueprint-builder-actions">
+          {id && <OpenInAccessMapLink nodeId={`blueprint:${id}`} />}
           <Link
             className="blueprint-builder-nav-link"
             to={isSettings ? basePath : `${basePath}/settings`}
@@ -855,6 +1012,15 @@ export function BlueprintBuilderPage() {
       {!readOnly && validationUnavailable ? (
         <div className="blueprint-builder-validation-unavailable" role="status" aria-live="polite">
           Live validation unavailable: {validationUnavailable}
+        </div>
+      ) : null}
+
+      {detail?.needsAdjustmentTruncated ? (
+        <div className="blueprint-builder-warning" role="status" aria-live="polite">
+          <p>
+            {detail.needsAdjustmentWarning
+              ?? `Connector drift check evaluated only the first ${detail.needsAdjustmentRefCap ?? 100} distinct connector references.`}
+          </p>
         </div>
       ) : null}
 
@@ -1105,8 +1271,10 @@ export function BlueprintBuilderPage() {
           </Link>
         </section>
       ) : doc ? (
-        <div className="blueprint-builder-workspace">
-          {!showMobileInspectorOnly ? (
+        <div
+          className={`blueprint-builder-workspace${inspectorExpanded && selectedNodeKey ? ' blueprint-builder-workspace--inspector-expanded' : ''}`}
+        >
+          {!showMobileInspectorOnly && !(inspectorExpanded && selectedNodeKey) ? (
             <BlueprintMap
               document={doc}
               selectedKey={selectedNodeKey}
@@ -1132,21 +1300,55 @@ export function BlueprintBuilderPage() {
           ) : null}
 
           {selectedNodeKey && activeTask && activeTaskFormValue ? (
-            <aside className="blueprint-builder-inspector" aria-label={`Task inspector: ${selectedNodeKey}`}>
+            <aside
+              className={`blueprint-builder-inspector${inspectorExpanded ? ' blueprint-builder-inspector--expanded' : ''}`}
+              aria-label={`Task inspector: ${selectedNodeKey}`}
+            >
               <div className="blueprint-builder-inspector-head">
                 <Link className="blueprint-builder-nav-link" to={basePath}>
                   <ChevronLeft size={16} aria-hidden="true" /> Back to map
                 </Link>
-                {!readOnly && (
+                <div className="blueprint-builder-inspector-actions">
                   <Button
-                    variant="danger"
+                    variant="secondary"
                     size="compact"
-                    onClick={() => handleDeleteTask(selectedNodeKey)}
+                    icon={inspectorExpanded ? <Minimize2 size={16} aria-hidden="true" /> : <Maximize2 size={16} aria-hidden="true" />}
+                    ariaLabel={inspectorExpanded ? 'Collapse inspector' : 'Expand inspector'}
+                    ariaExpanded={inspectorExpanded}
+                    onClick={() => setInspectorExpanded(prev => !prev)}
                   >
-                    Delete task
+                    {inspectorExpanded ? 'Collapse' : 'Expand'}
                   </Button>
-                )}
+                  {!readOnly && (
+                    <Button
+                      variant="danger"
+                      size="compact"
+                      onClick={() => handleDeleteTask(selectedNodeKey)}
+                    >
+                      Delete task
+                    </Button>
+                  )}
+                </div>
               </div>
+
+              <TaskForm
+                value={activeTaskFormValue}
+                onChange={handleTaskFormChange}
+                mode="blueprint"
+                options={{
+                  ...formOptions,
+                  phases: blueprintPhaseOptions,
+                  shepherdDescriptor: shepherdDescState.descriptor,
+                  shepherdDescriptorLoading: shepherdDescState.loading,
+                  shepherdDescriptorError: shepherdDescState.error,
+                  verifierDescriptor: verifierDescState.descriptor,
+                  verifierDescriptorLoading: verifierDescState.loading,
+                  verifierDescriptorError: verifierDescState.error,
+                }}
+                fieldAdornment={renderTaskFieldAdornment}
+                lockedFields={taskLockedFields}
+                errorsByField={taskErrorsByField}
+              />
 
               <fieldset className="blueprint-builder-depends-on">
                 <legend>Depends on</legend>
@@ -1178,19 +1380,12 @@ export function BlueprintBuilderPage() {
                   </ul>
                 )}
               </fieldset>
-
-              <TaskForm
-                value={activeTaskFormValue}
-                onChange={handleTaskFormChange}
-                mode="blueprint"
-                options={{ ...formOptions, phases: blueprintPhaseOptions }}
-                fieldAdornment={renderTaskFieldAdornment}
-                lockedFields={taskLockedFields}
-                errorsByField={taskErrorsByField}
-              />
             </aside>
           ) : selectedNodeKey && activeGate ? (
-            <aside className="blueprint-builder-inspector" aria-label={`Gate inspector: ${selectedNodeKey}`}>
+            <aside
+              className={`blueprint-builder-inspector${inspectorExpanded ? ' blueprint-builder-inspector--expanded' : ''}`}
+              aria-label={`Gate inspector: ${selectedNodeKey}`}
+            >
               <BlueprintGateInspector
                 document={doc}
                 gateIndex={activeGateIndex}
@@ -1198,6 +1393,8 @@ export function BlueprintBuilderPage() {
                 principals={formOptions.principals}
                 basePath={basePath}
                 readOnly={readOnly}
+                expanded={inspectorExpanded}
+                onToggleExpand={() => setInspectorExpanded(prev => !prev)}
                 cycleError={cycleError}
                 validationError={gateValidationError}
                 pickingArmKey={activePickingArm?.armKey ?? null}
@@ -1226,7 +1423,7 @@ export function BlueprintBuilderPage() {
               </Link>
             </aside>
           ) : null}
-          {!showMobileInspectorOnly ? (
+          {!showMobileInspectorOnly && !(inspectorExpanded && selectedNodeKey) ? (
             <BlueprintReferencesPanel references={doc.references ?? []} />
           ) : null}
         </div>

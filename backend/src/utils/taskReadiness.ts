@@ -104,6 +104,7 @@ export interface ReadinessState {
    * assignment change between the decision and the delivery.
    */
   executionServiceId: string | null;
+  unitRef?: string | null;
 }
 
 /**
@@ -130,7 +131,14 @@ export async function evaluateReadiness(
   const result = await client.query(
     `SELECT t.status, t.auto_start, t.project_id, t.owner_principal_id,
             t.execution_service_id,
-            (${READY_PREDICATE_SQL}) AS ready
+            t.execution_profile->>'unitRef' AS unit_ref,
+            ((${READY_PREDICATE_SQL}) AND (
+              t.project_id IS NULL
+              OR NOT EXISTS (
+                SELECT 1 FROM projects ready_proj
+                 WHERE ready_proj.id = t.project_id AND ready_proj.status = 'archived'
+              )
+            )) AS ready
        FROM tasks t
       WHERE t.id = $1
         FOR UPDATE OF t`,
@@ -143,6 +151,7 @@ export async function evaluateReadiness(
     projectId: row.project_id ?? null,
     ownerPrincipalId: row.owner_principal_id ?? null,
     executionServiceId: row.execution_service_id ? String(row.execution_service_id) : null,
+    unitRef: row.unit_ref ? String(row.unit_ref) : null,
   };
 }
 
@@ -165,7 +174,18 @@ export async function syncTaskReadiness(
   const state = await evaluateReadiness(client, taskId);
   if (!state) return false;
 
-  if (!state.ready) {
+  let effectiveReady = state.ready;
+  if (effectiveReady && state.unitRef && state.executionServiceId) {
+    const toolRes = await client.query(
+      'SELECT COALESCE(is_enabled, FALSE) AS is_enabled FROM connector_tool_settings WHERE service_id = $1',
+      [state.executionServiceId],
+    );
+    if (toolRes.rows[0]?.is_enabled !== true) {
+      effectiveReady = false;
+    }
+  }
+
+  if (!effectiveReady) {
     // Leaving the ready state retracts the announcement so that re-entering
     // it later announces again. No event is emitted for the retraction: the
     // status/arming change that caused it already emitted `task.updated`.
@@ -192,6 +212,19 @@ export async function syncTaskReadiness(
 
   await emitReady(client, taskId, state.projectId, state.ownerPrincipalId, actor);
   return true;
+}
+
+/**
+ * Re-announce readiness after an explicit CC-3 content confirmation so a waiting
+ * Connector whose cursor already passed `task.ready` while held wakes immediately.
+ */
+export async function reannounceTaskReadiness(
+  client: FeedEmitClient,
+  taskId: string,
+  actor?: ReadinessActor | null,
+): Promise<boolean> {
+  await client.query('DELETE FROM task_readiness WHERE task_id = $1', [taskId]);
+  return syncTaskReadiness(client, taskId, actor);
 }
 
 async function emitReady(
@@ -247,15 +280,32 @@ export async function syncDependentsReadiness(
 
   // Lock and evaluate the whole dependent set in one statement.
   const ready = await client.query(
-    `SELECT t.id, t.project_id, t.owner_principal_id, t.execution_service_id
+    `SELECT t.id, t.project_id, t.owner_principal_id, t.execution_service_id,
+            t.execution_profile->>'unitRef' AS unit_ref
        FROM tasks t
       WHERE t.id = ANY($1::uuid[])
         AND ${READY_PREDICATE_SQL}
+        AND (
+          t.project_id IS NULL
+          OR NOT EXISTS (
+            SELECT 1 FROM projects dep_proj
+             WHERE dep_proj.id = t.project_id AND dep_proj.status = 'archived'
+          )
+        )
       ORDER BY t.id
         FOR UPDATE OF t`,
     [ids],
   );
-  const readyRows = ready.rows ?? [];
+  let readyRows = ready.rows ?? [];
+  const unitServiceIds = [...new Set(readyRows.filter((r: any) => r.unit_ref && r.execution_service_id).map((r: any) => String(r.execution_service_id)))];
+  if (unitServiceIds.length > 0) {
+    const enabledRes = await client.query(
+      'SELECT service_id::text AS service_id FROM connector_tool_settings WHERE service_id = ANY($1::uuid[]) AND is_enabled = TRUE',
+      [unitServiceIds],
+    );
+    const enabledSet = new Set((enabledRes.rows ?? []).map((r: any) => String(r.service_id)));
+    readyRows = readyRows.filter((r: any) => !r.unit_ref || (r.execution_service_id && enabledSet.has(String(r.execution_service_id))));
+  }
   const readyIds = readyRows.map((row: any) => String(row.id));
 
   // Dependents that are no longer ready lose their announcement, so that

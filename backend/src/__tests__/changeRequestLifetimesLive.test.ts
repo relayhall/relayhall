@@ -75,6 +75,7 @@ const { loginSessionService, SESSION_COOKIE_NAME } = require('../services/LoginS
 const { stepUpService } = require('../services/StepUpService');
 const { principalService } = require('../services/PrincipalService');
 const { changeRevertService } = require('../services/ChangeRevertService');
+process.env.RELAYHALL_ALLOW_LOOPBACK_WEBHOOKS_TEST = 'true';
 const { notificationEndpointService } = require('../services/NotificationEndpointService');
 const {
   validateLifecycleConfig, prepareLifecycleGeneration, commitLifecycleGeneration,
@@ -202,10 +203,10 @@ const FILLER_ROWS = 1500;
 /**
  * Run `body` while a second connection holds FOR UPDATE every expiring grant
  * row on the database except the ones this test names. The expired-row
- * deletion takes `ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED` over random
- * ids, so without the fence a row this test names may fall outside the batch
- * of a widened predicate on a database holding more rows than one batch, and
- * the test would not see the widening. Rows of a change due within the hour
+ * deletion takes `ORDER BY g.expires_at, g.id LIMIT 500 FOR UPDATE SKIP LOCKED`
+ * in bounded per-tick batches (`MAX_GRANT_BATCHES = 10`), so without the fence
+ * a row this test names could be contended or out-ordered on a shared database
+ * holding older or > 5,000 rows, hiding a widened predicate. Rows of a change due within the hour
  * stay unheld: the date revert locks those without SKIP LOCKED. A fence that
  * still blocks the sweep is released and fails the test instead of hanging.
  */
@@ -550,6 +551,8 @@ describe('(T) the task-bound class at a terminal (section 7.4 row 1; section 12 
     await approveOk(ROOT, record.id);
     const written = await grantIdsOf(record.id);
     expect(written).toHaveLength(1);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, OWNER.principalId]);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, OWNER.principalId]);
     const completed = await call(OWNER, 'PATCH', `/tasks/${task}`, { status: 'completed' }, { 'Idempotency-Key': `ucr-s6-t1-${crypto.randomUUID()}` });
     expect(completed.status).toBe(200);
     expect(await grantIdsOf(record.id)).toEqual([]);
@@ -559,6 +562,7 @@ describe('(T) the task-bound class at a terminal (section 7.4 row 1; section 12 
     expect((await auditRows('grant.revoke', written[0])).map((r: any) => [r.metadata.reason, r.metadata.kind])).toEqual([['TASK_TERMINAL', 'change']]);
     const reopened = await call(OWNER, 'PATCH', `/tasks/${task}`, { status: 'todo' }, { 'Idempotency-Key': `ucr-s6-t1-${crypto.randomUUID()}` });
     expect(reopened.status).toBe(200);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, OWNER.principalId]);
     await call(OWNER, 'PATCH', `/tasks/${task}`, { status: 'completed' }, { 'Idempotency-Key': `ucr-s6-t1-${crypto.randomUUID()}` });
     expect(await events(record.id, 'approval.reverted')).toHaveLength(1);
   });
@@ -574,6 +578,7 @@ describe('(T) the task-bound class at a terminal (section 7.4 row 1; section 12 
     const collect = await call(target, 'POST', `/delegation/access-requests/${collected.id}/collect`, {});
     expect(collect.status).toBe(201);
     const issuedId = String(parseJson((await approvalRow(collected.id)).applied_effect).credentialId);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, OWNER.principalId]);
     const completed = await call(OWNER, 'PATCH', `/tasks/${task}`, { status: 'completed' }, { 'Idempotency-Key': `ucr-s6-t2-${crypto.randomUUID()}` });
     expect(completed.status).toBe(200);
     expect((await pool.query('SELECT revoked_at FROM principal_credentials WHERE id = $1', [issuedId])).rows[0].revoked_at).not.toBeNull();
@@ -588,29 +593,23 @@ describe('(T) the task-bound class at a terminal (section 7.4 row 1; section 12 
 
 // ═════════════════════════════ (N) the decision notice ═════════════════════════════
 
-describe('(N) the approval.decided notice reaches the requester only (section 9.5)', () => {
-  it("N1: a bearer-filed change: the notice reaches the filer's chain-root Account only, and never names the decider", async () => {
+describe('(N) E1085: zero approval webhooks are dispatched on filing or decide', () => {
+  it("N1: a bearer-filed change dispatches ZERO approval.requested and ZERO approval.decided webhooks", async () => {
     const task = await ownerTask(OWNER, `UCR S6 N1 ${tag()}`, P1);
-    const record = await fileOk(OWNER_CONN, {
-      targetType: 'grant.rows', granteePrincipalId: OTHER.principalId, change: { rules: [exactRule('task', [task], ['read'])] },
-    });
-    // Fresh endpoints after the filing, so the filing's own broadcast cannot hold them inside the loop-guard interval.
     const mine = await endpointFor(OWNER.principalId);
     const theirs = await endpointFor(STRANGER.principalId);
     const grantees = await endpointFor(OTHER.principalId);
+    const record = await fileOk(OWNER_CONN, {
+      targetType: 'grant.rows', granteePrincipalId: OTHER.principalId, change: { rules: [exactRule('task', [task], ['read'])] },
+    });
     await approveOk(ROOT, record.id);
-    const got = await deliveredTo(mine, 'approval.decided', 1);
-    expect(got.map((d) => [d.body.objectType, d.body.objectId])).toEqual([['approval', record.id]]);
-    expect(String(got[0].body.reason)).toContain('approved');
-    const rootHandle = String((await pool.query('SELECT handle FROM principals WHERE id = $1', [ROOT.principalId])).rows[0].handle);
-    expect(JSON.stringify(got[0].body)).not.toContain(rootHandle);
-    expect(JSON.stringify(got[0].body)).not.toContain(ROOT.principalId);
+    expect(await deliveredTo(mine, 'approval.requested', 0)).toEqual([]);
+    expect(await deliveredTo(mine, 'approval.decided', 0)).toEqual([]);
     expect(await deliveredTo(theirs, 'approval.decided', 0)).toEqual([]);
     expect(await deliveredTo(grantees, 'approval.decided', 0)).toEqual([]);
   });
 
-  it('N2: a session-filed change that is denied notifies its Account; a refused decision notifies nobody', async () => {
-    // Fresh Accounts: one webhook endpoint per Account, and the loop guard's interval is per endpoint.
+  it('N2: denied and refused session-filed changes dispatch ZERO approval.decided webhooks (E1085)', async () => {
     const filer = await person('n2-filer', 'user');
     const bystander = await person('n2-bystander', 'user');
     const task = await ownerTask(filer, `UCR S6 N2 ${tag()}`, await ownerProject(filer, `UCR S6 N2 ${tag()}`));
@@ -619,15 +618,12 @@ describe('(N) the approval.decided notice reaches the requester only (section 9.
     });
     const mine = await endpointFor(filer.principalId);
     const theirs = await endpointFor(bystander.principalId);
-    // A refused decision: the grantee may not decide a change made for it (section 5.5 (b)), so nothing is decided or sent.
     const refused = await decide(OTHER, record.id, 'approve');
     expect(refused.status).toBeGreaterThanOrEqual(400);
     expect((await approvalRow(record.id)).status).toBe('pending');
-    expect(await deliveredTo(mine, 'approval.decided', 0)).toEqual([]);
     const denied = await decide(ROOT, record.id, 'deny', { reason: 'not for this run' });
     expect(denied.status).toBe(200);
-    const got = await deliveredTo(mine, 'approval.decided', 1);
-    expect(got.map((d) => [d.body.objectId, String(d.body.reason).includes('denied')])).toEqual([[record.id, true]]);
+    expect(await deliveredTo(mine, 'approval.decided', 0)).toEqual([]);
     expect(await deliveredTo(theirs, 'approval.decided', 0)).toEqual([]);
   });
 });
@@ -793,6 +789,7 @@ describe('(R) the lifetime choice: filed, preselected, decided, ended (sections 
       change: { sourceId: SOURCE.id, projectIds: [P1], expiresAt: inDays(10) },
     });
     await approveOk(ROOT, kept.id);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, OWNER.principalId]);
     const completed = await call(OWNER, 'PATCH', `/tasks/${task}`, { status: 'completed' }, { 'Idempotency-Key': `ucr-s6-r5-${crypto.randomUUID()}` });
     expect(completed.status).toBe(200);
     expect((await pool.query('SELECT 1 FROM knowledge_compartment_grants WHERE approval_id = $1', [bound.id])).rows).toEqual([]);
@@ -809,10 +806,13 @@ describe('(R) the lifetime choice: filed, preselected, decided, ended (sections 
     });
     await approveOk(OPERATOR, record.id);
     expect(await roleOf(viewer.principalId)).toBe('user');
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, OWNER.principalId]);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, OWNER.principalId]);
     const done = await call(OWNER, 'PATCH', `/tasks/${task}`, { status: 'completed' }, { 'Idempotency-Key': `ucr-s6-r6-${crypto.randomUUID()}` });
     expect(done.status).toBe(200);
     expect(await roleOf(viewer.principalId)).toBe('viewer');
     await call(OWNER, 'PATCH', `/tasks/${task}`, { status: 'todo' }, { 'Idempotency-Key': `ucr-s6-r6-${crypto.randomUUID()}` });
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, OWNER.principalId]);
     await call(OWNER, 'PATCH', `/tasks/${task}`, { status: 'completed' }, { 'Idempotency-Key': `ucr-s6-r6-${crypto.randomUUID()}` });
     expect((await events(record.id, 'approval.reverted')).map((e: any) => [e.metadata.path, e.metadata.outcome])).toEqual([['terminal', 'restored']]);
   });
@@ -849,7 +849,7 @@ describe('(R) the lifetime choice: filed, preselected, decided, ended (sections 
     for (const id of [rest.id, mcpId]) await call(OWNER_CONN, 'POST', `/delegation/access-requests/${id}/withdraw`, {});
   });
 
-  it('R8: a decision notice is not dropped by the loop guard when another notice reached the same endpoint just before', async () => {
+  it('R8: E1085 delivers non-approval task.stuck exception webhooks while blocking approval.decided webhooks', async () => {
     const filer = await person('r8-filer', 'user');
     const task = await ownerTask(filer, `UCR S6 R8 ${tag()}`, await ownerProject(filer, `UCR S6 R8 ${tag()}`));
     const record = await fileSessionOk(filer, {
@@ -859,6 +859,6 @@ describe('(R) the lifetime choice: filed, preselected, decided, ended (sections 
     await notificationEndpointService.dispatchException({ name: 'task.stuck', objectType: 'task', objectId: task, occurredAt: new Date().toISOString() });
     expect(await deliveredTo(mine, 'task.stuck', 1)).toHaveLength(1);
     await approveOk(ROOT, record.id);
-    expect((await deliveredTo(mine, 'approval.decided', 1)).map((d) => d.body.objectId)).toEqual([record.id]);
+    expect(await deliveredTo(mine, 'approval.decided', 0)).toEqual([]);
   });
 });

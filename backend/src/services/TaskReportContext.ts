@@ -52,7 +52,7 @@
 import { taskManagerDB } from './TaskManagerDB';
 import { reportManager, type ReportContextRow } from './ReportManager';
 import { authorizationRepository } from './AuthorizationRepository';
-import { taskElementService } from './TaskElementService';
+import { taskElementService, type TaskReportRow } from './TaskElementService';
 import type { AuthorizationActor } from './AuthorizationService';
 import {
   REPORT_CONTEXT_DEFAULT_LIMIT,
@@ -259,7 +259,7 @@ export async function readTaskProgressReport(
   taskId: string,
   reportId: string,
   actor: AuthorizationActor | null,
-): Promise<Record<string, unknown> | null> {
+): Promise<TaskReportRow | null> {
   if (!actor) return null;
   const candidates = await taskElementService.taskReportIds(taskId);
   if (!candidates.includes(reportId)) return null;

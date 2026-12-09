@@ -2,8 +2,9 @@
 """Mutation drill for the Knowledge search console (card 1fd5de08, line 1, owner
 ruling E428).
 
-Each control below edits ONE literal anchor in a disposable copy of the tree and
-runs the console's suites, the live one against a REAL disposable PostgreSQL
+Each control below edits one literal anchor (or, for a rule enforced at more
+than one site, one anchor per site: ALSO_ENFORCED) in a disposable copy of the
+tree and runs the console's suites, the live one against a REAL disposable PostgreSQL
 through the production router and the MCP ingress:
 
   backend/src/__tests__/knowledgeConsoleLive.test.ts           (two Accounts, router + MCP + stub source)
@@ -17,7 +18,11 @@ through the production router and the MCP ingress:
 
 The first three controls remove a core arm the console relies on: the selector
 limb of the source list, the selector limb of the search fan-out, and the
-selector arm of the get route. Each must redden the live tests that show a
+selector arm of the get route. Since card bb88d00b the fan-out's selector limb
+is enforced three times: in the candidate query's SQL (V-85, before the scan
+bound), in the candidate admission (before the 512-candidate cap) and again in
+the executor's selection, so its control withdraws it everywhere it is
+enforced. Each must redden the live tests that show a
 caller without access to a source seeing nothing from it. The next four break
 the page or the reader: filter results on the client, drop a fact from the
 explain view, drop a degraded source from the coverage lines, and render the
@@ -69,6 +74,12 @@ compile proves nothing, so it stops the drill as an error, as does an anchor
 that does not match exactly once. The check keeps every rule of the project's
 tsconfig except the two unused-declaration rules: a mutant that removes the
 only use of a constant (the failure-map controls do) is still a valid program.
+
+Every anchor must match exactly once, checked before any suite runs, so a
+site that moves or disappears fails the drill instead of leaving a control
+that withdraws nothing. Every control runs, whatever an earlier one did: the
+drill reports EVERY survivor and every inconclusive run, and exits non-zero if
+there is any (3 when a run was inconclusive and none survived).
 
 Each run gets one of three verdicts:
   RED           every test ran, and exactly the declared tests failed, each at
@@ -128,6 +139,7 @@ FRONTEND_SUITES = ['src/pages/KnowledgePage.console.test.tsx', 'src/components/k
 ROUTE = 'backend/src/routes/knowledge.ts'
 EXECUTOR = 'backend/src/services/KnowledgeFanoutExecutor.ts'
 ARMS = 'backend/src/services/KnowledgeArmEvaluator.ts'
+ADMISSION = 'backend/src/services/KnowledgeCandidateAdmission.ts'
 PAGE = 'frontend/src/pages/KnowledgePage.tsx'
 MODEL = 'frontend/src/components/knowledge/knowledgeModel.ts'
 READER = 'frontend/src/components/knowledge/KnowledgeReader.tsx'
@@ -280,8 +292,8 @@ S2_CONTROLS = [
      "    if (code === 'not_available_yet') return make('request', 'This source does not support note link navigation.', false);",
      {'link browsing (S2) the backlinks part says the link index update is pending; outgoing links and the page still show', 'link browsing before the link index is present (not_available_yet) outgoing links and backlinks both say they come with the link index update; body links stay grey; no error, no "no links"'}),
     ('render the outgoing links: title as markup', READ_PAGE,
-     'entry.handle)}>{unescapeKnowledgeTitle(entry.title)}</Link>',
-     'entry.handle)}><span dangerouslySetInnerHTML={{ __html: String(unescapeKnowledgeTitle(entry.title)) }} /></Link>',
+     'entry.handle)}>{cleanKnowledgeTitle(entry.title)}</Link>',
+     'entry.handle)}><span dangerouslySetInnerHTML={{ __html: String(cleanKnowledgeTitle(entry.title)) }} /></Link>',
      {'note and source text on the full page is shown as text (review round 3c) a map of content entry title is shown as text', 'note and source text on the full page is shown as text (review round 3c) an outgoing link title is shown as text'}),
     ('render the outgoing links: compartment as markup', READ_PAGE,
      '<span className="knowledge-read-link-meta">{compartmentText(entry.compartment)}</span>',
@@ -292,8 +304,8 @@ S2_CONTROLS = [
      '<p className="knowledge-read-eyebrow" dangerouslySetInnerHTML={{ __html: `Knowledge · ${sourceName}` }} />',
      {'note and source text on the full page is shown as text (review round 3c) the map of content eyebrow shows the source name as text'}),
     ('render the trail step titles as markup', READ_PAGE,
-     'state={{ knReadTrail: trail.slice(0, index), ...originState(origin) }}>{unescapeKnowledgeTitle(step.title)}</Link>',
-     'state={{ knReadTrail: trail.slice(0, index), ...originState(origin) }}><span dangerouslySetInnerHTML={{ __html: String(unescapeKnowledgeTitle(step.title)) }} /></Link>',
+     'state={{ knReadTrail: trail.slice(0, index), ...originState(origin) }}>{cleanKnowledgeTitle(step.title)}</Link>',
+     'state={{ knReadTrail: trail.slice(0, index), ...originState(origin) }}><span dangerouslySetInnerHTML={{ __html: String(cleanKnowledgeTitle(step.title)) }} /></Link>',
      {'note and source text on the full page is shown as text (review round 3c) a trail step title is shown as text'}),
     ("render the trail's current title as markup", READ_PAGE,
      '<li aria-current="page">{title}</li>',
@@ -325,7 +337,7 @@ CONTROLS = [
     # evaluation before the dial, so PRIVATE stays dark; the board's in-process
     # source, which no selector in this suite covers, is consulted for both
     # Accounts, and the three tests that pin the consulted set go red.
-    ('drop the selector limb from the search fan-out', EXECUTOR,
+    ('the search fan-out selector limb is withdrawn everywhere it is enforced (candidate admission and selection)', EXECUTOR,
      '    if (!visible.has(source.row.id) || !covered.has(source.row.id)) continue;\n'
      '    if (narrowing && !narrowing.has(source.row.id)) continue;\n\n'
      '    // ── LIMB (d)',
@@ -335,14 +347,14 @@ CONTROLS = [
      {L_HOLDER, L_OUTSIDER, L_WITHDRAWN}),
     # The get route without the selector arm: a borrowed handle opens.
     ('drop the selector arm from the get route', ARMS,
-     "    if (!covered.has(row.id)) return null;\n",
-     "    if (!covered.has(row.id) && row.id.length < 0) return null;\n",
+     "    if (!covered.has(row.id)) {\n      const projectCovered =",
+     "    if (!covered.has(row.id) && row.id.length < 0) {\n      const projectCovered =",
      {L_READ, L_WITHDRAWN}),
     # The page filters results on the client.
     ('filter results on the client', PAGE,
-     '{g.results.map((h,i)=>{',
-     '{g.results.filter(h=>(h.score??0)>=0.5).map((h,i)=>{',
-     {P_ROWS, P_NONE}),
+     'const renderResultCard = (h: KnowledgeHit, sourceId: string, label: string, gi: number, i: number, groupSize: number, canGraph: boolean) => {',
+     'const renderResultCard = (h: KnowledgeHit, sourceId: string, label: string, gi: number, i: number, groupSize: number, canGraph: boolean) => { if ((h.score ?? 0) < 0.5) return null;',
+     {P_ROWS, P_NONE, 'Combined vs By source results view (E1163) Combined view (default) interleaves hits strictly by per-source rank with source pills and group summaries'}),
     # The explain view drops the score row.
     ('drop the score from the explain view', MODEL,
      "  rows.push({\n    term: 'Score',",
@@ -356,8 +368,8 @@ CONTROLS = [
     # The reader's plain-text <pre> renders source bytes as markup. Since KV-1 it serves only the Raw view and a
     # binary window (whose text is the reader's own sentence), so only the test that opens Raw can see it.
     ("render the Raw view's source bytes as markup", READER,
-     "<pre className={`knowledge-reader-text${decoded.binary ? ' knowledge-reader-text--binary' : ''}`}>{decoded.text}</pre>",
-     "<pre className={`knowledge-reader-text${decoded.binary ? ' knowledge-reader-text--binary' : ''}`} dangerouslySetInnerHTML={{ __html: decoded.text }} />",
+     "<pre className={`knowledge-reader-text${decoded.binary ? ' knowledge-reader-text--binary' : ''}`}>{decodedText ?? decoded.text}</pre>",
+     "<pre className={`knowledge-reader-text${decoded.binary ? ' knowledge-reader-text--binary' : ''}`} dangerouslySetInnerHTML={{ __html: decodedText ?? decoded.text }} />",
      {R_READS, 'the leading metadata block (KV-8) a window at offset 0: the block is split off, the body rendered after it, the properties under the facts'}),
     # -- THE RENDERED DEFAULT PATH (KV-1, card d1063d31) --
     # The renderer hands marked's output on without its last pass, the sanitiser.
@@ -406,8 +418,8 @@ CONTROLS = [
      '<Suspense fallback={<pre className="knowledge-read-raw" dangerouslySetInnerHTML={{ __html: text }} />}>',
      {P_FALLBACK}),
     ("render the side panel's loading fallback as markup", READER,
-     '<Suspense fallback={<pre className="knowledge-reader-text">{decoded.text}</pre>}>',
-     '<Suspense fallback={<pre className="knowledge-reader-text" dangerouslySetInnerHTML={{ __html: decoded.text }} />}>',
+     '<Suspense fallback={<pre className="knowledge-reader-text">{decodedText ?? decoded.text}</pre>}>',
+     '<Suspense fallback={<pre className="knowledge-reader-text" dangerouslySetInnerHTML={{ __html: decodedText ?? decoded.text }} />}>',
      {R_FALLBACK}),
     # The renderer puts a code block's or a diagram's source into its markup without escaping it.
     ("put a code block's source in unescaped", RENDERER,
@@ -487,8 +499,8 @@ CONTROLS = [
 CENSUS_CONTROLS = [
     # p-toc: table of contents entries (decoded heading text)
     ('render the table of contents entries (decoded heading text) as markup', READ_PAGE,
-     'hash: heading.id }} state={anchorState}>{unescapeKnowledgeTitle(heading.text)}</Link>',
-     'hash: heading.id }} state={anchorState}><span dangerouslySetInnerHTML={{ __html: String(unescapeKnowledgeTitle(heading.text)) }} /></Link>',
+     'hash: heading.id }} state={anchorState}>{cleanKnowledgeTitle(heading.text)}</Link>',
+     'hash: heading.id }} state={anchorState}><span dangerouslySetInnerHTML={{ __html: String(cleanKnowledgeTitle(heading.text)) }} /></Link>',
      {'note and source text on the full page is shown as text (review round 3c) the table of contents shows markup-shaped headings as text'}),
     # p-title: page title h1 (decoded heading text)
     ('render the page title h1 (decoded heading text) as markup', READ_PAGE,
@@ -548,8 +560,8 @@ CENSUS_CONTROLS = [
      {'note and source text on the full page is shown as text (review round 3c) a "Load the rest" failure the core words itself is shown as text'}),
     # p-node-title: links panel: note title
     ('render the links panel: note title as markup', READ_PAGE,
-     'node.handle)}>{unescapeKnowledgeTitle(node.title)}</Link>',
-     'node.handle)}><span dangerouslySetInnerHTML={{ __html: String(unescapeKnowledgeTitle(node.title)) }} /></Link>',
+     'node.handle)}>{cleanKnowledgeTitle(node.title)}</Link>',
+     'node.handle)}><span dangerouslySetInnerHTML={{ __html: String(cleanKnowledgeTitle(node.title)) }} /></Link>',
      {'note and source text on the full page is shown as text (review round 3c) a linked note title is shown as text'}),
     # p-node-meta: links panel: direction and compartment
     ('render the links panel: direction and compartment as markup', READ_PAGE,
@@ -678,13 +690,13 @@ CENSUS_CONTROLS = [
      {'source and answer text in the console is shown as text (review round 3c) a result tag line is shown as text'}),
     # c-title: result title
     ('render the result title as markup', PAGE,
-     'derivedSnippet:h.snippet}:{})})}>{h.title}</button>',
-     'derivedSnippet:h.snippet}:{})})}><span dangerouslySetInnerHTML={{ __html: String(h.title) }} /></button>',
+     'derivedSnippet:hitSnippet}:{})})}>{hitTitle}</button>',
+     'derivedSnippet:hitSnippet}:{})})}><span dangerouslySetInnerHTML={{ __html: String(hitTitle) }} /></button>',
      {'source and answer text in the console is shown as text (review round 3c) a result title is shown as text'}),
     # c-snippet: result snippet
     ('render the result snippet as markup', PAGE,
-     '<p className="knowledge-snippet">{h.snippet}</p>',
-     '<p className="knowledge-snippet"><span dangerouslySetInnerHTML={{ __html: String(h.snippet) }} /></p>',
+     '{hitSnippet&&<blockquote className="knowledge-snippet">{hitSnippet}</blockquote>}',
+     '{hitSnippet&&<blockquote className="knowledge-snippet"><span dangerouslySetInnerHTML={{ __html: String(hitSnippet) }} /></blockquote>}',
      {'source and answer text in the console is shown as text (review round 3c) a result snippet is shown as text'}),
     # c-label: result source label
     ('render the result source label as markup', PAGE,
@@ -728,8 +740,8 @@ CENSUS_CONTROLS = [
      {'note text in the Notes explorer is shown as text (review round 3c) a listed note snippet is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a neighbour tag line is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a neighbour source name is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a listed note source name is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a reference provenance is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a neighbour title is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a next-page failure the core words itself is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) the start note source name is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) the start note tag line is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a listed note title is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) the start note title is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a reference citation is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) the walk trail shows note titles as text', 'note text in the Notes explorer is shown as text (review round 3c) a reference whose id is not a UUID is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a links failure the core words itself is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a listed note tag line is shown as text'}),
     # n-hit-snippet: note list snippet
     ('render the note list snippet as markup', NOTES_VIEW,
-     '<p className="knowledge-notes-snippet">{hit.snippet}</p>',
-     '<p className="knowledge-notes-snippet"><span dangerouslySetInnerHTML={{ __html: String(hit.snippet) }} /></p>',
+     '<p className="knowledge-notes-snippet">{hitSnippet}</p>',
+     '<p className="knowledge-notes-snippet"><span dangerouslySetInnerHTML={{ __html: String(hitSnippet) }} /></p>',
      {'note text in the Notes explorer is shown as text (review round 3c) a listed note snippet is shown as text'}),
     # n-hit-source: note list source name
     ('render the note list source name as markup', NOTES_VIEW,
@@ -753,8 +765,8 @@ CENSUS_CONTROLS = [
      {'note text in the Notes explorer is shown as text (review round 3c) the start note tag line is shown as text'}),
     # n-start-title: start note title
     ('render the start note title as markup', NOTES_VIEW,
-     '                  {unescapeKnowledgeTitle(currentNeighbourhood.start.title)}\n',
-     '                  <span dangerouslySetInnerHTML={{ __html: String(unescapeKnowledgeTitle(currentNeighbourhood.start.title)) }} />\n',
+     '                  {cleanKnowledgeTitle(currentNeighbourhood.start.title)}\n',
+     '                  <span dangerouslySetInnerHTML={{ __html: String(cleanKnowledgeTitle(currentNeighbourhood.start.title)) }} />\n',
      {'note text in the Notes explorer is shown as text (review round 3c) the start note title is shown as text'}),
     # n-start-meta: start note source and audit reference
     ('render the start note source and audit reference as markup', NOTES_VIEW,
@@ -850,18 +862,36 @@ MOC_UX_EXTRA_REDS = {
 }
 for _name, _tests in MOC_UX_EXTRA_REDS.items():
     EXTRA_REDS[_name] = EXTRA_REDS.get(_name, []) + _tests
+# Tests added after these controls that their mutants also redden, each at the property the control withdraws
+# (measured on 1.0.0-beta.228, full-tier drills run 9890):
+# - 43ebf02f (ATT-B3) and 240d1d3b (V-23) hold what the sanitiser alone removes: a forged resolve button, a form
+#   and its controls. Without the sanitiser both survive into the note.
+# - d314936a (a0a83e3e) SOURCE_CATEGORY_NOT_DECLARED in the reader shows its UUID audit reference; without the
+#   UUID form the reference is not shown. On the full page that refusal is not an access refusal, so it asks no
+#   links read; the mutant that asks on any refused get asks it.
+LATER_EXTRA_REDS = {
+    'insert the rendered note without the sanitiser': [
+        'link browsing: the wikilink rewrite (S2) renders sha256:<hex> document links as resolve buttons and strips invalid button markup',
+        'sanitisation (no script execution, no javascript: links) V-23: drops form, action, non-checkbox controls, dialog, and style attributes'],
+    'drop the UUID form of the audit reference': [
+        'refusals and failures SOURCE_CATEGORY_NOT_DECLARED shows the category and descriptor version without Retry or the protocol error text'],
+    'ask the links read on any refused get': [
+        'the page refusal comes only from the get read SOURCE_CATEGORY_NOT_DECLARED shows the undeclared category and descriptor version plainly without Retry'],
+}
+for _name, _tests in LATER_EXTRA_REDS.items():
+    EXTRA_REDS[_name] = EXTRA_REDS.get(_name, []) + _tests
 S4_CONTROLS = [
     ('render a Browse note title as markup', BROWSE,
      'to={knowledgeReadPath(activeId, note.handle)} state={linkState}>{noteTitle}</Link>',
      'to={knowledgeReadPath(activeId, note.handle)} state={linkState}><span dangerouslySetInnerHTML={{ __html: String(noteTitle) }} /></Link>',
-     {B_TEXT + 'a note title is shown as text'}),
+     {B_TEXT + 'a note title is shown as text', 'untrusted sentinel unwrapping in Browse (E1137) unwraps untrusted sentinels in browse titles without HTML injection'}),
     ('render a Browse note category and compartment as markup', BROWSE,
-     '<span className="knowledge-browse-meta">{note.category} · {compartmentText(note.compartment)}</span>',
-     '<span className="knowledge-browse-meta" dangerouslySetInnerHTML={{ __html: `${note.category} · ${compartmentText(note.compartment)}` }} />',
+     '<span className="knowledge-browse-meta">{note.category} · {compartmentLabel(note.compartment)}</span>',
+     '<span className="knowledge-browse-meta" dangerouslySetInnerHTML={{ __html: `${note.category} · ${compartmentLabel(note.compartment)}` }} />',
      {B_TEXT + 'a note compartment label is shown as text', B_TEXT + 'a note category is shown as text'}),
     ('render a Browse note snippet as markup', BROWSE,
-     '<p className="knowledge-browse-snippet">{note.snippet}</p>',
-     '<p className="knowledge-browse-snippet" dangerouslySetInnerHTML={{ __html: String(note.snippet) }} />',
+     '<p className="knowledge-browse-snippet">{noteSnippet}</p>',
+     '<p className="knowledge-browse-snippet" dangerouslySetInnerHTML={{ __html: String(noteSnippet) }} />',
      {B_TEXT + 'a note snippet is shown as text'}),
     ('render the Browse source names as markup', BROWSE,
      '<option key={entry.id} value={entry.id}>{entry.name}</option>',
@@ -906,11 +936,31 @@ S4_CONTROLS = [
      "  { value: 'path', label: 'Path' },\n  { value: 'updated' as unknown as BrowseOrder, label: 'Updated' },\n];",
      {'Browse (S4) the show, area and order choices ask exactly that list; the order is title or path, never updated'}),
 ]
-CONTROLS = [(name, path, anchor, replacement, set(must) | set(EXTRA_REDS.get(name, ())))
+# A rule enforced at more than one site: the further sites the control also
+# withdraws, (file, anchor, replacement) each, so the control withdraws the
+# rule EVERYWHERE it is enforced. Card bb88d00b moved limb (c) of the search
+# fan-out into the candidate admission, before the cap; the executor still
+# asks it again over what the admission returns. Its V-85 round (e064c5db) also
+# put the selector conjunct into the candidate query itself, before the scan
+# bound, so a source no selector (or Project) covers is never a candidate row;
+# the SQL arm is kept and OR-ed with TRUE, so the parameter numbering holds.
+ALSO_ENFORCED = {
+    'the search fan-out selector limb is withdrawn everywhere it is enforced (candidate admission and selection)': [
+        (ADMISSION,
+         '  return capable.filter((row) => visible.has(row.id) && covered.has(row.id));',
+         '  return capable.filter((row) => visible.has(row.id));'),
+        (ADMISSION,
+         '          ${selectorSql}\n          OR (',
+         '          (${selectorSql} OR TRUE)\n          OR ('),
+    ],
+}
+# (name, [(file, anchor, replacement), ...], the exact set of tests that must fail)
+CONTROLS = [(name, [(path, anchor, replacement), *ALSO_ENFORCED.get(name, ())],
+             set(must) | set(EXTRA_REDS.get(name, ())))
             for (name, path, anchor, replacement, must) in CONTROLS + CENSUS_CONTROLS + S4_CONTROLS]
 _NAMES = [control[0] for control in CONTROLS]
-if len(set(_NAMES)) != len(_NAMES) or not set(EXTRA_REDS) <= set(_NAMES):
-    raise SystemExit('every control has its own name, and every extra red names a control')
+if len(set(_NAMES)) != len(_NAMES) or not set(EXTRA_REDS) <= set(_NAMES) or not set(ALSO_ENFORCED) <= set(_NAMES):
+    raise SystemExit('every control has its own name, and every extra red and further site names a control')
 
 IGNORED = ('.git', 'graphify-out', 'node_modules', 'dist', 'coverage', '__pycache__', '.pytest_cache')
 NOT_MEASURED = (
@@ -1092,13 +1142,19 @@ def main():
     parser.add_argument('--describe', action='store_true')
     args = parser.parse_args()
 
-    for _, path, anchor, replacement, _ in CONTROLS:
-        once((ROOT / path).read_text(encoding='utf-8'), anchor, replacement)
-    sets = [frozenset(c[4]) for c in CONTROLS]
+    for name, edits, _ in CONTROLS:
+        texts = {}
+        for path, anchor, replacement in edits:
+            texts[path] = once(texts.get(path, (ROOT / path).read_text(encoding='utf-8')), anchor, replacement)
+        sites = [(path, anchor) for path, anchor, _ in edits]
+        if len(set(sites)) != len(sites):
+            raise SystemExit(f'a control names one site twice: {name}')
+    sets = [frozenset(c[2]) for c in CONTROLS]
     if len(set(sets)) != len(sets):
         raise SystemExit('two controls declare the same set of tests')
     if args.describe:
-        print(json.dumps([{'control': c[0], 'file': c[1], 'mustFail': sorted(c[4])} for c in CONTROLS], indent=2))
+        print(json.dumps([{'control': c[0], 'files': sorted({e[0] for e in c[1]}), 'mustFail': sorted(c[2])}
+                          for c in CONTROLS], indent=2))
         return
 
     require_disposable_database()
@@ -1139,35 +1195,37 @@ def main():
             inconclusive('baseline', reason)
         if code != 0 or not tests or any(t['status'] != 'passed' for t in tests):
             raise SystemExit('baseline is not green')
-        for _, _, _, _, must_fail in CONTROLS:
+        for _, _, must_fail in CONTROLS:
             if not must_fail <= names:
                 raise SystemExit(f'a declared test is absent from the suites: {sorted(must_fail - names)}')
 
-        for index, (name, path, anchor, replacement, must_fail) in enumerate(CONTROLS, start=1):
-            target = copy / path
-            source_text = target.read_text(encoding='utf-8')
-            target.write_text(once(source_text, anchor, replacement), encoding='utf-8')
+        for index, (name, edits, must_fail) in enumerate(CONTROLS, start=1):
+            originals = {}
+            for path, anchor, replacement in edits:
+                target = copy / path
+                originals.setdefault(path, target.read_text(encoding='utf-8'))
+                target.write_text(once(target.read_text(encoding='utf-8'), anchor, replacement), encoding='utf-8')
+            failed, tests = set(), []
             try:
-                failure = typecheck(copy, out) if path.startswith('frontend/') else ''
+                failure = typecheck(copy, out) if any(path.startswith('frontend/') for path in originals) else ''
                 if failure:
-                    raise SystemExit(f'control {index} ({name}): the mutant does not type-check, so it proves '
-                                     f'nothing: {failure}')
-                fresh_database()
-                code, tests, suite_messages, timed_out = run_suites(copy, out, f'control-{index}')
+                    # A mutant that does not compile proves nothing: no verdict on this control.
+                    state, reason = 'INCONCLUSIVE', f'the mutant does not type-check: {failure}'
+                else:
+                    fresh_database()
+                    code, tests, suite_messages, timed_out = run_suites(copy, out, f'control-{index}')
+                    failed = {t['fullName'] for t in tests if t['status'] == 'failed'}
+                    state, reason = verdict(code, tests, names, must_fail, suite_messages, timed_out)
             finally:
-                target.write_text(source_text, encoding='utf-8')
-            failed = {t['fullName'] for t in tests if t['status'] == 'failed'}
-            state, reason = verdict(code, tests, names, must_fail, suite_messages, timed_out)
-            receipts.append({'control': name, 'file': path, 'mustFail': sorted(must_fail),
+                for path, text in originals.items():
+                    (copy / path).write_text(text, encoding='utf-8')
+            receipts.append({'control': name, 'files': sorted(originals), 'mustFail': sorted(must_fail),
                              'failed': sorted(failed), 'red': state == 'RED', 'verdict': state, 'reason': reason})
             (out / 'receipts.json').write_text(json.dumps(receipts, indent=2))
             print(f"{'RED ' if state == 'RED' else state} {name} -> {len(failed)} failed ({reason})", flush=True)
-            if state == 'INCONCLUSIVE':
-                inconclusive(f'control {index} ({name})', reason)
-            if state != 'RED':
+            if state == 'MISS':
                 for title in sorted(failed ^ must_fail):
                     print(f"   {'undeclared' if title in failed else 'missing'}: {title}", flush=True)
-                raise SystemExit(f'control did not fail at its declared assertions: {name}')
     finally:
         shutil.rmtree(copy, ignore_errors=True)
         database_statements([f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)',
@@ -1180,6 +1238,14 @@ def main():
         }, indent=2))
     if before != fingerprints(ROOT):
         raise SystemExit('the source tree changed during the drill')
+    survivors = [r['control'] for r in receipts if r['verdict'] == 'MISS']
+    unmeasured = [r['control'] for r in receipts if r['verdict'] == 'INCONCLUSIVE']
+    if survivors:
+        raise SystemExit(f'{len(survivors)} of {len(receipts)} controls did not fail at their declared assertions'
+                         + (f' ({len(unmeasured)} more inconclusive)' if unmeasured else '') + ': '
+                         + '; '.join(survivors))
+    if unmeasured:
+        inconclusive(f'{len(unmeasured)} of {len(receipts)} controls ({"; ".join(unmeasured)})', 'see their receipts')
     print(f'all {len(receipts)} controls red at their declared assertions; source unchanged')
 
 

@@ -1,4 +1,11 @@
 import { OrchestrationConflictError, TaskOrchestrationService } from '../services/TaskOrchestrationService';
+import { executionDriftService } from '../services/ExecutionDriftService';
+// Card e8abb985 OL-2: these SQL fakes answer nothing about descriptor versions; the drift
+// gate itself is proven on live PostgreSQL (optionLifecycleLive.test.ts), so it is stubbed
+// to "no role needs adjustment" here, exactly as the selection check is.
+beforeEach(() => {
+  jest.spyOn(executionDriftService, 'blockingRolesForTask').mockResolvedValue([]);
+});
 
 interface FakeOptions {
   dependencies?: any[];
@@ -16,6 +23,7 @@ function fakePool(task: any, options: FakeOptions = {}) {
       if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rowCount: null, rows: [] };
       if (sql.includes('pg_advisory_xact_lock')) return { rowCount: 1, rows: [{}] };
       if (sql.includes("SET status = 'expired'")) return { rowCount: 0, rows: [] };
+      if (sql.includes('connector_selectability_settings')) return { rowCount: 1, rows: [{ connector_selectability_enforced: false }] };
       if (sql.includes('FROM tasks') && sql.includes('FOR UPDATE')) return { rowCount: task ? 1 : 0, rows: task ? [task] : [] };
       if (sql.includes('FROM task_execution_leases') && sql.includes('task_id = $1') && sql.includes('FOR UPDATE')) {
         return options.existingLease
@@ -53,6 +61,7 @@ function fakePool(task: any, options: FakeOptions = {}) {
       // whose row carries no `ready` column, so it correctly resolves to
       // not-ready and issues the retraction handled here.
       if (sql.includes('task_readiness')) return { rowCount: 0, rows: [] };
+      if (sql.includes('task_role_namings') || sql.includes('task_run_content_fingerprints')) return { rowCount: 0, rows: [] };
       throw new Error(`Unexpected SQL: ${sql}`);
     }),
     release: jest.fn(),

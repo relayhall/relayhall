@@ -45,7 +45,11 @@ export const FORGE_DECLARATION_FIELDS = [
   'sshHostKey',
   'allowPrivateAddress',
   'requireCredential',
+  'providerType',
+  'apiBaseUrl',
   'name',
+  'credentialScope',
+  'orgName',
   'allowedUrlPrefixes',
   'usableBy',
   'audienceCeiling',
@@ -60,6 +64,8 @@ const HOST_DECLARE_FIELDS = [
   'sshHostKey',
   'allowPrivateAddress',
   'requireCredential',
+  'providerType',
+  'apiBaseUrl',
 ] as const;
 
 const HOST_CHANGE_FIELDS = [
@@ -69,6 +75,8 @@ const HOST_CHANGE_FIELDS = [
   'sshHostKey',
   'allowPrivateAddress',
   'requireCredential',
+  'providerType',
+  'apiBaseUrl',
 ] as const;
 
 const CREDENTIAL_DECLARE_FIELDS = [
@@ -76,6 +84,9 @@ const CREDENTIAL_DECLARE_FIELDS = [
   'operation',
   'name',
   'host',
+  'credentialScope',
+  'providerType',
+  'orgName',
   'allowedUrlPrefixes',
   'usableBy',
   'audienceCeiling',
@@ -85,6 +96,9 @@ const CREDENTIAL_CHANGE_FIELDS = [
   'kind',
   'operation',
   'host',
+  'credentialScope',
+  'providerType',
+  'orgName',
   'allowedUrlPrefixes',
   'usableBy',
   'audienceCeiling',
@@ -601,6 +615,8 @@ export async function resolveForgeDeclarationFiling(args: {
           sshHostKey: prepared.sshHostKey,
           allowPrivateAddress: prepared.allowPrivateAddress,
           requireCredential: prepared.requireCredential,
+          providerType: prepared.providerType,
+          apiBaseUrl: prepared.apiBaseUrl,
         },
         objects: [{ objectId: `forge-host:${prepared.host}:${prepared.port ?? 'default'}`, ownerIds: [] }],
         scope: { projectIds: [], reportIds: [], groupIds: [] },
@@ -629,6 +645,8 @@ export async function resolveForgeDeclarationFiling(args: {
           sshHostKey: prepared.next.sshHostKey,
           allowPrivateAddress: prepared.next.allowPrivateAddress,
           requireCredential: prepared.next.requireCredential,
+          providerType: prepared.next.providerType,
+          apiBaseUrl: prepared.next.apiBaseUrl,
         },
         objects: [{ objectId: `forge-host:${prepared.before.id}`, ownerIds: [] }],
         scope: { projectIds: [], reportIds: [], groupIds: [] },
@@ -656,6 +674,9 @@ export async function resolveForgeDeclarationFiling(args: {
           operation: 'declare',
           name: prepared.name,
           host: prepared.fields.hostId,
+          credentialScope: prepared.fields.credentialScope,
+          providerType: prepared.fields.providerType,
+          orgName: prepared.fields.orgName,
           allowedUrlPrefixes: prepared.fields.allowedUrlPrefixes,
           usableBy: prepared.fields.usableBy,
           audienceCeiling: {
@@ -686,6 +707,9 @@ export async function resolveForgeDeclarationFiling(args: {
         kind: 'credential',
         operation: 'change',
         host: prepared.fields.hostId,
+        credentialScope: prepared.fields.credentialScope,
+        providerType: prepared.fields.providerType,
+        orgName: prepared.fields.orgName,
         allowedUrlPrefixes: prepared.fields.allowedUrlPrefixes,
         usableBy: prepared.fields.usableBy,
         audienceCeiling: {
@@ -734,7 +758,9 @@ export async function forgeDeclarationStaleReason(
       JSON.stringify(nowView.schemes) !== JSON.stringify(before.schemes) ||
       (nowView.sshHostKey ?? null) !== (before.sshHostKey ?? null) ||
       Boolean(nowView.allowPrivateAddress) !== Boolean(before.allowPrivateAddress) ||
-      Boolean(nowView.requireCredential) !== Boolean(before.requireCredential)
+      Boolean(nowView.requireCredential) !== Boolean(before.requireCredential) ||
+      (nowView.providerType ?? 'git') !== (before.providerType ?? 'git') ||
+      (nowView.apiBaseUrl ?? null) !== (before.apiBaseUrl ?? null)
     ) {
       return 'the forge host declaration changed meanwhile';
     }
@@ -765,7 +791,10 @@ export async function forgeDeclarationStaleReason(
     String(nowView.hostId) !== String(before.hostId) ||
     JSON.stringify(nowView.allowedUrlPrefixes) !== JSON.stringify(before.allowedUrlPrefixes) ||
     JSON.stringify(nowView.usableBy) !== JSON.stringify(before.usableBy) ||
-    JSON.stringify(nowView.audienceCeiling) !== JSON.stringify(before.audienceCeiling)
+    JSON.stringify(nowView.audienceCeiling) !== JSON.stringify(before.audienceCeiling) ||
+    (nowView.credentialScope ?? 'repo') !== (before.credentialScope ?? 'repo') ||
+    (nowView.providerType ?? 'git') !== (before.providerType ?? 'git') ||
+    (nowView.orgName ?? null) !== (before.orgName ?? null)
   ) {
     return 'the forge credential declaration changed meanwhile';
   }

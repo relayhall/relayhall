@@ -34,7 +34,7 @@ on:
     # ref starting. One ref, one workflow. A `ci-full/**` ref never carries new
     # code; it is a SHA that has already had its fast-tier run on the branch it
     # came from.
-    branches: ['**', '!ci-full/**']
+    branches: ['**', '!ci-full/**', '!ci-drills/**']
     # EVERY tag except a release tag. A branch filter alone does not schedule
     # tag refs, so this line is what keeps the fast tier on any other tag. A
     # `v*` release tag runs NO CI: it is placed only after a full-tier green
@@ -70,7 +70,9 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !github.event.pull_request.head.ref || startsWith(github.event.pull_request.head.ref, 'ci-full/') }}
     name: Changed areas
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    # Measured: p95 0.5 min, max 1.2 (56 runs, 24-30 Nov 2026).
+    timeout-minutes: 30
     outputs:
       frontend: ${{ steps.areas.outputs.frontend }}
       cli: ${{ steps.areas.outputs.cli }}
@@ -140,7 +142,9 @@ jobs:
     # Same-repository PR heads already receive push CI; fork PRs still run.
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !github.event.pull_request.head.ref || startsWith(github.event.pull_request.head.ref, 'ci-full/') }}
     name: Repository and deployment contract
-    timeout-minutes: 30
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    # Measured: p95 11 min, max 24 (49 runs, 24-30 Nov 2026).
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -170,7 +174,7 @@ jobs:
       - name: Prove the frontend shard assignment gate itself
         run: python3 scripts/test-frontend-test-shard-gate.py
       - name: Validate shell scripts
-        run: bash -n setup.sh backend/entrypoint.sh database/backup.sh database/restore.sh scripts/test-deployment-safety.sh scripts/publish-to-github.sh scripts/test-publish-gate.sh scripts/configure-github-repository.sh scripts/test-github-config.sh
+        run: bash -n setup.sh install-stack.sh backend/entrypoint.sh database/backup.sh database/restore.sh scripts/test-deployment-safety.sh scripts/publish-to-github.sh scripts/test-publish-gate.sh scripts/configure-github-repository.sh scripts/test-github-config.sh
       # A drill script that does not parse runs nothing: scripts/mobile-overflow-census.mjs
       # carried raw newlines inside a string literal and was only found by hand.
       # `node --check` parses every scripts/*.mjs without running it, and the
@@ -198,6 +202,8 @@ jobs:
         run: python3 scripts/test-first-install.py
       - name: Prove the fresh-install test itself
         run: python3 scripts/test-first-install.py --self-proof
+      - name: Prove install-stack and setup E1124/E1126 contracts
+        run: python3 scripts/test-install-stack.py
       # A Windows clone (core.autocrlf=true) checked the shell scripts and
       # entrypoints out as CRLF and the stack failed on first start.
       # .gitattributes pins LF; this clones the committed tree the way that
@@ -289,12 +295,36 @@ jobs:
         run: python3 scripts/check-node-base-images.py
       - name: Prove the Node base-image gate itself
         run: python3 scripts/test-node-base-image-gate.py
+      - name: Enforce dependency licence policy (F5 N8)
+        run: python3 scripts/check-licenses.py
+      - name: Prove the dependency licence gate itself
+        run: python3 scripts/test-license-gate.py
+      - name: Verify CycloneDX 1.6 SBOMs and source-offer boundary
+        run: python3 scripts/check-sbom.py
+      - name: Prove the SBOM and source-offer gate itself
+        run: python3 scripts/test-sbom-gate.py
+      - name: Enforce container npm ci, non-Node digest pins, and OCI labels
+        run: python3 scripts/check-container-images.py
+      - name: Prove the container packaging gate itself
+        run: python3 scripts/test-container-images-gate.py
       - name: Reject private deployment residue
         env:
           RELAYHALL_RESIDUE_PATTERNS: ${{ secrets.RELAYHALL_RESIDUE_PATTERNS }}
         run: python3 scripts/check-public-residue.py
       - name: Prove the residue gate's pattern loader
         run: python3 scripts/test-public-residue-gate.py
+      - name: Check mutation drill anchors (--describe)
+        run: python3 scripts/check-drill-anchors.py
+      - name: Prove the drill-anchor gate itself
+        run: python3 scripts/test-drill-anchors-gate.py
+      - name: Check HelpTip documentation articles and anchors
+        run: python3 scripts/check-doc-helptip-anchors.py
+      - name: Prove the HelpTip doc-anchor gate itself
+        run: python3 scripts/test-doc-helptip-anchors-gate.py
+      - name: Verify committed connector signature manifests
+        run: python3 scripts/check-connector-signatures.py
+      - name: Enforce Blueprints example catalogue size budget
+        run: python3 scripts/test-blueprints-examples-budget.py
       - name: Validate Compose configuration
         run: |
           cp .env.example .env
@@ -313,7 +343,9 @@ jobs:
     name: Backend type check and mocked tests
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' }}
-    timeout-minutes: 30
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    # Measured: p95 5 min, max 12 (43 runs, 24-30 Nov 2026).
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -379,7 +411,9 @@ jobs:
     name: Frontend build and tests
     needs: changes
     if: ${{ needs.changes.outputs.frontend == 'true' }}
-    timeout-minutes: 30
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    # Measured: p95 9 min, max 11 (49 runs, 24-30 Nov 2026).
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -449,7 +483,9 @@ jobs:
     name: Frontend unit tests (shard ${{ matrix.shard }} of 3)
     needs: changes
     if: ${{ needs.changes.outputs.frontend == 'true' }}
-    timeout-minutes: 30
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    # Measured: p95 11 min per shard, max 11 (48 runs a shard, 24-30 Nov 2026).
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -474,7 +510,9 @@ jobs:
     name: CLI tests
     needs: changes
     if: ${{ needs.changes.outputs.cli == 'true' }}
-    timeout-minutes: 20
+    # E1225 (30 Nov 2026): limits catch a HUNG job, not a slow one -- max(2 x measured, measured + 30 min), capped at 300.
+    # Measured: p95 10 min, max 17 (47 runs, 24-30 Nov 2026).
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -486,5 +524,12 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install pytest
       - run: python -m pytest -q
+      - name: Reproducible Windows x64 connector bundle build (LC-L0)
+        run: |
+          python3 ../scripts/build-connector-bundle.py \
+            --verify-reproducible \
+            --cache-dir /tmp/connector-bundle-cache \
+            --out-dir /tmp/connector-bundle-out \
+            --store-dir /tmp/connector-bundle-store
       - name: Blueprint CLI real-red controls in isolated source (7e202fca)
         run: python3 ../scripts/blueprints-isolated-proof.py --kind transport --output /tmp/blueprint-cli-proof D26-four-registrations CLI-retry-key CLI-confirmation-bypass CLI-pattern-bypass

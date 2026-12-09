@@ -1,0 +1,186 @@
+/* Card e8abb985 OL-3: the "Affected assignments" of one Connector (design v0.2 section 5). */
+.affected-panel {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.affected-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.affected-panel-title {
+  margin: var(--space-0);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+  overflow-wrap: anywhere;
+}
+
+.affected-note,
+.affected-summary {
+  margin: var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.affected-summary {
+  color: var(--text-primary);
+}
+
+.affected-error {
+  margin: var(--space-0);
+  color: var(--text-error);
+  font-size: var(--text-sm);
+}
+
+.affected-group-list,
+.affected-holder-list {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-0);
+  padding: var(--space-0);
+  list-style: none;
+}
+
+.affected-group {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.affected-group--blocking {
+  border-color: var(--status-warning);
+  background: var(--status-warning-soft);
+}
+
+.affected-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.affected-group-text {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1 1 16rem;
+}
+
+.affected-group-title {
+  color: var(--text-primary);
+  font-weight: var(--font-semibold);
+  overflow-wrap: anywhere;
+}
+
+.affected-group-meta,
+.affected-group-counts {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.affected-holders {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.affected-holder {
+  display: grid;
+  grid-template-columns: minmax(0, 8rem) minmax(0, 1fr);
+  gap: var(--space-1) var(--space-2);
+  padding: var(--space-1) var(--space-0);
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--text-sm);
+}
+
+.affected-holder-kind {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.affected-holder-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.affected-holder-meta {
+  grid-column: 2;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+/* OL-4: the bulk remap of one group (design v0.2 section 6): preview, then apply. */
+.affected-remap {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-0);
+  border-top: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.affected-remap-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+.affected-remap-field {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.affected-remap-input {
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+/* The fallback panel on My connections, for a Connector not listed there. */
+.affected-standalone {
+  margin: var(--space-4) var(--space-0);
+  padding: var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+}
+
+@media (max-width: 639px) {
+  .affected-holder {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .affected-holder-meta {
+    grid-column: 1;
+  }
+
+  .affected-remap-field {
+    flex: 1 1 100%;
+  }
+
+  .affected-remap-input {
+    width: 100%;
+  }
+}

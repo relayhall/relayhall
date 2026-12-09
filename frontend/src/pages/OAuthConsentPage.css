@@ -234,3 +234,9 @@
     flex-direction: column-reverse;
   }
 }
+
+@media (max-width: 1279px) {
+  .oauth-consent {
+    padding-top: max(var(--space-8), calc(14px + 44px + var(--space-2) - var(--page-inset, 0px)));
+  }
+}

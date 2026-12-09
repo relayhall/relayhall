@@ -372,6 +372,24 @@ Connector's own() cap, grants, Access profiles and warrants
   holder's subtree, or root); a child's verdict only where its own authority
   may be seen; an owned object only to a reader of it; a Task's Project owner
   only to a reader of the Project.
+- A grant row names an object. A caller that is not root sees its own grant
+  rows (the principal hop) and a steward the Group's (SR-3) only where its own
+  read of the named object succeeds; a root caller and a root login session
+  see the stored rows.
+- In the object access summary (`GET /object-access/{type}/{id}`), a Task's
+  Phase id and the Phase's confidential flag are shown only to a caller that
+  may read that Phase.
+- Who counts as root differs by surface, deliberately. The Explorer hops treat
+  any caller holding `root` as root, the standard of the what-if preview
+  (`GET /access-profiles/what-if`), which a legacy root bearer also reaches;
+  only SR-3 and the Access map ask for a root **login session**. No new bearer
+  credential carries `root`.
+- `GET /principals/me/connectors` returns the caller's own stored
+  `own_expression` capability selector IDs directly because it is the Account's
+  own configuration on its self-service management surface (written by its own
+  subtree and anchored structurally on `parent_principal_id = <caller>`), whereas
+  the authority preview and Access Explorer hops narrow Connector selector IDs
+  for non-root viewers to objects the viewer may read.
 
 **What a verdict means.** It is the object predicate now: scope ceilings,
 transport pins, task state, step-up and handler conditions still gate each
@@ -519,6 +537,8 @@ Content-Type: application/json
 
 The Verifier may be cleared with `null`; the Shepherd may not be cleared. Every assigned identity must be an active Principal. Assigning a Service Principal as Shepherd additionally requires `services:invoke` or `root` for scoped credentials.
 
+**The Verifier role profile follows a person's Verifier change** (owner rulings E1254 and E1255). A Verifier role profile that names a Connector must name the Task's Verifier. When the Verifier changes, is cleared, or `verificationNone` is set while the profile names another Connector, the act of a person goes through and the profile follows in the same transaction, under the Task row lock: it names the new Verifier's Connector (its current descriptor version, default options, no unit), or, when the new Verifier is not a Connector, its Connector, unit, options and parameters are cleared. Model and effort are kept unchanged. The answer carries `warnings[]` `VERIFIER_PROFILE_FOLLOWED` with what changed. A person here is any caller that is not an Agent: a login session, an Account credential, and a Connector acting with no Agent (the classification the role-profile edit guard uses). An Agent, a Shepherd's Agent included, is refused `422 VERIFIER_PROFILE_CONNECTOR_MISMATCH` as before, and the message says that a person can make the change. A shepherd-bound Agent never reaches this route at all (its run cap answers `SHEPHERD_RUN_ACT_REFUSED`). A direct profile write that names a Connector other than the Verifier is still refused. Change requests and bulk apply keep the refusal. On the default Verifier routes (a login session), a Project's or Phase's own default Verifier profile follows the scope's effective default Verifier the same way.
+
 ### Verification modes and the chain guard
 
 Universal harness connector design, section 6.8 (choice C10 = B). Each Task shows a **verification mode**:
@@ -597,6 +617,59 @@ unlinks on the Verifier basis, including evidence of record (a completed Task
 stays the account owner's, as for every caller). On any other
 Task, and for every other act, the cap is unchanged.
 
+**The `shepherd-agent` arm** (Task Role Model Shepherd execution delta v2,
+E1190/E1194). A second bounded exception to AZ-26: an active, non-legacy
+Agent bound to the Task as `shepherd`, whose parent is the Task's CURRENT
+Shepherd, an active Connector, minted under an active, unexpired Warrant held
+by that Connector whose scope ceiling names `tasks:shepherd` (a NULL ceiling
+never qualifies), holds `read` and `shepherd` on that Task. Every condition is
+read again on every request: changing the Shepherd, disabling the Connector, or
+suspending, revoking, expiring or narrowing the Warrant ends it at once. The
+arm adds no scope; the Agent's own credential still needs `tasks:shepherd`.
+
+A shepherd-bound Agent is a **Shepherd run**. Its bound ceiling is `read` and
+`shepherd` only (`release` is not in it; the person or Connector Shepherd keeps
+`release` through its own arm), and every act it sends, on every protected
+route over REST and MCP, meets a default-deny cap before the route ceiling, the
+point stage and any handler. Exactly these pass, on its own bound Task:
+`POST /tasks/{id}/arm`, `/park` and `/rearm` with an empty body; `PATCH
+/tasks/{id}` with a non-empty subset of `autoStart`, `model` and `thinking`
+(one of the seven efforts); `POST /tasks/{id}/stream` with exactly the
+guidance body `{content, provenance: authored, entryType: guidance, eventType:
+guidance, metadata: {kind: guidance}}`; `POST /tasks/{id}/brief` and `POST
+/principals/me/brief` with an empty body; and `POST /telemetry/events`.
+A run only RAISES the implementer's effort (card 59a908da, owner rulings E1253
+and E1254: people are trusted, only Agents are restricted). Inside the Task's
+row lock its `thinking` is compared with the effort the implementer runs with
+(the implementer profile's `effort`, else the Task's `thinking`) in the one
+effort order `none < minimal < low < medium < high < xhigh < max`; a lower
+value is refused `403 SHEPHERD_EFFORT_LOWER_REFUSED` naming both values and
+saying that the Task's owner or an administrator can
+lower it, with nothing written, the model included. An equal value passes as an
+ordinary update that leaves the effort unchanged, and an unset (NULL) effort
+ranks below `none`, so setting any level on it is a raise. Models are not
+ranked. A person Shepherd, and a Connector Shepherd acting as itself, may
+change effort in either direction.
+Everything else is refused `403 SHEPHERD_RUN_ACT_REFUSED` without reading the
+target: `/roles`, `/recover`, `/release`, `/guide`, `/claim`, `/finish`,
+verdict and subtask routes, Reports, grants, `roleProfiles`, `effort`,
+`executionProfile`, `status`, any other Task. Reads are not acts. A run's
+re-arm is admitted only when, inside the Task's row lock, the Task is To Do
+with no Assignee (binding condition C1); otherwise `409
+SHEPHERD_RUN_REARM_TODO_ONLY`, so a run never lifts a `stuck` Task and never
+clears a claim. From an unclaimed To Do the run-retry budget still applies.
+Shepherd acts are not inputs of the chain guard G(Task).
+
+A shepherd Agent is minted under a Warrant only (`via: approval`, the
+omitted-`via` Approval fallback and a session mint are `422
+SHEPHERD_MINT_WARRANT_ONLY`), by the Task's current Shepherd (`409
+NOT_THE_SHEPHERD`), which must be a live Connector (`422
+SHEPHERD_MINTER_NOT_CONNECTOR`) holding the Warrant itself (its parent
+Account's Warrant answers `404 WARRANT_NOT_FOUND`), whose scope ceiling names
+`tasks:shepherd` (`403 SHEPHERD_WARRANT_SCOPE_REQUIRED`; a NULL ceiling is
+refused for this role only). A mint may ask for a shorter Agent life with
+`maxAgeHours` (1 to 168); it only ever shortens the Agent's life: the Agent lives the lesser of the request and the Warrant's own limit, or the 24-hour default when the Warrant sets none.
+
 ### Default Verifier
 
 A Project, and each of its
@@ -673,6 +746,86 @@ by identity. The AZ-A10 clause 7 role rows for the current holders are not
 re-created on reopen today, for inherited Verifiers exactly as for assigned
 ones; the repair of that gap covers both.
 
+### Role execution profiles name a runnable unit
+
+A per-role execution profile (`roleProfiles.implementer`, `.shepherd` and
+`.verifier` on `POST /tasks` and `PATCH /tasks/{id}`, and the Project and
+Phase defaults on `PUT /projects|phases/{id}/default-role-profiles/{role}`)
+that names a Connector is checked the way the implementer's
+`executionProfile` is (Task Role Model v1.4 section 3.1): `services:invoke`
+on the credential (`403 PROFILE_INVOKE_REQUIRED`, before any lookup) and on
+the Service (`403 SERVICE_INVOKE_REQUIRED`), and the descriptor version is
+pinned (omitted = the current one; a retired pin is `409
+PROFILE_DESCRIPTOR_RETIRED`). A `unitRef` must be runnable for the caller,
+by the same check unit dispatch uses: the Connector's unit dispatch is on
+(`403 CONNECTOR_TOOL_DISABLED`), it is published, it is shared with the
+caller's Account (`403 CONNECTOR_TOOL_NOT_SHARED`) and the caller holds a
+usable grant and `services:invoke` on it (`403 TOOL_ACCESS_DENIED`); and the
+unit must be declared by the current descriptor and by the pinned version.
+A descriptor that declares no units admits no `unitRef`. An undeclared unit
+on a role profile is `422 INVALID_UNIT_REF` (the implementer's
+`executionProfile.unitRef` keeps `422 UNIT_NOT_IN_DESCRIPTOR`); a `unitRef`
+without a `serviceId` is `422 INVALID_UNIT_REF`. Nothing is written on a
+refusal. REST, MCP (`relayhall_task_create` / `relayhall_task_update`) and
+the CLI (`--role-profile ROLE:service=...,unit=...`, and `project` / `phase
+set-default-role-profile --service ... --unit ...`) reach the same
+validator; the defaults stay off MCP. A default copied onto a new Task was
+checked when the default was written; it is not checked again at copy time.
+
+### Role scopes at the route stage
+
+`tasks:shepherd` and `tasks:verify` are role scopes, not write scopes. A
+credential that holds one of them without `tasks:write` passes the route
+stage of a `tasks:write` route only for its role's own acts. The route stage
+judges the method, the path and the whole request body
+(`backend/src/utils/taskRoleActShapes.ts`). If the request is not one of the
+shapes below, the scope does not substitute, and the request is refused
+before any handler with `403 FORBIDDEN` (`details.requiredScopes` names
+`tasks:write`). Nothing is written. A body that mixes an allowed field with
+any other field is refused whole. A credential that holds `tasks:write` is
+not affected.
+
+A `tasks:shepherd` credential may:
+
+- `POST /tasks/{id}/arm`, `/park`, `/rearm`, `/recover` and `/release`. The
+  handler forces a release only for the Task's own Shepherd.
+- `POST /tasks/{id}/stream` with a guidance entry. The entry's type fields
+  (`kind`, `entryType`, `eventType`, `metadata.kind`) must include at least
+  one, and every one present must be exactly `guidance`. A guidance marker
+  beside another type, such as `{kind: "guidance", eventType: "handover.note"}`,
+  is refused.
+- `PATCH /tasks/{id}` with only `model`, `thinking`, `effort`, `autoStart`,
+  `roleProfiles.implementer.model` or `roleProfiles.implementer.effort`.
+  It may also send the reassignment through `executionProfile` (optionally
+  with `executionWarrantId` or `roleGrantExpiresAt`). The writer still
+  requires `services:invoke` for it (`PROFILE_INVOKE_REQUIRED`).
+- `PATCH /tasks/{id}/roles` with exactly `verifierPrincipalId` (a non-null
+  id). It may add `roleGrantExpiresAt` to date that assignment (AZ-A10
+  clause 6), never the date alone. This act is admitted only for the
+  Task's current Shepherd. Another caller without `tasks:write`, including
+  a Shepherd-scoped Connector of the owning Account, is refused
+  `403 TASK_SHEPHERD_REQUIRED`.
+
+A `tasks:shepherd` credential may not change the title, description,
+status, priority, notes, tags, Subtasks or success criteria. It may not
+change the Verifier's or the Shepherd's profile or the implementer's
+Connector fields. On the roles route it may not change the Shepherd, clear
+the Verifier or set `verificationNone`. `POST /tasks/{id}/guide` also needs
+`tasks:write`; a Shepherd-only credential posts guidance through the stream
+route above.
+
+A `tasks:verify` credential may:
+
+- `POST /tasks/reviewer/{id}/run`, `/reject` and `/escalate`.
+- `POST /tasks/{id}/subtasks/{subtask}/approve`, `/reject` and `/escalate`.
+- Link and unlink through the Report link door (`/tasks/{id}/report-links`).
+- `PATCH /tasks/{id}` with exactly `{"status": "completed"}`.
+
+A `tasks:verify` credential may not change any other field, and it has no
+act on the roles route. In every case the object stage and the handler
+still decide whether the caller holds the role on that Task. The route
+stage only decides that the request is the role's kind of act.
+
 ## Visibility and grants
 
 Exact-id grants are evaluated before type-wide grants. `admin` implies all object actions and `write` implies `read`; `use` and `invoke` are separate capability verbs and never imply disclosure or mutation.
@@ -729,6 +882,38 @@ decision: the raw `GET /approvals` list (without `view`) returns an access
 request's `relatedPhaseName` as read with the row, to the principals that list
 already shows the request to (the requester and the principals it hangs from,
 administrators for the kinds they decide, and root).
+
+### Dependency blocking bit (`blocked`, owner ruling `E1244`)
+
+Every Task carries a single boolean flag `blocked` (`true` when at least one
+upstream dependency is unsatisfied — see `TaskManagerDB.dependencySatisfied`,
+`completed` or `archived` with disposition `completed`). Under owner ruling
+`E1244`, this one-bit disclosure is an accepted exception to strict dependency
+concealment: `blocked` is computed across **all** upstream dependency edges of
+the Task whether or not the caller may read every upstream Task, whereas every
+identifying dependency list and embedded summary (`dependsOn`, `blockingTasks`,
+`dependentTasks`, `/dependencies`, and quoted dependency data in compiled
+Briefs) remains strictly narrowed to Tasks the caller may read.
+
+Every surface where `blocked` appears follows this same rule:
+
+- `GET /tasks` (`routes/tasks.ts` list projection) and `GET /tasks/board`
+  (`TaskManagerDB` + `narrowTaskColumns`)
+- `GET /tasks/{id}` (`TaskManagerDB.isTaskBlocked` + `narrowTaskAnswer`), plus
+  the `lifecycleAccess` hint
+- Task write answers (`POST /tasks`, `PATCH /tasks/{id}`, and subtask status
+  transitions in `routes/tasks.ts`)
+- Dependency routes (`GET /tasks/{id}/dependencies` and
+  `POST /tasks/{id}/dependencies` in `routes/tasks.ts`)
+- Task response normalization (`TaskManagerDB`) and WebSocket `task.created` /
+  `task.updated` enrichment and dependent-task fan-out (`services/websocket.ts`)
+- Brief generation (`utils/promptTemplate.ts`, emitting the fixed warning not to
+  begin dependency-blocked work without naming hidden dependencies) and the
+  native-review dependency gate (`services/NativeReviewService.ts`)
+- Task detail Relations panel (`TaskDependenciesField`): when `blocked` is true
+  and no visible dependency explains it, the dashboard renders a plain
+  non-identifying notice (`Blocked by work you cannot see.`) without disclosing
+  blocker count, ID, title, or Project.
 
 ## Route coverage
 
@@ -1045,6 +1230,31 @@ executor of the direct act with the decider as the standing principal; that
 executor accepts the decision's own consumed step-up as its evidence and never
 consumes a second token.
 
+### My requests: the chain read (card `aa3f2a58`)
+
+`GET /approvals?view=mine` (login session only) lists a request iff its
+requester is the viewer or a descendant of the viewer by parent link — the
+Account, its Connectors and their Agents — evaluated live at read time. It is
+narrower than the approvals self-scope on purpose: the administrator arm (every
+kind), root's full view, the scoped-decider arm and the Tool-manager arm add
+nothing here; that wider view stays on the approvals hub. The subtree text is
+one function (`approvalSubtreeCondition`) shared with the self-scope, so the two
+cannot drift. Concealment: the page carries no count or hint of hidden rows; a
+`filedBy` principal outside the chain answers exactly as an id that does not
+exist (the same status, headers and body); a cursor is only a keyset, and the
+chain is applied again on every page, so a cursor replayed by another session
+gives it only its own rows. Each row is the requester's projection: a change
+through the requester view (never the decider, never the relationship diff),
+the grantee named by handle only where the requester projection names it (a
+legacy grantee only when it is the viewer), and task, phase and project titles
+only where the viewer may read the object. `decidableByYou` is the decide
+route's own rule; the row carries no decision control, and withdrawing stays the
+filer's own act. The bearer status read (`GET /delegation/access-requests`,
+MCP `relayhall_access_request` `status`) takes `scope=subtree`: the caller and
+its own descendants (a Connector and its Agents; an Agent is its own subtree),
+never a sibling Connector or the parent Account, with the same rows and no
+`decidableByYou`.
+
 ## Human archive and restoration
 
 A current active parentless human Account may file a Task with its canonical
@@ -1226,6 +1436,9 @@ only when the harness calls the board.
   2. Report author (`r.author_principal_id`).
   3. Holder of a Task role (creator, Assignee, Shepherd, Verifier, or active
      human Account ancestor in `evidence_audience`) on a Task linked to `r`.
+     Under `E767` Q9, unlinking a Report from a Task removes it from the Task's
+     active review evidence (`unlinked_at IS NOT NULL`) while the Task's role
+     holders retain this read basis on the Report.
   4. Holder of an unexpired direct or wildcard `report` grant or Access Profile
      rule (`N5`), except `reports_reader`.
   5. Visibility and Project read decision:
@@ -1260,7 +1473,42 @@ only when the harness calls the board.
      Agents ⊆ Connector ⊆ Account.
   7. Report Account owner (`r.account_owner_principal_id`, person or active
      Group member).
-  - **`Q21 ★A` (`reports_reader`).** When `RELAYHALL_REPORTS_PROJECT_ACCESS` is
+  - **Soft-deleted Reports (card `e48fff86`, owner rulings E1247 and E1252).**
+  A Report with `deleted_at` set answers only its **owner** and
+  **administrators**, on every action and every plane. Every other arm above
+  (grants and Access Profiles, Task roles and the Task evidence audience,
+  Project read, visibility, object roles, Group owners) is closed on a
+  tombstone, and such a caller gets exactly the answer a Report that never
+  existed gives: the point read and every write conceal it as
+  `404 RESOURCE_NOT_FOUND`, lists omit it from the page AND the count, with or
+  without `include_deleted`, and the Access map, the Access Explorer, the
+  authority preview, object access, Task Report lists and links, the event
+  feed and the Timeline never name it.
+  - Owner, for every action: the author (`r.author_principal_id`) or the
+    account owner (`r.account_owner_principal_id`) equal to the caller; on a
+    delegated chain, equal to the chain's Account link, under every link's
+    `own()` cap as before. Person equality only: the members of an owning
+    Group are not owners of a tombstone.
+  - Owner, for READ only (E1252, "Account counts"): also the Account behind
+    the Connector or Agent that wrote the Report, resolved up the delegation
+    chain by `parent_principal_id` (Agent, its Connector, its Account) with
+    the Account-subtree resolver (`accountSubtreeSql`) whatever the status of
+    the Connector or Agent, so a revoked or terminated Agent's Account still
+    reads it. Write, delete, archive, admin and hard delete keep the plain
+    equality above.
+  - Administrators: the non-delegated administrator roles and `root`; on a
+    chain, an administrator Account link.
+  - The rule is one conjunct of the shared predicate
+    (`AuthorizationService.sqlCondition`), ANDed onto the whole decision and
+    onto every source it reports, so the point decision, the list and count
+    scope and every Access surface decide it identically; the in-memory
+    evaluator applies the same rule to a resource carrying `deletedAt` and
+    leaves a delegated chain to SQL. `include_deleted` (REST),
+    `includeDeleted` (MCP `relayhall_report_get` / `relayhall_report_search`)
+    and `--include-deleted` (CLI `report get|list|search`) only ask for
+    tombstones; they never widen who may read one. Nothing restores a
+    soft-deleted Report.
+- **`Q21 ★A` (`reports_reader`).** When `RELAYHALL_REPORTS_PROJECT_ACCESS` is
     enabled, the legacy `reports_reader` key (`x-reports-read-key`) is capped to
     unprojected Reports (`r.project_id IS NULL`) only; Project-attached Reports
     return a concealed `404`.

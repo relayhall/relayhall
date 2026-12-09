@@ -76,10 +76,23 @@
   text-underline-offset: 2px;
 }
 
-.kn-md a:focus-visible {
+.kn-md a:focus-visible,
+.kn-doc-sha-link:focus-visible {
   outline: none;
   border-radius: var(--radius-sm);
   box-shadow: var(--focus-ring);
+}
+
+.kn-doc-sha-link {
+  display: inline;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: var(--text-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
 }
 
 .kn-md blockquote {

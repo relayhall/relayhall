@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -7,14 +7,18 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  FileText,
   FolderOpen,
   GitBranch,
   Globe,
+  Link2,
   Pencil,
   Plus,
   Repeat,
+  Upload,
 } from 'lucide-react';
 import { authenticatedFetch } from '../../utils/auth';
+import { useMyPrincipal } from '../../hooks/usePrincipals';
 import {
   AGENT_VISIBILITY_LABELS,
   EXPORT_POLICY_LABELS,
@@ -22,14 +26,29 @@ import {
   RESOURCE_KIND_LABELS,
   RESOURCE_KINDS,
   RESOURCE_TRUST_CALLOUT,
+  DocumentDetails,
+  RepositoryDetails,
   Resource,
   ResourceKind,
 } from '../../types/resource';
-import { safeResourceSummary } from '../../utils/resources';
+import { makeIdempotencyKey, safeResourceSummary } from '../../utils/resources';
 import { ProjectResourcesEditModal, ResourceEditorMode } from './ProjectResourcesEditModal';
 import { ContextPreview } from './ContextPreview';
 import { ConfirmationModal } from '../ConfirmationModal';
 import { Button } from '../Button';
+import { uploadableDocumentSourcesOf } from '../knowledge/knowledgeDocumentUpload';
+
+const KnowledgeAttachmentPreview = lazy(async () => ({
+  default: (await import('../knowledge/KnowledgeAttachmentPreview')).KnowledgeAttachmentPreview,
+}));
+const KnowledgeDocumentUpload = lazy(async () => ({
+  default: (await import('../knowledge/KnowledgeDocumentUpload')).KnowledgeDocumentUpload,
+}));
+const KnowledgeDocumentLinkDialog = lazy(async () => ({
+  default: (await import('../knowledge/KnowledgeDocumentLinkDialog')).KnowledgeDocumentLinkDialog,
+}));
+const UNAVAILABLE_DOCUMENT_MESSAGE = 'a file you cannot open';
+import type { KnowledgeSource } from '../knowledge/knowledgeModel';
 import './ProjectResources.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -39,6 +58,7 @@ const KIND_ICONS: Record<ResourceKind, React.ReactNode> = {
   environment: <Globe size={16} />,
   workspace: <FolderOpen size={16} />,
   reference: <Bookmark size={16} />,
+  document: <FileText size={16} />,
 };
 
 interface ProjectResourcesProps {
@@ -70,6 +90,35 @@ export const ProjectResources: React.FC<ProjectResourcesProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyResourceId, setBusyResourceId] = useState<string | null>(null);
   const [showContextPreview, setShowContextPreview] = useState(false);
+  const [previewResourceId, setPreviewResourceId] = useState<string | null>(null);
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [uploadSources, setUploadSources] = useState<KnowledgeSource[]>([]);
+  const { scopes: myScopes } = useMyPrincipal();
+  const hasProjectWriteScopes = myScopes === undefined || myScopes === null
+    || myScopes.includes('root')
+    || myScopes.includes('projects:write');
+  const hasProjectDocScopes = hasProjectWriteScopes && (
+    myScopes === undefined || myScopes === null
+    || myScopes.includes('root')
+    || myScopes.includes('knowledge-documents:write')
+  );
+
+  useEffect(() => {
+    if (projectArchived || !hasProjectDocScopes) {
+      setUploadSources([]);
+      return undefined;
+    }
+    let live = true;
+    void authenticatedFetch(`${API_BASE_URL}/knowledge-sources`)
+      .then((res) => (res && res.ok ? res.json() : null))
+      .then((data: { sources?: KnowledgeSource[] } | null) => {
+        if (!live) return;
+        setUploadSources(Array.isArray(data?.sources) ? uploadableDocumentSourcesOf(data.sources) : []);
+      })
+      .catch(() => { if (live) setUploadSources([]); });
+    return () => { live = false; };
+  }, [projectArchived, hasProjectDocScopes]);
 
   const fetchResources = useCallback(async (includeArchived: boolean) => {
     setLoading(true);
@@ -103,6 +152,22 @@ export const ProjectResources: React.FC<ProjectResourcesProps> = ({
   const refresh = useCallback(() => {
     fetchResources(showArchived);
   }, [fetchResources, showArchived]);
+
+  const linkHandleToProject = useCallback(async (handle: string) => {
+    const res = await authenticatedFetch(`${API_BASE_URL}/projects/${projectId}/resources`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': makeIdempotencyKey(),
+      },
+      body: JSON.stringify({ kind: 'document', details: { handle } }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.message || data?.error || UNAVAILABLE_DOCUMENT_MESSAGE);
+    }
+    refresh();
+  }, [projectId, refresh]);
 
   const handleArchive = async (resource: Resource) => {
     setBusyResourceId(resource.id);
@@ -186,6 +251,11 @@ export const ProjectResources: React.FC<ProjectResourcesProps> = ({
 
   const renderRow = (resource: Resource) => {
     const busy = busyResourceId === resource.id;
+    const docDetails = resource.kind === 'document' ? (resource.details as DocumentDetails) : null;
+    const readableDocHandle = docDetails?.status === 'readable' && typeof docDetails.handle === 'string' && docDetails.handle
+      ? docDetails.handle
+      : null;
+    const previewExpanded = previewResourceId === resource.id && Boolean(readableDocHandle);
     return (
       <li key={resource.id} className={`resource-row ${resource.state === 'archived' ? 'resource-row-archived' : ''}`}>
         <div className="resource-row-main">
@@ -205,26 +275,50 @@ export const ProjectResources: React.FC<ProjectResourcesProps> = ({
           <div className="resource-row-actions">
             {resource.state === 'active' ? (
               <>
-                <Button
-                  variant="secondary"
-                  size="compact"
-                  className="resource-action-btn"
-                  icon={<Pencil size={16} aria-hidden="true" />}
-                  onClick={() => setEditor({ mode: 'edit', resource })}
-                  disabled={busy}
-                >
-                  Edit
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="compact"
-                  className="resource-action-btn"
-                  icon={<Repeat size={16} aria-hidden="true" />}
-                  onClick={() => setEditor({ mode: 'replace', resource })}
-                  disabled={busy}
-                >
-                  Change kind
-                </Button>
+                {readableDocHandle && (
+                  <Button
+                    variant="secondary"
+                    size="compact"
+                    className="resource-action-btn"
+                    icon={<Eye size={16} aria-hidden="true" />}
+                    ariaExpanded={previewExpanded}
+                    onClick={() => setPreviewResourceId(previewExpanded ? null : resource.id)}
+                  >
+                    {previewExpanded ? 'Hide preview' : 'Preview'}
+                  </Button>
+                )}
+                {resource.kind !== 'document' && (
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="compact"
+                      className="resource-action-btn"
+                      icon={<Pencil size={16} aria-hidden="true" />}
+                      onClick={() => setEditor({ mode: 'edit', resource })}
+                      disabled={busy}
+                    >
+                      Edit
+                    </Button>
+                    {resource.kind === 'repository' && (
+                      <a
+                        className="resource-action-btn"
+                        href={`/knowledge?tab=repositories&action=register&projectId=${encodeURIComponent(projectId)}&sourceResourceId=${encodeURIComponent(resource.id)}&url=${encodeURIComponent((resource.details as RepositoryDetails | undefined)?.url ?? '')}&name=${encodeURIComponent(resource.name ?? '')}&branch=${encodeURIComponent((resource.details as RepositoryDetails | undefined)?.defaultBranch ?? '')}`}
+                      >
+                        Map this repository
+                      </a>
+                    )}
+                    <Button
+                      variant="secondary"
+                      size="compact"
+                      className="resource-action-btn"
+                      icon={<Repeat size={16} aria-hidden="true" />}
+                      onClick={() => setEditor({ mode: 'replace', resource })}
+                      disabled={busy}
+                    >
+                      Change kind
+                    </Button>
+                  </>
+                )}
                 <Button
                   variant="secondary"
                   size="compact"
@@ -248,6 +342,17 @@ export const ProjectResources: React.FC<ProjectResourcesProps> = ({
                 {busy ? 'Restoring...' : 'Restore'}
               </Button>
             )}
+          </div>
+        )}
+        {previewExpanded && readableDocHandle && (
+          <div className="resource-row-document-preview">
+            <Suspense fallback={null}>
+            <KnowledgeAttachmentPreview
+              originalHandle={readableDocHandle}
+              filename={resource.name}
+              autoLoad
+            />
+            </Suspense>
           </div>
         )}
       </li>
@@ -285,15 +390,39 @@ export const ProjectResources: React.FC<ProjectResourcesProps> = ({
           </p>
         </div>
         {!projectArchived && (
-          <Button
-            variant="primary"
-            size="compact"
-            className="btn-add-resource"
-            icon={<Plus size={16} aria-hidden="true" />}
-            onClick={() => setEditor({ mode: 'create' })}
-          >
-            Add resource
-          </Button>
+          <div className="project-resources-header-actions">
+            {uploadSources.length > 0 && hasProjectDocScopes && (
+              <Button
+                variant="secondary"
+                size="compact"
+                className="btn-attach-document"
+                icon={<Upload size={16} aria-hidden="true" />}
+                onClick={() => setUploadOpen(true)}
+              >
+                Attach file
+              </Button>
+            )}
+            {hasProjectWriteScopes && (
+              <Button
+                variant="secondary"
+                size="compact"
+                className="btn-link-document"
+                icon={<Link2 size={16} aria-hidden="true" />}
+                onClick={() => setLinkOpen(true)}
+              >
+                Link file
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              size="compact"
+              className="btn-add-resource"
+              icon={<Plus size={16} aria-hidden="true" />}
+              onClick={() => setEditor({ mode: 'create' })}
+            >
+              Add resource
+            </Button>
+          </div>
         )}
       </div>
 
@@ -412,6 +541,28 @@ export const ProjectResources: React.FC<ProjectResourcesProps> = ({
           onConfirm={() => handleArchive(archiveTarget)}
           onCancel={() => setArchiveTarget(null)}
         />
+      )}
+      {uploadOpen && (
+        <Suspense fallback={null}>
+        <KnowledgeDocumentUpload
+          sources={uploadSources}
+          defaultProjectId={projectId}
+          onCommitted={async (receipt) => {
+            if (receipt.handle) await linkHandleToProject(receipt.handle);
+          }}
+          onClose={() => setUploadOpen(false)}
+        />
+        </Suspense>
+      )}
+      {linkOpen && (
+        <Suspense fallback={null}>
+        <KnowledgeDocumentLinkDialog
+          title={`Link document to ${projectName}`}
+          subtitle="Link a live readable knowledge document to this Project's Resources."
+          onLinkHandle={linkHandleToProject}
+          onClose={() => setLinkOpen(false)}
+        />
+        </Suspense>
       )}
     </div>
   );

@@ -15,6 +15,9 @@ import {
   type TaskFormValue,
 } from '../components/tasks/TaskForm';
 import { useTaskFormOptions } from '../hooks/useTaskFormOptions';
+import { TaskCreateRoleProfiles } from '../components/tasks/TaskCreateRoleProfiles';
+import { createRoleProfilesPayload, type RoleProfileDrafts } from '../components/tasks/roleProfiles';
+import { createdParkedForAdjustment } from '../components/tasks/RoleNeedsAdjustmentNotice';
 import './TaskDetailPage.css';
 import './TaskCreatePage.css';
 
@@ -42,7 +45,7 @@ export function TaskCreatePage() {
   const chosenStatus = (value: string | null): TaskStatus | null =>
     TASK_STATUS_OPTIONS.some(status => status.value === value && status.value !== 'archived') ? (value as TaskStatus) : null;
 
-  const [title, setTitle] = useState('');
+  const [title, setTitle] = useState(() => searchParams.get('title') ?? '');
   const [description, setDescription] = useState('');
   const [definitionOfDone, setDefinitionOfDone] = useState('');
   const [constraints, setConstraints] = useState('');
@@ -56,10 +59,25 @@ export function TaskCreatePage() {
   const [personalityId, setPersonalityId] = useState('');
   const [model, setModel] = useState('');
   const [thinking, setThinking] = useState('');
-  const [executionProfile, setExecutionProfile] = useState<TaskExecutionProfile | null>(null);
+  const [executionProfile, setExecutionProfile] = useState<TaskExecutionProfile | null>(() => {
+    const prefillServiceId = searchParams.get('serviceId')?.trim();
+    if (!prefillServiceId) return null;
+    const prefillUnitRef = searchParams.get('unitRef')?.trim();
+    const prefillVerRaw = Number(searchParams.get('descriptorVersion'));
+    return {
+      serviceId: prefillServiceId,
+      ...(Number.isInteger(prefillVerRaw) && prefillVerRaw > 0 ? { descriptorVersion: prefillVerRaw } : {}),
+      ...(prefillUnitRef ? { unitRef: prefillUnitRef } : {}),
+      options: {},
+    } as TaskExecutionProfile;
+  });
   const [executionWarrantId, setExecutionWarrantId] = useState<string | null>(null);
+  const [shepherdPrincipalId, setShepherdPrincipalId] = useState<string | null>(null);
+  const [intendedAssigneePrincipalId, setIntendedAssigneePrincipalId] = useState<string | null>(null);
+  const [maxRunRetries, setMaxRunRetries] = useState<number | undefined>(undefined);
   const [verifierPrincipalId, setVerifierPrincipalId] = useState<string | null>(null);
   const [verificationNone, setVerificationNone] = useState(false);
+  const [roleProfileDrafts, setRoleProfileDrafts] = useState<RoleProfileDrafts>({});
   const [subtasks, setSubtasks] = useState<TaskFormDraftSubtask[]>([]);
   const [newSubtask, setNewSubtask] = useState('');
   const [links, setLinks] = useState<TaskFormDraftLink[]>([]);
@@ -74,7 +92,7 @@ export function TaskCreatePage() {
   const formSnapshot = JSON.stringify({
     title, description, definitionOfDone, constraints, statusChoice, priority,
     projectName, phaseChoice, tags, personalityId, model, thinking,
-    executionProfile, verifierPrincipalId, verificationNone, subtasks, links, blockedReason,
+    executionProfile, verifierPrincipalId, verificationNone, roleProfileDrafts, subtasks, links, blockedReason,
     dueAt,
     newSubtask, newLinkTitle, newLinkUrl,
   });
@@ -143,6 +161,10 @@ export function TaskCreatePage() {
   const phaseId = phaseChoice ?? inboxPhaseId ?? '';
   const status: TaskStatus = statusChoice ?? (inboxPhaseId !== null && phaseId === inboxPhaseId ? 'ideas' : 'todo');
 
+  const matchedConnector = executionProfile?.serviceId
+    ? formOptions.connectors.find((c) => c.id === executionProfile.serviceId) ?? null
+    : null;
+
   const formValue: TaskFormValue = {
     title,
     description,
@@ -159,11 +181,14 @@ export function TaskCreatePage() {
     thinking,
     executionProfile,
     executionWarrantId,
+    shepherdPrincipalId,
+    intendedAssigneePrincipalId,
+    maxRunRetries,
     verifierPrincipalId,
     verificationNone,
     shepherdHandle: '',
     verifierHandle: '',
-    implementerServiceName: '',
+    implementerServiceName: matchedConnector?.name ?? '',
     subtasks,
     links,
     blockedReason,
@@ -197,6 +222,9 @@ export function TaskCreatePage() {
     setThinking(next.thinking);
     setExecutionProfile(next.executionProfile);
     setExecutionWarrantId(next.executionWarrantId);
+    setShepherdPrincipalId(next.shepherdPrincipalId ?? null);
+    setIntendedAssigneePrincipalId(next.intendedAssigneePrincipalId ?? null);
+    setMaxRunRetries(next.maxRunRetries);
     setVerifierPrincipalId(next.verifierPrincipalId);
     setVerificationNone(next.verificationNone);
     setSubtasks(next.subtasks);
@@ -220,6 +248,7 @@ export function TaskCreatePage() {
     setSaving(true);
     setError('');
     const chosen = splitReportLinks(links);
+    const roleProfiles = createRoleProfilesPayload(roleProfileDrafts, { assigneeHasConnector: Boolean(executionProfile?.serviceId) });
     const payload: TaskWritePayload = {
       title: title.trim(),
       description: description.trim(),
@@ -234,8 +263,12 @@ export function TaskCreatePage() {
       thinking: executionProfile?.serviceId ? undefined : ((thinking || undefined) as Task['thinking']),
       ...(executionProfile ? { executionProfile } : {}),
       ...(executionProfile?.serviceId && executionWarrantId ? { executionWarrantId } : {}),
+      ...(shepherdPrincipalId ? { shepherdPrincipalId } : {}),
+      ...(intendedAssigneePrincipalId ? { intendedAssigneePrincipalId } : {}),
+      ...(maxRunRetries !== undefined ? { maxRunRetries } : {}),
       ...(verifierPrincipalId ? { verifierPrincipalId } : {}),
       ...(verificationNone ? { verificationNone: true } : {}),
+      ...(roleProfiles ? { roleProfiles } : {}),
       definitionOfDone: parseMultilineList(definitionOfDone),
       constraints: parseMultilineList(constraints),
       personalityId: personalityId || undefined,
@@ -273,6 +306,12 @@ export function TaskCreatePage() {
         } catch { notLinked += 1; }
       }
       if (notLinked > 0) toast?.showError(`The Task was created, but ${notLinked === 1 ? 'one chosen Report was' : `${notLinked} chosen Reports were`} not linked. Link them from the Task's Reports & handovers section.`);
+      // Card e8abb985 OL-2b: a Task born armed with a drifted role is created parked;
+      // the Task page says so. The plain navigation below stays one line (FEAT-A drill anchor).
+      if (createdParkedForAdjustment(data)) {
+        navigate(`/tasks/${data.task.id}`, { state: { dueAtResolution: data.dueAtResolution, createdParkedForAdjustment: true } });
+        return;
+      }
       navigate(`/tasks/${data.task.id}`, { state: { dueAtResolution: data.dueAtResolution } });
     } catch {
       setError('The Task could not be created.');
@@ -286,6 +325,28 @@ export function TaskCreatePage() {
     navigate('/tasks');
   };
 
+  const principalLabel = (id: string | null) => {
+    if (!id) return null;
+    const found = formOptions.principals.find(p => p.id === id);
+    if (!found) return id;
+    return found.displayName ? `${found.displayName} (@${found.handle})` : `@${found.handle}`;
+  };
+  const roleWhoLabels = {
+    implementer: matchedConnector?.name ?? executionProfile?.serviceId ?? principalLabel(intendedAssigneePrincipalId) ?? 'Anyone who may take it',
+    shepherd: principalLabel(shepherdPrincipalId) ?? 'Inherited / unassigned',
+    verifier: verificationNone ? 'No verification' : (principalLabel(verifierPrincipalId) ?? 'Inherited / unassigned'),
+  };
+  const roleConnectorFlags = {
+    implementer: Boolean(executionProfile?.serviceId),
+    shepherd: Boolean(roleProfileDrafts.shepherd?.execution?.serviceId || (shepherdPrincipalId && formOptions.principals.find(p => p.id === shepherdPrincipalId)?.kind === 'service')),
+    verifier: !verificationNone && Boolean(roleProfileDrafts.verifier?.execution?.serviceId || (verifierPrincipalId && formOptions.principals.find(p => p.id === verifierPrincipalId)?.kind === 'service')),
+  };
+  const personHeldRoles = {
+    implementer: Boolean(!executionProfile?.serviceId && intendedAssigneePrincipalId),
+    shepherd: Boolean(!roleProfileDrafts.shepherd?.execution?.serviceId && shepherdPrincipalId && formOptions.principals.find(p => p.id === shepherdPrincipalId)?.kind === 'human'),
+    verifier: Boolean(!verificationNone && !roleProfileDrafts.verifier?.execution?.serviceId && verifierPrincipalId && formOptions.principals.find(p => p.id === verifierPrincipalId)?.kind === 'human'),
+  };
+
   return (
     <div className="task-detail-page task-create-page">
       <TaskForm
@@ -296,6 +357,20 @@ export function TaskCreatePage() {
         dueRefusal={dueRefusal}
         formError={error}
         titleRef={titleRef}
+        railExtras={{
+          'role-execution': (
+            <TaskCreateRoleProfiles
+              value={roleProfileDrafts}
+              onChange={setRoleProfileDrafts}
+              personalities={formOptions.personalities ?? []}
+              assigneeHasConnector={Boolean(executionProfile?.serviceId)}
+              whoLabels={roleWhoLabels}
+              roleHasConnector={roleConnectorFlags}
+              personHeldRoles={personHeldRoles}
+              disabled={saving}
+            />
+          ),
+        }}
         backLink={<Link className="task-detail-back" to="/tasks"><ChevronLeft size={16} aria-hidden="true" /> Tasks</Link>}
         headerActions={(
           <>

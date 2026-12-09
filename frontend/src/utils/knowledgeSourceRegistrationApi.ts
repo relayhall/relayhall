@@ -81,6 +81,19 @@ export interface DefaultConnectorStep {
   command: string;
   done: boolean;
   hostOnly: boolean;
+  /** E1186: a plain line for a Service registered by hand before bundles; null otherwise. */
+  note: string | null;
+}
+
+/** E1186: a working knowledge Service registered by hand before registration bundles existed. */
+export interface DefaultConnectorLegacySource {
+  recognisedBy: 'slug' | 'legacy-name';
+  serviceSlug: string;
+  serviceName: string;
+  working: boolean;
+  lastGoodRenewalAt: string | null;
+  lastReachedAt: string | null;
+  summary: string;
 }
 
 export interface DefaultConnectorView {
@@ -93,6 +106,22 @@ export interface DefaultConnectorView {
   serviceId: string | null;
   credentialEntryConflict: boolean;
   setupSteps: DefaultConnectorStep[];
+  legacySource: DefaultConnectorLegacySource | null;
+}
+
+function parseLegacySource(raw: unknown): DefaultConnectorLegacySource | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const legacy = raw as Record<string, unknown>;
+  if (legacy.registeredBeforeBundles !== true) return null;
+  return {
+    recognisedBy: legacy.recognisedBy === 'legacy-name' ? 'legacy-name' : 'slug',
+    serviceSlug: text(legacy.serviceSlug),
+    serviceName: text(legacy.serviceName),
+    working: legacy.working === true,
+    lastGoodRenewalAt: typeof legacy.lastGoodRenewalAt === 'string' ? legacy.lastGoodRenewalAt : null,
+    lastReachedAt: typeof legacy.lastReachedAt === 'string' ? legacy.lastReachedAt : null,
+    summary: text(legacy.summary),
+  };
 }
 
 const CONNECTOR_STATUSES: readonly DefaultConnectorStatus[] = ['available', 'registered-pending-operator', 'core-side-ready', 'by-hand'];
@@ -118,7 +147,9 @@ export function parseDefaultConnector(raw: unknown): DefaultConnectorView | null
       // A host-only step is never shown done, whatever the answer says.
       done: step?.done === true && step?.hostOnly !== true,
       hostOnly: step?.hostOnly === true,
+      note: typeof step?.note === 'string' && step.note.length > 0 ? step.note : null,
     })) : [],
+    legacySource: parseLegacySource(view.legacySource),
   };
 }
 
@@ -304,16 +335,129 @@ export async function replaceEndpointCertificate(serviceId: string, input: {
   return body.registration as RegistrationState;
 }
 
+export interface DescriptorDiffEntry {
+  address: string;
+  kind: string;
+  label: string;
+  type: string | null;
+  convention: 'model' | 'effort' | null;
+  typeChanged?: true;
+}
+
+export interface DescriptorChangedEntry {
+  address: string;
+  kind: string;
+  label: string;
+  fields: Array<'label' | 'required' | 'availableWhen' | 'roles'>;
+  from: Record<string, unknown>;
+  to: Record<string, unknown>;
+}
+
+export interface DescriptorDiff {
+  added: DescriptorDiffEntry[];
+  withdrawn: DescriptorDiffEntry[];
+  changed: DescriptorChangedEntry[];
+}
+
+export interface HolderCounts {
+  taskRoles: number;
+  projectDefaults: number;
+  phaseDefaults: number;
+  total: number;
+}
+
+export interface PublishImpact {
+  countedOver: 'readable_holders';
+  previousVersion: number | null;
+  classes: Record<string, HolderCounts>;
+  holders: HolderCounts;
+  notComputed: string[];
+}
+
+export interface DescriptorPublishWarning {
+  code: string;
+  message: string;
+  field: string;
+  block?: string;
+}
+
+export interface ActiveServiceDescriptor {
+  version: number;
+  contentHash: string;
+  descriptor: Record<string, unknown>;
+  createdAt: string | null;
+  warnings: DescriptorPublishWarning[];
+}
+
+export interface ServiceSummary {
+  id: string;
+  slug: string;
+  name: string;
+  kind: string;
+  status: string;
+  currentDescriptorVersion: number | null;
+  revision: string;
+}
+
 export interface LifecycleWritePreviewResult {
   dryRun: boolean;
   revision: string;
   lifecycleStateDigest: string | null;
   lifecycleStateAccepted: boolean | null;
+  previousVersion?: number | null;
+  descriptorVersion?: {
+    version: number;
+    contentHash: string;
+    descriptor?: Record<string, unknown>;
+  };
+  diff?: DescriptorDiff | null;
+  impact?: PublishImpact | null;
+  warnings?: DescriptorPublishWarning[];
 }
 
 export async function fetchServiceRevision(serviceId: string): Promise<string> {
   const body = await answer(await authenticatedFetch(`${API_BASE}/services/${encodeURIComponent(serviceId)}`));
   return typeof body?.service?.revision === 'string' ? body.service.revision : '';
+}
+
+export async function fetchPublishedServices(): Promise<ServiceSummary[]> {
+  const body = await answer(await authenticatedFetch(`${API_BASE}/services?status=published`));
+  const rows: unknown[] = Array.isArray(body?.services) ? body.services : [];
+  return rows
+    .filter((row: unknown): row is Record<string, unknown> => Boolean(row && typeof row === 'object'))
+    .map((row: Record<string, unknown>) => ({
+      id: text(row.id),
+      slug: text(row.slug),
+      name: text(row.name, text(row.slug)),
+      kind: text(row.kind, 'connector'),
+      status: text(row.status, 'published'),
+      currentDescriptorVersion:
+        typeof row.currentDescriptorVersion === 'number' ? row.currentDescriptorVersion : null,
+      revision: text(row.revision),
+    }))
+    .filter((row: ServiceSummary) => row.id !== '');
+}
+
+export async function fetchCurrentDescriptor(serviceId: string): Promise<ActiveServiceDescriptor> {
+  const body = await answer(
+    await authenticatedFetch(`${API_BASE}/services/${encodeURIComponent(serviceId)}/descriptor`),
+  );
+  const dv = (body?.descriptorVersion ?? {}) as Record<string, unknown>;
+  const warningsRaw = Array.isArray(body?.warnings)
+    ? body.warnings
+    : Array.isArray(dv.warnings)
+      ? dv.warnings
+      : [];
+  return {
+    version: typeof dv.version === 'number' ? dv.version : 0,
+    contentHash: text(dv.contentHash, text(dv.content_hash)),
+    descriptor:
+      dv.descriptor && typeof dv.descriptor === 'object' && !Array.isArray(dv.descriptor)
+        ? (dv.descriptor as Record<string, unknown>)
+        : {},
+    createdAt: typeof dv.createdAt === 'string' ? dv.createdAt : null,
+    warnings: warningsRaw as DescriptorPublishWarning[],
+  };
 }
 
 export async function publishKnowledgeSourceDescriptor(
@@ -341,11 +485,27 @@ export async function publishKnowledgeSourceDescriptor(
       }),
     }),
   );
+  const dv = body?.descriptorVersion && typeof body.descriptorVersion === 'object'
+    ? (body.descriptorVersion as Record<string, unknown>)
+    : null;
   return {
     dryRun: body?.dryRun === true,
     revision: typeof body?.service?.revision === 'string' ? body.service.revision : input.revision,
     lifecycleStateDigest: typeof body?.lifecycleStateDigest === 'string' ? body.lifecycleStateDigest : null,
     lifecycleStateAccepted: typeof body?.lifecycleStateAccepted === 'boolean' ? body.lifecycleStateAccepted : null,
+    previousVersion: typeof body?.previousVersion === 'number' ? body.previousVersion : null,
+    descriptorVersion: dv && typeof dv.version === 'number'
+      ? {
+          version: dv.version,
+          contentHash: text(dv.contentHash, text(dv.content_hash)),
+          ...(dv.descriptor && typeof dv.descriptor === 'object'
+            ? { descriptor: dv.descriptor as Record<string, unknown> }
+            : {}),
+        }
+      : undefined,
+    diff: body?.diff && typeof body.diff === 'object' ? (body.diff as DescriptorDiff) : null,
+    impact: body?.impact && typeof body.impact === 'object' ? (body.impact as PublishImpact) : null,
+    warnings: Array.isArray(body?.warnings) ? (body.warnings as DescriptorPublishWarning[]) : [],
   };
 }
 

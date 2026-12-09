@@ -2,7 +2,7 @@
 
 This guide explains how operators configure federated OpenID Connect (OIDC) sign-in around directory Group membership rather than per-user claim pins, how new members onboard with zero unshared Project exposure, and how offboarding and login-session revocation work.
 
-Related references: [Principals](principals.md), [authorization.md](authorization.md), [grants.md](grants.md), and [roles.md](roles.md).
+Related references: [OIDC Provider Recipes (Entra ID & Google)](sso-provider-recipes.md), [Principals](principals.md), [authorization.md](authorization.md), [grants.md](grants.md), and [roles.md](roles.md).
 
 ---
 
@@ -41,7 +41,7 @@ Configure the enabled Identity provider (`/admin/directory` (*Administration -> 
 | `loginGroupWhitelistEnabled` | `true` | Refuses login unless the Account belongs to at least one listed RelayHall Group. |
 | `backchannelLogoutEnabled` | `true` | Accepts signed OIDC Back-Channel Logout tokens at `POST /auth/sso/backchannel-logout`. |
 
-Include the scope your Identity provider requires to emit group claims (for example `openid profile email groups`) in `scopesRequested`.
+Set `scopesRequested` according to your provider: use `openid profile email groups` for providers that gate group claims on a `groups` scope (such as authentik), or `openid profile email` for **Microsoft Entra ID** (where requesting `groups` fails authorization and group claims come from App Registration Token configuration). See [sso-provider-recipes.md](sso-provider-recipes.md).
 
 ### Order of Operations (Zero-Lockout Cutover)
 

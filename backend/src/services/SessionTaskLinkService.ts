@@ -28,7 +28,7 @@
  *    agent-writes read. Within the viewer's own Account, `services:read`
  *    decides only whether identifiers, labels and spend are DISCLOSED.
  */
-import { pool as defaultPool } from '../db/connection';
+import { pool as defaultPool, telemetryReadPool } from '../db/connection';
 import { TELEMETRY_STALE_MS } from './TelemetryService';
 import { renderTelemetryScopeSql, type TelemetryReadScope } from './TelemetryReadScope';
 import type { TelemetryPrincipalBinding, TelemetryReasoningEffort } from '../types/TelemetryEnvelope';
@@ -59,6 +59,8 @@ export const TASK_SESSION_ACTIVITY_RECENT = 5;
 export const TASK_SESSIONS_MAX = 500;
 export const TASK_SESSIONS_DEFAULT_LIMIT = 50;
 export const TASK_SESSIONS_MAX_LIMIT = 200;
+/** Window within which a session touching multiple Tasks keeps parallel focus on non-correlation links. */
+export const TASK_SESSION_FOCUS_WINDOW_MS = 3_000;
 
 interface Queryable {
   query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
@@ -92,6 +94,8 @@ export interface SessionTaskLinkRow {
   accountId: string;
   connectorId: string;
   agentId: string | null;
+  /** TRM Shepherd execution delta v2 section 6: the linked Agent's `bound_task_role`, when the link names an Agent. */
+  agentRole?: TaskSessionAgentRole | null;
   sourceProduct: string;
   sessionRef: string;
   linkSource: SessionTaskLinkSource;
@@ -99,6 +103,10 @@ export interface SessionTaskLinkRow {
   lastLinkedAt: string;
   lastWriteAt: string | null;
   lastEventAt: string;
+  /** Viewer-scoped newest last_event_at across all Tasks for this session tuple. */
+  globalLastEventAt?: string | null;
+  /** Optional explicit override for pure unit composition tests. */
+  isFocusedTask?: boolean;
 }
 
 export type TaskSessionState = TelemetrySessionState;
@@ -110,16 +118,28 @@ export interface TaskSessionBy {
 }
 
 /** One linked session as a Task read shows it. Identifiers and spend are null without `services:read`. */
+/** The Task role a run's Agent was minted for (principals.bound_task_role). */
+export type TaskSessionAgentRole = 'implementer' | 'verifier' | 'shepherd';
+const TASK_SESSION_AGENT_ROLES: readonly string[] = ['implementer', 'verifier', 'shepherd'];
+
 export interface TaskLinkedSession {
   sessionRef: string | null;
   connectorId: string | null;
   sourceProduct: string;
   state: TaskSessionState;
   by: TaskSessionBy;
+  /**
+   * TRM Shepherd execution delta v2 section 6: the role the session's Agent
+   * was minted for (`shepherd` for a Shepherd run), on a detailed read only
+   * (null otherwise, and for a session by the Connector itself).
+   */
+  agentRole: TaskSessionAgentRole | null;
   linkSource: SessionTaskLinkSource;
   startedAt: string;
   lastSeenAt: string;
   lastWriteAt: string | null;
+  lastTaskActivityAt: string;
+  isFocusedTask: boolean;
   durationMs: number;
   models: string[];
   efforts: TelemetryReasoningEffort[];
@@ -174,6 +194,7 @@ function toLinkRow(row: Record<string, unknown>): SessionTaskLinkRow {
     accountId: String(row.account_id),
     connectorId: String(row.connector_id),
     agentId: row.agent_id === null || row.agent_id === undefined ? null : String(row.agent_id),
+    agentRole: TASK_SESSION_AGENT_ROLES.includes(String(row.agent_role)) ? String(row.agent_role) as TaskSessionAgentRole : null,
     sourceProduct: String(row.source_product),
     sessionRef: String(row.session_ref),
     linkSource: linkSourceOf(row.link_source),
@@ -181,6 +202,7 @@ function toLinkRow(row: Record<string, unknown>): SessionTaskLinkRow {
     lastLinkedAt: iso(row.last_linked_at),
     lastWriteAt: isoOrNull(row.last_write_at),
     lastEventAt: iso(row.last_event_at),
+    ...(row.global_last_event_at !== undefined ? { globalLastEventAt: isoOrNull(row.global_last_event_at) } : {}),
   };
 }
 
@@ -190,7 +212,7 @@ function toLinkRow(row: Record<string, unknown>): SessionTaskLinkRow {
  * function, so the bound is per Task, not over the whole set). The viewer's
  * narrowing is the FIRST conjunct; the Account is never in the group key.
  */
-function linksForTasksSql(narrowingSql: string, perTaskParam: string): string {
+function linksForTasksSql(narrowingSql: string, globalNarrowingSql: string, perTaskParam: string): string {
   return `WITH merged AS (
       SELECT l.task_id, l.connector_id, l.source_product, l.session_ref,
              (ARRAY_AGG(l.account_id ORDER BY l.last_event_at DESC, l.id DESC))[1]       AS account_id,
@@ -212,9 +234,25 @@ function linksForTasksSql(narrowingSql: string, perTaskParam: string): string {
                                          m.session_ref COLLATE "C") AS position,
              COUNT(*) OVER (PARTITION BY m.task_id) AS linked_total
         FROM merged m
+    ), session_max AS (
+      SELECT g.connector_id, g.source_product, g.session_ref,
+             MAX(g.last_event_at) AS global_last_event_at
+        FROM session_task_links g
+       WHERE ${globalNarrowingSql}
+         AND (g.connector_id, g.source_product, g.session_ref) IN (
+               SELECT DISTINCT r.connector_id, r.source_product, r.session_ref
+                 FROM ranked r
+                WHERE r.position <= ${perTaskParam})
+       GROUP BY g.connector_id, g.source_product, g.session_ref
     )
-    SELECT r.*, CASE r.link_rank WHEN 3 THEN 'mcp_write' WHEN 2 THEN 'envelope_correlation' ELSE 'mcp_read' END AS link_source
+    SELECT r.*, sm.global_last_event_at,
+           CASE r.link_rank WHEN 3 THEN 'mcp_write' WHEN 2 THEN 'envelope_correlation' ELSE 'mcp_read' END AS link_source,
+           (SELECT ag.bound_task_role FROM principals ag WHERE ag.id = r.agent_id AND ag.kind = 'agent') AS agent_role
       FROM ranked r
+      LEFT JOIN session_max sm
+        ON sm.connector_id = r.connector_id
+       AND sm.source_product = r.source_product
+       AND sm.session_ref = r.session_ref
      WHERE r.position <= ${perTaskParam}
      ORDER BY r.task_id, r.position`;
 }
@@ -279,16 +317,26 @@ export function composeTaskSessions(input: {
     const by: TaskSessionBy = input.detail
       ? { kind: isAgent ? 'agent' : 'connector', label: name === null ? null : isAgent ? `${name} run agent` : name }
       : { kind: 'hidden', label: null };
+    const lastTaskActivityAt = link.lastEventAt;
+    const taskEventMs = new Date(link.lastEventAt).getTime();
+    const globalEventMs = link.globalLastEventAt ? new Date(link.globalLastEventAt).getTime() : taskEventMs;
+    const isFocusedTask = link.isFocusedTask !== undefined
+      ? link.isFocusedTask
+      : link.linkSource === 'envelope_correlation'
+        || (globalEventMs - taskEventMs) <= TASK_SESSION_FOCUS_WINDOW_MS;
     return {
       sessionRef: input.detail ? link.sessionRef : null,
       connectorId: input.detail ? link.connectorId : null,
       sourceProduct: link.sourceProduct,
       state,
       by,
+      agentRole: input.detail && link.agentId !== null ? (link.agentRole ?? null) : null,
       linkSource: link.linkSource,
       startedAt,
       lastSeenAt,
       lastWriteAt: link.lastWriteAt,
+      lastTaskActivityAt,
+      isFocusedTask,
       durationMs: Math.max(0, new Date(lastSeenAt).getTime() - new Date(startedAt).getTime()),
       models: input.detail ? (summary?.models ?? []) : [],
       efforts: input.detail ? (summary?.efforts ?? []) : [],
@@ -349,7 +397,10 @@ export function composeTaskSessions(input: {
 }
 
 export class SessionTaskLinkService {
-  constructor(private readonly pool: Queryable = defaultPool as unknown as Queryable) {}
+  constructor(
+    private readonly pool: Queryable = defaultPool as unknown as Queryable,
+    private readonly readPool: Queryable = pool === (defaultPool as unknown as Queryable) ? ((telemetryReadPool ?? defaultPool) as unknown as Queryable) : pool,
+  ) {}
 
   private async upsert(input: {
     taskIds: readonly string[];
@@ -435,8 +486,10 @@ export class SessionTaskLinkService {
     const params: unknown[] = [[...taskIds]];
     const narrowing = renderTelemetryScopeSql(viewerScope, 'l.account_id', params.length + 1);
     params.push(...narrowing.params);
+    const globalNarrowing = renderTelemetryScopeSql(viewerScope, 'g.account_id', params.length + 1);
+    params.push(...globalNarrowing.params);
     params.push(perTask);
-    const result = await this.pool.query(linksForTasksSql(narrowing.sql, `$${params.length}`), params);
+    const result = await this.readPool.query(linksForTasksSql(narrowing.sql, globalNarrowing.sql, `$${params.length}`), params);
     for (const row of result.rows) {
       const link = toLinkRow(row);
       const list = links.get(link.taskId) ?? [];
@@ -463,7 +516,7 @@ export class SessionTaskLinkService {
     ];
     const narrowing = renderTelemetryScopeSql(viewerScope, 'l.account_id', params.length + 1);
     params.push(...narrowing.params);
-    const result = await this.pool.query(
+    const result = await this.readPool.query(
       `SELECT l.connector_id, l.source_product, l.session_ref,
               ARRAY_AGG(DISTINCT l.task_id::text) AS task_ids
          FROM session_task_links l
@@ -487,7 +540,7 @@ export class SessionTaskLinkService {
   async connectorNames(connectorIds: readonly string[]): Promise<Map<string, string | null>> {
     const names = new Map<string, string | null>();
     if (connectorIds.length === 0) return names;
-    const result = await this.pool.query(
+    const result = await this.readPool.query(
       'SELECT id, handle, display_name FROM principals WHERE id = ANY($1::uuid[])',
       [[...new Set(connectorIds)]],
     );

@@ -505,10 +505,18 @@ describe('(D) the default connector, derived from the stored rows', () => {
     const list = await call(ADMIN, ADMIN_LIST);
     expect(Object.keys(list.json.defaultConnector).sort()).toEqual([
       'builtInDefault', 'credentialEntryConflict', 'credentialReference', 'credentialResolves', 'defaultEndpoints', 'defaultProfile',
-      'lifecycleExport', 'name', 'origin', 'pinnedCertificate', 'pluginName', 'serviceId', 'setupSteps', 'slug', 'status', 'trustMode',
+      // E1186: the by-hand Service recognised as the default source (null unless one exists).
+      'legacySource', 'lifecycleExport', 'name', 'origin', 'pinnedCertificate', 'pluginName', 'serviceId', 'setupSteps', 'slug', 'status', 'trustMode',
     ]);
+    const legacy = list.json.defaultConnector.legacySource;
+    if (legacy !== null) {
+      expect(Object.keys(legacy).sort()).toEqual([
+        'lastGoodRenewalAt', 'lastReachedAt', 'lifecycleStaleSinceAt', 'recognisedBy', 'registeredBeforeBundles', 'serviceName', 'serviceSlug', 'summary', 'working',
+      ]);
+    }
     expect(list.json.defaultConnector.setupSteps.map((step: any) => Object.keys(step).sort()))
-      .toEqual(Array(6).fill(['command', 'done', 'hostOnly', 'id', 'plane', 'title']));
+      // Each step carries a note: a plain line for a Service registered by hand, else null (the description documents it).
+      .toEqual(Array(6).fill(['command', 'done', 'hostOnly', 'id', 'note', 'plane', 'title']));
   });
 
   it('available with no relaybrain Service; by hand once one exists; step 6 only with a LIVE grant; available again once it is gone', async () => {

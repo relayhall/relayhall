@@ -126,13 +126,13 @@ const UNAVAILABLE_TITLE = 'Not available to you, or not found';
 /** The sanitiser's explicit allow-list (design §6: html profile plus an explicit allow-list). */
 export const KNOWLEDGE_ALLOWED_TAGS: readonly string[] = [
   'a', 'abbr', 'b', 'blockquote', 'br', 'caption', 'code', 'dd', 'del', 'details', 'div', 'dl', 'dt', 'em',
-  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'input', 'ins', 'kbd', 'li', 'mark', 'ol', 'p', 'pre', 's',
+  'button', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'input', 'ins', 'kbd', 'li', 'mark', 'ol', 'p', 'pre', 's',
   'section', 'small', 'span', 'strong', 'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead',
   'tr', 'u', 'ul',
 ];
 export const KNOWLEDGE_ALLOWED_ATTR: readonly string[] = [
   'href', 'id', 'class', 'title', 'colspan', 'rowspan', 'align', 'type', 'checked', 'disabled', 'start',
-  'rel', 'referrerpolicy', 'target', 'open', 'aria-label', 'aria-describedby', 'aria-hidden', 'role',
+  'rel', 'referrerpolicy', 'target', 'open', 'aria-label', 'aria-describedby', 'aria-hidden', 'role', 'data-kn-doc-sha',
   'data-kn-diagram', 'data-kn-link',
 ];
 /** The only link targets a note keeps (enforced on every href in the sanitiser hook). */
@@ -156,6 +156,13 @@ function knowledgePurifier(): ReturnType<typeof DOMPurify> {
   instance.addHook('uponSanitizeElement', (node, data) => {
     if (data.tagName === 'input' && (node as Element).getAttribute?.('type') !== 'checkbox') {
       node.parentNode?.removeChild(node);
+    }
+    if (data.tagName === 'button') {
+      const el = node as Element;
+      const sha = el.getAttribute?.('data-kn-doc-sha') ?? '';
+      if (el.getAttribute?.('type') !== 'button' || !/^[0-9a-f]{64}$/.test(sha)) {
+        node.parentNode?.removeChild(node);
+      }
     }
   });
   instance.addHook('afterSanitizeAttributes', (node) => {
@@ -211,6 +218,28 @@ export function sanitizeKnowledgeHtml(html: string, readerHrefs: ReadonlySet<str
   } finally {
     rewrittenHrefs = new Set();
   }
+}
+
+/** Unescape `\`, `\[`, and `\]` in Markdown link labels produced by E1471 #3 escaping. */
+function unescapeMarkdownLinkLabel(label: string): string {
+  return label.replace(/\\([\\\[\]])/g, '$1');
+}
+
+function resolveRbLinkHref(
+  wikilinks: KnowledgeWikilinks | undefined,
+  rawText: string,
+): { base: string | null; unescapedRaw: string } {
+  const unescapedRaw = unescapeMarkdownLinkLabel(rawText);
+  if (!wikilinks) return { base: null, unescapedRaw };
+  const candidates = [rawText, rawText.trim(), unescapedRaw, unescapedRaw.trim()];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
+    const resolved = wikilinks.hrefFor(candidate);
+    if (resolved !== null) return { base: resolved, unescapedRaw };
+  }
+  return { base: null, unescapedRaw };
 }
 
 /** A wikilink's own text: the alias after `|`, else the name as written (`#heading` shown as " › heading"). */
@@ -345,6 +374,34 @@ export function renderKnowledgeMarkdown(
           let target = href.slice(1);
           try { target = decodeURIComponent(target); } catch { /* keep the raw fragment */ }
           return `<a href="#kn-h-${slugOf(target)}"${title}>${inner}</a>`;
+        }
+        const shaMatch = /^sha256:([0-9a-f]{64})$/i.exec(href);
+        if (shaMatch) {
+          const shaHex = shaMatch[1].toLowerCase();
+          return `<button type="button" class="kn-doc-sha-link" data-kn-doc-sha="${shaHex}"${title}>${inner}</button>`;
+        }
+        const rbMatch = /^rb:link\/([0-9a-f-]{8,64})(?:#(.+))?$/i.exec(href);
+        if (rbMatch) {
+          const { base, unescapedRaw } = resolveRbLinkHref(wikilinks, token.text);
+          const displayText = escapeHtml(wikilinkText(unescapedRaw));
+          if (!wikilinks) {
+            return `<span class="kn-link-unavailable" title="${UNAVAILABLE_TITLE}">${displayText}</span>`;
+          }
+          if (base === null) {
+            unresolvedLinks += 1;
+            return `<span class="kn-link-unavailable kn-wikilink-unavailable" title="${UNAVAILABLE_TITLE}">${displayText}</span>`;
+          }
+          let frag = rbMatch[2] ? rbMatch[2].trim() : '';
+          if (frag) {
+            try { frag = decodeURIComponent(frag); } catch { /* keep the raw fragment */ }
+          } else {
+            const rawName = unescapedRaw.split('|')[0];
+            const hash = rawName.indexOf('#');
+            if (hash >= 0) frag = rawName.slice(hash + 1).trim();
+          }
+          const finalHref = frag ? `${base}#kn-h-${slugOf(frag)}` : base;
+          readerHrefs.add(finalHref);
+          return `<a href="${escapeHtml(finalHref)}" class="kn-wikilink" data-kn-link="">${displayText}</a>`;
         }
         return `<span class="kn-link-unavailable" title="${UNAVAILABLE_TITLE}">${inner}</span>`;
       },

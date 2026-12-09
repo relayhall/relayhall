@@ -1,13 +1,18 @@
 import { Router, Request, Response } from 'express';
 import type { AuthRequest } from '../middleware/auth';
+import { statsScopeFromOwn } from '../services/StatsAudience';
 import type { LoadedPlugin, PluginLoader } from '../services/PluginLoader';
 import { activePluginAccount } from '../services/PluginAccountScope';
 import { isPluginV1, pluginAccountCan } from '../services/PluginHostContract';
 import { pluginAccessEntriesFor } from '../services/PluginAccessEntries';
-import { telemetryProjectionService } from '../services/TelemetryProjectionService';
+import { TELEMETRY_SESSION_STATES, telemetryProjectionService } from '../services/TelemetryProjectionService';
 import { telemetryAdapterHealthService } from '../services/TelemetryAdapterHealthService';
 import { usageQuotaService } from '../services/UsageQuotaService';
+import { pluginHolds } from '../services/ConnectorHoldService';
 import { logCaughtFailure } from '../utils/secretSafeLog';
+import { appearanceService } from '../services/AppearanceService';
+import { DEFAULT_ORB_BRANDING } from '../services/AppearanceEnterprise';
+import { pollReadCache } from '../middleware/pollCache';
 import { pluginMetricsService } from '../services/PluginMetricsService';
 import { accountWideReach, boardMetricsService } from '../services/BoardMetricsService';
 import { scopesSatisfy } from '../utils/scopeMap';
@@ -19,6 +24,7 @@ import { StepUpError } from '../services/StepUpService';
 import { verifyIssuedPluginAssertion } from '../services/PluginAssertion';
 import { pool } from '../db/connection';
 import { bearerLayerFor, ACCOUNT_BEARER_LAYER } from '../utils/bearerLayers';
+import { createAccountTtlCache } from '../utils/accountTtlCache';
 import {
   PluginNotFoundError, PluginRevisionError, availabilityUserControlled, pluginSettingsSchemaOf, pluginSettingsService,
   PLUGIN_AUDIT_RESOURCE_TYPE,
@@ -90,10 +96,34 @@ async function visiblePlugin(req: Request): Promise<{ plugin: LoadedPlugin; acco
 
 /** The bridge's `telemetryStats` member: bounded, versioned on its own, one Account. */
 const PLUGIN_TELEMETRY_STATS_WINDOW_DAYS = 7;
+/**
+ * Card 38dc2510 (V-50): `telemetryStats` is a seven-day aggregate polled by
+ * every open Usage Limits page and activity orb, so one Account's answer is
+ * computed at most once a minute and served only to that same Account (the key
+ * is the Account id alone; failures are never stored). Off under NODE_ENV=test
+ * unless RELAYHALL_PLUGIN_TELEMETRY_STATS_TTL_MS sets it, so route tests that
+ * write PostgreSQL between reads never see a stale answer.
+ */
+const PLUGIN_TELEMETRY_STATS_TTL_MS = 60_000;
+function pluginTelemetryStatsTtlMs(): number {
+  const raw = process.env.RELAYHALL_PLUGIN_TELEMETRY_STATS_TTL_MS;
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, PLUGIN_TELEMETRY_STATS_TTL_MS) : 0;
+  }
+  return process.env.NODE_ENV === 'test' ? 0 : PLUGIN_TELEMETRY_STATS_TTL_MS;
+}
+const pluginTelemetryStatsCache = createAccountTtlCache<Record<string, unknown>>({
+  ttlMs: pluginTelemetryStatsTtlMs(), maxEntries: 1_000,
+});
+function cachedTelemetryStatsForPlugin(accountId: string): Promise<Record<string, unknown>> {
+  return pluginTelemetryStatsCache.get(accountId, () => telemetryStatsForPlugin(accountId));
+}
 async function telemetryStatsForPlugin(accountId: string): Promise<Record<string, unknown>> {
   const scope = { kind: 'account' as const, accountId };
   const now = new Date();
-  const stats = await telemetryProjectionService.stats(scope, { windowDays: PLUGIN_TELEMETRY_STATS_WINDOW_DAYS, now });
+  // The plugin page reads ONE Account's own figures: its aggregate scope is that Account (card 529a9c61).
+  const stats = await telemetryProjectionService.stats(statsScopeFromOwn(scope), scope, { windowDays: PLUGIN_TELEMETRY_STATS_WINDOW_DAYS, now });
   const rollup = await telemetryProjectionService.connectorUsageRollup(scope, {
     from: new Date(now.getTime() - PLUGIN_TELEMETRY_STATS_WINDOW_DAYS * 86_400_000), to: now, limit: 1_000,
   });
@@ -112,6 +142,9 @@ async function telemetryStatsForPlugin(accountId: string): Promise<Record<string
     adapterHealth: health.map((h) => ({
       connectorId: h.connectorId,
       status: h.status,
+      // Card 802d42a3 (E1216), additive: whether plan quota windows are read for
+      // this Connector, so a Usage Limits page can say so beside telemetry usage.
+      quotaCollection: h.quotaCollection,
       reasonCodes: [...new Set([
         ...h.adapters.map((a) => a.reasonCode),
         ...h.quotas.map((q) => q.errorCode),
@@ -120,7 +153,39 @@ async function telemetryStatsForPlugin(accountId: string): Promise<Record<string
   };
 }
 
-router.get('/:name/bridge', async (req: Request, res: Response) => {
+/** The bridge's `agents` member (card 6f981219, Verifier condition K-C). */
+export const PLUGIN_AGENTS_SCHEMA = 'rh.plugin.agents/1';
+/** The same row bound the `sessions` array has. */
+const PLUGIN_AGENTS_LIMIT = 200;
+
+/**
+ * `agents`: how many of the caller Account's OWN agent sessions are in each state, counted by the Agent
+ * sessions page's own default rule ("My agents", short sessions hidden; beta.228). The `sessions` array keeps
+ * every session, short ones included (a contract revision would be needed to change it); a widget that shows
+ * "n of your agents working" reads `agents.active`, so its number and the page's Active rows describe the same
+ * set. The read is the page's own read (same scope, same window, `includeShort: false`), never a second copy
+ * of the short-session rule. `capped` is true when the bound was reached, so a count may be higher.
+ */
+export async function pluginAgentCounts(accountId: string): Promise<Record<string, unknown>> {
+  const opts = {limit:PLUGIN_AGENTS_LIMIT,includeShort:false,includeTotals:false};
+  const page = await telemetryProjectionService.sessions({kind:'account',accountId},opts);
+  const counts: Record<string, number> = Object.fromEntries(TELEMETRY_SESSION_STATES.map(state =>
+    [state, page.sessions.filter(row => row.state === state).length]));
+  let capped = false;
+  if (page.sessions.length >= PLUGIN_AGENTS_LIMIT) {
+    // 2087646: 200+ finished/stale sessions must not push active sessions out of `active` or set `capped: true`.
+    const activePage = await telemetryProjectionService.sessions(
+      {kind:'account',accountId},{...opts,activeOnly:true});
+    counts.active = activePage.sessions.filter(row => row.state === 'active').length;
+    capped = activePage.sessions.length >= PLUGIN_AGENTS_LIMIT;
+  }
+  return {schemaVersion:PLUGIN_AGENTS_SCHEMA,whose:'mine',shortSessions:'excluded',...counts,
+    capped,observedAt:new Date().toISOString()};
+}
+
+// Item 25: the hottest polled read. A 5 s account/scope-safe single-flight
+// cache (middleware/pollCache) answers duplicate polls from one computation.
+router.get('/:name/bridge', pollReadCache('plugin-bridge', { ttlMs: 5_000 }), async (req: Request, res: Response) => {
   res.set('Cache-Control','private, no-store');
   try {
     const plugin = loader?.getPlugin(req.params.name);
@@ -140,12 +205,21 @@ router.get('/:name/bridge', async (req: Request, res: Response) => {
     const effective = resolveEffectiveSettings(pluginSettingsSchemaOf(plugin),
       await pluginSettingsService.layers(plugin.name, account), { includeBackend: false });
     payload.settings = { values: effective.values, sources: effective.sources };
+    // ONE reach rule for every Account-wide Task aggregate this route answers (boardMetrics, holds): the route
+    // itself needs only services:read, so a caller whose effective scopes lack tasks:read, or whose object
+    // reach is narrower than its Account, is answered unknown, never a value.
+    const authReq = req as AuthRequest;
+    const accountTaskReach = scopesSatisfy(authReq.scopes, 'tasks:read')
+      && accountWideReach(account!, authReq.principal?.id, authReq.delegationLinks);
     if (capabilities.includes('telemetry.sessions')) {
       // rh.plugin.bridge/1 carries an ARRAY of every session, short ones
       // included: the Sessions page's default hiding (card 0ac41d40) is a page
       // view, and changing what a plugin receives is a contract revision.
       payload.sessions = (await telemetryProjectionService.sessions(
         {kind:'account',accountId:account!},{limit:200,includeShort:true})).sessions;
+      // Card 6f981219 (K-C), ADDITIVE: the per-state counts of the same Account's sessions by the Agent
+      // sessions page's rule (short sessions left out), so a count a widget shows matches "My agents".
+      payload.agents = await pluginAgentCounts(account!);
       const metrics = await pluginMetricsService.read(account!,plugin.config.metrics_source_product);
       payload.metricsSources = metrics;
       payload.metrics = !metrics.truncated && metrics.sources.length === 1 ? metrics.sources[0] :
@@ -158,18 +232,25 @@ router.get('/:name/bridge', async (req: Request, res: Response) => {
       // The route itself needs only services:read, but these are Task
       // aggregates: a caller whose effective scopes lack tasks:read is
       // answered unknown (caller-reach), never a count.
-      const authReq = req as AuthRequest;
-      payload.boardMetrics = await boardMetricsService.read(account!,
-        scopesSatisfy(authReq.scopes, 'tasks:read')
-        && accountWideReach(account!, authReq.principal?.id, authReq.delegationLinks));
+      payload.boardMetrics = await boardMetricsService.read(account!, accountTaskReach);
       // Telemetry design v3 section 3.4 item 3 (E961): an ADDITIVE, bounded
       // member under the SAME capability — no third capability string (C7).
       // The Account's Stats rollups, the 7-day usage breakdown by Connector,
       // product, model and Agent (All tokens and duration), and an adapter
       // health summary, all under the Account's own telemetry narrowing.
-      payload.telemetryStats = await telemetryStatsForPlugin(account!);
+      payload.telemetryStats = await cachedTelemetryStatsForPlugin(account!);
     }
-    if (capabilities.includes('usage.quotas')) payload.quotas = await usageQuotaService.read(account!);
+    if (capabilities.includes('usage.quotas')) {
+      payload.quotas = await usageQuotaService.read(account!);
+      // Card 6f981219 (design C3, K-B), ADDITIVE under the SAME capability (no third capability, C7): every
+      // plugin declaring usage.quotas now receives `holds`.
+      payload.holds = await pluginHolds(account!, accountTaskReach);
+    }
+    try {
+      payload.appearance = { orbBranding: await appearanceService.getOrbBranding() };
+    } catch {
+      payload.appearance = { orbBranding: { ...DEFAULT_ORB_BRANDING } };
+    }
     res.json(payload);
   } catch (err) {
     const errorId = logCaughtFailure('[Plugin host] bridge failed',err);

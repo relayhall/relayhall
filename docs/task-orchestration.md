@@ -30,8 +30,8 @@ Automated review depends on these task fields:
 - `successCriteria` — explicit acceptance checks for the automated Verifier
 - `definitionOfDone` — extra completion notes for humans/orchestrators
 - `constraints` — scope, safety, or execution boundaries
-- `maxRetries` — retry budget before escalating to a human (server-written:
-  a Blueprint's task defaults can set it, a create or edit body cannot)
+- `maxRetries` — review retry budget (`1..10`, default `3`) before escalating to `stuck` (server-written: Blueprint defaults can set it; create/edit bodies cannot)
+- `maxRunRetries` — run retry budget (`0..20`, default `3`, server-configurable) checked by `POST /tasks/:id/rearm` and failed native execution close
 - `attemptCount` — current number of Verifier attempts (server-written)
 - `reviewHistory` — structured pass/reject/escalate audit trail (server-written)
 - `needsReview` — set when the task needs human attention after review
@@ -55,7 +55,15 @@ A create or edit body that carries any of the four is refused with
 4. The implementation agent works the task and marks each subtask with `start-subtask` / `complete-subtask`.
 5. The implementation agent hands off with `relayhall review <task-id>` when the work is ready for checking.
 6. A separate Verifier/orchestrator run gathers independent evidence and records findings.
-7. The orchestrator or human decides the final next action based on the Verifier outcome.
+7. The orchestrator or human decides the final next action based on the Verifier outcome (including explicit `POST /tasks/reviewer/:id/escalate` -> `stuck` without advancing review retries).
+
+## Task Role Model (v1.4) boundaries and plain visibility disclosure
+
+- **Owner (`accountOwner`)**: active person Account or Group (effective owner `COALESCE(tasks.account_owner_principal_id, projects.owner_principal_id)` is mandatory at Task creation).
+- **Creator**: recorded at creation (`creator_principal_id`, `creator_source`) and never acts as Shepherd authority.
+- **Shepherd** (`tasks.shepherd_principal_id`): optional and inheritable from Phase/Project defaults. Holds bounded operational controls (`arm`, `park`, `rearm`, `recover`, `release`, effort updates, `guide`, and setting a non-null usable Verifier); cannot claim, finish, reassign Shepherd, clear Verifier, set `verificationNone`, mark `completed`/`stuck`, or approve. Connectors/Agents minted as Shepherd hold `tasks:shepherd` (never `tasks:write`). A `tasks:shepherd` credential without `tasks:write` passes the route stage only for those acts and their exact body shapes: arm, park, rearm, recover and release; a guidance stream entry (every type field present, `kind`, `entryType`, `eventType` or `metadata.kind`, is exactly `guidance`); a PATCH of model, thinking, effort or autoStart, the implementer profile model/effort, or the reassignment through `executionProfile`, which also needs `services:invoke`. `POST /tasks/{id}/guide` needs `tasks:write`. On the roles route only setting a non-null Verifier (a body of exactly `verifierPrincipalId`, optionally with `roleGrantExpiresAt` dating that assignment per AZ-A10 clause 6, never the date alone) is a Shepherd act (TRM v1.4 Q1 B), and only for the Task's current Shepherd (another Shepherd-scoped Connector of the owning Account is refused `TASK_SHEPHERD_REQUIRED`). The Shepherd field, clearing the Verifier, `verificationNone`, a `roleGrantExpiresAt` without the Verifier and any other field there need `tasks:write`. A `tasks:verify` credential likewise reaches only the verification acts. See [Role scopes at the route stage](authorization.md#role-scopes-at-the-route-stage). A body that mixes an allowed field with any other field is refused whole, with nothing written.
+- **Verifier**: Agents minted to verify hold `tasks:verify` (pre-cutover active `tasks:write` Warrants are grandfathered under `Q8 B` until expiry/revocation). Same-Connector `verifier` Agents may verify under `(B1)` + `E1057` + `E1086` ONLY when server-written (`server_written = TRUE`) rows establish the current review round's claimant and `handover.finish` came from a separate bound `implementer` Agent (never direct Connector moves or `finish -> reject -> direct move to Review`). Claim and finish rows from before migration `214` still count against that check (they are never positive evidence).
+- **Plain disclosure on Verifier reads (`(B2)` / `Q15 A`)**: RelayHall Core does **not** enforce a board-wide read fence restricting a Verifier Agent solely to the Task and its linked Reports. Read isolation follows the credential's scopes and delegation chain intersection, while write/action isolation strictly caps `bound_task_role = 'verifier'` to verification on its bound Task. Least-privilege Verifier minting uses minimal scopes (`tasks:read`, `tasks:verify`, `reports:read`, `reports:write`, `telemetry:write`).
 
 The bootstrap packs say who files new work. A Worker does not create Tasks: leftovers, nice-to-haves and findings go in a "Leftovers" section of its own Report, and the human or Orchestrator coordinating the board files them. This is guidance. It changes no route, scope or Grant, so a principal holding `tasks:write` keeps the authority it was given.
 
@@ -68,7 +76,7 @@ RelayHall should not rely on a subagent to self-certify its own work as the fina
 - **Shepherd**: shepherds exceptions rather than doing the work — force-release, reassignment, parking, and the escalations raised by rejected reviews or stuck tasks. In the ratified model every Task names one, inherited from its Phase at planning time and falling back to the creator; nothing enforces this today — the mechanism ships with the Phase-2 authorisation work (RH-P3.1).
 - **Human owner**: remains the approval boundary for ambiguous, risky, or high-impact changes and for escalations. Owner is the deployment's human authority, never a task role.
 
-If a QA run finds issues, it may spawn or steer follow-up implementation work, but that follow-up must come back through review again before approval.
+If a QA run finds issues, it records findings in its review Report and returns or escalates the Task so the human or Orchestrator coordinating the board can file any follow-up implementation Tasks, and that follow-up must return through review before approval.
 
 ## Task creation requirements for trustworthy review
 
@@ -260,7 +268,7 @@ The backend now starts a Verifier heartbeat service on boot.
   - `needsReview` becomes `true`
   - a `reviewHistory` entry is recorded
   - the task thread gets a stuck lifecycle message when Discord thread wiring exists
-- `relayhall review --run-reviewer --dry-run` is intended for non-mutating Verifier inspection; this now has dedicated regression coverage in `TaskReviewerService.test.ts` and `scripts/e2e-reviewer-smoke.sh`
+- `relayhall review --run-reviewer --dry-run` is intended for non-mutating Verifier inspection; this now has dedicated regression coverage in `TaskReviewerService.test.ts` and `reviewerSupersessionLive.test.ts`
 
 ## Minimum evidence standard
 

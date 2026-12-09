@@ -24,7 +24,8 @@
    than on the viewport; the table scrolls inside itself as a last resort and
    never clips the Actions column or pushes the page sideways. */
 .grants-list { container: grants-list / inline-size; }
-.grants-table { border: 1px solid var(--border-subtle); border-radius: var(--radius-md); overflow-x: auto; }
+/* Inside the shared table frame (ScrollTable, E1196), which draws the border. */
+.grants-table { overflow-x: auto; }
 .grants-row { display: grid; grid-template-columns: minmax(170px, 1.2fr) minmax(72px, .45fr) minmax(190px, 1.25fr) minmax(170px, 1fr) minmax(130px, .8fr) minmax(200px, .9fr); align-items: center; gap: var(--space-3); min-height: 60px; padding: var(--space-3); border-bottom: 1px solid var(--border-subtle); font-size: var(--text-sm); }
 .grants-row:last-child { border-bottom: 0; }
 .grants-row--head { min-height: 42px; color: var(--text-tertiary); background: var(--bg-elevated); font-size: var(--text-xs); font-weight: var(--font-semibold); text-transform: uppercase; letter-spacing: .04em; }

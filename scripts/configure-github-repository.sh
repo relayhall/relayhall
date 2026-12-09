@@ -2,6 +2,10 @@
 # Prepare the canonical GitHub repository, then protect main after the first import.
 set -euo pipefail
 umask 077
+if [ "$#" -gt 1 ]; then
+  echo "Unexpected extra argument: $2" >&2
+  exit 2
+fi
 MODE=plan
 case "${1:-}" in
   ''|--plan) MODE=plan ;;
@@ -49,6 +53,11 @@ if [ "$MODE" = plan ]; then
 fi
 
 [ -n "${GITHUB_TOKEN:-}" ] || { echo 'GITHUB_TOKEN is required' >&2; exit 2; }
+case "$GITHUB_TOKEN" in
+  *[[:space:]\"\\]*)
+    echo 'GITHUB_TOKEN contains invalid whitespace or quote characters' >&2
+    exit 2 ;;
+esac
 [ "${RELAYHALL_GITHUB_CONFIGURATION_APPROVED:-}" = 1 ] || {
   echo 'Owner configuration approval is required' >&2
   exit 2
@@ -140,6 +149,24 @@ PY
   api PUT "/repos/$ORG/$REPO/topics" "$TMP/topics.json" 200 >/dev/null
   api PUT "/repos/$ORG/$REPO/private-vulnerability-reporting" '' '204,422' >/dev/null
   api GET "/repos/$ORG/$REPO" '' 200 >/dev/null
+  python3 - "$TMP/response.json" <<'PY'
+import json, sys
+repo = json.load(open(sys.argv[1], encoding="utf-8"))
+expected = {
+    "private": False,
+    "has_issues": True,
+    "has_projects": False,
+    "has_wiki": False,
+    "has_discussions": True,
+    "allow_squash_merge": False,
+    "allow_merge_commit": True,
+    "allow_rebase_merge": False,
+    "delete_branch_on_merge": True,
+}
+failures = [k for k, v in expected.items() if repo.get(k) is not v]
+if failures:
+    raise SystemExit("repository prepare readback mismatch: " + ", ".join(failures))
+PY
   echo 'github_prepare_readback=pass'
   exit 0
 fi

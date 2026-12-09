@@ -225,7 +225,25 @@ export function errorFromRest(
     }
   }
   if (status === 404) parts.push('Nothing with that id is visible to you — it may not exist, or your grants may not reach it.');
-  if (status === 409) parts.push('The board refused this transition in the object\'s current state; read the object first and retry from a legal state.');
+  if (status === 409) {
+    if (envelope.code === 'TASK_SHEPHERDED') {
+      const details = (envelope.details && typeof envelope.details === 'object') ? (envelope.details as Record<string, unknown>) : {};
+      const shep = (details.shepherd && typeof details.shepherd === 'object') ? (details.shepherd as Record<string, unknown>) : details;
+      const shepId = typeof shep.principalId === 'string' ? shep.principalId : details.shepherdPrincipalId;
+      const handle = typeof shep.handle === 'string' ? shep.handle : details.handle;
+      const kind = typeof shep.kind === 'string' ? shep.kind : details.kind;
+      const bits: string[] = [];
+      if (typeof details.taskId === 'string') bits.push(`taskId=${details.taskId}`);
+      if (typeof shepId === 'string') bits.push(`shepherdPrincipalId=${shepId}`);
+      if (typeof handle === 'string') bits.push(`handle=${handle}`);
+      if (typeof kind === 'string') bits.push(`kind=${kind}`);
+      if (typeof details.act === 'string') bits.push(`act=${details.act}`);
+      if (bits.length > 0) parts.push(`Shepherd details: ${bits.join(', ')}.`);
+      parts.push('This Task is actively shepherded by another principal. Re-read the Task and, if intentionally overriding, retry with acknowledgeShepherd: true.');
+    } else {
+      parts.push('The board refused this transition in the object\'s current state; read the object first and retry from a legal state.');
+    }
+  }
   if (status === 503) parts.push('The board failed this request closed rather than answer it with partial authority. Retry; if it persists, tell the board owner.');
   return new McpToolError(parts.join('\n'), status);
 }

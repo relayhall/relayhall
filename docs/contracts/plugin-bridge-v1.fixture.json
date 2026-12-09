@@ -22,6 +22,23 @@
       "requests": 1
     }
   ],
+  "agents": {
+    "schemaVersion": "rh.plugin.agents/1",
+    "whose": "mine",
+    "shortSessions": "excluded",
+    "active": 1,
+    "idle": 0,
+    "stale": 0,
+    "finished": 2,
+    "capped": false,
+    "observedAt": "2026-09-10T19:00:00.000Z"
+  },
+  "holds": {
+    "schemaVersion": "rh.plugin.holds/1",
+    "held": false,
+    "connections": 0,
+    "observedAt": "2026-09-10T19:00:00.000Z"
+  },
   "metrics": {
     "schemaVersion": "rh.plugin.metrics/1",
     "queue": null,

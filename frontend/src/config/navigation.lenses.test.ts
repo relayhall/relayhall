@@ -101,3 +101,20 @@ describe('the lens answer is the server\'s, read defensively', () => {
     expect(readLensesBody({ lenses: ['member'], admin: false, scopes: ['root'], role: 'admin' }).admin).toBe(false);
   });
 });
+
+describe('AM2-4 / UX: Access map in More navigation for principals:read sessions', () => {
+  test('access-map is offered in workspace (More) navigation when scopes include principals:read or root, and hidden otherwise', () => {
+    expect(itemIds(MEMBER_AUDIENCE)).not.toContain('access-map');
+    expect(itemIds({ lenses: MEMBER_ONLY, scopes: ['tasks:read'] })).not.toContain('access-map');
+
+    const reader = { lenses: MEMBER_ONLY, scopes: ['principals:read', 'tasks:read'] };
+    expect(itemIds(reader)).toContain('access-map');
+    const readerMain = getSidebarGroups(reader).find(({ group }) => group.id === 'main');
+    expect(readerMain?.items.map((i) => i.id)).not.toContain('access-map');
+    const readerMore = getSidebarGroups(reader).find(({ group }) => group.id === 'workspace');
+    expect(readerMore?.items.map((i) => i.id)).toContain('access-map');
+
+    const root = { lenses: MEMBER_ONLY, scopes: ['root'] };
+    expect(itemIds(root)).toContain('access-map');
+  });
+});

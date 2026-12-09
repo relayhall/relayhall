@@ -3,10 +3,14 @@
   flex-direction: column;
   gap: var(--space-2);
   margin-top: var(--space-1);
-  padding: var(--space-2);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  background: var(--bg-app);
+  padding: var(--space-1) 0 0;
+}
+
+.field-mark-adornment:not([data-mark='fixed']) {
+  padding: var(--space-2) var(--space-3);
+  border-left: 2px solid var(--border-accent);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--bg-surface);
 }
 
 .field-mark-row {
@@ -18,8 +22,14 @@
 
 .field-mark-label {
   font-size: var(--text-xs);
-  font-weight: var(--font-semibold);
-  color: var(--text-secondary);
+  font-weight: var(--font-medium);
+  color: var(--text-tertiary);
+}
+
+.field-mark-row .form-select {
+  width: auto;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .field-mark-key {
@@ -38,7 +48,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  padding-top: var(--space-1);
+  padding-top: var(--space-2);
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -57,12 +67,30 @@
 }
 
 .field-mark-meta-field input {
+  width: 100%;
+  box-sizing: border-box;
   min-height: var(--control-compact);
-  padding: var(--space-1) var(--space-2);
+  padding: 0 var(--space-3);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-control);
-  background: var(--bg-surface);
+  background: var(--bg-elevated);
   color: var(--text-primary);
   font: inherit;
   font-size: var(--text-sm);
+}
+
+.field-mark-meta-field input:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 1px;
+  border-color: var(--accent-color);
+}
+
+.field-mark-meta-field input::placeholder {
+  color: var(--text-tertiary);
+}
+
+.field-mark-meta-field input:disabled {
+  color: var(--text-tertiary);
+  background: var(--bg-surface);
+  cursor: not-allowed;
 }

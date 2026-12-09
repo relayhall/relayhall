@@ -349,4 +349,59 @@ describe('blueprintMarks', () => {
     });
     expect(doc).toBe(beforeLocked);
   });
+
+  test('v3.8 §6.5 (X6): marks string unitInputs only and upgrades schemaVersion to rh.blueprint/1.2', () => {
+    let doc = baseDoc();
+    doc.tasks[0].defaults = {
+      executionProfile: {
+        service: 'runner-svc',
+        unitRef: 'deploy-web',
+        options: {},
+        unitInputs: { targetEnv: 'staging', dryRun: false },
+      },
+    };
+    const descriptor = {
+      version: 2,
+      retired: false,
+      options: [],
+      units: [
+        {
+          unitRef: 'deploy-web',
+          title: 'Deploy Web',
+          roles: ['implementer'],
+          inputs: [
+            { key: 'targetEnv', type: 'string' as const, label: 'Target env' },
+            { key: 'dryRun', type: 'boolean' as const, label: 'Dry run' },
+          ],
+        },
+      ],
+    };
+
+    const strCap = canMarkBlueprintField(
+      ['tasks', 0, 'defaults', 'executionProfile', 'unitInputs', 'targetEnv'],
+      { descriptor, unitRef: 'deploy-web' },
+    );
+    expect(strCap).toEqual({
+      allowed: true,
+      kind: 'descriptor-option',
+      parameterType: 'string',
+      fixedAllowed: true,
+    });
+
+    const boolCap = canMarkBlueprintField(
+      ['tasks', 0, 'defaults', 'executionProfile', 'unitInputs', 'dryRun'],
+      { descriptor, unitRef: 'deploy-web' },
+    );
+    expect(boolCap.allowed).toBe(false);
+    expect(boolCap.reason).toContain('Only text unit inputs can be marked');
+
+    doc = setFieldMark(
+      doc,
+      ['tasks', 0, 'defaults', 'executionProfile', 'unitInputs', 'targetEnv'],
+      'must-fill',
+      { descriptor, unitRef: 'deploy-web', label: 'Target env' },
+    );
+    expect(doc.schemaVersion).toBe('rh.blueprint/1.2');
+    expect((doc.tasks[0].defaults as any).executionProfile.unitInputs.targetEnv).toMatch(/^\{\{.+\}\}$/);
+  });
 });

@@ -27,7 +27,9 @@ Object.assign(process.env, {
   RELAYHALL_SESSIONS: 'on',
   JWT_SECRET: crypto.randomBytes(32).toString('hex'),
   RELAYHALL_PUBLIC_APP_URL: 'https://app.relayhall.test',
+  RELAYHALL_GATEWAY_BORDER_ENABLED: 'true',
   RELAYHALL_GATEWAY_ISOLATION_SECRET: 'live-f8-gateway-isolation-secret-key-0123456789',
+  RELAYHALL_GATEWAY_ALLOW_ATTESTED_NONPROD: 'true',
 });
 
 /* eslint-disable @typescript-eslint/no-var-requires */
@@ -316,9 +318,15 @@ describe('F8 Live Border Security Suite (A1-A3, A5-A8, E752)', () => {
     });
     expect(v1.status).toBe(200);
     expect(v1.json.verified).toBe(true);
-    DM_OBO_TOKEN = String(v1.json.obo.token);
+    // F8 v1.1 Q2 B: single pre-use retry within 5m replaces unused token; 3rd replay refuses with 409
+    const v2 = await reqJson({ Authorization: `Bearer ${GW_TOKEN}` }, 'POST', '/gateway/verify', {
+      platformProvider: 'discord', workspaceId: `guild-${RUN}`, externalUserId: `ext-alice-${RUN}`,
+      venue: { venueKind: 'dm', venueExternalId: `dm-alice-${RUN}`, participantCount: 1, isPublic: false },
+      event: { eventId: evtId, timestampMs: Date.now() },
+    });
+    expect(v2.status).toBe(200);
+    DM_OBO_TOKEN = String(v2.json.obo.token);
 
-    // Replay with identical eventId -> 409 conflict
     const replay = await reqJson({ Authorization: `Bearer ${GW_TOKEN}` }, 'POST', '/gateway/verify', {
       platformProvider: 'discord', workspaceId: `guild-${RUN}`, externalUserId: `ext-alice-${RUN}`,
       venue: { venueKind: 'dm', venueExternalId: `dm-alice-${RUN}`, participantCount: 1, isPublic: false },
@@ -604,7 +612,16 @@ describe('F8 Live Border Security Suite (A1-A3, A5-A8, E752)', () => {
       );
       const mcpToken = gwMcpCred.fullKey;
       const sigTs = String(Math.floor(Date.now() / 1000));
-      const rawBody = `type=event&run=${RUN}`;
+      const mcpEvtId = `mcp-evt-${tag()}`;
+      const rawBody = JSON.stringify({
+        team_id: `b3-good-${RUN}`,
+        event_id: mcpEvtId,
+        event: {
+          user: `mcp-u-${RUN}`,
+          channel: `mcp-dm-${RUN}`,
+          channel_type: 'im',
+        },
+      });
       const slackSig = 'v0=' + crypto.createHmac('sha256', process.env.TEST_F8_LIVE_SLACK_SECRET!).update(`v0:${sigTs}:${rawBody}`, 'utf8').digest('hex');
 
       const mcpToolsList = await reqJson(
@@ -646,7 +663,7 @@ describe('F8 Live Border Security Suite (A1-A3, A5-A8, E752)', () => {
               workspaceId: `b3-good-${RUN}`,
               externalUserId: `mcp-u-${RUN}`,
               venue: { venueKind: 'dm', venueExternalId: `mcp-dm-${RUN}`, participantCount: 1, isPublic: false },
-              event: { eventId: `mcp-evt-${tag()}`, timestampMs: Date.now(), rawBody, signature: slackSig, signatureTimestamp: sigTs },
+              event: { eventId: mcpEvtId, timestampMs: Date.now(), rawBody, signature: slackSig, signatureTimestamp: sigTs },
             },
           },
         },
@@ -695,12 +712,16 @@ describe('F8 Live Border Security Suite (A1-A3, A5-A8, E752)', () => {
     const postRet = await reqJson({ Authorization: `Bearer ${GW_TOKEN}` }, 'POST', '/gateway/access-check', { oboToken: obo2 });
     expect([401, 403]).toContain(postRet.status);
 
-    // A8 Kill switch RELAYHALL_GATEWAY_BORDER_ENABLED=false -> 503
+    // A8 Kill switch RELAYHALL_GATEWAY_BORDER_ENABLED=false or unset -> 503
     process.env.RELAYHALL_GATEWAY_BORDER_ENABLED = 'false';
     const killed = await reqJson(ROOT.headers, 'GET', '/gateway/installations');
     expect(killed.status).toBe(503);
     expect(killed.json.code).toBe('GATEWAY_BORDER_DISABLED');
     delete process.env.RELAYHALL_GATEWAY_BORDER_ENABLED;
+    const unsetKilled = await reqJson(ROOT.headers, 'GET', '/gateway/installations');
+    expect(unsetKilled.status).toBe(503);
+    expect(unsetKilled.json.code).toBe('GATEWAY_BORDER_DISABLED');
+    process.env.RELAYHALL_GATEWAY_BORDER_ENABLED = 'true';
   });
 
   it('passes live accessSurfaceService.auditCatalogue() with zero findings (E743/E944 boot census)', async () => {

@@ -15,6 +15,7 @@ import { authenticatedFetch } from '../utils/auth';
 import './DashboardPage.css';
 import { AlertTriangle, Archive, CheckCircle2, Eye, Lightbulb, PenLine, RefreshCw } from 'lucide-react';
 import { isIntentionalAbort } from '../utils/fetchAbort';
+import { createVisibilityAwareInterval } from '../utils/visibilityPolling';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -79,8 +80,7 @@ export const DashboardPage: React.FC = () => {
 
   useEffect(() => {
     fetchSummary();
-    const interval = setInterval(fetchSummary, 30000);
-    return () => clearInterval(interval);
+    return createVisibilityAwareInterval(fetchSummary, 30000);
   }, []);
 
   const fetchSummary = async () => {

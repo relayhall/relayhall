@@ -75,7 +75,7 @@ with tempfile.TemporaryDirectory(prefix='rh-blueprint-document-') as temporary:
             raise AssertionError(label + ': runner produced no assertion result')
         result = json.loads(result_file.read_text())
         assertions = [a for suite in result['testResults'] for a in suite['assertionResults']]
-        assert len(assertions) == 76 and result['numTotalTests'] == 76, label + ': missing tests or compilation/import failure'
+        assert len(assertions) == 84 and result['numTotalTests'] == 84, label + ': missing tests or compilation/import failure'
         assert all(a['status'] in ['passed', 'failed'] for a in assertions), label + ': skipped/incomplete test'
         failures = sorted(a['fullName'] for a in assertions if a['status'] == 'failed')
         return proc.returncode, failures, [a['fullName'] for a in assertions]
@@ -103,4 +103,4 @@ with tempfile.TemporaryDirectory(prefix='rh-blueprint-document-') as temporary:
         for file, content in baseline.items():
             (copied / file).write_bytes(content)
         assert all(hashlib.sha256((backend / p).read_bytes()).hexdigest() == digest for p, digest in fingerprints.items()), 'Live worktree source changed during run; evidence must be revalidated'
-print('PASS: 76 baseline/restored assertions; ' + str(len(receipt)) + ' exact-set controls; live worktree untouched', flush=True)
+print('PASS: 84 baseline/restored assertions; ' + str(len(receipt)) + ' exact-set controls; live worktree untouched', flush=True)

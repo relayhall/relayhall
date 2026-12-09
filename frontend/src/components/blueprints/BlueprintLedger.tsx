@@ -6,7 +6,10 @@ import { blueprintError, blueprintRequest } from './api';
 import { BlueprintSetup } from './BlueprintSetup';
 import { BlueprintData } from './BlueprintPlan';
 import { projectPath } from '../../utils/projectRoutes';
+import { usePrincipals } from '../../hooks/usePrincipals';
+import { resolvePrincipalDisplayLabel } from './blueprintUseModel';
 export function BlueprintLedger({ blueprintId, instantiationId }: { blueprintId: string; instantiationId?: string }) {
+  const { principals } = usePrincipals();
   const [rows, setRows] = useState<BlueprintLedgerRow[]>([]); const [error, setError] = useState<string | null>(null); const [loading, setLoading] = useState(true);
   const seq = useRef(0);
   useEffect(() => {
@@ -22,7 +25,7 @@ export function BlueprintLedger({ blueprintId, instantiationId }: { blueprintId:
     {!loading && !error && !rows.length && <p>No visible instantiations.</p>}
     {rows.map(row => <details key={row.id} open={!!instantiationId}><summary>{row.blueprint_key} v{row.blueprint_version} — {formatDateTime(row.created_at)}</summary>
       <p>Project: <Link to={projectPath(row.root_project_id)}>{row.root_project_id}</Link></p>
-      <p>Instantiation: {row.id}</p><p>Actor: {row.actor_principal_id}</p>
+      <p>Instantiation: {row.id}</p><p>Actor: {resolvePrincipalDisplayLabel(row.actor_principal_id, principals, { fallback: 'Principal undisclosed', allowNonUuidRawFallback: true })}</p>
       <h4>Parameter projection</h4><BlueprintData value={row.parameter_projection} />
       {row.parameter_values == null ? <p>Raw answers are restricted to the original instantiator or a root login session. This is an access projection.</p> : <details><summary>Raw answers visible to this session</summary><BlueprintData value={row.parameter_values} /></details>}
       {Array.isArray(row.execution_defaults) && row.execution_defaults.length > 0 && <BlueprintSetup key={row.id} instantiationId={row.id} />}

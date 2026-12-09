@@ -128,6 +128,26 @@ export const TASK_COLUMN_CONTRACT: Readonly<Record<string, TaskColumnEntry>> = O
   instantiation_id: serverWritten('instantiationId', 'instantiation_id'),
   due_at: publicColumn('dueAt'),
   account_owner_principal_id: serverWritten('accountOwnerPrincipalId', 'account_owner_principal_id'),
+  // Task Role Model v1.4 (migration 214)
+  intended_assignee_principal_id: publicColumn('intendedAssigneePrincipalId'),
+  shepherd_source: serverWritten('shepherdSource', 'shepherd_source'),
+  creator_source: serverWritten('creatorSource', 'creator_source'),
+  run_attempt_count: serverWritten('runAttemptCount', 'run_attempt_count'),
+  max_run_retries: serverWritten('maxRunRetries', 'max_run_retries'),
+  possibly_stalled_at: serverWritten('possiblyStalledAt', 'possibly_stalled_at'),
+  possibly_stalled_reason: serverWritten('possiblyStalledReason', 'possibly_stalled_reason'),
+  // Runner identity S1 (migration 234): invoker provenance and the armed snapshot, written only by the arm,
+  // re-arm, create-armed and Blueprint paths beside their audit row (design v0.2 A-1, A-9).
+  invoker_principal_id: serverWritten('invokerPrincipalId', 'invoker_principal_id'),
+  invoker_basis: serverWritten('invokerBasis', 'invoker_basis'),
+  invoker_chain_principal_id: serverWritten('invokerChainPrincipalId', 'invoker_chain_principal_id'),
+  invoked_at: serverWritten('invokedAt', 'invoked_at'),
+  invoker_retry_count: serverWritten('invokerRetryCount', 'invoker_retry_count'),
+  invoker_blueprint_instance_id: serverWritten('invokerBlueprintInstanceId', 'invoker_blueprint_instance_id'),
+  armed_service_id: serverWritten('armedServiceId', 'armed_service_id'),
+  armed_unit_ref: serverWritten('armedUnitRef', 'armed_unit_ref'),
+  armed_descriptor_version: serverWritten('armedDescriptorVersion', 'armed_descriptor_version'),
+  armed_inputs_hash: serverWritten('armedInputsHash', 'armed_inputs_hash'),
 });
 
 /**
@@ -138,7 +158,7 @@ export const TASK_COLUMN_CONTRACT: Readonly<Record<string, TaskColumnEntry>> = O
  * pipeline keeps refusing it 400 FIELD_RETIRED by name.
  */
 export const NON_COLUMN_TASK_REQUEST_KEYS: readonly string[] = Object.freeze([
-  'subtasks', 'dependsOn', 'archiveReason', ROLE_GRANT_EXPIRY_FIELD, 'executionMode',
+  'subtasks', 'dependsOn', 'archiveReason', 'feedback', ROLE_GRANT_EXPIRY_FIELD, 'executionMode', 'roleProfiles', 'consentDigests',
 ]);
 
 const keysOfClass = (cls: TaskColumnClass): string[] => Object.values(TASK_COLUMN_CONTRACT)

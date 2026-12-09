@@ -127,7 +127,7 @@ const at = (date: Date): void => { NOW = date; observerClock(() => NOW); };
 // Card ab8f78e9 added the session's ACTION LOG: every admitted call inside a
 // live session also writes one `mcp_action_log` row, a telemetry table of the
 // same observation (never read by a tool, never authority).
-const TELEMETRY_TABLES = ['session_events', 'telemetry_raw_blobs', 'telemetry_frames', 'telemetry_rate_limits', 'mcp_action_log'];
+const TELEMETRY_TABLES = ['session_events', 'telemetry_raw_blobs', 'telemetry_frames', 'telemetry_rate_limits', 'mcp_action_log', 'telemetry_session_account_hourly_buckets', 'telemetry_usage_rollups_hourly', 'telemetry_usage_rollups_daily', 'telemetry_model_session_hourly'];
 
 // ──────────────────────────────── the app ────────────────────────────────────
 

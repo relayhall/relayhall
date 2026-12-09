@@ -11,7 +11,11 @@ jest.mock('../services/ProjectResourceService', () => ({
   projectResourceService: { awarenessContext: jest.fn() },
 }));
 jest.mock('../services/CharterService', () => ({ charterService: { find: jest.fn() } }));
-jest.mock('../services/ReportVisibility', () => ({ filterVisibleReports: jest.fn(async (_req, rows) => rows) }));
+jest.mock('../services/ReportVisibility', () => ({
+  filterVisibleReports: jest.fn(async (_req, rows) => rows),
+  // Card bb88d00b: the awareness Reports window admits all three narrowings in SQL.
+  reportListVisibility: jest.fn(() => ({ conjunct: (params: unknown[]) => { params.push(true); return `(allowed.visible = $${params.length})`; } })),
+}));
 import { pool } from '../db/connection';
 import { filterAuthorizedResources } from '../middleware/sharedAuthorization';
 import { projectService } from '../services/ProjectService';
@@ -57,7 +61,8 @@ test('orientation includes purpose, constraints, resource descriptions, visible 
   for (const [sql, params] of (pool.query as jest.Mock).mock.calls) {
     expect(sql).toContain('allowed.visible = $2');
     expect(params.slice(0, 2)).toEqual(['p1', true]);
-    expect(sql).toContain('item.project_id = $1');
+    // Card bb88d00b: the Reports window reads `reports r`, the alias of the list conjunct.
+    expect(sql).toMatch(/\b(item|r)\.project_id = \$1\b/);
   }
 });
 test('missing optional scopes skip reads without disclosing counts', async () => {

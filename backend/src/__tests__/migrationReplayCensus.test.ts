@@ -39,6 +39,10 @@ const COMMITTED_REPLAYS: Record<string, string> = {
     'scripts/lenses-stewards-mutations.py edits 152 and relies on this replay to land and restore it',
   'personalityVersionLive.test.ts 130_personality_versions.sql':
     'PV-L9 measures that a replay preserves recorded history on committed rows',
+  'toolsPageV16Live.test.ts 212_tools_page_v1_6.sql':
+    'v1.6 live suite replays 212 to verify idempotency and trigger enforcement on live PG16',
+  'accessMapV2CacheLive.test.ts 221_access_map_authority_epoch.sql':
+    'AM2-2 live suite replays 221 to verify idempotency and statement-level triggers (and scripts/access-map-cache-mutations.py relies on this replay)',
 };
 
 /** Replays that MUST stay inside a rolled-back transaction: they redefine the retry-contract CHECKs. */

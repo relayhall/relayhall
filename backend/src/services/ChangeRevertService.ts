@@ -81,6 +81,7 @@ export const APPROVAL_GRANT_EXPIRED = 'GRANT_EXPIRED';
 
 const SWEEP_BATCH = 200;
 const GRANT_BATCH = 500;
+const MAX_GRANT_BATCHES = 10;
 
 /** The due predicate of the date revert, on an approvals row aliased `a`. */
 const DATE_REVERT_DUE = `a.kind = 'change' AND a.status = 'approved' AND a.applied_at IS NOT NULL
@@ -149,35 +150,43 @@ export class ChangeRevertService {
   /**
    * Every grant row an approval made whose expiry has passed, deleted with a
    * `system` grant.revoke (or handed over to the assignment vehicle that links
-   * it, the clause 12a rule). One transaction per batch; the predicate is
-   * re-read on the locked rows, so a row re-dated or removed meanwhile is left.
+   * it, the clause 12a rule). One transaction per batch, ordered oldest-expired
+   * first (`ORDER BY g.expires_at, g.id`) and bounded per tick (`MAX_GRANT_BATCHES`)
+   * so large backlogs drain FIFO without random-UUID starvation or stalling the
+   * 60s sweeper tick. The predicate is re-read on the locked rows, so a row
+   * re-dated or removed meanwhile is left.
    */
   async deleteExpiredApprovalGrants(actor: AuditActor = CHANGE_SYSTEM_ACTOR): Promise<string[]> {
     const deleted: string[] = [];
     const client = await pool.connect();
     try {
-      await client.query('BEGIN');
-      // ONE predicate, read on the rows it locks: a row another writer holds is
-      // skipped for the next tick, and a row re-dated or removed before the lock
-      // is no longer matched.
-      const locked = await client.query(
-        `SELECT g.id, g.grantee_type, g.grantee_id, g.resource_type, g.resource_id, g.verb, g.origin, g.expires_at,
-                g.approval_id, a.kind AS approval_kind
-           FROM grants g LEFT JOIN approvals a ON a.id = g.approval_id
+      for (let batch = 0; batch < MAX_GRANT_BATCHES; batch += 1) {
+        await client.query('BEGIN');
+        // ONE predicate, read on the rows it locks: a row another writer holds is
+        // skipped for the next tick, and a row re-dated or removed before the lock
+        // is no longer matched.
+        const locked = await client.query(
+          `SELECT g.id, g.grantee_type, g.grantee_id, g.resource_type, g.resource_id, g.verb, g.origin, g.expires_at,
+                  g.approval_id, a.kind AS approval_kind
+             FROM grants g LEFT JOIN approvals a ON a.id = g.approval_id
           WHERE g.approval_id IS NOT NULL AND g.expires_at IS NOT NULL AND g.expires_at <= NOW()
-          ORDER BY g.id LIMIT ${GRANT_BATCH} FOR UPDATE OF g SKIP LOCKED`);
-      for (const grant of locked.rows) {
-        const outcome = await revokeApprovalGrantRow(client, grant, actor, {
-          approvalId: String(grant.approval_id), kind: String(grant.approval_kind ?? 'unknown'), reason: APPROVAL_GRANT_EXPIRED,
-          where: { expiredAt: new Date(grant.expires_at).toISOString() },
-        });
-        if (outcome.revokedGrantId) deleted.push(outcome.revokedGrantId);
+            ORDER BY g.expires_at, g.id LIMIT ${GRANT_BATCH} FOR UPDATE OF g SKIP LOCKED`);
+        const batchDeleted: string[] = [];
+        for (const grant of locked.rows) {
+          const outcome = await revokeApprovalGrantRow(client, grant, actor, {
+            approvalId: String(grant.approval_id), kind: String(grant.approval_kind ?? 'unknown'), reason: APPROVAL_GRANT_EXPIRED,
+            where: { expiredAt: new Date(grant.expires_at).toISOString() },
+          });
+          if (outcome.revokedGrantId) batchDeleted.push(outcome.revokedGrantId);
+        }
+        await client.query('COMMIT');
+        deleted.push(...batchDeleted);
+        if (locked.rows.length < GRANT_BATCH) break;
       }
-      await client.query('COMMIT');
     } catch (e) {
       await client.query('ROLLBACK').catch(() => undefined);
       logCaughtWarning('[ChangeRevertService] expired approval-grant deletion failed', e);
-      return [];
+      return deleted;
     } finally {
       client.release();
     }

@@ -153,6 +153,7 @@ describe('KnowledgeAttachmentPreview component (F14-ATTACH)', () => {
 
   it('renders Preview original attachment button on KnowledgePage ONLY when hit.original is present', async () => {
     const digest = await sha256Hex(pngMagic, true);
+    const fetchedHandles: string[] = [];
     vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
       const url = new URL(String(input), 'http://board.invalid');
       if (url.pathname === '/api/principals/me') return respond(200, { principal: { id: 'p-1', kind: 'human', handle: 'holder', status: 'active' } });
@@ -174,6 +175,7 @@ describe('KnowledgeAttachmentPreview component (F14-ATTACH)', () => {
       }
       if (url.pathname === '/api/knowledge-contents') {
         const h = url.searchParams.get('handle');
+        if (h) fetchedHandles.push(h);
         if (h === 'h.att.orig') {
           return respond(200, { status: 'content', sha256: digest, content_base64: toB64(pngMagic), byteLength: pngMagic.length, totalBytes: pngMagic.length, truncated: false });
         }
@@ -196,6 +198,8 @@ describe('KnowledgeAttachmentPreview component (F14-ATTACH)', () => {
     fireEvent.click(previewBtns[0]);
     const img = await screen.findByRole('img', { name: 'Verified attachment preview for scan.png' });
     expect(img.getAttribute('src')).toMatch(/^data:image\/png;base64,/);
+    expect(fetchedHandles).toContain('h.drv');
+    expect(fetchedHandles).toContain('h.att.orig');
     const axeRes = await axe.run(container, { rules: { 'color-contrast': { enabled: false } }, resultTypes: ['violations'] });
     expect(axeRes.violations).toEqual([]);
   });

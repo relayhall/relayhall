@@ -29,6 +29,8 @@ export interface PhaseOption {
   restrictedAccess?: boolean;
   /** Card 41e24358: default Verifier for Tasks landing in this Phase. */
   defaultVerifierPrincipalId?: string | null;
+  defaultShepherdPrincipalId?: string | null;
+  stallTimeoutMinutes?: number;
 }
 
 /**

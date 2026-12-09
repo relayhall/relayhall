@@ -31,12 +31,19 @@ stop that from being written, which is why they are assertions and not comments.
 """
 from __future__ import annotations
 
+import json
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 
 CHECKER = 'scripts/check-workflow-shape.py'
+# Rule 12 (E1169) reads the verdict script's step reader, so every sandbox
+# carries it too - unless a case removes it on purpose (see `sandbox_tree`).
+VERDICT = 'scripts/ci-step-verdict.py'
+# Rule 13 (ci-full 9439): the multi-command wrapper; sandboxes carry it unless a case removes it.
+RUN_ALL = 'scripts/ci-run-all.py'
 
 VALID = """name: CI
 on:
@@ -248,7 +255,7 @@ CASES = [
 # a smaller number of passes.
 RULES = {'parses', 'duplicate-keys', 'trigger', 'steps-present', 'one-action',
          'action-value', 'known-keys', 'forge-parity', 'gate-census', 'full-tier-unconditional',
-         'frontend-shards'}
+         'frontend-shards', 'drill-tier-cadence', 'gate-continuation', 'multi-command-runs-all'}
 
 
 def run_checker(cwd: pathlib.Path) -> subprocess.CompletedProcess:
@@ -272,9 +279,19 @@ def sandbox_with(root: pathlib.Path, sandbox: pathlib.Path, content: str) -> sub
         # rather than about the two files differing.
         (target / 'ci.yml').write_text(content, encoding='utf-8')
     (sandbox / 'scripts').mkdir()
-    (sandbox / CHECKER).write_text(
-        (root / CHECKER).read_text(encoding='utf-8'), encoding='utf-8')
+    for script in (CHECKER, VERDICT):
+        (sandbox / script).write_text(
+            (root / script).read_text(encoding='utf-8'), encoding='utf-8')
     return run_checker(sandbox)
+
+
+def mutated(text: str, old: str, new: str) -> str:
+    """`text` with one edit, refusing to return it unchanged: a mutation that
+    matched nothing would leave a correct workflow and make its case pass for
+    the wrong reason."""
+    if old not in text:
+        raise SystemExit(f'the mutation target {old!r} is not in the template; fix the control')
+    return text.replace(old, new, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -296,31 +313,101 @@ jobs:
         run: 'true'
 """
 
+# Rule 12 (E1169): a full- or drill-tier job is setup steps, then gate steps
+# under the one canonical condition, then the verdict step.
+GATE_IF = "${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_schema.outcome == 'success' }}"
+
+
+def tier_job(tier: str, job: str, gate: str) -> str:
+    return f"""  {job}:
+    runs-on: ubuntu-latest
+    steps:
+      - id: setup_checkout
+        uses: actions/checkout@v4
+      - id: setup_schema
+        name: Bring up the database
+        run: 'true'
+      - id: gate_first
+        name: {gate}
+        if: {GATE_IF}
+        run: 'true'
+      - id: gate_second
+        name: A second gate of {job}
+        if: {GATE_IF}
+        run: 'true'
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{{{ !cancelled() }}}}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{{{ toJSON(steps) }}}}
+        run: python3 scripts/ci-step-verdict.py --workflow {tier} --job {job}
+"""
+
+
 FULL_TIER_CLEAN = """name: CI (full)
 on:
   workflow_dispatch:
 jobs:
-  heavy:
-    runs-on: ubuntu-latest
-    steps:
-      - name: A heavy gate
-        run: 'true'
-"""
+""" + tier_job('ci-full.yml', 'heavy', 'A heavy gate')
 
-FULL_TIER_CONDITIONAL = """name: CI (full)
+FULL_TIER_CONDITIONAL = FULL_TIER_CLEAN.replace(
+    '        name: A heavy gate\n        if: ' + GATE_IF + '\n',
+    "        name: A heavy gate\n        if: ${{ github.ref == 'refs/heads/main' }}\n")
+assert FULL_TIER_CONDITIONAL != FULL_TIER_CLEAN
+
+# E1230: the drill tier (rule 9 holds for it; rule 11 pins its triggers).
+MINIMAL_DRILL_AWARE = MINIMAL.replace("branches: ['**']", "branches: ['**', '!ci-drills/**']")
+
+DRILL_TIER_CLEAN = """name: CI (drills)
 on:
+  schedule:
+    - cron: '30 20 * * *'
   workflow_dispatch:
+  push:
+    branches:
+      - 'ci-drills/**'
 jobs:
-  heavy:
-    runs-on: ubuntu-latest
-    steps:
-      - name: A heavy gate
-        if: ${{ github.ref == 'refs/heads/main' }}
-        run: 'true'
-"""
+""" + tier_job('ci-drills.yml', 'drills', 'A drill gate')
+
+
+def three_tier(drill: str = DRILL_TIER_CLEAN, ci: str = MINIMAL_DRILL_AWARE,
+               full: str = FULL_TIER_CLEAN) -> dict:
+    return {
+        '.github/workflows/ci.yml': ci,
+        '.gitea/workflows/ci.yml': ci,
+        '.github/workflows/ci-full.yml': full,
+        '.gitea/workflows/ci-full.yml': full,
+        '.github/workflows/ci-drills.yml': drill,
+        '.gitea/workflows/ci-drills.yml': drill,
+        CENSUS: '# census\nA gate\nA heavy gate\nA drill gate\n',
+    }
+
 
 # label, files (path -> content), phrases required in stderr, rule
 TREE_CASES = [
+    ('a CONDITION inside the drill tier',
+     three_tier(mutated(DRILL_TIER_CLEAN, '        name: A drill gate\n        if: ' + GATE_IF,
+                        "        name: A drill gate\n        if: ${{ github.event_name == 'schedule' }}")),
+     ['ci-drills.yml', 'carries `if:'], 'full-tier-unconditional'),
+    ('a condition on a whole drill-tier JOB',
+     three_tier(mutated(DRILL_TIER_CLEAN, '  drills:\n    runs-on:',
+                        "  drills:\n    if: ${{ github.event_name == 'schedule' }}\n    runs-on:")),
+     ['ci-drills.yml', "job 'drills' carries `if:"], 'full-tier-unconditional'),
+    ('the drill tier without its nightly schedule',
+     three_tier(DRILL_TIER_CLEAN.replace("  schedule:\n    - cron: '30 20 * * *'\n", '')),
+     ['DRILL CADENCE'], 'drill-tier-cadence'),
+    ('the drill tier also firing on every push',
+     three_tier(DRILL_TIER_CLEAN.replace("      - 'ci-drills/**'", "      - '**'")),
+     ['DRILL CADENCE', 'push must be exactly'], 'drill-tier-cadence'),
+    ('the fast tier also firing on a drill ref',
+     three_tier(ci=MINIMAL),
+     ['DRILL CADENCE', '!ci-drills/**'], 'drill-tier-cadence'),
+    ('a drill gate in BOTH the full and the drill tier',
+     {**three_tier(), CENSUS: '# census\nA gate\nA heavy gate\n',
+      '.github/workflows/ci-drills.yml': DRILL_TIER_CLEAN.replace('A drill gate', 'A heavy gate'),
+      '.gitea/workflows/ci-drills.yml': DRILL_TIER_CLEAN.replace('A drill gate', 'A heavy gate')},
+     ['GATE DUPLICATED', 'A heavy gate'], 'gate-census'),
     ('the two forges DIFFER',
      {'.github/workflows/ci.yml': MINIMAL,
       '.gitea/workflows/ci.yml': MINIMAL.replace("run: 'true'", "run: 'false'")},
@@ -404,15 +491,6 @@ jobs:
 """
 
 
-def mutated(text: str, old: str, new: str) -> str:
-    """`text` with one edit, refusing to return it unchanged: a mutation that
-    matched nothing would leave a correct workflow and make its case pass for
-    the wrong reason."""
-    if old not in text:
-        raise SystemExit(f'the mutation target {old!r} is not in the template; fix the control')
-    return text.replace(old, new, 1)
-
-
 def sharded_tree(ci: str, plan: str = SHARD_PLAN_CONTENT) -> dict:
     return {'.github/workflows/ci.yml': ci, '.gitea/workflows/ci.yml': ci, SHARD_PLAN: plan}
 
@@ -487,6 +565,156 @@ SHARD_CASES = [
 ]
 TREE_CASES += SHARD_CASES
 
+# ---------------------------------------------------------------------------
+# Rule 12 (E1169): a red gate step does not hide the gates after it and still
+# fails its job; a red setup step stops the job. One mutant per clause.
+
+HEAVY_IF = '        name: A heavy gate\n        if: ' + GATE_IF + '\n'
+VERDICT_BLOCK = (
+    '      - id: verdict\n'
+    '        name: Name every red or skipped step\n'
+    '        if: ${{ !cancelled() }}\n'
+    '        working-directory: .\n'
+    '        env:\n'
+    '          STEPS_JSON: ${{ toJSON(steps) }}\n'
+    '        run: python3 scripts/ci-step-verdict.py --workflow ci-full.yml --job heavy\n')
+
+
+def full_mutant(old: str, new: str) -> dict:
+    return three_tier(full=mutated(FULL_TIER_CLEAN, old, new))
+
+
+CONTINUATION_CASES = [
+    ('a gate without its condition, so the first red gate stops the job (run 9418)',
+     full_mutant(HEAVY_IF, '        name: A heavy gate\n'),
+     ['GATE CONTINUATION', 'A heavy gate', 'it must be exactly'], 'gate-continuation'),
+    ('a gate condition missing one setup outcome, so it runs on a broken setup',
+     full_mutant(HEAVY_IF, HEAVY_IF.replace(" && steps.setup_schema.outcome == 'success'", '')),
+     ['GATE CONTINUATION', 'runs on a broken setup'], 'gate-continuation'),
+    ('always() in place of !cancelled(), so gates run on after a cancel',
+     full_mutant(HEAVY_IF, HEAVY_IF.replace('!cancelled()', 'always()')),
+     ['GATE CONTINUATION', 'it must be exactly'], 'gate-continuation'),
+    ('a bare continue-on-error on a gate, which concludes the job green',
+     full_mutant(HEAVY_IF, HEAVY_IF + '        continue-on-error: true\n'),
+     ['GATE CONTINUATION', 'GREEN JOB'], 'gate-continuation'),
+    ('continue-on-error on the whole job',
+     full_mutant('  heavy:\n    runs-on: ubuntu-latest\n',
+                 '  heavy:\n    runs-on: ubuntu-latest\n    continue-on-error: true\n'),
+     ['GATE CONTINUATION', 'GREEN JOB'], 'gate-continuation'),
+    ('a setup step that can be skipped',
+     full_mutant('        name: Bring up the database\n',
+                 '        name: Bring up the database\n        if: ${{ always() }}\n'),
+     ['GATE CONTINUATION', 'must never be skipped'], 'gate-continuation'),
+    ('a setup step after the first gate',
+     full_mutant(VERDICT_BLOCK, "      - id: setup_late\n        run: 'true'\n" + VERDICT_BLOCK),
+     ['GATE CONTINUATION', 'one last `verdict`'], 'gate-continuation'),
+    ('no verdict step, so nobody names the red steps',
+     full_mutant(VERDICT_BLOCK, ''),
+     ['GATE CONTINUATION', 'one last `verdict`'], 'gate-continuation'),
+    ('a gate after the verdict step',
+     full_mutant(VERDICT_BLOCK, VERDICT_BLOCK + "      - id: gate_late\n        name: Late\n        if: " + GATE_IF
+                 + "\n        run: 'true'\n"),
+     ['GATE CONTINUATION', 'one last `verdict`'], 'gate-continuation'),
+    ('a step without an id, whose outcome no condition or verdict can read',
+     full_mutant('      - id: setup_checkout\n        uses: actions/checkout@v4\n',
+                 '      - uses: actions/checkout@v4\n'),
+     ['GATE CONTINUATION', 'every step needs an `id`'], 'gate-continuation'),
+    ('a verdict that names another job',
+     full_mutant('--job heavy\n', '--job other\n'),
+     ['GATE CONTINUATION', 'the verdict step is'], 'gate-continuation'),
+    ('a verdict that runs on after a cancel',
+     full_mutant("        if: ${{ !cancelled() }}\n", "        if: ${{ always() }}\n"),
+     ['GATE CONTINUATION', 'the verdict step is'], 'gate-continuation'),
+    ('a step name the verdict reader would misread',
+     full_mutant('        name: A second gate of heavy\n', '        name: >-\n          A second gate of heavy\n'),
+     ['GATE CONTINUATION', 'reads its steps as'], 'gate-continuation'),
+    ('the verdict script deleted',
+     {**three_tier(), VERDICT: None},
+     ['GATE CONTINUATION', 'is missing'], 'gate-continuation'),
+    ('a drill-tier gate without its condition',
+     three_tier(mutated(DRILL_TIER_CLEAN, '        name: A drill gate\n        if: ' + GATE_IF + '\n',
+                        '        name: A drill gate\n')),
+     ['GATE CONTINUATION', 'ci-drills.yml', 'A drill gate'], 'gate-continuation'),
+]
+TREE_CASES += CONTINUATION_CASES
+
+# ---------------------------------------------------------------------------
+# Rule 13 (ci-full 9439): a gate step with several test commands runs them all.
+HEAVY_RUN = '        name: A heavy gate\n        if: ' + GATE_IF + "\n        run: 'true'\n"
+WRAPPED_RUN = ('        name: A heavy gate\n        if: ' + GATE_IF + '\n        run: |\n'
+               "          python3 ../scripts/ci-run-all.py \\\n"
+               "            'npm run test:first' \\\n"
+               "            'npm run test:second'\n")
+MULTI_COMMAND_CASES = [
+    ('two bare test commands in one gate step, so the first red one hides the second (ci-full 9439)',
+     full_mutant(HEAVY_RUN, '        name: A heavy gate\n        if: ' + GATE_IF
+                 + '\n        run: |\n          npm run test:first\n          npm run test:second\n'),
+     ['MULTI-COMMAND GATE', 'A heavy gate', 'STOPS AT FIRST'], 'multi-command-runs-all'),
+    ('two test commands chained with && on one line',
+     full_mutant(HEAVY_RUN, '        name: A heavy gate\n        if: ' + GATE_IF
+                 + '\n        run: npx jest a.test.ts && python3 ../scripts/drill-mutations.py\n'),
+     ['MULTI-COMMAND GATE', 'STOPS AT FIRST'], 'multi-command-runs-all'),
+    ('a drill-tier gate with two bare drill commands after a setup line',
+     three_tier(mutated(DRILL_TIER_CLEAN,
+                        '        name: A drill gate\n        if: ' + GATE_IF + "\n        run: 'true'\n",
+                        '        name: A drill gate\n        if: ' + GATE_IF + '\n        run: |\n'
+                        '          proof_dir="$(mktemp -d)"\n'
+                        '          python3 ../scripts/x-mutations.py --output-dir "$proof_dir/a"\n'
+                        '          python3 ../scripts/x-mutations.py --suite b --output-dir "$proof_dir/b"\n')),
+     ['MULTI-COMMAND GATE', 'ci-drills.yml', 'A drill gate'], 'multi-command-runs-all'),
+    ('the wrapper called while the tree lacks it',
+     {**full_mutant(HEAVY_RUN, WRAPPED_RUN), RUN_ALL: None},
+     ['MULTI-COMMAND GATE', 'is missing'], 'multi-command-runs-all'),
+]
+
+
+def heavy_run(body: str) -> dict:
+    """The heavy gate with `body` (one shell line per list item) as its literal block `run:`."""
+    block = ''.join(f'          {line}\n' for line in body.split('\n'))
+    return full_mutant(HEAVY_RUN, '        name: A heavy gate\n        if: ' + GATE_IF + '\n        run: |\n' + block)
+
+
+WRAPPER_CALL = "python3 ../scripts/ci-run-all.py 'npm run test:first' 'npm run test:second'"
+# V-99 C1: each form a test command can take in a step body, twice, so the step stops at first.
+# label, body, the counterpart body (the same form once) that must pass.
+TEST_COMMAND_FORMS = [
+    ('npm test', 'npm test\nnpm test -- --second', 'npm test'),
+    ('./script', './run-a.sh\n./run-b.sh', './run-a.sh'),
+    ('bash script', 'bash ../scripts/a.sh\nbash ../scripts/b.sh', 'bash ../scripts/a.sh'),
+    ('python -m pytest', 'python -m pytest -q a\npython3 -m pytest -q b', 'python -m pytest -q a'),
+    ('plain node file', 'node ../scripts/a.mjs\nnode ../scripts/b.mjs', 'node ../scripts/a.mjs'),
+    ('if/then block', 'if npm run test:first; then\n  npm run test:second\nfi', 'if npm run test:first; then echo ok; fi'),
+    ('time prefix', 'time npm run test:first\ntime npm run test:second', 'time npm run test:first'),
+    ('quoted env prefix', 'FOO="a b" npm run test:first\nBAR=\'c d\' npx jest b', 'FOO="a b" npm run test:first'),
+    ('for loop', 'for s in first second; do\n  npm run test:$s\ndone', None),
+    ('one-line for loop', 'for s in first second; do npm run test:$s; done', None),
+    ('pipe stage', 'npm run test:first | tee a.log\nnpm run test:second', 'npm run test:first | tee a.log'),
+]
+for form, body, _counterpart in TEST_COMMAND_FORMS:
+    MULTI_COMMAND_CASES.append((f'two test commands as {form}', heavy_run(body),
+                                ['MULTI-COMMAND GATE', 'STOPS AT FIRST'], 'multi-command-runs-all'))
+MULTI_COMMAND_CASES += [
+    ('the wrapper, then a bare test command after it (a red wrapper stops the step before it)',
+     heavy_run(WRAPPER_CALL + '\nnpm run test:third'),
+     ['MULTI-COMMAND GATE', 'ALSO runs'], 'multi-command-runs-all'),
+    ('a bare test command, then the wrapper',
+     heavy_run('npm run test:zero\n' + WRAPPER_CALL),
+     ['MULTI-COMMAND GATE', 'ALSO runs'], 'multi-command-runs-all'),
+    ('the wrapper and a bare test command on one line',
+     heavy_run(WRAPPER_CALL + ' && ./more-tests.sh'),
+     ['MULTI-COMMAND GATE', 'ALSO runs'], 'multi-command-runs-all'),
+]
+# The partners: the same forms once, and the wrapper with only setup around it, are accepted.
+RULE_13_VALID = [(f'one test command as {form}', heavy_run(counterpart))
+                 for form, _body, counterpart in TEST_COMMAND_FORMS if counterpart]
+RULE_13_VALID += [
+    ('the wrapper with setup and evidence lines around it',
+     heavy_run('export proof_dir="$(mktemp -d)"\nnpm run build\n' + WRAPPER_CALL
+               + '\ncat "$proof_dir/closure.json"')),
+    ('a quoted argument that mentions a test command', heavy_run("echo 'npm run test:x; ./y.sh'\nnpm run test:first")),
+]
+TREE_CASES += MULTI_COMMAND_CASES
+
 # The non-vacuity partner for the cases above: the same shape, correct.
 TREE_VALID = {
     '.github/workflows/ci.yml': MINIMAL,
@@ -501,13 +729,146 @@ def sandbox_tree(root: pathlib.Path, sandbox: pathlib.Path, files: dict) -> subp
     """One throwaway repository carrying an arbitrary set of files."""
     subprocess.run(['git', 'init', '--quiet', str(sandbox)], check=True)
     for relative, content in files.items():
+        if content is None:
+            continue
         target = sandbox / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding='utf-8')
     (sandbox / 'scripts').mkdir(exist_ok=True)
     (sandbox / CHECKER).write_text(
         (root / CHECKER).read_text(encoding='utf-8'), encoding='utf-8')
+    # A case maps VERDICT to None to remove it; otherwise the real script goes in.
+    if files.get(VERDICT, '') is not None:
+        (sandbox / VERDICT).write_text((root / VERDICT).read_text(encoding='utf-8'), encoding='utf-8')
+    if files.get(RUN_ALL, '') is not None:
+        (sandbox / RUN_ALL).write_text((root / RUN_ALL).read_text(encoding='utf-8'), encoding='utf-8')
     return run_checker(sandbox)
+
+
+# The verdict script itself (E1169), run as the runner runs it: from a tree
+# root, the workflow file present, the outcomes in STEPS_JSON. label, outcomes
+# (id -> outcome; absent = not in the context), exit code, phrases in stdout.
+def _outcomes(**ids: str) -> dict:
+    return {step_id: {'outcome': outcome, 'conclusion': outcome, 'outputs': {}} for step_id, outcome in ids.items()}
+
+
+GREEN = dict(setup_checkout='success', setup_schema='success', gate_first='success', gate_second='success')
+VERDICT_CASES = [
+    ('a red gate, the later gate green: named, and the step fails',
+     _outcomes(**{**GREEN, 'gate_first': 'failure'}), 1,
+     ['RED      gate   A heavy gate  [gate_first: failure]', '1 red, 0 skipped or not run, 3 green']),
+    ('a red setup step: named, and every gate named as skipped',
+     _outcomes(setup_checkout='success', setup_schema='failure', gate_first='skipped', gate_second='skipped'), 1,
+     ['RED      setup  Bring up the database', 'SKIPPED  gate   A heavy gate', 'SKIPPED  gate   A second gate of heavy']),
+    ('a gate missing from the outcomes counts as not run, never as green',
+     _outcomes(**{k: v for k, v in GREEN.items() if k != 'gate_second'}), 1,
+     ['SKIPPED  gate   A second gate of heavy  [gate_second: not run]']),
+    ('every step green: exit 0',
+     _outcomes(**GREEN), 0, ['0 red, 0 skipped or not run, 4 green']),
+]
+
+
+def verdict_script_cases(root: pathlib.Path) -> int:
+    failures = 0
+    with tempfile.TemporaryDirectory() as raw:
+        sandbox = pathlib.Path(raw)
+        (sandbox / '.gitea/workflows').mkdir(parents=True)
+        (sandbox / '.gitea/workflows/ci-full.yml').write_text(FULL_TIER_CLEAN, encoding='utf-8')
+        script = str(root / VERDICT)
+        for label, outcomes, code, phrases in VERDICT_CASES + [('no outcomes at all', None, 2, [])]:
+            env = {**os.environ, 'STEPS_JSON': json.dumps(outcomes) if outcomes is not None else ''}
+            result = subprocess.run([sys.executable, script, '--workflow', 'ci-full.yml', '--job', 'heavy'],
+                                    cwd=sandbox, env=env, capture_output=True, text=True)
+            missing = [phrase for phrase in phrases if phrase not in result.stdout]
+            if result.returncode != code or missing:
+                print(f'VERDICT SCRIPT WRONG: {label}: exit {result.returncode} (want {code}), missing {missing}',
+                      file=sys.stderr)
+                print(result.stdout + result.stderr, file=sys.stderr)
+                failures += 1
+            else:
+                print(f'verdict_case={label.replace(" ", "_")} exit={code}')
+    return failures
+
+
+# The wrapper itself (rule 13), run as a step runs it. A fake `jest` on PATH prints the
+# output named for it and exits with the code named for it, so each verdict is exercised
+# without a database. label, commands, exit code, phrases in stdout+stderr, phrases absent.
+FAKE_TOOL = '#!/bin/sh\nfor a; do last=$a; done\ncat "$FAKE_DIR/$last.out"\nexit "$(cat "$FAKE_DIR/$last.rc")"\n'
+FAKE_RUNS = {
+    'refused': ('Test suite failed to run\nRefusing non-local/non-test DB URL: postgres/relayhall_ci\n'
+                'Test Suites: 1 failed, 1 total\nTests:       0 total\n', 1),
+    'passing': ('Test Suites: 1 passed, 1 total\nTests:       4 passed, 4 total\n', 0),
+    'zero': ('Test Suites: 0 total\nTests:       0 total\n', 0),
+    'skipped': ('Test Suites: 1 skipped, 0 of 1 total\nTests:       3 skipped, 3 total\n', 0),
+    'silent': ('nothing ran\n', 0),
+    'node-empty': ('# tests 0\n# pass 0\n# fail 0\n', 0),
+    'node-passing': ('# tests 2\n# pass 2\n# fail 0\n', 0),
+    'nothing-found': ('No tests found, exiting with code 0\n', 0),
+}
+JEST = 'npx jest --runInBand --runTestsByPath '
+
+RUN_ALL_CASES = [
+    ('one red command among three: the later ones still run, the step fails naming the red one',
+     ['echo first-ran', 'echo second-ran; exit 3', 'echo third-ran'], 1,
+     ['first-ran', 'second-ran', 'third-ran', 'RED    echo second-ran; exit 3  (exit 3)', '1 of 3 command(s) red'],
+     ['RED    echo third-ran']),
+    ('a suite refused by its database guard: red, and the next suite still runs and is green',
+     [JEST + 'refused', JEST + 'passing'], 1,
+     ['RED    ' + JEST + 'refused  (exit 1)', 'green  ' + JEST + 'passing', '1 of 2 command(s) red'], []),
+    ('a jest run that ran 0 tests and exited 0: red',
+     [JEST + 'zero'], 1, ['a jest run passed no test'], []),
+    ('a jest run whose every test was skipped: red',
+     [JEST + 'skipped'], 1, ['a jest run passed no test'], []),
+    ('a jest run with no summary at all: red',
+     ['CI=true ' + JEST + 'silent'], 1, ['no jest "Tests:" summary'], []),
+    ('a node --test run with no passing test: red',
+     ['node --test node-empty'], 1, ['a node --test run passed no test'], []),
+    ('two jest runs in one command, the second finding no tests: red',
+     [JEST + 'passing && ' + JEST + 'nothing-found'], 1, ['a jest run found no tests'], []),
+    ('two node --test runs in one command, the second passing none: red',
+     ['node --test node-passing && node --test node-empty'], 1, ['a node --test run passed no test'], []),
+    ('a red stage hidden by a green pipe stage (pipefail): red',
+     ['echo before; exit 4 | cat'], 1, ['(exit 4)'], []),
+    ('a suite that failed to load, exit code masked: red',
+     [JEST + 'refused || true'], 1, ['a jest suite failed to run'], []),
+    ('jest behind a cd prefix and a quoted env value is still checked',
+     ["cd . && FOO='a b' " + JEST + 'zero'], 1, ['a jest run passed no test'], []),
+    ('npm test is checked as jest',
+     ['npm test -- zero'], 1, ['a jest run passed no test'], []),
+    ('command not found: red, and named',
+     ['no-such-command-ci-run-all'], 1, ['exit 127 (command not found)'], []),
+    ('every command green: exit 0',
+     ['echo plain', JEST + 'passing', 'node --test node-passing'], 0, ['green  echo plain'], ['RED']),
+]
+
+
+def run_all_cases(root: pathlib.Path) -> int:
+    failures = 0
+    with tempfile.TemporaryDirectory() as raw:
+        bin_dir = pathlib.Path(raw)
+        for tool in ('jest', 'npx', 'node', 'npm'):
+            fake = bin_dir / tool
+            fake.write_text(FAKE_TOOL, encoding='utf-8')
+            fake.chmod(0o755)
+        for name, (out, rc) in FAKE_RUNS.items():
+            (bin_dir / f'{name}.out').write_text(out, encoding='utf-8')
+            (bin_dir / f'{name}.rc').write_text(str(rc), encoding='utf-8')
+        env = {**os.environ, 'FAKE_DIR': str(bin_dir),
+               'PATH': f'{bin_dir}{os.pathsep}{os.environ.get("PATH", "")}'}
+        for label, commands, code, present, absent in RUN_ALL_CASES:
+            result = subprocess.run([sys.executable, str(root / RUN_ALL), *commands],
+                                    cwd=bin_dir, env=env, capture_output=True, text=True)
+            output = result.stdout + result.stderr
+            missing = [phrase for phrase in present if phrase not in output]
+            unwanted = [phrase for phrase in absent if phrase in output]
+            if result.returncode != code or missing or unwanted:
+                print(f'RUN-ALL WRAPPER WRONG: {label}: exit {result.returncode} (want {code}), '
+                      f'missing {missing}, unwanted {unwanted}', file=sys.stderr)
+                print(output, file=sys.stderr)
+                failures += 1
+            else:
+                print(f'run_all_case={label.replace(" ", "_")} exit={code}')
+    return failures
 
 
 def main() -> int:
@@ -592,6 +953,16 @@ def main() -> int:
         else:
             print('well_formed_two_tier_tree_passes=pass')
 
+    with tempfile.TemporaryDirectory() as raw:
+        result = sandbox_tree(root, pathlib.Path(raw), three_tier())
+        if result.returncode != 0:
+            print('a WELL-FORMED three-tier tree was refused - rules 9 and 11 refuse every drill tier:',
+                  file=sys.stderr)
+            print(result.stderr, file=sys.stderr)
+            failures += 1
+        else:
+            print('well_formed_three_tier_tree_passes=pass')
+
     # FAIL CLOSED ON THE CENSUS ITSELF. Rules 8 and 9 are keyed on the census
     # file's presence, which is what lets the cases above use throwaway trees
     # that have none. That key is also the way to switch both rules off, so the
@@ -618,6 +989,22 @@ def main() -> int:
         failures += 1
     else:
         print('real_repository_shard_plan=present')
+
+    failures += verdict_script_cases(root)
+    failures += run_all_cases(root)
+
+    # Rule 13's non-vacuity partners: several test commands through the wrapper, and each
+    # test-command form used once, are accepted.
+    for label, files in [('wrapped multi-command gate', full_mutant(HEAVY_RUN, WRAPPED_RUN))] + RULE_13_VALID:
+        with tempfile.TemporaryDirectory() as raw:
+            result = sandbox_tree(root, pathlib.Path(raw), files)
+            if result.returncode != 0:
+                print(f'rule 13 refused a correct gate step ({label}) - it refuses the shape it asks for:',
+                      file=sys.stderr)
+                print(result.stderr, file=sys.stderr)
+                failures += 1
+            else:
+                print(f'rule_13_accepts={label.replace(" ", "_")}')
 
     census = root / CENSUS
     listed = []

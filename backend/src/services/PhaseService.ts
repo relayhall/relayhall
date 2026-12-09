@@ -23,7 +23,7 @@ import type { CreationTransaction } from '../db/creationTransaction';
 import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
 import { v4 as uuidv4 } from 'uuid';
-import { feedEventService, feedActorFields, resolveFeedActorHandle, type FeedActorRef } from './FeedEventService';
+import { feedEventService, feedActorFields, resolveFeedActorHandle, type FeedActorRef, type FeedEventInput } from './FeedEventService';
 import { creationFeedActor, creationTransactionOf, type CreationWriter } from '../db/creationWriter';
 import { lifecyclePolicyService } from './LifecyclePolicyService';
 import { reapAccessRequestsAtTerminal } from '../utils/accessRequestTerminal';
@@ -57,6 +57,8 @@ export interface Phase extends BlueprintProvenanceFields {
   restrictedAccess: boolean;
   /** Card 41e24358 (migration 155): the Verifier new cards landing here inherit; written only by PUT /phases/:id/default-verifier. */
   defaultVerifierPrincipalId: string | null;
+  defaultShepherdPrincipalId: string | null;
+  stallTimeoutMinutes: number | null;
   revision: string;
   createdAt: string;
   updatedAt: string;
@@ -115,6 +117,8 @@ function mapRow(row: any): Phase {
     position: row.position,
     restrictedAccess: Boolean(row.restricted_access),
     defaultVerifierPrincipalId: row.default_verifier_principal_id ?? null,
+    defaultShepherdPrincipalId: row.default_shepherd_principal_id ?? null,
+    stallTimeoutMinutes: row.stall_timeout_minutes !== undefined && row.stall_timeout_minutes !== null ? Number(row.stall_timeout_minutes) : null,
     revision: row.revision,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -233,6 +237,15 @@ export interface UpdatePhaseInput {
   description?: unknown;
   status?: unknown;
   position?: unknown;
+  stallTimeoutMinutes?: unknown;
+}
+
+function validateStallTimeoutMinutes(value: unknown): number | null {
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 5 || value > 1440) {
+    throw err(422, 'INVALID_PHASE_VALUE', 'stallTimeoutMinutes must be an integer between 5 and 1440, or null', 'stallTimeoutMinutes');
+  }
+  return value;
 }
 
 export interface SetPhaseAccessInput {
@@ -373,6 +386,7 @@ export class PhaseService {
       if (input.description !== undefined) push('description', validateDescription(input.description));
       if (input.status !== undefined) push('status', validateSettableStatus(input.status));
       if (input.position !== undefined) push('position', validatePosition(input.position));
+      if (input.stallTimeoutMinutes !== undefined) push('stall_timeout_minutes', validateStallTimeoutMinutes(input.stallTimeoutMinutes));
       if (fields.length === 0) {
         throw err(422, 'INVALID_PHASE_VALUE', 'no updatable field was supplied');
       }
@@ -521,7 +535,7 @@ export class PhaseService {
    * atomically. Ordinary content edits and grant creation cannot reach this
    * method, so neither can silently change inheritance semantics.
    */
-  async setRestrictedAccess(id: string, input: SetPhaseAccessInput, client?: PoolClient): Promise<Phase> {
+  async setRestrictedAccess(id: string, input: SetPhaseAccessInput, client?: PoolClient, deferFeedEvents?: FeedEventInput[]): Promise<Phase> {
     const revision = requireUuid(input.revision, 'revision', 'revision is required and must be the current revision UUID');
     const actorPrincipalId = requireUuid(
       input.actorPrincipalId, 'actorPrincipalId', 'a resolved Principal is required for access-policy changes',
@@ -535,7 +549,7 @@ export class PhaseService {
     const reason = input.reason.trim();
     const actorHandle = resolveFeedActorHandle(input.actorHandle, input.audit?.handle);
     const outerClient = client;
-    return this.withPhaseLock(id, revision, { requireActivePhase: true, actor: { principalId: actorPrincipalId, handle: actorHandle }, client: outerClient }, async (client, current) => {
+    return this.withPhaseLock(id, revision, { requireActivePhase: true, actor: { principalId: actorPrincipalId, handle: actorHandle }, client: outerClient, deferFeedEvents }, async (client, current) => {
       if (current.restrictedAccess === input.restricted) {
         throw err(409, 'PHASE_ACCESS_UNCHANGED', 'Phase access policy already has the requested value');
       }
@@ -548,14 +562,16 @@ export class PhaseService {
       // RH-P3.C1 (round 1, F5): flipping restricted access IS the ACL change
       // the contract names; announce it content-free, alongside the
       // phase.updated the lock helper emits for every guarded mutation.
-      await feedEventService.emit(client, {
+      const phaseAclEvent: FeedEventInput = {
         name: 'phase.acl_changed',
         objectType: 'phase',
         objectId: id,
         ...feedActorFields({ principalId: actorPrincipalId, handle: actorHandle }),
         projectId: current.projectId ?? null,
         payload: {},
-      });
+      };
+      if (deferFeedEvents) deferFeedEvents.push(phaseAclEvent);
+      else await feedEventService.emit(client, phaseAclEvent);
       if (!outerClient) {
         await auditService.record(
           {
@@ -760,7 +776,7 @@ export class PhaseService {
   private async withPhaseLock<T>(
     id: string,
     revision: string,
-    opts: { requireActivePhase: boolean; actor?: FeedActorRef; client?: PoolClient },
+    opts: { requireActivePhase: boolean; actor?: FeedActorRef; client?: PoolClient; deferFeedEvents?: FeedEventInput[] },
     run: (client: Queryable, current: Phase) => Promise<T>,
   ): Promise<T> {
     if (!UUID_PATTERN.test(id)) {
@@ -785,7 +801,7 @@ export class PhaseService {
       const result = await run(client, current);
       // RH-P3.C1: every revision-guarded Phase mutation (update, archive,
       // restore) announces itself as phase.updated in the same transaction.
-      await feedEventService.emit(client, {
+      const phaseUpdatedEvent: FeedEventInput = {
         name: 'phase.updated',
         objectType: 'phase',
         objectId: id,
@@ -793,7 +809,9 @@ export class PhaseService {
         ...feedActorFields(opts.actor),
         projectId: current.projectId ?? null,
         payload: {},
-      });
+      };
+      if (opts.deferFeedEvents) opts.deferFeedEvents.push(phaseUpdatedEvent);
+      else await feedEventService.emit(client, phaseUpdatedEvent);
       if (!outer) await client.query('COMMIT');
       return result;
     } catch (e) {

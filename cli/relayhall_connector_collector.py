@@ -49,6 +49,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+import relayhall_connector_identity as identity_module
 import relayhall_connector_trust as trust
 from relayhall_connector_mcp import TRANSPORT_ERRORS, board_opener
 from relayhall_connector_proc import ChildError, OwnedChild, process_alive
@@ -56,7 +57,7 @@ from relayhall_connector_proc import ChildError, OwnedChild, process_alive
 COLLECTOR_FILE = "collector.json"
 COLLECTOR_SCHEMA = "rh.connector-collector/1"
 RUNTIME_DIR = "collector"
-COLLECTOR_VERSION = "1.0.0"
+COLLECTOR_VERSION = identity_module.client_identity()["collectorVersion"]
 EXIT_OK, EXIT_REFUSED, EXIT_WATCHDOG, EXIT_BUSY = 0, 1, 70, 75
 
 CYCLE_SECONDS = 240
@@ -95,7 +96,7 @@ PROVIDER_OUTPUT_LIMIT OWNED_CHILD_CLEANUP_UNRESOLVED QUOTA_BUCKETS QUOTA_BUCKET_
 QUOTA_PERCENT QUOTA_DURATION QUOTA_RESET QUOTA_WINDOWS_UNAVAILABLE QUOTA_BODY_SIZE SNAPSHOT_SHAPE
 HTTP_ROUTE HTTP_BODY_SIZE HTTP_RESPONSE HTTP_CONTENT_TYPE HTTP_RESPONSE_SIZE HTTP_JSON HTTP_STATUS HTTP_TRANSPORT
 HTTP_MALFORMED REPORT_RESPONSE READBACK_TRUNCATED READBACK_MISSING READBACK_MISMATCH
-RUNTIME_COPY_STALE ACCOUNT_SWITCHED_INACTIVE
+RUNTIME_COPY_STALE ACCOUNT_SWITCHED_INACTIVE QUOTA_SOURCE_SHAPE
 """.split()) | trust.CODES
 
 # The plugin contract's errorCode for each cause (docs/contracts/plugin-host-v1.md).
@@ -211,6 +212,40 @@ def load_config(folder, harness):
 
 # ── accounts ──────────────────────────────────────────────────────────────────
 
+def discover_collector_config(harness, environ, home, now_iso):
+    """Build an rh.connector-collector/1 dict from a local signed-in harness profile (no credentials read)."""
+    if harness != "claude-code":
+        return None
+    custom_dir = environ.get("CLAUDE_CONFIG_DIR")
+    base = custom_dir or environ.get("USERPROFILE") or environ.get("HOME") or str(home)
+    profile_path = Path(base) / ".claude.json"
+    if not profile_path.is_file():
+        return None
+    try:
+        raw = json.loads(trust.checked_bytes(profile_path, 8 * 1048576))
+    except (ValueError, OSError, trust.TrustRefusal):
+        return None
+    account = (raw.get("oauthAccount") or {}).get("accountUuid") if isinstance(raw, dict) else None
+    if not isinstance(account, str) or not re.fullmatch(r"[0-9a-f-]{36}", account):
+        return None
+    pin = hashlib.sha256(account.encode("ascii")).hexdigest()
+    return {
+        "schemaVersion": COLLECTOR_SCHEMA,
+        "harness": "claude-code",
+        "matchActiveAccount": True,
+        "registrations": [{
+            "registrationId": "claude-default",
+            "provider": "claude-code",
+            "sourceProduct": "claude-code",
+            "providerAccountId": account,
+            "label": "claude-default",
+            "discoveredAt": now_iso,
+            "configDir": custom_dir if custom_dir else None,
+            "accountPin": pin,
+        }],
+    }
+
+
 def claude_account_digest(reg, environ, sleep=time.sleep):
     """sha256 of the accountUuid the registration's Claude Code profile names, or None when not signed in.
     Reads the profile cache only, never a credential file; the value never leaves this function."""
@@ -318,7 +353,7 @@ def read_codex(binary, reg, environ, timeout, cwd=None, spawn=OwnedChild, clock=
                     need("error" not in value and isinstance(value.get("result"), dict), "PROVIDER_RESPONSE")
                     return value["result"]
 
-        call("initialize", 1, {"clientInfo": {"name": "relayhall_quota_reporter", "version": "1.0.0"},
+        call("initialize", 1, {"clientInfo": {"name": "relayhall_quota_reporter", "version": COLLECTOR_VERSION},
                                "capabilities": {}})
         call("initialized", params={})
         before = codex_account_pin(call("account/read", 2, {"refreshToken": False}).get("account"))
@@ -980,6 +1015,60 @@ class Collector:
             event.update(sent=False, failureCode=code_of(failure))
             if getattr(failure, "boardCode", None):
                 event["boardCode"] = failure.boardCode
+
+
+# ── the declared "quota not collected" state (card 802d42a3, owner ruling E1216) ──────────────────────────
+
+NOT_CONFIGURED_EVENT = "connector.collector.not_configured"
+NOT_CONFIGURED_RECORD = "not-configured.json"  # in RUNTIME_DIR: the hour last declared, codes and times only
+
+
+def declare_not_configured(manifest, folder, credential_loader, opener=None, wall=None, force=False):
+    """Tell the board this connector collects no plan quota (its `collector.json` is absent), so its Usage Limits
+    and adapter health say "quota not collected" instead of keeping the last collector refusal forever.
+
+    At most once per UTC hour (a local record, and the board deduplicates the hour's event id too); the board ages a
+    collector row out after two hours of silence, so an hourly declaration keeps the state current. Returns one
+    word for the run line: `declared`, `already` (this hour), `no-quota-source` (a harness with no plan-quota
+    source: nothing to declare), or the refusal code. Never raises."""
+    harness = manifest.get("harness")
+    if harness not in SOURCES:
+        return "no-quota-source"
+    runtime = Path(folder) / RUNTIME_DIR
+    hour = iso_now(wall)[:13]
+    previous = _read_json(runtime / NOT_CONFIGURED_RECORD) or {}
+    if not force and previous.get("hour") == hour and previous.get("result") == "declared":
+        return "already"
+    product = source_product(harness)
+    envelope = {
+        "schema_version": "rh.ai.telemetry/1.0",
+        "event_id": f"{NOT_CONFIGURED_EVENT}:{product}:{hour}"[:128],
+        "occurred_at": iso_now(wall),
+        "source": {"product": product, "adapter": "relayhall-connector", "adapter_version": COLLECTOR_VERSION,
+                   "mechanism": "push"},
+        "kind": "health",
+        "phase": "completed",
+        # A declared state, not a refusal: outcome ok, and the marker rides in error_type as the refusals' does.
+        "outcome": {"status": "ok", "error_type": NOT_CONFIGURED_EVENT},
+    }
+    try:
+        try:
+            credential = credential_loader()
+        except Exception:  # noqa: BLE001 - the custody error text is the connector's to print, not ours
+            raise Refusal("CREDENTIAL_UNAVAILABLE") from None
+        api = BoardApi(manifest["board"], credential, opener, Budget(30))
+        PostPacer().post(lambda: api("POST", "/telemetry/events", envelope))
+        result = "declared"
+    except Refusal as refusal:
+        result = code_of(refusal)
+    except Exception as error:  # noqa: BLE001 - classified, never echoed
+        result = code_of(error)
+    try:
+        _write_json(runtime / NOT_CONFIGURED_RECORD, {"schemaVersion": 1, "hour": hour, "result": result,
+                                                      "at": iso_now(wall)})
+    except OSError:
+        pass
+    return result
 
 
 def summary(record):

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Maximize2, Minus, Plus } from 'lucide-react';
 import { Button } from '../Button';
 import { IconButton } from '../ui/IconButton';
@@ -18,6 +18,7 @@ import type { BlueprintDocument } from '../../types/blueprint';
 import {
   blueprintBands,
   blueprintToMapGraph,
+  wouldCreateDependencyCycle,
   type BlueprintBandMeta,
 } from './blueprintToMapGraph';
 import type { BlueprintTileResolvedOverlay } from './blueprintUseModel';
@@ -94,6 +95,24 @@ export function BlueprintMap({
   const [draggingNodeKey, setDraggingNodeKey] = useState<string | null>(null);
   const [editingPhaseKey, setEditingPhaseKey] = useState<string | null>(null);
   const [phaseDraftName, setPhaseDraftName] = useState('');
+  const [layoutAnimated, setLayoutAnimated] = useState(false);
+  const planeRef = useRef<HTMLDivElement | null>(null);
+  const suppressNextPortClickRef = useRef<{ nodeId: string; mode: 'add' | 'remove-or-reverse' } | null>(null);
+  const [dragWire, setDragWire] = useState<{
+    originKey: string;
+    mode: 'add' | 'remove-or-reverse';
+    downClientX: number;
+    downClientY: number;
+    cursorX: number;
+    cursorY: number;
+    moved: boolean;
+    hoverTargetKey: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    const rafId = window.requestAnimationFrame(() => setLayoutAnimated(true));
+    return () => window.cancelAnimationFrame(rafId);
+  }, []);
 
   const zoomBy = useCallback((factor: number, anchor: { x: number; y: number }) => {
     setView(prev => {
@@ -256,9 +275,189 @@ export function BlueprintMap({
 
   const declaredPhasesCount = document.phases?.length ?? 0;
 
+  const incomingDepsByNode = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const edge of document.dependencies ?? []) {
+      const list = map.get(edge.task) ?? [];
+      list.push(edge.dependsOn);
+      map.set(edge.task, list);
+    }
+    return map;
+  }, [document.dependencies]);
+
+  const toPlanePoint = useCallback((clientX: number, clientY: number) => {
+    const planeEl = planeRef.current;
+    if (planeEl) {
+      const rect = planeEl.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        return {
+          x: (clientX - rect.left) / view.scale,
+          y: (clientY - rect.top) / view.scale,
+        };
+      }
+    }
+    const canvasEl = planeEl?.parentElement ?? null;
+    const rect = canvasEl?.getBoundingClientRect() ?? { left: 0, top: 0 };
+    const scrollLeft = canvasEl?.scrollLeft ?? 0;
+    const scrollTop = canvasEl?.scrollTop ?? 0;
+    return {
+      x: (clientX - rect.left + scrollLeft - view.offsetX) / view.scale,
+      y: (clientY - rect.top + scrollTop - view.offsetY) / view.scale,
+    };
+  }, [view.scale, view.offsetX, view.offsetY]);
+
+  const findWireTarget = useCallback((clientX: number, clientY: number, planeX: number, planeY: number, originKey: string, mode: 'add' | 'remove-or-reverse'): string | null => {
+    // 1. Magnetic port proximity & tile box in canvas-plane coordinates
+    let bestKey: string | null = null;
+    let bestDist = Infinity;
+    for (const tile of placedTiles) {
+      if (tile.id === originKey) continue;
+      const portX = mode === 'add' ? tile.x : tile.x + tile.w;
+      const portY = tile.y + tile.h / 2;
+      const portDist = Math.hypot(planeX - portX, planeY - portY);
+      if (portDist <= 28 && portDist < bestDist) {
+        bestDist = portDist;
+        bestKey = tile.id;
+      }
+    }
+    if (bestKey) return bestKey;
+
+    for (const tile of placedTiles) {
+      if (tile.id === originKey) continue;
+      if (
+        planeX >= tile.x - 12 &&
+        planeX <= tile.x + tile.w + 12 &&
+        planeY >= tile.y - 8 &&
+        planeY <= tile.y + tile.h + 8
+      ) {
+        return tile.id;
+      }
+    }
+
+    // 2. Fallback to hit DOM element (useful when custom element rects exist)
+    if (typeof document !== 'undefined' && typeof globalThis.document?.elementFromPoint === 'function') {
+      const el = globalThis.document.elementFromPoint(clientX, clientY);
+      const portHost = el?.closest?.('[data-port-node], [data-blueprint-node]') as HTMLElement | null;
+      const key = portHost?.dataset?.portNode || portHost?.dataset?.blueprintNode || null;
+      if (key && key !== originKey) return key;
+    }
+    return null;
+  }, [placedTiles]);
+
+  const handleStartWireDrag = useCallback((originKey: string, mode: 'add' | 'remove-or-reverse', event: React.PointerEvent) => {
+    if (readOnly) return;
+    event.preventDefault();
+    onClearCycleError?.();
+    const originTile = tileById.get(originKey);
+    const fallbackPt = toPlanePoint(event.clientX, event.clientY);
+    const startX = originTile ? (mode === 'add' ? originTile.x + originTile.w : originTile.x) : fallbackPt.x;
+    const startY = originTile ? originTile.y + originTile.h / 2 : fallbackPt.y;
+    setDragWire({
+      originKey,
+      mode,
+      downClientX: event.clientX,
+      downClientY: event.clientY,
+      cursorX: startX,
+      cursorY: startY,
+      moved: false,
+      hoverTargetKey: null,
+    });
+  }, [readOnly, onClearCycleError, tileById, toPlanePoint]);
+
+  useEffect(() => {
+    if (!dragWire) return;
+    const onPointerMove = (event: PointerEvent) => {
+      const dist = Math.hypot(event.clientX - dragWire.downClientX, event.clientY - dragWire.downClientY);
+      const moved = dragWire.moved || dist >= 6;
+      const pt = toPlanePoint(event.clientX, event.clientY);
+      const hoverTargetKey = moved
+        ? findWireTarget(event.clientX, event.clientY, pt.x, pt.y, dragWire.originKey, dragWire.mode)
+        : null;
+      setDragWire(prev =>
+        prev
+          ? { ...prev, moved, cursorX: pt.x, cursorY: pt.y, hoverTargetKey }
+          : null,
+      );
+    };
+
+    const onPointerUp = (event: PointerEvent) => {
+      const dist = Math.hypot(event.clientX - dragWire.downClientX, event.clientY - dragWire.downClientY);
+      const moved = dragWire.moved || dist >= 6;
+      const pt = toPlanePoint(event.clientX, event.clientY);
+      const targetKey = moved
+        ? (findWireTarget(event.clientX, event.clientY, pt.x, pt.y, dragWire.originKey, dragWire.mode) ?? dragWire.hoverTargetKey)
+        : null;
+      if (moved) {
+        suppressNextPortClickRef.current = { nodeId: dragWire.originKey, mode: dragWire.mode };
+        window.setTimeout(() => {
+          suppressNextPortClickRef.current = null;
+        }, 0);
+        if (targetKey && targetKey !== dragWire.originKey) {
+          if (dragWire.mode === 'add') {
+            onAddDependency?.(targetKey, dragWire.originKey);
+          } else {
+            const exists = (document.dependencies ?? []).some(
+              edge => edge.task === dragWire.originKey && edge.dependsOn === targetKey,
+            );
+            if (exists) {
+              onRemoveDependency?.(dragWire.originKey, targetKey);
+            } else {
+              onAddDependency?.(dragWire.originKey, targetKey);
+            }
+          }
+        }
+      }
+      setDragWire(null);
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [dragWire, document.dependencies, findWireTarget, onAddDependency, onRemoveDependency, toPlanePoint]);
+
+  const liveWireGeometry = useMemo(() => {
+    if (!dragWire || !dragWire.moved) return null;
+    const originTile = tileById.get(dragWire.originKey);
+    if (!originTile) return null;
+    const startX = dragWire.mode === 'add' ? originTile.x + originTile.w : originTile.x;
+    const startY = originTile.y + originTile.h / 2;
+    const targetTile = dragWire.hoverTargetKey ? tileById.get(dragWire.hoverTargetKey) : null;
+    const endX = targetTile
+      ? (dragWire.mode === 'add' ? targetTile.x : targetTile.x + targetTile.w)
+      : dragWire.cursorX;
+    const endY = targetTile ? targetTile.y + targetTile.h / 2 : dragWire.cursorY;
+    const cpSign = dragWire.mode === 'add' ? 1 : -1;
+    const dx = Math.max(48, Math.abs(endX - startX) * 0.5);
+    const d = `M ${startX} ${startY} C ${startX + cpSign * dx} ${startY}, ${endX - cpSign * dx} ${endY}, ${endX} ${endY}`;
+
+    let invalid = false;
+    if (dragWire.hoverTargetKey && dragWire.hoverTargetKey !== dragWire.originKey) {
+      if (dragWire.mode === 'add') {
+        const exists = (document.dependencies ?? []).some(
+          edge => edge.task === dragWire.hoverTargetKey && edge.dependsOn === dragWire.originKey,
+        );
+        invalid = exists || wouldCreateDependencyCycle(document, dragWire.hoverTargetKey, dragWire.originKey);
+      } else {
+        const exists = (document.dependencies ?? []).some(
+          edge => edge.task === dragWire.originKey && edge.dependsOn === dragWire.hoverTargetKey,
+        );
+        invalid = !exists && wouldCreateDependencyCycle(document, dragWire.originKey, dragWire.hoverTargetKey);
+      }
+    }
+    return { d, endX, endY, invalid, targetKey: dragWire.hoverTargetKey };
+  }, [dragWire, tileById, document]);
+
   const describeEdge = (edge: MapEdge) => {
     if (edge.kind === 'implicit-gate') {
       return `Implicit gate link: ${edge.from} waits on gate ${edge.to} (read-only)`;
+    }
+    if (readOnly) {
+      return `${edge.from} depends on ${edge.to} (read-only)`;
     }
     return `Remove dependency: ${edge.from} depends on ${edge.to}`;
   };
@@ -338,7 +537,8 @@ export function BlueprintMap({
         aria-label="Blueprint workflow canvas"
       >
         <div
-          className="blueprint-map-plane"
+          ref={planeRef}
+          className={`blueprint-map-plane${layoutAnimated ? ' blueprint-map-plane--animated' : ''}${dragWire?.moved ? ' blueprint-map-plane--wiring' : ''}`}
           style={{
             width: canvasWidth,
             height: canvasHeight,
@@ -475,9 +675,11 @@ export function BlueprintMap({
                 </header>
                 {band.isUnphased && placedTiles.filter(t => t.node.phaseId === null).length === 0 ? (
                   <p className="blueprint-map-band-empty">
-                    {band.bindingLabel
-                      ? `${band.bindingLabel} — drop or add Tasks here.`
-                      : 'Drop or add unphased Tasks here.'}
+                    {readOnly
+                      ? (band.bindingLabel ? `${band.bindingLabel} — no unphased Tasks.` : 'No unphased Tasks.')
+                      : band.bindingLabel
+                        ? `${band.bindingLabel} — drop or add Tasks here.`
+                        : 'Drop or add unphased Tasks here.'}
                   </p>
                 ) : null}
               </section>
@@ -522,44 +724,69 @@ export function BlueprintMap({
                 </g>
               );
             })}
+            {liveWireGeometry ? (
+              <g>
+                <path
+                  d={liveWireGeometry.d}
+                  className={`blueprint-map-live-wire${liveWireGeometry.invalid ? ' blueprint-map-live-wire--invalid' : ''}`}
+                  data-live-wire={liveWireGeometry.invalid ? 'invalid' : 'valid'}
+                />
+                <circle
+                  cx={liveWireGeometry.endX}
+                  cy={liveWireGeometry.endY}
+                  r={5}
+                  className={`blueprint-map-live-wire-tip${liveWireGeometry.invalid ? ' blueprint-map-live-wire-tip--invalid' : ''}`}
+                />
+              </g>
+            ) : null}
           </svg>
 
-          {placedTiles.map(tile => (
-            <div
-              key={tile.id}
-              ref={el => measure(tile.id, el, true)}
-              className="blueprint-map-tile-slot"
-              style={{ left: tile.x, top: tile.y }}
-            >
-              <BlueprintTaskTile
-                node={
-                  resolvedTitles?.get(tile.id)
-                    ? { ...tile.node, title: resolvedTitles.get(tile.id)! }
-                    : tile.node
-                }
-                selected={selectedKey === tile.id}
-                connectingFrom={connectingFrom}
-                readOnly={readOnly}
-                highlighted={Boolean(highlightedNodeKeys?.has(tile.id))}
-                validationError={nodeErrors?.get(tile.id) ?? null}
-                mustFillCount={mustFillCounts?.get(tile.id) ?? 0}
-                resolvedOverlay={resolvedOverlays?.get(tile.id) ?? null}
-                gateInfo={gateInfoByKey.get(tile.id) ?? null}
-                pickingArm={pickingArm}
-                onToggleArmTask={onToggleArmTask}
-                onSelect={onSelectNode}
-                onAddAfter={onAddAfter}
-                onStartConnect={key => {
-                  onClearCycleError?.();
-                  setConnectingFrom(key);
-                }}
-                onCompleteConnect={completeConnection}
-                onCancelConnect={() => setConnectingFrom(null)}
-                onHover={setHoveredId}
-                onDragStartNode={setDraggingNodeKey}
-              />
-            </div>
-          ))}
+          {placedTiles.map(tile => {
+            const dragStatus = liveWireGeometry?.targetKey === tile.id
+              ? (liveWireGeometry.invalid ? 'invalid' : 'valid')
+              : null;
+            return (
+              <div
+                key={tile.id}
+                ref={el => measure(tile.id, el, true)}
+                className="blueprint-map-tile-slot"
+                style={{ left: 0, top: 0, transform: `translate3d(${tile.x}px, ${tile.y}px, 0)` }}
+              >
+                <BlueprintTaskTile
+                  node={
+                    resolvedTitles?.get(tile.id)
+                      ? { ...tile.node, title: resolvedTitles.get(tile.id)! }
+                      : tile.node
+                  }
+                  selected={selectedKey === tile.id}
+                  connectingFrom={connectingFrom}
+                  readOnly={readOnly}
+                  highlighted={Boolean(highlightedNodeKeys?.has(tile.id))}
+                  validationError={nodeErrors?.get(tile.id) ?? null}
+                  mustFillCount={mustFillCounts?.get(tile.id) ?? 0}
+                  resolvedOverlay={resolvedOverlays?.get(tile.id) ?? null}
+                  gateInfo={gateInfoByKey.get(tile.id) ?? null}
+                  pickingArm={pickingArm}
+                  incomingDeps={incomingDepsByNode.get(tile.id) ?? []}
+                  dragTargetStatus={dragStatus}
+                  suppressNextPortClickRef={suppressNextPortClickRef}
+                  onStartWireDrag={handleStartWireDrag}
+                  onRemoveDependency={depKey => onRemoveDependency?.(tile.id, depKey)}
+                  onToggleArmTask={onToggleArmTask}
+                  onSelect={onSelectNode}
+                  onAddAfter={onAddAfter}
+                  onStartConnect={key => {
+                    onClearCycleError?.();
+                    setConnectingFrom(key);
+                  }}
+                  onCompleteConnect={completeConnection}
+                  onCancelConnect={() => setConnectingFrom(null)}
+                  onHover={setHoveredId}
+                  onDragStartNode={setDraggingNodeKey}
+                />
+              </div>
+            );
+          })}
         </div>
       </div>
     </section>

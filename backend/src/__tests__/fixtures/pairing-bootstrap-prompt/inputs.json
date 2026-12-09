@@ -1,0 +1,37 @@
+{
+  "comment": "Card 008d6ef1: one fixture, three renderers of the pairing setup prompt (backend onboardingPack.ts, frontend types/connections.ts, cli/relayhall_pairing.py). Each case's expected text is <name>.txt beside this file.",
+  "cases": {
+    "windows-x64": {
+      "origin": "https://board.example/",
+      "harness": "claude-code",
+      "harnessLabel": "Claude Code",
+      "platform": "windows-x64",
+      "archiveFilename": "relayhall-connector-1.9.0-windows-x64.zip",
+      "archiveSha256": "1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd",
+      "instanceKeyFingerprint": "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234",
+      "pairingCode": "RH-AB12-CD34-EF56",
+      "connectorName": "my-laptop"
+    },
+    "darwin-arm64": {
+      "origin": "https://board.example",
+      "harness": "codex",
+      "harnessLabel": "Codex",
+      "platform": "darwin-arm64",
+      "archiveFilename": "relayhall-connector-1.9.0-darwin-arm64.tar.gz",
+      "archiveSha256": "1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd",
+      "instanceKeyFingerprint": "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234",
+      "pairingCode": "RH-1122-3344-5566"
+    },
+    "linux-x64": {
+      "origin": "http://localhost:8082",
+      "harness": "vscode",
+      "harnessLabel": "VS Code",
+      "platform": "linux-x64",
+      "archiveFilename": "relayhall-connector-1.9.0-linux-x64.tar.gz",
+      "archiveSha256": "1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd",
+      "instanceKeyFingerprint": "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234",
+      "pairingCode": "RH-7788-99AA-BBCC",
+      "connectorName": "build-box"
+    }
+  }
+}

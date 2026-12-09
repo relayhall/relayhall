@@ -106,3 +106,24 @@ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
+
+## Application Dependencies, SBOMs, and Source Offer
+
+- **Root Attribution Notice:** [`NOTICE`](../NOTICE)
+- **Dependency Licence Policy:** [`dependency-policy.json`](../dependency-policy.json)
+- **CycloneDX 1.6 Application SBOMs:**
+  - `deployment/sbom/sbom.backend.json` (`relayhall-backend` npm graph)
+  - `deployment/sbom/sbom.frontend.json` (`relayhall-frontend` npm graph)
+  - `deployment/sbom/sbom.cli.json` (`cli/relayhall` Python environment)
+- **Written Source Offer & Image Publish Gate:** [`docs/source-offer.md`](source-offer.md) and `deployment/sbom/source-offer.json`
+
+## Windows x64 Self-Contained Connector Bundled Runtime
+
+- **Pinned archive:** `python-3.13.12-embed-amd64.zip` (`cli/connector-bundle-pins.json`,
+  SHA-256 `76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0`)
+- **Inventory:** `deployment/sbom/sbom.connector-windows-x64.json`
+- **Licences:** PSF-2.0 (CPython 3.13.12), Apache-2.0 (OpenSSL 3.0.18), blessing (SQLite 3.50.4),
+  MIT (libffi, expat), Zlib (zlib), bzip2-1.0.6 (bzip2 1.0.8), 0BSD (xz/lzma),
+  BSD-2-Clause (mpdecimal), and Microsoft Visual C++ Redistributable runtime DLLs shipped in the
+  PSF embeddable package. Verbatim upstream `LICENSE.txt` and `NOTICE.runtime.txt` are retained in
+  every generated bundle.

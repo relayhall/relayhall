@@ -173,7 +173,7 @@ def test_create_sends_the_explicit_subject_declaration(api):
     api.responses[("POST", "/identity-providers")] = {"identityProvider": PROVIDER}
     run(cli.cmd_identity_provider_create, Args(
         name="Estate SSO", issuer=PROVIDER["issuer"], client_id="relayhall",
-        client_secret="s3cret", discovery_url=None, client_auth_method=None,
+        client_secret=None, discovery_url=None, client_auth_method=None,
         status=None, provisioning_mode=None, handle_claim=None,
         display_name_claim=None, email_claim=None, groups_claim=None,
         scopes_requested=None, allow_private_issuer_address=False,
@@ -437,3 +437,177 @@ def test_invitation_refuses_neither():
     result = cli_run("invitation", "mint", "p")
     assert result.returncode != 0
     assert "--account" in result.stderr
+
+
+# ── the client secret never rides the command line (clean-install G8) ───────
+#
+# `identity-provider create --client-secret VALUE` put the secret in argv (the
+# process table) and the shell history. It is now read from a file, standard
+# input or a hidden prompt; a value given the old way is refused unsent.
+
+CREATE_BASE = dict(
+    name="Entra", issuer="https://login.example.test/tenant/v2.0", client_id="c",
+    discovery_url=None, client_auth_method="client_secret_post", status="disabled",
+    provisioning_mode=None, handle_claim=None, display_name_claim=None,
+    email_claim=None, groups_claim=None, scopes_requested=None,
+    allow_private_issuer_address=False, additional_endpoint_origin=None,
+    subject_immutable=True,
+)
+SECRET_NEEDLE = "IDP-CLIENT-SECRET-must-not-echo-41b7"
+
+
+def test_create_reads_the_client_secret_from_a_file(tmp_path, api):
+    secret_file = tmp_path / "client-secret"
+    secret_file.write_text(SECRET_NEEDLE + "\n")
+    api.responses[("POST", "/identity-providers")] = {"identityProvider": PROVIDER}
+    out, err, code = run(cli.cmd_identity_provider_create, Args(**CREATE_BASE, client_secret_file=str(secret_file)))
+    assert code is None
+    _, _, body = api.calls[-1]
+    assert body["clientSecret"] == SECRET_NEEDLE      # the trailing newline is not part of it
+    assert SECRET_NEEDLE not in out and SECRET_NEEDLE not in err
+
+
+def test_create_reads_the_client_secret_from_standard_input(api, monkeypatch):
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(SECRET_NEEDLE + "\n"))
+    api.responses[("POST", "/identity-providers")] = {"identityProvider": PROVIDER}
+    run(cli.cmd_identity_provider_create, Args(**CREATE_BASE, client_secret_file="-"))
+    _, _, body = api.calls[-1]
+    assert body["clientSecret"] == SECRET_NEEDLE
+
+
+def test_update_reads_a_replacement_secret_from_a_file(tmp_path, api):
+    secret_file = tmp_path / "rotated"
+    secret_file.write_text(SECRET_NEEDLE)
+    api.responses[("PATCH", "/identity-providers/")] = {"identityProvider": PROVIDER}
+    run(cli.cmd_identity_provider_update, Args(
+        id=PROVIDER["id"], name=None, status=None, client_secret_file=str(secret_file),
+        client_private_key_file=None, provisioning_mode=None, subject_immutable=None,
+    ))
+    _, _, body = api.calls[-1]
+    assert body == {"clientSecret": SECRET_NEEDLE}
+
+
+def test_a_secret_given_as_an_argument_is_refused_unsent(api):
+    _, err, code = run(cli.cmd_identity_provider_create, Args(**CREATE_BASE, client_secret_argv=SECRET_NEEDLE))
+    assert code == 2
+    assert api.calls == []
+    assert "--client-secret-file" in err
+    assert SECRET_NEEDLE not in err
+
+
+def test_an_empty_secret_file_is_refused_unsent(tmp_path, api):
+    empty = tmp_path / "empty"
+    empty.write_text("\n")
+    _, _, code = run(cli.cmd_identity_provider_create, Args(**CREATE_BASE, client_secret_file=str(empty)))
+    assert code == 2
+    assert api.calls == []
+
+
+def test_the_prompt_refuses_without_a_terminal(api, monkeypatch):
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(""))
+    _, _, code = run(cli.cmd_identity_provider_create, Args(**CREATE_BASE, client_secret_prompt=True))
+    assert code == 2
+    assert api.calls == []
+
+
+def test_the_real_parser_refuses_a_secret_argument_and_sends_nothing():
+    # Through the real process: the old flag still parses, so the operator gets
+    # a sentence (not "unrecognized arguments"), and the refusal comes before any
+    # request (the API address is a closed port, so a request would fail loudly).
+    result = subprocess.run(
+        [sys.executable, str(CLI_PATH), "--api", "http://127.0.0.1:9", "--token", "x",
+         "identity-provider", "create", "--name", "Entra", "--issuer", "https://login.example.test/t/v2.0",
+         "--client-id", "c", "--client-secret", SECRET_NEEDLE, "--subject-immutable"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 2
+    assert "never takes the secret on the command line" in result.stderr
+    assert SECRET_NEEDLE not in result.stdout + result.stderr
+    assert "Transport error" not in result.stderr
+
+
+def test_file_and_prompt_are_one_choice():
+    result = cli_run("identity-provider", "create", "--name", "x", "--issuer", "https://i.test", "--client-id", "c",
+                     "--client-secret-file", "f", "--client-secret-prompt", "--subject-immutable")
+    assert result.returncode == 2
+    assert "not allowed with argument" in result.stderr
+
+
+# ── SSO recipe gap G5: the certificate travels with its key ────────────────
+
+
+@pytest.fixture(scope="module")
+def key_and_cert(tmp_path_factory):
+    """A throwaway RSA key and its self-signed certificate, generated per run
+    (never a stored literal, for the reason `pem` gives)."""
+    folder = tmp_path_factory.mktemp("g5")
+    key_path, cert_path = folder / "client.key", folder / "client.crt"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=rh-client",
+         "-days", "1", "-keyout", str(key_path), "-out", str(cert_path)],
+        capture_output=True, text=True, check=True,
+    )
+    return key_path, cert_path
+
+
+def _create_args(**kw):
+    base = dict(
+        name="x", issuer="https://i.test", client_id="c", client_secret=None,
+        client_private_key_file=None, discovery_url=None,
+        client_auth_method="private_key_jwt", status=None, provisioning_mode=None,
+        handle_claim=None, display_name_claim=None, email_claim=None,
+        groups_claim=None, scopes_requested=None, allow_private_issuer_address=False,
+        additional_endpoint_origin=None, subject_immutable=True,
+    )
+    base.update(kw)
+    return Args(**base)
+
+
+def test_g5_create_sends_the_certificate_after_the_key(api, key_and_cert):
+    key_path, cert_path = key_and_cert
+    api.responses[("POST", "/identity-providers")] = {"identityProvider": PROVIDER}
+    out, err, code = run(cli.cmd_identity_provider_create, _create_args(
+        client_private_key_file=str(key_path), client_certificate_file=str(cert_path)))
+    assert code is None, err
+    _, _, body = api.calls[-1]
+    value = body["clientPrivateKey"]
+    assert "PRIVATE KEY-----" in value.split("-----BEGIN CERTIFICATE-----")[0]
+    assert value.rstrip().endswith("-----END CERTIFICATE-----")
+    assert "BEGIN CERTIFICATE" not in out and "PRIVATE KEY" not in out
+
+
+def test_g5_update_carries_the_certificate_too(api, key_and_cert):
+    key_path, cert_path = key_and_cert
+    api.responses[("PATCH", "/identity-providers/")] = {"identityProvider": PROVIDER}
+    run(cli.cmd_identity_provider_update, Args(
+        id=PROVIDER["id"], name=None, status=None, client_secret=None,
+        client_private_key_file=str(key_path), client_certificate_file=str(cert_path),
+        provisioning_mode=None, subject_immutable=None,
+    ))
+    _, _, body = api.calls[-1]
+    assert "-----BEGIN CERTIFICATE-----" in body["clientPrivateKey"]
+
+
+def test_g5_a_certificate_without_its_key_is_refused(api, key_and_cert):
+    _, cert_path = key_and_cert
+    _, err, code = run(cli.cmd_identity_provider_create, _create_args(client_certificate_file=str(cert_path)))
+    assert code == 2
+    assert "needs --client-private-key-file" in err
+    assert api.calls == []
+
+
+def test_g5_a_file_that_is_not_a_certificate_is_refused(tmp_path, api, key_and_cert):
+    key_path, _ = key_and_cert
+    bad = tmp_path / "bad.crt"
+    bad.write_text("-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\ntrailing junk\n")
+    _, err, code = run(cli.cmd_identity_provider_create, _create_args(
+        client_private_key_file=str(key_path), client_certificate_file=str(bad)))
+    assert code == 2
+    assert "does not look like a PEM certificate" in err
+    assert api.calls == []
+
+
+def test_g5_the_flag_exists_on_both_verbs():
+    for verb in ("create", "update"):
+        result = cli_run("identity-provider", verb, "--help")
+        assert "--client-certificate-file" in result.stdout, (verb, result.stdout[-400:], result.stderr[-400:])

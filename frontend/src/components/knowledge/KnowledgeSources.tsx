@@ -8,6 +8,7 @@ import {
   ORIGIN_TEXT, countsText, hasRecordedActivity, loadSourceStatus, loadSourcesView, pluginSettingsLink, usableReasonText,
   type ClassFigures, type SourceRow, type SourceStatus, type SourcesView, type StatusResult,
 } from './knowledgeSources';
+import { honestBadgesFromDescriptor } from './knowledgeDigestion';
 import { DEFAULT_CONNECTOR_HOST_ONLY_LABEL, type DefaultConnectorView } from '../../utils/knowledgeSourceRegistrationApi';
 import './KnowledgeSources.css';
 
@@ -158,6 +159,7 @@ function builtInDefaultBadge(source: SourceRow): string | null {
 function SourceCard({ source }: { source: SourceRow }) {
   const headingId = `knowledge-source-card-${source.id}`;
   const badge = builtInDefaultBadge(source);
+  const digestionBadges = source.digestion ? honestBadgesFromDescriptor(source.digestion) : [];
   return <li className="knowledge-sources-card">
     <h3 id={headingId}>{source.name}</h3>
     {badge && <p className="knowledge-default-badge">{badge}</p>}
@@ -169,10 +171,27 @@ function SourceCard({ source }: { source: SourceRow }) {
       <dt>Protocol</dt><dd>Version {source.protocolVersion}</dd>
       <dt>Categories</dt><dd>{list(source.categories, 'None declared')}</dd>
       <dt>Compartments</dt><dd>{compartmentsText(source)}</dd>
+      {digestionBadges.length > 0 && <>
+        <dt>Digestion</dt>
+        <dd className="knowledge-digestion-badges" data-testid={`digestion-badges-${source.id}`}>
+          {digestionBadges.map((b) => (
+            <span key={b.label} className={`knowledge-digestion-badge knowledge-digestion-badge--${b.tone}`}>
+              {b.label}
+            </span>
+          ))}
+        </dd>
+      </>}
     </dl>
     {!source.admin && <UsableBecause source={source} />}
     <Reachability source={source} />
     <OwnerPlane source={source} />
+    {source.admin && !source.inProcess && source.digestion && (
+      <p className="knowledge-sources-settings">
+        <Link to={`/admin/digestion?source=${encodeURIComponent(source.id)}`}>
+          Configure digestion settings
+        </Link>
+      </p>
+    )}
     <SourceSettings source={source} />
   </li>;
 }

@@ -3,6 +3,7 @@ import { pool } from '../db/connection';
 import { checkSchemaConsistency } from '../db/migrate';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { taskOrchestrationService } from '../services/TaskOrchestrationService';
+import { isGatewayBorderEnabled, runGatewaySignatureCanary } from '../services/gateway/GatewaySecurity';
 
 export const READINESS_DB_TIMEOUT_MS = 2_000;
 export const STRICT_SCHEMA_CACHE_TTL_MS = 5_000;
@@ -153,6 +154,14 @@ export function createReadinessHandler(deps: ReadinessHandlerDeps = {}) {
       }
     }
 
+    if (isGatewayBorderEnabled()) {
+      const canary = runGatewaySignatureCanary();
+      if (!canary.ok) {
+        res.status(503).json({ status: 'not-ready', ready: false, reason: 'gateway-signature-canary-failed' });
+        return;
+      }
+    }
+
     res.status(200).json({ status: 'ready', ready: true });
   };
 }
@@ -177,6 +186,20 @@ export async function healthHandler(_req: Request, res: Response): Promise<void>
   const NODE_ENV = process.env.NODE_ENV || 'development';
   try {
     const result = await pool.query('SELECT NOW()');
+    if (isGatewayBorderEnabled()) {
+      const canary = runGatewaySignatureCanary();
+      if (!canary.ok) {
+        res.status(503).json({
+          status: 'unhealthy',
+          environment: NODE_ENV,
+          timestamp: new Date().toISOString(),
+          database: 'connected',
+          code: 'GATEWAY_SIGNATURE_CANARY_FAILED',
+          error: 'Gateway cryptographic signature canary failed',
+        });
+        return;
+      }
+    }
     res.json({
       status: 'healthy',
       environment: NODE_ENV,

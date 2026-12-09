@@ -151,7 +151,12 @@ describe.each(ACTS)('$method /services/:id$suffix ($actId)', ({ actId, method, s
     const answer = await call(method, `/services/${PLAIN_ID}${suffix}`, 'principal_api_key', body);
     expect(answer.status).toBe(ok);
     expect(registry[writer]).toHaveBeenCalledTimes(1);
-    expect(registry[writer].mock.calls[0][4]).toEqual({ dryRun: false });
+    // Card e8abb985 OL-1: a descriptor publish also names whose read authority its impact
+    // count runs under; still no audit actor for a plain (non-Connector) Service.
+    const options = registry[writer].mock.calls[0][4];
+    expect(Object.keys(options).sort()).toEqual(writer === 'publishDescriptor' ? ['dryRun', 'impactActor'] : ['dryRun']);
+    expect(options.dryRun).toBe(false);
+    expect(options.auditActor).toBeUndefined();
   });
 
   it('asks the registry whether the Service is a knowledge source', async () => {
@@ -208,7 +213,11 @@ describe('MCP stays without these two acts', () => {
   });
 
   it('never publishes a descriptor or updates a Service over MCP', () => {
+    // Card e8abb985 OL-4, exempt by name: the remap PREVIEW posts with dryRun=true and writes nothing
+    // (c4McpSurface pins that it is the only /drift/remap call and is dry-run only); it is not a Service write.
+    const REMAP_PREVIEW = { method: 'POST', route: '/services/${encodeURIComponent(args.serviceId)}/drift/remap', file: 'registry.ts' };
     const writes = calls.filter((c) => c.method !== 'GET' && /^\/services(\/|$)/.test(c.route));
-    expect(writes).toEqual([]);
+    expect(writes.filter((c) => !(c.method === REMAP_PREVIEW.method && c.route === REMAP_PREVIEW.route && c.file === REMAP_PREVIEW.file))).toEqual([]);
+    expect(writes.filter((c) => c.route === REMAP_PREVIEW.route)).toEqual([REMAP_PREVIEW]);
   });
 });

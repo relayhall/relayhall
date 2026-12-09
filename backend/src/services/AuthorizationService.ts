@@ -1,12 +1,22 @@
 import { assignedClaimCaps } from './AssignedClaimAuthority';
-import { KNOWLEDGE_WRITES_SHARED_POST_PATTERN, RULES, RequiredScope, normalizePathForScope, scopesSatisfy } from '../utils/scopeMap';
+import { KNOWLEDGE_WRITES_SHARED_POST_PATTERN, RULES, RequiredScope, isShepherdOnlyCredential, normalizePathForScope, scopesSatisfy } from '../utils/scopeMap';
+import { isShepherdRouteAct, isVerifierRouteAct, type RouteAct } from '../utils/taskRoleActShapes';
 import { accessProfileService, renderAuthoritySeam, type SelectorForm } from './AccessProfileService';
 import { grantService } from './GrantService';
 import type { GrantResourceType, GrantVerb } from './GrantService';
-import { GROUP_OWNABLE_TYPES, groupOwnerCondition, groupOwnerTierFor } from '../utils/groupOwnerCondition';
+import { GROUP_OWNABLE_TYPES, groupOwnerCondition, groupOwnerCteGroupIdsSql, groupOwnerTierFor } from '../utils/groupOwnerCondition';
 import type { AssumedGroupMembership } from '../utils/liveStewardCondition';
-import { activeObjectRoleCondition, activeObjectRoleTargetsCondition, allowedRolesForAction, inheritedRolesForAction, isObjectAccessType } from '../utils/objectRoleCondition';
-import { exactVerifierGuardedSql, verifierAgentArmSql } from '../utils/verificationGuardSql';
+import type { SimulationAssumption } from '../utils/simulationAssumption';
+import { activeHumanPrincipalSql, activeObjectRoleCondition, activeObjectRoleObjectIdsSql, activeObjectRoleTargetsCondition, allowedRolesForAction, inheritedRolesForAction, isObjectAccessType, isObjectRoleSharingEnabled } from '../utils/objectRoleCondition';
+import { boundTaskSelectionArmSql, exactVerifierGuardedSql, roleGrantSelectionGateSql, selectionArmSqlByExpr, shepherdAgentArmSql, verifierAgentArmSql } from '../utils/verificationGuardSql';
+/** E1252: the existing Account-subtree resolver, loaded when first used. A
+ * module-level import would make this file load DelegationService (through
+ * KnowledgeOwnAudience) while DelegationService is itself being loaded by
+ * callers that import authorization first, a require cycle. */
+function accountSubtreeSql(param: string): string {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  return (require('./KnowledgeOwnAudience') as typeof import('./KnowledgeOwnAudience')).accountSubtreeSql(param);
+}
 
 /** Every action the evaluator decides, as a RUNTIME list. The type below is
  * derived from it, so the two cannot disagree. The mint ceiling
@@ -17,6 +27,16 @@ export const AUTHORIZATION_ACTIONS = [
 ] as const;
 
 export type AuthorizationAction = (typeof AUTHORIZATION_ACTIONS)[number];
+
+export { isShepherdOnlyCredential };
+
+function isShepherdOnlyTaskAct(
+  actor: Pick<AuthorizationActor, 'scopes'>,
+  resourceType: GrantResourceType,
+  action: AuthorizationAction,
+): boolean {
+  return resourceType === 'task' && action !== 'read' && isShepherdOnlyCredential(actor);
+}
 
 export interface AuthorizationActor {
   principalId: string | null;
@@ -30,6 +50,8 @@ export interface AuthorizationActor {
   delegation?: { links: DelegationActorLink[] } | null;
   /** F8 / E944 GQ2 Option A: suppress administrator-role bypasses under gateway_obo. */
   suppressAdministratorArm?: boolean;
+  /** Server-derived authentication method (e.g. 'session', 'dashboard_jwt', 'principal_api_key'). */
+  authMethod?: string | null;
 }
 
 export interface DelegationActorLink {
@@ -196,6 +218,18 @@ function isReportsReaderActor(actor: AuthorizationActor): boolean {
 }
 
 const RPT_PROJ_OWNER_COL = ['rpt_proj.owner', 'principal_id'].join('_');
+/**
+ * The Project shape `project-report-read` is decided on: `{type, id, owner}`
+ * over `projects rpt_proj`, with no visibility arm (a Project's label does not
+ * open its Reports). EXPORTED so the access map's "why" backs the basis with
+ * this same decision rather than a copy (card a82bd9df, V-87 B1).
+ */
+export const REPORT_PROJECT_READ_FROM = 'projects rpt_proj';
+export const REPORT_PROJECT_READ_SHAPE: Readonly<AuthorizationSqlResource> = Object.freeze({
+  type: 'project',
+  id: 'rpt_proj.id',
+  owner: RPT_PROJ_OWNER_COL,
+});
 const RPT_AGENT_PROJ_OWNER_COL = ['rpt_agent_proj.owner', 'principal_id'].join('_');
 const RPT_AGENT_LINK_PROJ_OWNER_COL = ['rpt_agent_link_proj.owner', 'principal_id'].join('_');
 
@@ -218,12 +252,17 @@ export interface AuthorizationResource {
   accountOwnerPrincipalId?: string | null;
   creatorPrincipalId?: string | null;
   spawnedByPrincipalId?: string | null;
+  /** Card e48fff86 (E1247): a Report's tombstone (`reports.deleted_at`). Set,
+   * only the Report's owner (author or account owner) and administrators may
+   * act on it; see `deletedReportGate`. */
+  deletedAt?: string | Date | null;
   visibility?: AuthorizationVisibility | null;
   inheritedVisibility?: AuthorizationVisibility | null;
   /** Server-derived Task.project_id only when that Project exists and is active.
    * This supplies exact-Project Grant inheritance, never Phase-derived ownership. */
   inheritedProjectId?: string | null;
   claimantPrincipalId?: string | null;
+  intendedAssigneePrincipalId?: string | null;
   shepherdPrincipalId?: string | null;
   verifierPrincipalId?: string | null;
   /** Section 6.8 (E462 S4b): `verification_none` on the Task. The legacy
@@ -237,6 +276,10 @@ export interface AuthorizationResource {
   /** Section 6.8: the Agents the `verifier-agent` arm admits on this Task,
    * computed by the arm's own SQL. Absent admits none in memory. */
   verifierAgentPrincipalIds?: string[];
+  /** TRM Shepherd execution delta v2 section 3.3: the Agents the
+   * `shepherd-agent` arm admits on this Task, filled only by
+   * `shepherdAgentEligibleSql`. Absent admits none in memory. */
+  shepherdAgentPrincipalIds?: string[];
   /** Explicit owner-plane exception: TRUE suppresses inherited visibility and
    * the Task's exact-Project Grant arm (0e6f09a0). It never touches
    * the resource's OWN `visibility`, which is an explicit act by its owner.
@@ -251,10 +294,12 @@ export type AuthorizationBasis =
   | 'administrator'
   | 'owner'
   | 'assigned-connector-claim'
+  | 'intended-assignee'
   | 'claimant'
   | 'shepherd'
   | 'verifier'
   | 'verifier-agent'
+  | 'shepherd-agent'
   | 'initiator'
   | 'exact-grant'
   | 'wildcard-grant'
@@ -277,7 +322,7 @@ const WRITE_ROLES = new Set(['editor', 'user', 'agent', 'service', 'qa', 'review
 
 type Ceiling = 1 | 2 | 3;
 
-function roleCeiling(role: string | null): Ceiling {
+export function roleCeiling(role: string | null): Ceiling {
   const normalized = String(role || '').trim().toLowerCase();
   if (ADMINISTRATOR_ROLES.has(normalized)) return 3;
   if (WRITE_ROLES.has(normalized)) return 2;
@@ -298,7 +343,22 @@ function actingCeiling(actor: AuthorizationActor): Ceiling {
   return roleCeiling(actor.role);
 }
 
-function actionCeiling(action: AuthorizationAction): Ceiling {
+export function boundTaskRoleAllows(
+  boundTaskRole: DelegationActorLink['boundTaskRole'],
+  action: AuthorizationAction,
+): boolean {
+  if (boundTaskRole === 'verifier') return action === 'read' || action === 'verify';
+  if (boundTaskRole === 'implementer') {
+    return action === 'read' || action === 'write' || action === 'claim' || action === 'finish' || action === 'release';
+  }
+  // TRM Shepherd execution delta v2 section 3.4.3: `release` is NOT in a
+  // shepherd-bound Agent's ceiling (it narrows TRM v1.4 section 3.2.2). The
+  // person or Connector Shepherd keeps `release` through its own arm.
+  if (boundTaskRole === 'shepherd') return action === 'read' || action === 'shepherd';
+  return true;
+}
+
+export function actionCeiling(action: AuthorizationAction): Ceiling {
   if (action === 'admin') return 3;
   if (action === 'read') return 1;
   return 2;
@@ -334,15 +394,23 @@ export interface AuthorizationSqlResource {
   assignedClaimPrincipal?: string;
   type: GrantResourceType;
   id: string;
+  /** Card e48fff86 (E1247): a Report shape's tombstone column. Every Report
+   * shape is gated by it (`deletedReportGate`); a Report shape that omits it
+   * is gated through a correlated read of `reports.deleted_at` instead, so the
+   * gate cannot be skipped by forgetting the column. */
+  deletedAt?: string;
   taskEvidenceReaders?: string[];
   taskEvidenceAudience?: string;
   owner?: string;
   accountOwner?: string;
+  /** Unjoined `tasks.account_owner_principal_id` column for CTE-backed Task list reads (card 0a0c9ef6). */
+  directAccountOwner?: string;
   creator?: string;
   spawnedBy?: string;
   visibility?: string;
   inheritedVisibility?: string;
   claimant?: string;
+  intendedAssignee?: string;
   shepherd?: string;
   verifier?: string;
   /** Section 6.8 (E462 S4b): the Task's `verification_none` column. Its
@@ -389,6 +457,13 @@ export interface AuthorizationSqlDecision {
   params: unknown[];
 }
 
+export interface TaskReadCteDecision {
+  ctes: string[];
+  from: string;
+  sql: string;
+  params: unknown[];
+}
+
 function equality(column: string | undefined, param: string): string | null {
   return column ? `${column} = ${param}` : null;
 }
@@ -409,8 +484,11 @@ function visibleToAuthenticated(value: AuthorizationVisibility | null | undefine
 
 export class AuthorizationService {
   /** Route-only decision. Object-bearing routes call authorizeResource after
-   * this ceiling check; there is deliberately no second route policy. */
-  authorizeRoute(actor: AuthorizationActor, requiredScope: RequiredScope, mountedPath?: string): AuthorizationDecision {
+   * this ceiling check; there is deliberately no second route policy.
+   * `act` (method and body) is what a bounded role scope is judged on: card
+   * 0e8d333e. Without it `tasks:shepherd` and `tasks:verify` never stand in
+   * for `tasks:write`. */
+  authorizeRoute(actor: AuthorizationActor, requiredScope: RequiredScope, mountedPath?: string, act?: RouteAct): AuthorizationDecision {
     if (!actor.authenticated) return { allowed: false, denial: 'UNAUTHENTICATED' };
     if (actor.scopes?.includes('root')) return { allowed: true, basis: 'root' };
     if (requiredScopeCeiling(requiredScope) > actingCeiling(actor)) {
@@ -437,6 +515,18 @@ export class AuthorizationService {
       ) {
         return { allowed: true, basis: 'route' };
       }
+      // Card 0e8d333e (V-62): a bounded role scope satisfies `tasks:write`
+      // only for its own act, judged on method, path AND body
+      // (utils/taskRoleActShapes). Any other field, route or a mixed body
+      // needs a real `tasks:write` and is refused here, before any handler.
+      if (requiredScope === 'tasks:write' && mountedPath !== undefined && act) {
+        if (scopesSatisfy(actor.scopes, 'tasks:verify') && isVerifierRouteAct(mountedPath, act)) {
+          return { allowed: true, basis: 'route' };
+        }
+        if (scopesSatisfy(actor.scopes, 'tasks:shepherd') && isShepherdRouteAct(mountedPath, act)) {
+          return { allowed: true, basis: 'route' };
+        }
+      }
       return { allowed: false, denial: 'SCOPE_CEILING' };
     }
     return {
@@ -462,6 +552,25 @@ export class AuthorizationService {
       return { allowed: false, denial: 'ROLE_CEILING' };
     }
 
+    // Card e48fff86 (owner ruling E1247): a soft-deleted Report answers ONLY
+    // its owner (the existing owner arm: author or account owner) and
+    // administrators. Every other arm (grants, Task roles, Project read, Task
+    // evidence, visibility) is closed on it. A delegated chain is refused in
+    // memory and decided by the SQL predicate (`deletedReportGate`), which
+    // reads the same owner arm on the chain's Account link.
+    if (isReportResource(resource.type) && resource.deletedAt) {
+      const delegated = Boolean(actor.delegation?.links && actor.delegation.links.length > 1
+        && !actor.delegation.links[0].legacyIdentity);
+      if (delegated) return { allowed: false, denial: 'NO_AUTHORITY' };
+      if (!actor.suppressAdministratorArm && ADMINISTRATOR_ROLES.has(String(actor.role || '').toLowerCase())) {
+        return { allowed: true, basis: 'administrator' };
+      }
+      if (samePrincipal(actor, resource.accountOwnerPrincipalId) || samePrincipal(actor, resource.ownerPrincipalId)) {
+        return { allowed: true, basis: 'owner' };
+      }
+      return { allowed: false, denial: 'NO_AUTHORITY' };
+    }
+
     const actingChain = actor.delegation?.links;
     if (actingChain && actingChain.length > 1 && !actingChain[0].legacyIdentity) {
       if (
@@ -484,11 +593,16 @@ export class AuthorizationService {
       // intersection. Only the task-ROLE and initiator arms evaluate on the
       // acting identity alone (AZ-26), under the §8.2 bound-task FINAL
       // write cap (T36) for Agent identities.
-      if (actingChain[0].kind === 'agent' && action !== 'read'
-        && resource.type === 'task' && resource.id !== actingChain[0].boundTaskId) {
-        return { allowed: false, denial: 'NO_AUTHORITY' };
+      if (actingChain[0].kind === 'agent' && action !== 'read' && resource.type === 'task') {
+        if (resource.id !== actingChain[0].boundTaskId) {
+          return { allowed: false, denial: 'NO_AUTHORITY' };
+        }
+        if (!actingChain[0].legacyIdentity && !boundTaskRoleAllows(actingChain[0].boundTaskRole, action)) {
+          return { allowed: false, denial: 'NO_AUTHORITY' };
+        }
       }
-      if (action === 'claim' && resource.assignedClaimEligible === true
+      if (!isShepherdOnlyTaskAct(actor, resource.type, action)
+        && action === 'claim' && resource.assignedClaimEligible === true
         && resource.assignedClaimPrincipalId === actor.principalId && assignedClaimCaps(actor, resource))
         return { allowed: true, basis: 'assigned-connector-claim' };
       const roleDecision = this.roleArmDecision(actor, action, resource);
@@ -565,7 +679,8 @@ export class AuthorizationService {
       return { allowed: false, denial: 'NO_AUTHORITY' };
     }
 
-    if (!actor.suppressAdministratorArm && ADMINISTRATOR_ROLES.has(String(actor.role || '').toLowerCase())) {
+    if (!actor.suppressAdministratorArm && !isShepherdOnlyTaskAct(actor, resource.type, action)
+      && ADMINISTRATOR_ROLES.has(String(actor.role || '').toLowerCase())) {
       return { allowed: true, basis: 'administrator' };
     }
 
@@ -579,7 +694,9 @@ export class AuthorizationService {
     // (`groupOwnerCondition`). groupOwnerArmParity.test.ts pins both halves.
     if (samePrincipal(actor, resource.accountOwnerPrincipalId)
       || resource.type !== 'task' && samePrincipal(actor, resource.ownerPrincipalId)) {
-      return { allowed: true, basis: 'owner' };
+      if (!isShepherdOnlyTaskAct(actor, resource.type, action)) {
+        return { allowed: true, basis: 'owner' };
+      }
     }
 
     if (action === 'read' && resource.type === 'report' && actor.principalId
@@ -587,7 +704,7 @@ export class AuthorizationService {
     const claimantId = resource.claimantPrincipalId ?? (
       resource.type === 'task' ? resource.ownerPrincipalId : null
     );
-    if (samePrincipal(actor, claimantId)) {
+    if (!isShepherdOnlyTaskAct(actor, resource.type, action) && samePrincipal(actor, claimantId)) {
       if (['read', 'write', 'claim', 'finish', 'release'].includes(action)) {
         return { allowed: true, basis: 'claimant' };
       }
@@ -596,6 +713,9 @@ export class AuthorizationService {
       if (action === 'read' || action === 'shepherd' || action === 'release') {
         return { allowed: true, basis: 'shepherd' };
       }
+    }
+    if (isShepherdOnlyTaskAct(actor, resource.type, action)) {
+      return { allowed: false, denial: 'NO_AUTHORITY' };
     }
     if (samePrincipal(actor, resource.verifierPrincipalId)) {
       // Section 6.8: `verify` through the exact-Verifier arm only when the
@@ -712,14 +832,32 @@ export class AuthorizationService {
       return { allowed: true, basis: 'initiator' };
     }
     if (resource.type === 'task') {
-      if (['read', 'write', 'claim', 'finish', 'release'].includes(action)
+      const shepherdOnlyTaskAct = isShepherdOnlyTaskAct(actor, resource.type, action);
+      if (!shepherdOnlyTaskAct && ['read', 'write', 'claim', 'finish', 'release'].includes(action)
         && (resource.claimantPrincipalId ?? resource.ownerPrincipalId) === actor.principalId) {
         return { allowed: true, basis: 'claimant' };
+      }
+      if (!shepherdOnlyTaskAct && (action === 'read' || action === 'claim')
+        && !actor.delegation?.links?.length
+        && resource.intendedAssigneePrincipalId === actor.principalId
+        && !(resource.claimantPrincipalId ?? resource.ownerPrincipalId)) {
+        return { allowed: true, basis: 'intended-assignee' };
       }
       if ((action === 'read' || action === 'shepherd' || action === 'release')
         && resource.shepherdPrincipalId === actor.principalId) {
         return { allowed: true, basis: 'shepherd' };
       }
+      // TRM Shepherd execution delta v2 section 3.3: the bounded `shepherd-agent`
+      // exception. A shepherd-bound Agent of the Task's live Connector
+      // Shepherd, minted under a live Warrant held by it whose ceiling names
+      // tasks:shepherd: `read` and `shepherd` only.
+      if ((action === 'read' || action === 'shepherd')
+        && actor.delegation?.links?.[0]?.kind === 'agent' && !actor.delegation.links[0].legacyIdentity
+        && actor.delegation.links[0].boundTaskRole === 'shepherd'
+        && resource.shepherdAgentPrincipalIds?.includes(actor.principalId)) {
+        return { allowed: true, basis: 'shepherd-agent' };
+      }
+      if (shepherdOnlyTaskAct) return null;
       if ((action === 'read' || action === 'verify' && resource.verifierGuarded === false)
         && resource.verifierPrincipalId === actor.principalId) {
         return { allowed: true, basis: 'verifier' };
@@ -799,7 +937,7 @@ export class AuthorizationService {
     action: AuthorizationAction,
     resource: AuthorizationSqlResource,
     paramOffset = 1,
-    options: { withoutAdministratorArm?: boolean; includeSources?: boolean; reportsProjectAccess?: boolean; assumeMembership?: AssumedGroupMembership } = {},
+    options: { withoutAdministratorArm?: boolean; includeSources?: boolean; reportsProjectAccess?: boolean; assumeMembership?: AssumedGroupMembership; assumeSimulation?: SimulationAssumption } = {},
   ): AuthorizationSqlDecision {
     const prevReportsProjectAccess = this.currentReportsProjectAccess;
     const prevReportTaskGuard = this.currentReportTaskGuard;
@@ -820,7 +958,7 @@ export class AuthorizationService {
     action: AuthorizationAction,
     resource: AuthorizationSqlResource,
     paramOffset = 1,
-    options: { withoutAdministratorArm?: boolean; includeSources?: boolean; reportsProjectAccess?: boolean; assumeMembership?: AssumedGroupMembership } = {},
+    options: { withoutAdministratorArm?: boolean; includeSources?: boolean; reportsProjectAccess?: boolean; assumeMembership?: AssumedGroupMembership; assumeSimulation?: SimulationAssumption } = {},
   ): AuthorizationSqlDecision {
     const reportsProjectAccessOn = this.isSqlReportsProjectAccessOn(options.reportsProjectAccess);
     if (!actor.authenticated) return { sql: 'FALSE', params: [] };
@@ -830,10 +968,11 @@ export class AuthorizationService {
     const chain = actor.delegation?.links && actor.delegation.links.length > 1
       && !actor.delegation.links[0].legacyIdentity ? actor.delegation.links : null;
 
+    const shepherdOnlyTaskAct = isShepherdOnlyTaskAct(actor, resource.type, action);
     const suppressAdmin = Boolean(actor.suppressAdministratorArm || options.withoutAdministratorArm);
     if (!options.withoutAdministratorArm
       && !chain && ADMINISTRATOR_ROLES.has(String(actor.role || '').toLowerCase())) {
-      if (!actor.suppressAdministratorArm) {
+      if (!actor.suppressAdministratorArm && !shepherdOnlyTaskAct) {
         return { sql: 'TRUE', params: [], ...(options.includeSources ? { sources: [{ basis: 'administrator', sql: 'TRUE' }] } : {}) };
       }
     }
@@ -875,44 +1014,135 @@ export class AuthorizationService {
       if (arm) addArm(basis, arm);
     };
 
+    // Card e48fff86 (owner ruling E1247): THE DELETED-REPORT GATE. A
+    // soft-deleted Report is admitted only through the existing Report owner
+    // arm (author or account owner equal to the caller; on a delegated chain,
+    // equal to the chain's Account link, under every link's own() cap as
+    // before) or the administrator arm (non-delegated: the early TRUE above;
+    // delegated: an administrator Account link). It is ANDed onto the whole
+    // predicate and onto every source, for every action, so every other arm
+    // (grants, Task roles, Project read, Task evidence, visibility, object
+    // roles, Group owners) is closed on a tombstone and the row is concealed
+    // exactly as a Report that never existed.
+    //
+    // Owner ruling E1252 ("Yes, Account counts"), for READ only: the Account
+    // behind the Connector or Agent that wrote the Report also counts as its
+    // owner. The author is resolved up its delegation chain by the existing
+    // Account-subtree resolver (`accountSubtreeSql`: the parentless Account,
+    // then its Connectors and Agents by `parent_principal_id`, whatever their
+    // status, so a revoked or disabled Agent's Account still reads). Write,
+    // delete, archive, admin and hard delete keep the plain owner equality.
+    const reportTombstone = (): string => resource.deletedAt
+      ?? `(SELECT gate_r.deleted_at FROM reports gate_r WHERE gate_r.id = ${resource.id})`;
+    // Owner ruling E1252 ("Yes, Account counts"), for READ of a soft-deleted
+    // Report only: the Account behind the authoring Connector or Agent also
+    // counts as its owner, even without an account-owner field or
+    // no Project/grant arm reaches that Account. Live Reports and non-read
+    // actions keep plain owner equality.
+    const e1252DeletedOwnerArm = (accountParam: () => string): string | null => {
+      if (action !== 'read' || !isReportResource(resource.type) || !resource.owner) return null;
+      return `(${reportTombstone()} IS NOT NULL AND ${resource.owner} IN (${accountSubtreeSql(accountParam())}))`;
+    };
+    const deletedReportGate = (): string | null => {
+      if (!isReportResource(resource.type)) return null;
+      const tombstone = reportTombstone();
+      const ownerParts: string[] = [];
+      if (chain) {
+        const accountLink = chain[chain.length - 1];
+        if (!accountLink.parentPrincipalId && !actor.suppressAdministratorArm
+          && ADMINISTRATOR_ROLES.has(String(accountLink.role || '').toLowerCase())) {
+          return null;
+        }
+        if (!accountLink.parentPrincipalId) {
+          for (const column of [resource.owner, resource.accountOwner]) {
+            const arm = equalityLazy(column, accountLink.principalId);
+            if (arm) ownerParts.push(arm);
+          }
+          if (action === 'read' && resource.owner) {
+            ownerParts.push(`${resource.owner} IN (${accountSubtreeSql(nextParam(accountLink.principalId))})`);
+          }
+        }
+      } else if (actor.principalId) {
+        for (const column of [resource.owner, resource.accountOwner]) {
+          if (!column) continue;
+          const arm = equality(column, principalParam()!);
+          if (arm) ownerParts.push(arm);
+        }
+        if (action === 'read' && resource.owner) {
+          ownerParts.push(`${resource.owner} IN (${accountSubtreeSql(principalParam()!)})`);
+        }
+      }
+      return `(${tombstone} IS NULL${ownerParts.length ? ` OR ${ownerParts.join(' OR ')}` : ''})`;
+    };
+    const deletedGate = deletedReportGate();
+    const gated = (sql: string): string => (deletedGate ? `(${sql} AND ${deletedGate})` : sql);
+
     if (action === 'read' && resource.type === 'report') {
       for (const column of resource.taskEvidenceReaders || []) addPrincipalArm(column, 'task-evidence-reader');
       if (resource.taskEvidenceAudience && actor.principalId) addArm('task-evidence-reader', `${principalParam()}::uuid = ANY(${resource.taskEvidenceAudience})`);
     }
     // Task-ROLE and initiator arms: the ACTING identity alone (AZ-26).
     if (resource.type === 'task' && actor.principalId) {
-      if (['read', 'write', 'claim', 'finish', 'release'].includes(action)) {
+      if (!shepherdOnlyTaskAct && ['read', 'write', 'claim', 'finish', 'release'].includes(action)) {
         const column = resource.claimant ?? resource.owner;
         if (column) {
           const claimant = equality(column, principalParam()!);
           if (claimant) addArm('claimant', claimant);
         }
       }
-      if (action === 'read' || action === 'shepherd' || action === 'release') {
-        if (resource.shepherd) {
-          const shepherd = equality(resource.shepherd, principalParam()!);
-          if (shepherd) addArm('shepherd', shepherd);
+      if (!shepherdOnlyTaskAct) {
+        if ((action === 'read' || action === 'claim') && !chain && resource.intendedAssignee && resource.owner) {
+          addArm('intended-assignee', `(${resource.intendedAssignee} = ${principalParam()!} AND ${resource.owner} IS NULL)`);
         }
       }
-      if (action === 'read' || action === 'verify') {
+      if (action === 'read' || action === 'shepherd' || action === 'release') {
+        const shepherdSelGuard = resource.type === 'task' && resource.shepherd
+          ? selectionArmSqlByExpr(resource.id, 'shepherd', resource.shepherd)
+          : null;
+        if (resource.shepherd) {
+          const shepherd = equality(resource.shepherd, principalParam()!);
+          if (shepherd) addArm('shepherd', shepherdSelGuard ? `(${shepherd} AND ${shepherdSelGuard})` : shepherd);
+        }
+        // TRM Shepherd execution delta v2 section 3.3: the `shepherd-agent`
+        // arm, on the ACTING shepherd-bound Agent alone, decided once per
+        // statement (as `verifier-agent`). `read` and `shepherd` only.
+        const actingAgent = actor.delegation?.links?.[0];
+        if (action !== 'release' && resource.shepherd && actingAgent?.kind === 'agent'
+          && !actingAgent.legacyIdentity && actingAgent.boundTaskRole === 'shepherd') {
+          // SD-C2's selectability re-check, decided once on the bound Task like the arm (card 9b761f09).
+          const armSql = shepherdAgentArmSql(resource.id, `${principalParam()!}::uuid`);
+          addArm('shepherd-agent', shepherdSelGuard
+            ? `(${armSql} AND ${boundTaskSelectionArmSql(`${principalParam()!}::uuid`, 'shepherd')})` : armSql);
+        }
+      }
+      if (!shepherdOnlyTaskAct && (action === 'read' || action === 'verify')) {
+        const verifierSelGuard = resource.type === 'task' && resource.verifier
+          ? selectionArmSqlByExpr(resource.id, 'verifier', resource.verifier)
+          : null;
         if (resource.verifier) {
           const verifier = equality(resource.verifier, principalParam()!);
           // Section 6.8 (E462 S4b, VM-N1): the chain guard on the exact-
           // Verifier `verify` arm when the Verifier is not a person. A shape
           // without the column fails closed for `verify`.
-          if (verifier && action === 'read') addArm('verifier', verifier);
+          if (verifier && action === 'read') addArm('verifier', verifierSelGuard ? `(${verifier} AND ${verifierSelGuard})` : verifier);
           else if (verifier && resource.verificationNone) {
-            addArm('verifier', `(${verifier} AND NOT ${exactVerifierGuardedSql(resource.id)})`);
+            const baseVerifier = `(${verifier} AND NOT ${exactVerifierGuardedSql(resource.id)})`;
+            addArm('verifier', verifierSelGuard ? `(${baseVerifier} AND ${verifierSelGuard})` : baseVerifier);
           }
         }
         // Section 6.8: the `verifier-agent` arm, on the ACTING Agent alone,
-        // decided once per statement, never per Task row (card 9b761f09).
+        // decided once per statement, never per Task row (card 9b761f09), and
+        // so is SD-C2's selectability re-check on it: rendered per row it was
+        // a correlated subplan on every Task of the Agent's board list.
         const acting = actor.delegation?.links?.[0];
         if (resource.verificationNone && acting?.kind === 'agent' && !acting.legacyIdentity) {
-          addArm('verifier-agent', verifierAgentArmSql(resource.id, `${principalParam()!}::uuid`));
+          const agentSql = verifierAgentArmSql(resource.id, `${principalParam()!}::uuid`);
+          addArm('verifier-agent', verifierSelGuard
+            ? `(${agentSql} AND ${boundTaskSelectionArmSql(`${principalParam()!}::uuid`, 'verifier')})` : agentSql);
         }
       }
       if (
+        !shepherdOnlyTaskAct &&
         action === 'verify' &&
         resource.verifier &&
         (actor.role === 'qa' || actor.role === 'reviewer')
@@ -969,7 +1199,7 @@ export class AuthorizationService {
           projectOwner: 'rpt_t_p.owner_principal_id',
         },
         paramOffset + params.length,
-        { withoutAdministratorArm: options.withoutAdministratorArm, reportsProjectAccess: reportsProjectAccessOn, ...(options.assumeMembership ? { assumeMembership: options.assumeMembership } : {}) },
+        { withoutAdministratorArm: options.withoutAdministratorArm, reportsProjectAccess: reportsProjectAccessOn, ...(options.assumeMembership ? { assumeMembership: options.assumeMembership } : {}), ...(options.assumeSimulation ? { assumeSimulation: options.assumeSimulation } : {}) },
       );
       const rptAlias = resource.id.includes('.') ? resource.id.split('.')[0] : 'r';
       // Row 2086753: the linked Tasks are DRIVEN from the Report row (its
@@ -1036,7 +1266,7 @@ export class AuthorizationService {
                 visibility: 'rpt_agent_proj.visibility',
               },
               paramOffset + params.length,
-              { withoutAdministratorArm: suppressAdmin, reportsProjectAccess: reportsProjectAccessOn, ...(options.assumeMembership ? { assumeMembership: options.assumeMembership } : {}) },
+              { withoutAdministratorArm: suppressAdmin, reportsProjectAccess: reportsProjectAccessOn, ...(options.assumeMembership ? { assumeMembership: options.assumeMembership } : {}), ...(options.assumeSimulation ? { assumeSimulation: options.assumeSimulation } : {}) },
             );
             params.push(...accountProjectDecision.params);
             accountProjectGate = `EXISTS (SELECT 1 FROM projects rpt_agent_proj WHERE rpt_agent_proj.id = ${reportProjectCol} AND (${accountProjectDecision.sql}))`;
@@ -1092,7 +1322,7 @@ export class AuthorizationService {
                 visibility: 'rpt_agent_link_proj.visibility',
               },
               paramOffset + params.length,
-              { withoutAdministratorArm: suppressAdmin, reportsProjectAccess: reportsProjectAccessOn, ...(options.assumeMembership ? { assumeMembership: options.assumeMembership } : {}) },
+              { withoutAdministratorArm: suppressAdmin, reportsProjectAccess: reportsProjectAccessOn, ...(options.assumeMembership ? { assumeMembership: options.assumeMembership } : {}), ...(options.assumeSimulation ? { assumeSimulation: options.assumeSimulation } : {}) },
             );
             params.push(...linkProjectDecision.params);
             chainLinkProjectGates += ` AND EXISTS (SELECT 1 FROM projects rpt_agent_link_proj WHERE rpt_agent_link_proj.id = ${reportProjectCol} AND (${linkProjectDecision.sql}))`;
@@ -1110,20 +1340,34 @@ export class AuthorizationService {
     // Object-authority core for ONE principal id: the wildcard-grant and
     // profile seams (AZ-S1/AZ-S2), verb-for-verb.
     const assumedForPrincipal = (principalId: string | null | undefined): AssumedGroupMembership | undefined => {
-      const am = options.assumeMembership;
+      const sim = options.assumeSimulation;
+      const am = options.assumeMembership ?? (sim?.kind === 'membership' ? sim : undefined);
       if (!am || !principalId) return undefined;
       if (am.candidatePrincipalId && am.candidatePrincipalId !== principalId) return undefined;
       return am;
     };
 
+    const assumedSimulationForPrincipal = (principalId: string | null | undefined): SimulationAssumption | undefined => {
+      const sim = options.assumeSimulation;
+      if (!sim || !principalId) return undefined;
+      if (sim.candidatePrincipalId && sim.candidatePrincipalId !== principalId) return undefined;
+      return sim;
+    };
+
     const coreBasis = new Map<string, string>();
     const authorityCore = (principalId: string): string[] => {
       const assumed = assumedForPrincipal(principalId);
+      const sim = assumedSimulationForPrincipal(principalId);
+      const assumeGrant = sim?.kind === 'grant' ? sim : undefined;
       const parts: string[] = [];
       for (const verb of ['read', 'write', 'use', 'invoke', 'admin'] as GrantVerb[]) {
         if (!grantAllows(verb, action)) continue;
-        const seam = assumed
-          ? grantService.activeGrantCondition(paramOffset + params.length, { excludeVehicleRole: true, assumeMembership: assumed })
+        const seam = (assumed || assumeGrant)
+          ? grantService.activeGrantCondition(paramOffset + params.length, {
+            excludeVehicleRole: true,
+            ...(assumed ? { assumeMembership: assumed } : {}),
+            ...(assumeGrant ? { assumeGrant } : {}),
+          })
           : grantService.activeGrantCondition(paramOffset + params.length, { excludeVehicleRole: true });
         const grantSql = renderAuthoritySeam(seam.sql, resource.id, resource.project);
         parts.push(grantSql); coreBasis.set(grantSql, 'grant');
@@ -1145,7 +1389,11 @@ export class AuthorizationService {
         && resource.inheritanceAnchor && resource.restrictedAccess) {
         for (const verb of ['read', 'write', 'admin'] as GrantVerb[]) {
           if (!inheritedProjectGrantAllows(verb, action)) continue;
-          const seam = grantService.activeGrantCondition(paramOffset + params.length, { exactOnly: true, assumeMembership: assumed });
+          const seam = grantService.activeGrantCondition(paramOffset + params.length, {
+            exactOnly: true,
+            ...(assumed ? { assumeMembership: assumed } : {}),
+            ...(assumeGrant ? { assumeGrant } : {}),
+          });
           const inheritedSql = `((${resource.inheritanceAnchor}) AND NOT (${resource.restrictedAccess})`
             + ` AND ${renderAuthoritySeam(seam.sql, resource.project)})`;
           parts.push(inheritedSql); coreBasis.set(inheritedSql, 'inherited-project-grant');
@@ -1219,9 +1467,29 @@ export class AuthorizationService {
       sql: string;
     }> => {
       const assumed = assumedForPrincipal(principalId);
-      const assumedRoleInput = () => (assumed
-        ? { assumeMembership: { groupParam: nextParam(assumed.groupId), syntheticBlank: assumed.syntheticBlank } }
-        : {});
+      const sim = assumedSimulationForPrincipal(principalId);
+      const assumedRoleInput = () => ({
+        ...(assumed ? { assumeMembership: { groupParam: nextParam(assumed.groupId), syntheticBlank: assumed.syntheticBlank } } : {}),
+        ...(sim?.kind === 'objectRole' ? {
+          assumeObjectRole: {
+            objectTypeParam: nextParam(sim.objectType),
+            objectIdParam: nextParam(sim.objectId),
+            roleParam: nextParam(sim.role),
+            subjectTypeParam: nextParam(sim.subjectType),
+            subjectIdParam: nextParam(sim.subjectId),
+            syntheticBlank: sim.syntheticBlank,
+          },
+        } : {}),
+        ...(sim?.kind === 'phaseRole' ? {
+          assumePhaseRole: {
+            phaseIdParam: nextParam(sim.phaseId),
+            roleParam: nextParam(sim.role),
+            subjectTypeParam: nextParam(sim.subjectType),
+            subjectIdParam: nextParam(sim.subjectId),
+            syntheticBlank: sim.syntheticBlank,
+          },
+        } : {}),
+      });
       const clauses: Array<{
         basis: 'object-role' | 'inherited-project-role' | 'inherited-phase-role';
         targetClause: string;
@@ -1319,19 +1587,22 @@ export class AuthorizationService {
       const projectDecision = this.sqlCondition(
         projectActor,
         'read',
-        {
-          type: 'project',
-          id: 'rpt_proj.id',
-          owner: RPT_PROJ_OWNER_COL,
-        },
+        { ...REPORT_PROJECT_READ_SHAPE },
         paramOffset + params.length,
-        { withoutAdministratorArm: suppressAdmin, reportsProjectAccess: reportsProjectAccessOn },
+        { withoutAdministratorArm: suppressAdmin, reportsProjectAccess: reportsProjectAccessOn, ...(options.assumeMembership ? { assumeMembership: options.assumeMembership } : {}), ...(options.assumeSimulation ? { assumeSimulation: options.assumeSimulation } : {}) },
       );
       if (projectDecision.sql === 'FALSE') return null;
       params.push(...projectDecision.params);
       // Amendment E1006 (§3.2 rule 6): whatever the Report's label says; the
       // restricted-link guard is still ANDed on.
       return `(${reportProjectCol} IS NOT NULL AND EXISTS (SELECT 1 FROM projects rpt_proj WHERE rpt_proj.id = ${reportProjectCol} AND (${projectDecision.sql}))${restrictedGuard})`;
+    };
+
+    const roleGrantGateSql = (principalIds: string[]): string => {
+      const base = roleGrantSql(principalIds);
+      if (base === 'FALSE') return 'FALSE';
+      if (resource.type !== 'task') return base;
+      return `(${base} AND ${roleGrantSelectionGateSql(nextParam(resource.type), resource.id, nextParam(principalIds))})`;
     };
 
     // AZ-A10 clause 4: a live, role-linked row landed on the acting or a
@@ -1362,17 +1633,25 @@ export class AuthorizationService {
 
     if (!chain) {
       // Account / legacy plane: the pre-S3 arms, unchanged in meaning.
-      addPrincipalArm(resource.accountOwner);
+      if (!shepherdOnlyTaskAct) {
+        addPrincipalArm(resource.accountOwner);
+      }
       if (resource.type !== 'task') addPrincipalArm(resource.owner);
+      if (actor.principalId) {
+        const e1252Arm = e1252DeletedOwnerArm(() => principalParam()!);
+        if (e1252Arm) addArm('owner', e1252Arm);
+      }
       // §5.1 / AZ-A12 clause 8: a Group tier is never evaluated on a PARENTED
       // acting identity (a legacy delegated identity reaches this plane).
       if (actor.principalId && !actor.delegation?.links?.[0]?.parentPrincipalId) {
-        for (const arm of groupOwnerArms(() => principalParam()!, actor.principalId)) addArm(arm.basis, arm.sql);
-        for (const arm of objectRoleArms(() => principalParam()!, actor.principalId)) addArm(arm.basis, arm.sql);
+        if (!shepherdOnlyTaskAct) {
+          for (const arm of groupOwnerArms(() => principalParam()!, actor.principalId)) addArm(arm.basis, arm.sql);
+          for (const arm of objectRoleArms(() => principalParam()!, actor.principalId)) addArm(arm.basis, arm.sql);
+        }
       }
-      if (actor.principalId) {
+      if (!shepherdOnlyTaskAct && actor.principalId) {
         for (const sql of authorityCore(actor.principalId)) addArm(coreBasis.get(sql)!, sql);
-        addArm('role-grant', roleGrantSql([actor.principalId]));
+        addArm('role-grant', roleGrantGateSql([actor.principalId]));
       }
       if (action === 'read') {
         const reportTaskGuard = computeReportRestrictedGuard(actor);
@@ -1380,7 +1659,8 @@ export class AuthorizationService {
         const projArm = projectReportReadArm(actor, reportTaskGuard);
         if (projArm) addArm('project-report-read', projArm);
       }
-      let outSql = arms.length > 0 ? `(${arms.join(' OR ')})` : 'FALSE';
+      let outSql = gated(arms.length > 0 ? `(${arms.join(' OR ')})` : 'FALSE');
+      for (const source of sources) source.sql = gated(source.sql);
       if (isReportsReaderActor(actor) && isReportResource(resource.type) && Boolean(resource.project) && reportsProjectAccessOn) {
         outSql = `(${outSql} AND ${resource.project} IS NULL)`;
         for (const source of sources) source.sql = `(${source.sql} AND ${resource.project} IS NULL)`;
@@ -1393,50 +1673,12 @@ export class AuthorizationService {
     // authority(Account), each side live. A NON-legacy delegated link with
     // no own_expression contributes FALSE — inheritance is never implicit
     // (AZ-24). The own-rule selector shapes mirror the profile rules.
-    const ownRuleSql = (rules: Array<{
-      resourceType: GrantResourceType;
-      // The ratified set, read from its one definition (RH-AZ.PROJ-b). This
-      // was a hand-copied three-literal union; `validateRules` has admitted
-      // four forms since card 95572530 and a copy cannot notice.
-      selectorForm: SelectorForm;
-      selectorIds: string[];
-      verbs: GrantVerb[];
-    }>): string[] => {
-      const parts: string[] = [];
-      for (const rule of rules) {
-        if (rule.resourceType !== resource.type) continue;
-        const verbMatches = rule.verbs.some((verb) => grantAllows(verb, action));
-        if (!verbMatches) continue;
-        // EXHAUSTIVE, AND THE DEFAULT ADMITS NOTHING (RH-AZ.PROJ-b).
-        //
-        // This was three branches with `all-except` as the trailing `else`.
-        // own() expressions are validated by `validateRules`, so the day a
-        // fourth form was added to `SELECTOR_FORMS` that `else` would have read
-        // `all-in-project` — a rule pinned to ONE project — as "everything
-        // EXCEPT those ids", inverting a narrowing into the broadest arm the
-        // cap can express. own() is the principal-level NARROWING tool; a form
-        // it does not recognise must contribute nothing, which is what an arm
-        // absent from the OR-list means.
-        if (rule.selectorForm === 'all-of-type') {
-          parts.push('TRUE');
-        } else if (rule.selectorForm === 'exact') {
-          parts.push(`${resource.id} = ANY(${nextParam(rule.selectorIds)}::uuid[])`);
-        } else if (rule.selectorForm === 'all-except') {
-          parts.push(`NOT (${resource.id} = ANY(${nextParam(rule.selectorIds)}::uuid[]))`);
-        } else if (rule.selectorForm === 'all-in-project') {
-          // Same shape as the seam's arm, on the same coordinate: absent, the
-          // rule admits nothing rather than everything.
-          if (resource.project) {
-            parts.push(`(${resource.project} IS NOT NULL AND ${resource.project} = ANY(${nextParam(rule.selectorIds)}::uuid[]))`);
-          }
-        }
-      }
-      return parts;
-    };
+    const ownRuleSql = (rules: DelegationOwnRule[]): string[] =>
+      this.ownRulesSql(rules, resource, action, nextParam);
 
     // The assigned-Connector arm skips only the Account's positive object
     // source. Every explicit delegated own() cap remains a final AND.
-    if (action === 'claim' && resource.type === 'task' && resource.assignedClaimEligible
+    if (!shepherdOnlyTaskAct && action === 'claim' && resource.type === 'task' && resource.assignedClaimEligible
       && resource.assignedClaimPrincipal && chain[0].kind === 'service'
       && actor.principalId) {
       const caps = chain.filter(link => link.parentPrincipalId).map(link => {
@@ -1486,7 +1728,7 @@ export class AuthorizationService {
         // Account side is the superset TRUE, while root itself remains
         // non-delegable (the child's scopes were already stripped) and the
         // owner-plane route gates still bind every mutation surface.
-        if (!actor.suppressAdministratorArm && ADMINISTRATOR_ROLES.has(String(link.role || '').toLowerCase())) {
+        if (!shepherdOnlyTaskAct && !actor.suppressAdministratorArm && ADMINISTRATOR_ROLES.has(String(link.role || '').toLowerCase())) {
           sides.push(chainLinkReportGuards ? `(TRUE${chainLinkReportGuards})` : 'TRUE');
           chainSources.push({ basis: 'account-administrator', sql: 'TRUE' });
           continue;
@@ -1509,29 +1751,37 @@ export class AuthorizationService {
         if (resource.type !== 'task') {
           const ownerArm = equalityLazy(resource.owner, link.principalId);
           if (ownerArm) { accountParts.push(ownerArm); chainSources.push({ basis: 'account-owner', sql: ownerArm }); }
+          const e1252Arm = e1252DeletedOwnerArm(() => nextParam(link.principalId));
+          if (e1252Arm) { accountParts.push(e1252Arm); chainSources.push({ basis: 'account-owner', sql: e1252Arm }); }
         }
-        const accountOwnerArm = equalityLazy(resource.accountOwner, link.principalId);
-        if (accountOwnerArm) { accountParts.push(accountOwnerArm); chainSources.push({ basis: 'account-owner', sql: accountOwnerArm }); }
+        if (!shepherdOnlyTaskAct) {
+          const accountOwnerArm = equalityLazy(resource.accountOwner, link.principalId);
+          if (accountOwnerArm) { accountParts.push(accountOwnerArm); chainSources.push({ basis: 'account-owner', sql: accountOwnerArm }); }
+        }
         // AZ-A12 clause 8: the Group-owner arm on the ACCOUNT link only, bound
         // to the Account's id (lazily, once per statement). Every delegated
         // own() cap below stays a final AND over it.
-        let accountGroupParam: string | null = null;
-        for (const arm of groupOwnerArms(() => accountGroupParam ?? (accountGroupParam = nextParam(link.principalId)), link.principalId)) {
-          accountParts.push(arm.sql);
-          chainSources.push({ basis: `account-${arm.basis}`, sql: arm.sql });
-        }
-        if (!link.kind || link.kind === 'human') {
-          for (const arm of objectRoleArms(() => accountGroupParam ?? (accountGroupParam = nextParam(link.principalId)), link.principalId)) {
+        if (!shepherdOnlyTaskAct) {
+          let accountGroupParam: string | null = null;
+          for (const arm of groupOwnerArms(() => accountGroupParam ?? (accountGroupParam = nextParam(link.principalId)), link.principalId)) {
             accountParts.push(arm.sql);
-            chainSources.push({ basis: arm.basis, sql: arm.sql });
+            chainSources.push({ basis: `account-${arm.basis}`, sql: arm.sql });
+          }
+          if (!link.kind || link.kind === 'human') {
+            for (const arm of objectRoleArms(() => accountGroupParam ?? (accountGroupParam = nextParam(link.principalId)), link.principalId)) {
+              accountParts.push(arm.sql);
+              chainSources.push({ basis: arm.basis, sql: arm.sql });
+            }
           }
         }
-        const accountCore = authorityCore(link.principalId);
-        accountParts.push(...accountCore);
-        chainSources.push(...accountCore.map(sql => ({ basis: coreBasis.get(sql)!, sql })));
-        const roleSource = roleGrantSql(chain.filter(item => item.parentPrincipalId && !item.syntheticOboLink).map(item => item.principalId));
-        accountParts.push(roleSource);
-        chainSources.push({ basis: 'role-grant', sql: roleSource });
+        if (!shepherdOnlyTaskAct) {
+          const accountCore = authorityCore(link.principalId);
+          accountParts.push(...accountCore);
+          chainSources.push(...accountCore.map(sql => ({ basis: coreBasis.get(sql)!, sql })));
+          const roleSource = roleGrantGateSql(chain.filter(item => item.parentPrincipalId && !item.syntheticOboLink).map(item => item.principalId));
+          accountParts.push(roleSource);
+          chainSources.push({ basis: 'role-grant', sql: roleSource });
+        }
         const accountReportActor: AuthorizationActor = {
           principalId: link.principalId,
           handle: actor.handle,
@@ -1582,6 +1832,8 @@ export class AuthorizationService {
           )
             ? `${resource.project} IS NULL`
             : 'TRUE';
+        } else if (shepherdOnlyTaskAct) {
+          capSql = 'FALSE';
         } else {
           const capParts = ownRuleSql(objects);
           const reportProjectCol = resource.project;
@@ -1629,7 +1881,7 @@ export class AuthorizationService {
           } else {
             capSql = capParts.length > 0 ? `(${capParts.join(' OR ')})`
               : (objects.length === 0 && link.kind === 'agent' && link.boundTaskId && !link.legacyIdentity
-                ? roleGrantSql([link.principalId]) : 'FALSE');
+                ? roleGrantGateSql([link.principalId]) : 'FALSE');
           }
         }
         sides.push(capSql);
@@ -1647,6 +1899,9 @@ export class AuthorizationService {
     // authority NEVER leaves its bound task — role arms included.
     if (chain[0].kind === 'agent' && action !== 'read' && resource.type === 'task') {
       if (!chain[0].boundTaskId) return { sql: 'FALSE', params: [] };
+      if (!chain[0].legacyIdentity && !boundTaskRoleAllows(chain[0].boundTaskRole, action)) {
+        return { sql: 'FALSE', params: [] };
+      }
       const bound = nextParam(chain[0].boundTaskId);
       sql = `(${sql} AND ${resource.id} = ${bound})`;
       for (const source of sources) source.sql = `(${source.sql} AND ${resource.id} = ${bound})`;
@@ -1675,8 +1930,446 @@ export class AuthorizationService {
       for (const source of sources) source.sql = `(${source.sql} AND ${venuePerimeterSql})`;
     }
 
+    sql = gated(sql);
+    for (const source of sources) source.sql = gated(source.sql);
     return { sql, params, ...(options.includeSources ? { sources } : {}) };
   }
+
+
+  /**
+   * Index-friendly CTE-backed Task read predicate for list/board/summary
+   * queries (card 0a0c9ef6). Semantically identical to
+   * `sqlCondition(actor, 'read', resource, paramOffset)` for `tasks t`, but
+   * precomputes group memberships, grants, access profile rules, object role
+   * grants, restricted phases, and project arms once in `MATERIALIZED` CTEs
+   * instead of running correlated SubPlans and 200k-row phase/project PK
+   * lookups per Task row.
+   */
+  taskReadListWithCtes(
+    actor: AuthorizationActor,
+    resource: AuthorizationSqlResource,
+    paramOffset = 1,
+  ): TaskReadCteDecision {
+    const baseFrom = 'tasks t';
+    if (resource.type !== 'task') {
+      const fallback = this.sqlCondition(actor, 'read', resource, paramOffset);
+      return { ctes: [], from: baseFrom, sql: fallback.sql, params: fallback.params };
+    }
+    if (!actor.authenticated) return { ctes: [], from: baseFrom, sql: 'FALSE', params: [] };
+    if (actor.scopes?.includes('root')) return { ctes: [], from: baseFrom, sql: 'TRUE', params: [] };
+    if (actionCeiling('read') > actingCeiling(actor)) return { ctes: [], from: baseFrom, sql: 'FALSE', params: [] };
+
+    const chain = actor.delegation?.links && actor.delegation.links.length > 1
+      && !actor.delegation.links[0].legacyIdentity ? actor.delegation.links : null;
+
+    if (!chain && !actor.suppressAdministratorArm
+      && ADMINISTRATOR_ROLES.has(String(actor.role || '').toLowerCase())) {
+      return { ctes: [], from: baseFrom, sql: 'TRUE', params: [] };
+    }
+
+    if (
+      chain && chain[0].syntheticOboLink === true
+      && Array.isArray(chain[0].venueProjectFilterIds)
+      && (chain[0].venueProjectFilterIds.length === 0 || !resource.project)
+    ) {
+      return { ctes: [], from: baseFrom, sql: 'FALSE', params: [] };
+    }
+
+    const {
+      id: idCol,
+      owner: claimantCol,
+      intendedAssignee: intendedCol,
+      shepherd: shepherdCol,
+      verifier: verifierCol,
+      creator: creatorCol,
+      visibility: visCol,
+      project: projCol,
+      phase: phaseCol,
+      taskRestrictedAccess: taskRestrCol,
+      directAccountOwner: directAccOwnerCol,
+      projectOwner: projOwnerCol,
+    } = resource;
+
+    const params: unknown[] = [];
+    const nextParam = (value: unknown): string => {
+      params.push(value);
+      return `$${paramOffset + params.length - 1}`;
+    };
+
+    const readVerbs = (['read', 'write', 'use', 'invoke', 'admin'] as GrantVerb[])
+      .filter((verb) => grantAllows(verb, 'read'));
+    const projVerbs = (['read', 'write', 'admin'] as GrantVerb[])
+      .filter((verb) => inheritedProjectGrantAllows(verb, 'read'));
+    const objRoles = allowedRolesForAction('read');
+    const inhRoles = inheritedRolesForAction('read');
+
+    let actingParamMemo: string | null = null;
+    const actingParam = (): string | null => {
+      if (!actor.principalId) return null;
+      if (!actingParamMemo) actingParamMemo = nextParam(actor.principalId);
+      return actingParamMemo;
+    };
+
+    const actingArms: string[] = [];
+    const actingLink = actor.delegation?.links?.[0];
+    if (actor.principalId) {
+      if (claimantCol) actingArms.push(`${claimantCol} = ${actingParam()!}`);
+      if (!chain && intendedCol && claimantCol) {
+        actingArms.push(`(${intendedCol} = ${actingParam()!} AND ${claimantCol} IS NULL)`);
+      }
+      if (shepherdCol) {
+        const shepherdEq = `${shepherdCol} = ${actingParam()!}`;
+        actingArms.push(`(${shepherdEq} AND ${selectionArmSqlByExpr(idCol, 'shepherd', shepherdCol)})`);
+        if (actingLink?.kind === 'agent' && !actingLink.legacyIdentity && actingLink.boundTaskRole === 'shepherd') {
+          const armSql = shepherdAgentArmSql(idCol, `${actingParam()!}::uuid`);
+          actingArms.push(`(${armSql} AND ${boundTaskSelectionArmSql(`${actingParam()!}::uuid`, 'shepherd')})`);
+        }
+      }
+      if (verifierCol) {
+        const verifierEq = `${verifierCol} = ${actingParam()!}`;
+        actingArms.push(`(${verifierEq} AND ${selectionArmSqlByExpr(idCol, 'verifier', verifierCol)})`);
+      }
+      if (resource.verificationNone && actingLink?.kind === 'agent' && !actingLink.legacyIdentity) {
+        const agentSql = verifierAgentArmSql(idCol, `${actingParam()!}::uuid`);
+        actingArms.push(verifierCol
+          ? `(${agentSql} AND ${boundTaskSelectionArmSql(`${actingParam()!}::uuid`, 'verifier')})`
+          : agentSql);
+      }
+      if (creatorCol) actingArms.push(`${creatorCol} = ${actingParam()!}`);
+      if (actingLink?.kind === 'agent' && actingLink.boundTaskId && !actingLink.legacyIdentity) {
+        actingArms.push(`${idCol} = ${nextParam(actingLink.boundTaskId)}`);
+      }
+    }
+
+    const ctes: string[] = [];
+    const buildAccountSide = (
+      acctId: string | null,
+      includeGroupOwner: boolean,
+      includeObjectRole: boolean,
+      roleGrantIds: string[],
+    ): string => {
+      if (!acctId) {
+        ctes.push(`_tr_restricted_phases(id) AS MATERIALIZED (SELECT ph.id FROM phases ph WHERE ph.restricted_access = TRUE)`);
+        ctes.push(`_tr_public_projects(id) AS MATERIALIZED (SELECT p.id FROM projects p WHERE p.status = 'active' AND p.visibility IN ('public', 'shared', 'default'))`);
+        const visParts: string[] = [];
+        if (visCol) visParts.push(`${visCol} IN ('public', 'shared', 'default')`);
+        if (projCol && taskRestrCol && phaseCol) {
+          visParts.push(`(${projCol} IS NOT NULL AND NOT ${taskRestrCol} AND (${phaseCol} IS NULL OR ${phaseCol} NOT IN (SELECT _rp.id FROM _tr_restricted_phases _rp)) AND ${projCol} IN (SELECT _pp.id FROM _tr_public_projects _pp))`);
+        }
+        return visParts.length > 0 ? `(${visParts.join(' OR ')})` : 'FALSE';
+      }
+
+      const acctParam = (!chain && actor.principalId === acctId) ? actingParam()! : nextParam(acctId);
+      const readVerbsParam = nextParam(readVerbs);
+      const projVerbsParam = nextParam(projVerbs);
+
+      ctes.push(`_tr_member_groups AS MATERIALIZED (${grantService.activeMemberGroupIdsSql(acctParam)})`);
+      if (includeGroupOwner) {
+        ctes.push(`_tr_use_groups AS MATERIALIZED (${groupOwnerCteGroupIdsSql(acctParam, 'use')})`);
+        ctes.push(`_tr_edit_groups AS MATERIALIZED (${groupOwnerCteGroupIdsSql(acctParam, 'edit')})`);
+      }
+      if (includeObjectRole && objRoles.length > 0) {
+        ctes.push(`_tr_human_ok AS MATERIALIZED (SELECT ${activeHumanPrincipalSql(acctParam)} AS ok)`);
+      }
+      ctes.push(`_tr_restricted_phases(id) AS MATERIALIZED (SELECT ph.id FROM phases ph WHERE ph.restricted_access = TRUE)`);
+      ctes.push(`_tr_active_projects(id) AS MATERIALIZED (SELECT p.id FROM projects p WHERE p.status = 'active')`);
+      if (projOwnerCol) {
+        ctes.push(`_tr_acct_owned_projects(id) AS MATERIALIZED (SELECT p.id FROM projects p WHERE ${projOwnerCol} = ${acctParam})`);
+        if (includeGroupOwner) {
+          ctes.push(`_tr_group_owned_projects(id) AS MATERIALIZED (SELECT p.id FROM projects p WHERE ${projOwnerCol} IN (SELECT _ug.id FROM _tr_use_groups _ug))`);
+          ctes.push(`_tr_steward_owned_projects(id) AS MATERIALIZED (SELECT p.id FROM projects p WHERE ${projOwnerCol} IN (SELECT _eg.id FROM _tr_edit_groups _eg))`);
+        }
+      }
+
+      const unrestrictedProjArms: string[] = ["p.visibility IN ('public', 'shared', 'default')"];
+      if (includeGroupOwner && projOwnerCol) {
+        unrestrictedProjArms.push(`${projOwnerCol} IN (SELECT _ug.id FROM _tr_use_groups _ug)`);
+      }
+      if (projVerbs.length > 0) {
+        unrestrictedProjArms.push(`p.id IN (${grantService.activeGrantExactIdsSql({
+          principalParam: acctParam,
+          resourceType: 'project',
+          verbsParam: projVerbsParam,
+          memberGroupsCte: '_tr_member_groups',
+        })})`);
+      }
+      if (includeObjectRole && inhRoles.length > 0) {
+        const inhRolesSql = `ARRAY[${inhRoles.map((r) => `'${r}'`).join(', ')}]::text[]`;
+        unrestrictedProjArms.push(`((SELECT ok FROM _tr_human_ok) AND p.id IN (${activeObjectRoleObjectIdsSql({
+          objectType: 'project',
+          accountParam: acctParam,
+          rolesSql: inhRolesSql,
+          activeGroupsCte: includeGroupOwner ? '_tr_use_groups' : undefined,
+        })}))`);
+      }
+      ctes.push(`_tr_unrestricted_projects(id) AS MATERIALIZED (SELECT p.id FROM projects p WHERE p.status = 'active' AND (${unrestrictedProjArms.join(' OR ')}))`);
+
+      const wildcardGrantSql = readVerbs.length > 0
+        ? grantService.activeGrantWildcardExistsSql({
+          principalParam: acctParam,
+          resourceType: 'task',
+          verbsParam: readVerbsParam,
+          excludeRoleRows: true,
+          memberGroupsCte: '_tr_member_groups',
+        })
+        : 'FALSE';
+      const allOfTypeProfileSql = readVerbs.length > 0
+        ? `EXISTS (${accessProfileService.activeProfileRuleQuery({
+          principalParam: acctParam,
+          resourceType: 'task',
+          verbsParam: readVerbsParam,
+          selectorForm: 'all-of-type',
+          memberGroupsCte: '_tr_member_groups',
+        })})`
+        : 'FALSE';
+      ctes.push(`_tr_global_task_ok AS MATERIALIZED (SELECT (${wildcardGrantSql} OR ${allOfTypeProfileSql}) AS ok)`);
+
+      const directTaskQueries: string[] = [];
+      if (readVerbs.length > 0) {
+        directTaskQueries.push(grantService.activeGrantExactIdsSql({
+          principalParam: acctParam,
+          resourceType: 'task',
+          verbsParam: readVerbsParam,
+          excludeRoleRows: true,
+          memberGroupsCte: '_tr_member_groups',
+        }));
+        directTaskQueries.push(accessProfileService.activeProfileRuleQuery({
+          principalParam: acctParam,
+          resourceType: 'task',
+          verbsParam: readVerbsParam,
+          selectorForm: 'exact',
+          memberGroupsCte: '_tr_member_groups',
+        }));
+      }
+      if (includeObjectRole && objRoles.length > 0) {
+        const objRolesSql = `ARRAY[${objRoles.map((r) => `'${r}'`).join(', ')}]::text[]`;
+        directTaskQueries.push(`SELECT org_t.id FROM (${activeObjectRoleObjectIdsSql({
+          objectType: 'task',
+          accountParam: acctParam,
+          rolesSql: objRolesSql,
+          activeGroupsCte: includeGroupOwner ? '_tr_use_groups' : undefined,
+        })}) org_t(id) WHERE (SELECT ok FROM _tr_human_ok)`);
+      }
+      if (roleGrantIds.length > 0 && readVerbs.length > 0) {
+        const rgParam = nextParam(roleGrantIds);
+        directTaskQueries.push(grantService.activeRoleLinkedTaskIdsSql(rgParam, readVerbsParam));
+      }
+      ctes.push(`_tr_direct_task_ids(id) AS MATERIALIZED (${directTaskQueries.length > 0 ? directTaskQueries.join(' UNION ') : 'SELECT NULL::uuid AS id WHERE FALSE'})`);
+
+      if (readVerbs.length > 0) {
+        ctes.push(`_tr_profile_projects(id) AS MATERIALIZED (SELECT DISTINCT id FROM (${accessProfileService.activeProfileRuleQuery({
+          principalParam: acctParam,
+          resourceType: 'task',
+          verbsParam: readVerbsParam,
+          selectorForm: 'all-in-project',
+          memberGroupsCte: '_tr_member_groups',
+        })}) pp)`);
+        ctes.push(`_tr_all_except_rules AS MATERIALIZED (${accessProfileService.activeProfileRuleQuery({
+          principalParam: acctParam,
+          resourceType: 'task',
+          verbsParam: readVerbsParam,
+          selectorForm: 'all-except',
+          memberGroupsCte: '_tr_member_groups',
+        })})`);
+      } else {
+        ctes.push(`_tr_profile_projects(id) AS MATERIALIZED (SELECT NULL::uuid AS id WHERE FALSE)`);
+        ctes.push(`_tr_all_except_rules AS MATERIALIZED (SELECT NULL::uuid[] AS selector_ids WHERE FALSE)`);
+      }
+
+      if (includeObjectRole && inhRoles.length > 0) {
+        const inhRolesSql = `ARRAY[${inhRoles.map((r) => `'${r}'`).join(', ')}]::text[]`;
+        ctes.push(`_tr_role_phases(id) AS MATERIALIZED (${activeObjectRoleObjectIdsSql({
+          objectType: 'phase',
+          accountParam: acctParam,
+          rolesSql: inhRolesSql,
+          activeGroupsCte: includeGroupOwner ? '_tr_use_groups' : undefined,
+        })})`);
+      }
+
+      const acctArms: string[] = ['(SELECT ok FROM _tr_global_task_ok)'];
+      if (directAccOwnerCol && projCol && projOwnerCol) {
+        acctArms.push(`${directAccOwnerCol} = ${acctParam}`);
+        acctArms.push(`(${directAccOwnerCol} IS NULL AND ${projCol} IN (SELECT _aop.id FROM _tr_acct_owned_projects _aop))`);
+        if (includeGroupOwner) {
+          acctArms.push(`${directAccOwnerCol} IN (SELECT _eg.id FROM _tr_edit_groups _eg)`);
+          acctArms.push(`(${directAccOwnerCol} IS NULL AND ${projCol} IN (SELECT _sop.id FROM _tr_steward_owned_projects _sop))`);
+          if (taskRestrCol && phaseCol) {
+            acctArms.push(`(NOT ${taskRestrCol} AND (${phaseCol} IS NULL OR ${phaseCol} NOT IN (SELECT _rp.id FROM _tr_restricted_phases _rp)) AND (${directAccOwnerCol} IN (SELECT _ug.id FROM _tr_use_groups _ug) OR (${directAccOwnerCol} IS NULL AND ${projCol} IN (SELECT _gop.id FROM _tr_group_owned_projects _gop))))`);
+          }
+        }
+      }
+      acctArms.push(`${idCol} IN (SELECT _dt.id FROM _tr_direct_task_ids _dt)`);
+      if (projCol) {
+        acctArms.push(`(${projCol} IS NOT NULL AND ${projCol} IN (SELECT _prp.id FROM _tr_profile_projects _prp))`);
+      }
+      acctArms.push(`EXISTS (SELECT 1 FROM _tr_all_except_rules exc WHERE NOT (${idCol} = ANY(COALESCE(exc.selector_ids, ARRAY[]::uuid[]))))`);
+      if (visCol) {
+        acctArms.push(`${visCol} IN ('public', 'shared', 'default')`);
+      }
+      if (projCol && taskRestrCol && phaseCol) {
+        acctArms.push(`(${projCol} IS NOT NULL AND NOT ${taskRestrCol} AND (${phaseCol} IS NULL OR ${phaseCol} NOT IN (SELECT _rp.id FROM _tr_restricted_phases _rp)) AND ${projCol} IN (SELECT _up.id FROM _tr_unrestricted_projects _up))`);
+        if (includeObjectRole && inhRoles.length > 0) {
+          acctArms.push(`((SELECT ok FROM _tr_human_ok) AND ${projCol} IS NOT NULL AND ${projCol} IN (SELECT _ap.id FROM _tr_active_projects _ap) AND NOT ${taskRestrCol} AND ${phaseCol} IN (SELECT _rp.id FROM _tr_restricted_phases _rp) AND ${phaseCol} IN (SELECT _rph.id FROM _tr_role_phases _rph))`);
+        }
+      }
+      return `(${acctArms.join(' OR ')})`;
+    };
+
+    if (!chain) {
+      const includeGroup = Boolean(actor.principalId && !actor.delegation?.links?.[0]?.parentPrincipalId);
+      const includeObjRole = includeGroup && isObjectRoleSharingEnabled();
+      const accountSql = buildAccountSide(
+        actor.principalId,
+        includeGroup,
+        includeObjRole,
+        actor.principalId ? [actor.principalId] : [],
+      );
+      const allArms = [...actingArms, accountSql];
+      return { ctes, from: baseFrom, sql: `(${allArms.join(' OR ')})`, params };
+    }
+
+    const sides: string[] = [];
+    const roleGrantIds = chain.filter((item) => item.parentPrincipalId && !item.syntheticOboLink).map((item) => item.principalId);
+    for (const link of chain) {
+      if (!link.parentPrincipalId) {
+        if (!actor.suppressAdministratorArm && ADMINISTRATOR_ROLES.has(String(link.role || '').toLowerCase())) {
+          sides.push('TRUE');
+        } else {
+          const objRoleOk = (!link.kind || link.kind === 'human') && isObjectRoleSharingEnabled();
+          sides.push(buildAccountSide(link.principalId, true, objRoleOk, roleGrantIds));
+        }
+      } else {
+        const own = link.ownExpression;
+        if (!own) {
+          sides.push('FALSE');
+          continue;
+        }
+        const objects = ownObjectsFor(link) ?? [];
+        if (objects === 'parent') {
+          sides.push('TRUE');
+        } else {
+          const capParts = this.ownRulesSql(objects, resource, 'read', nextParam);
+          if (capParts.length > 0) {
+            sides.push(`(${capParts.join(' OR ')})`);
+          } else if (objects.length === 0 && link.kind === 'agent' && link.boundTaskId && !link.legacyIdentity) {
+            const rgParam = nextParam([link.principalId]);
+            const rgVerbsParam = nextParam(readVerbs);
+            sides.push(grantService.activeRoleLinkedTaskExistsSql(rgParam, idCol, rgVerbsParam));
+          } else {
+            sides.push('FALSE');
+          }
+        }
+      }
+    }
+
+    const chainSql = `(${sides.join(' AND ')})`;
+    let sql = `(${[...actingArms, chainSql].join(' OR ')})`;
+    if (chain[0].syntheticOboLink === true && Array.isArray(chain[0].venueProjectFilterIds)) {
+      const filterParam = nextParam(chain[0].venueProjectFilterIds);
+      sql = `(${sql} AND (${projCol!} IS NOT NULL AND ${projCol!} = ANY(${filterParam}::uuid[])))`;
+    }
+    return { ctes, from: baseFrom, sql, params };
+  }
+
+  private ownRulesSql(
+    rules: Array<{
+      resourceType: GrantResourceType;
+      selectorForm: SelectorForm;
+      selectorIds: string[];
+      verbs: GrantVerb[];
+    }>,
+    resource: AuthorizationSqlResource,
+    action: AuthorizationAction,
+    nextParam: (value: unknown) => string,
+  ): string[] {
+    const parts: string[] = [];
+    for (const rule of rules) {
+      if (rule.resourceType !== resource.type) continue;
+      if (!rule.verbs.some((verb) => grantAllows(verb, action))) continue;
+      if (rule.selectorForm === 'all-of-type') {
+        parts.push('TRUE');
+      } else if (rule.selectorForm === 'exact') {
+        parts.push(`${resource.id} = ANY(${nextParam(rule.selectorIds)}::uuid[])`);
+      } else if (rule.selectorForm === 'all-except') {
+        parts.push(`NOT (${resource.id} = ANY(${nextParam(rule.selectorIds)}::uuid[]))`);
+      } else if (rule.selectorForm === 'all-in-project') {
+        if (resource.project) {
+          parts.push(`(${resource.project} IS NOT NULL AND ${resource.project} = ANY(${nextParam(rule.selectorIds)}::uuid[]))`);
+        }
+      }
+    }
+    return parts;
+  }
+
+  /**
+   * Owner ruling E1375 ("Owner and admins"): SQL predicate deciding who may
+   * restore a soft-deleted Report — the Report's author, account owner, the
+   * Account behind a Connector or Agent author (E1252), or an administrator —
+   * subject to every delegated link's own() write cap.
+   */
+  reportRestoreCondition(
+    actor: AuthorizationActor,
+    resource: AuthorizationSqlResource,
+    paramOffset = 1,
+  ): { sql: string; params: unknown[] } {
+    if (!actor.authenticated || !isReportResource(resource.type)) return { sql: 'FALSE', params: [] };
+    const chain = actor.delegation?.links?.length ? actor.delegation.links : null;
+    const params: unknown[] = [];
+    const nextParam = (value: unknown): string => {
+      params.push(value);
+      return `$${paramOffset + params.length - 1}`;
+    };
+    const ownerOrAccountSql = (principalId: string): string => {
+      const param = nextParam(principalId);
+      const arms: string[] = [];
+      if (resource.owner) arms.push(`${resource.owner} = ${param}`);
+      if (resource.accountOwner) arms.push(`${resource.accountOwner} = ${param}`);
+      if (resource.owner) arms.push(`${resource.owner} IN (${accountSubtreeSql(param)})`);
+      return arms.length > 0 ? `(${arms.join(' OR ')})` : 'FALSE';
+    };
+
+    if (!chain) {
+      if (!actor.principalId) return { sql: 'FALSE', params: [] };
+      if (!actor.suppressAdministratorArm && ADMINISTRATOR_ROLES.has(String(actor.role || '').toLowerCase())) {
+        return { sql: 'TRUE', params: [] };
+      }
+      return { sql: ownerOrAccountSql(actor.principalId), params };
+    }
+
+    if (chain[0].kind === 'agent' && !chain[0].legacyIdentity && !boundTaskRoleAllows(chain[0].boundTaskRole, 'write')) {
+      return { sql: 'FALSE', params: [] };
+    }
+    const accountLink = chain[chain.length - 1];
+    if (accountLink.parentPrincipalId) return { sql: 'FALSE', params: [] };
+
+    const sides: string[] = [];
+    if (!actor.suppressAdministratorArm && ADMINISTRATOR_ROLES.has(String(accountLink.role || '').toLowerCase())) {
+      sides.push('TRUE');
+    } else {
+      sides.push(ownerOrAccountSql(accountLink.principalId));
+    }
+    for (const link of chain) {
+      if (!link.parentPrincipalId) continue;
+      if (!link.legacyIdentity && !link.ownExpression) {
+        sides.push('FALSE');
+        continue;
+      }
+      if (!link.ownExpression) continue;
+      if (link.ownExpression.scopes !== 'parent' && !link.ownExpression.scopes.includes('reports:write')) {
+        sides.push('FALSE');
+        continue;
+      }
+      const objects = ownObjectsFor(link) ?? [];
+      if (objects === 'parent') {
+        sides.push('TRUE');
+      } else {
+        const capParts = this.ownRulesSql(objects, resource, 'write', nextParam);
+        sides.push(capParts.length > 0 ? `(${capParts.join(' OR ')})` : 'FALSE');
+      }
+    }
+    return { sql: `(${sides.join(' AND ')})`, params };
+  }
+
   isReportsProjectAccessEnabled(method?: ReportsProjectAccessMethod): boolean {
     return isReportsProjectAccessEnabled(method);
   }

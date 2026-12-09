@@ -1,5 +1,5 @@
 import React from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { TaskLink } from '../../types/task';
 import { Brain, FileText, Folder, GitBranch, Link2, MessageSquare, Wrench } from 'lucide-react';
 import './TaskLinks.css';
@@ -34,32 +34,9 @@ function isExternalUrl(url: string): boolean {
 }
 
 export const TaskLinks: React.FC<TaskLinksProps> = ({ links, compact = false }) => {
-  const navigate = useNavigate();
-
   if (!links || links.length === 0) return null;
 
   const displayLinks = compact ? links.slice(0, 3) : links;
-
-  const handleLinkClick = (e: React.MouseEvent, link: TaskLink) => {
-    e.stopPropagation();
-    e.preventDefault();
-
-    if (isExternalUrl(link.url)) {
-      window.open(link.url, '_blank', 'noopener,noreferrer');
-      return;
-    }
-
-    const reportMatch = link.url.match(/(?:^|\/)(?:dashboard\/)?reports\/([0-9a-f-]+)$/i);
-    if (link.type === 'report' || reportMatch) {
-      const reportId = reportMatch?.[1] || link.url.replace(/^.*\//, '');
-      navigate(`/reports/${reportId}`);
-      return;
-    }
-
-    // P1.3 (F11): workspace file paths are no longer viewable from the board
-    // (the /workspace read routes were board-side observation of harness-local
-    // files). Non-URL link values render as plain labels.
-  };
 
   return (
     <div className={`task-links ${compact ? 'task-links-compact' : ''}`}>
@@ -67,21 +44,53 @@ export const TaskLinks: React.FC<TaskLinksProps> = ({ links, compact = false }) 
         <Link2 size={16} aria-hidden="true" /> Links
       </div>
       <div className="task-links-list">
-        {displayLinks.map((link, i) => (
-          <a
-            key={i}
-            href={isExternalUrl(link.url) ? link.url : '#'}
-            className="task-link-item"
-            title={link.title}
-            onClick={(e) => handleLinkClick(e, link)}
-          >
-            <span className="task-link-icon">
-              {link.icon || LINK_ICONS[link.type] || <FileText size={16} />}
+        {displayLinks.map((link, i) => {
+          const content = (
+            <>
+              <span className="task-link-icon">
+                {link.icon || LINK_ICONS[link.type] || <FileText size={16} />}
+              </span>
+              <span className="task-link-title">{link.title}</span>
+              <span className="task-link-type">{LINK_LABELS[link.type] || link.type}</span>
+            </>
+          );
+          if (isExternalUrl(link.url)) {
+            return (
+              <a
+                key={i}
+                href={link.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="task-link-item"
+                title={link.title}
+                onClick={(e) => e.stopPropagation()}
+              >
+                {content}
+              </a>
+            );
+          }
+          const reportMatch = link.url.match(/(?:^|\/)(?:dashboard\/)?reports\/([0-9a-f-]+)$/i);
+          if (link.type === 'report' || reportMatch) {
+            const reportId = reportMatch?.[1] || link.url.replace(/^.*\//, '');
+            return (
+              <Link
+                key={i}
+                to={`/reports/${reportId}`}
+                className="task-link-item"
+                title={link.title}
+                onClick={(e) => e.stopPropagation()}
+              >
+                {content}
+              </Link>
+            );
+          }
+          // P1.3 (F11): non-URL workspace file paths render as plain labels.
+          return (
+            <span key={i} className="task-link-item" title={link.title}>
+              {content}
             </span>
-            <span className="task-link-title">{link.title}</span>
-            <span className="task-link-type">{LINK_LABELS[link.type] || link.type}</span>
-          </a>
-        ))}
+          );
+        })}
         {compact && links.length > 3 && (
           <span className="task-links-more">+{links.length - 3} more</span>
         )}

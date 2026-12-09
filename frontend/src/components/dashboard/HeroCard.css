@@ -6,11 +6,11 @@
   position: relative;
   background: linear-gradient(
     135deg,
-    var(--status-info-soft) 0%,
+    var(--accent-soft) 0%,
     var(--accent-soft) 50%,
     var(--accent-soft) 100%
   );
-  color: var(--text-on-fill);
+  color: var(--text-primary);
   border: 2px solid var(--border-default);
   border-radius: var(--radius-xl);
   padding: var(--space-6) var(--space-8);
@@ -24,7 +24,7 @@
 .hero-card:hover {
   border-color: var(--border-strong);
   box-shadow: var(--shadow-3),
-    0 0 40px var(--status-info-soft);
+    0 0 40px var(--accent-soft);
 }
 
 .hero-card-bg-gradient {
@@ -32,7 +32,7 @@
   inset: 0;
   background: linear-gradient(
     135deg,
-    var(--status-info) 0%,
+    var(--accent-color) 0%,
     var(--accent-active) 50%,
     var(--accent-active) 100%
   );
@@ -67,7 +67,7 @@
   line-height: var(--leading-tight);
   background: linear-gradient(
     135deg,
-    var(--status-info) 0%,
+    var(--text-accent) 0%,
     var(--accent-hover) 50%,
     var(--accent-hover) 100%
   );
@@ -118,7 +118,7 @@
   border-color: var(--border-strong);
   transform: translateY(-4px) scale(1.02);
   box-shadow: var(--shadow-2),
-    0 0 20px var(--status-info-soft);
+    0 0 20px var(--accent-soft);
 }
 
 .hero-card .hero-action-btn:active{

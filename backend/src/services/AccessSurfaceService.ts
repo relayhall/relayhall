@@ -258,6 +258,51 @@ export const UNGOVERNED_ROOT_FAMILIES: ReadonlyArray<{ family: string; reason: s
     reason:
       'F8 Messaging Gateway border (E743 / E944): raising or widening a room disclosure clearance ceiling is an owner-plane root login-session act with step-up (GW4); declared ungoverned rather than surfaced so no Access bundle can raise room clearances.',
   },
+  {
+    family: 'POST /gateway/audiences',
+    reason:
+      'F8 Messaging Gateway completion v1.1 (E1116, GW7): binding a gateway OBO broker audience entitlement is an owner-plane root login-session act with step-up; declared ungoverned rather than surfaced.',
+  },
+  {
+    family: 'DELETE /gateway/audiences/:id',
+    reason:
+      'F8 Messaging Gateway completion v1.1 (E1116, GW7b): revoking a gateway OBO broker audience entitlement and cascade-revoking active OBO tokens is an owner-plane root login-session act with step-up; declared ungoverned rather than surfaced.',
+  },
+  {
+    family: 'POST /gateway/venues/:id/watchdog-override',
+    reason:
+      'F8 Messaging Gateway completion v1.1 (E1116, Q2 B / GW8): overriding or clearing a degraded venue watchdog circuit breaker is an owner-plane root login-session act with step-up; declared ungoverned rather than surfaced.',
+  },
+  {
+    family: 'POST /gateway/dead-letters/:id/replay',
+    reason:
+      'F8 Messaging Gateway completion v1.1 (E1116, Q3 A): replaying an outbound webhook dead-letter entry is an owner-plane root login-session act with step-up; declared ungoverned rather than surfaced.',
+  },
+  {
+    family: 'DELETE /appearance/assets/:kind',
+    reason:
+      'E1534 Enterprise Appearance v2: clearing uploaded custom font assets stays a root login-session act outside settings.appearance Access bundles so delegated appearance editors cannot strip enterprise typography assets.',
+  },
+  {
+    family: 'PUT /appearance/custom-css',
+    reason:
+      'E1534 Enterprise Appearance v2: saving arbitrary dashboard custom CSS is a root login-session + step-up act kept ungoverned so no settings.appearance Access bundle can inject custom styling into the operator UI.',
+  },
+  {
+    family: 'DELETE /appearance/custom-css',
+    reason:
+      'E1534 Enterprise Appearance v2: clearing deployment custom CSS is paired with PUT /appearance/custom-css and stays strictly root-login-session-only outside settings.appearance Access bundles.',
+  },
+  {
+    family: 'PUT /appearance/custom-js',
+    reason:
+      'E1534 Enterprise Appearance v2: saving deployment custom JavaScript requires env-flag opt-in plus root login-session + step-up and stays strictly ungoverned rather than delegatable through any Access bundle.',
+  },
+  {
+    family: 'DELETE /appearance/custom-js',
+    reason:
+      'E1534 Enterprise Appearance v2: clearing deployment custom JavaScript is paired with PUT /appearance/custom-js and stays strictly root-login-session-only outside settings.appearance Access bundles.',
+  },
 ];
 
 interface SurfaceRow {

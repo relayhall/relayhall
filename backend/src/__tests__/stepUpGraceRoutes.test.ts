@@ -199,6 +199,8 @@ describe('POST /auth/step-up/collect — a batch sign-in', () => {
     expect(reply.body.batch.map((b: any) => b.approvalId)).toEqual([APPROVAL_A, APPROVAL_B]);
     expect(mintBatch).toHaveBeenCalledWith(expect.objectContaining({
       principalId: ACCOUNT_ID, sessionId: SESSION_ID, method: 'oidc', authenticatedAt: '2026-11-22 21:00:00.123456+00',
+      // E1425 (design v0.2 D3, migration 233): each token of the sign-in carries the manifest it was bound to.
+      manifestHash: manifestHashOf(MANIFEST),
     }));
     expect(stepUpMint).not.toHaveBeenCalled();
   });

@@ -117,6 +117,16 @@ test('each real batch asks its own step-up bound to its id-set hash and sends on
   expect(onFinished).toHaveBeenCalledTimes(1);
 });
 
+test('cs3: fails cleanly when bulk-revoke echoes a mismatched idSetHash on commit', async () => {
+  realReplies = [
+    { status: 200, body: { success: true, removed: 0, rolledBack: false, idSetHash: 'hash-mismatch', results: [] } },
+  ];
+  await checkView();
+  fireEvent.click(screen.getByRole('button', { name: 'Revoke batch 1 of 2 (50 grants)' }));
+  await confirmInDialog();
+  expect(await screen.findByRole('alert')).toHaveTextContent('The revoked grant set hash did not match the confirmation.');
+});
+
 test('a rolled-back batch says so, and a failed batch stops with no automatic retry', async () => {
   realReplies = [
     { status: 200, body: { success: true, removed: 0, rolledBack: true, results: [] } },

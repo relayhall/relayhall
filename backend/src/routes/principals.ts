@@ -33,6 +33,7 @@ import { homeGroupService, HomeGroupError } from '../services/HomeGroupService';
 import { sendApiError } from '../utils/apiErrors';
 import { RequestFaultError } from '../utils/httpErrors';
 import { delegableScopes, delegableScopesForCaller } from '../utils/identityScopes';
+import { credentialKeysRefusal, CREDENTIAL_KEYS_NOT_CONFIGURED } from '../utils/credentialKeysRefusal';
 import { AGENT_EXCLUDED_SCOPES } from '../services/AgentMintService';
 import { localAdministratorHandle } from '../config/localAdministrator';
 import { logCaughtFailure } from '../utils/secretSafeLog';
@@ -52,8 +53,14 @@ import { ROOT_SCOPE } from '../utils/scopeMap';
 import { roleCatalogue } from '../utils/roleCatalogue';
 import { lensesFor } from '../utils/lenses';
 import { groupStewardService } from '../services/GroupStewardService';
+import { groupService } from '../services/GroupService';
 import { stepUpService, StepUpError, stepUpChallengeBody } from '../services/StepUpService';
 import { authorityEditExecutor, MainAppointmentError } from '../services/AuthorityEditExecutor';
+import { pluginAdministratorStanding } from './pluginAdmin';
+import { QuotaOverrideError, quotaOverrideService } from '../services/QuotaOverrideService';
+import { quotaViewerOf } from '../utils/quotaViewer';
+import { serviceRegistry } from '../services/ServiceRegistry';
+import { sendServiceError } from './services';
 
 /** Authority of the calling identity — see utils/credentialAuthority.
  * Exported for the Access Explorer's directory projection (card 1e56dbef),
@@ -662,6 +669,13 @@ router.get('/me', async (req: AuthRequest, res: Response): Promise<void> => {
     // field naming what a caller may delegate must be empty when the answer is
     // nothing — see `utils/identityScopes.delegableScopesForCaller`.
     delegableScopes: req.authMethod === 'gateway_obo' ? [] : delegableScopesForCaller(req.authMethod, req.scopes),
+    // E1191 (R-10): "does this session administer plugins?", answered with the
+    // SAME predicate `GET /plugin-admin` applies (`pluginAdministratorStanding`),
+    // so the dashboard no longer has to ask that route on every load and log a
+    // red 403 for every member. It grants nothing: every /plugin-admin route
+    // still decides for itself. A board without this field leaves the
+    // dashboard on its old probe.
+    pluginAdministrator: pluginAdministratorStanding(req).ok,
   });
 });
 
@@ -1164,6 +1178,350 @@ router.patch('/me/connectors/:id', async (req: AuthRequest, res: Response): Prom
   }
 });
 
+/**
+ * POST /principals/me/connectors/:id/credentials — mint a new credential on
+ * one of the caller's own active, direct Connectors (login session only).
+ */
+/**
+ * PATCH /principals/me/connectors/:id/device -- set or clear advisory deviceName
+ * or shareOsHostname toggle on the caller's own active, direct Connector (4.4).
+ */
+router.patch('/me/connectors/:id/device', async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!isStoredLoginSessionKind(req.authMethod) || !req.sessionId || !req.principal
+    || req.principal.kind !== 'human' || req.principal.parentPrincipalId) {
+    refuseHumanAct(req, res, 'CN1', {
+      status: 403,
+      code: 'OWNER_SESSION_REQUIRED',
+      error: 'A current stored login session of the owning human Account is required to update Connector device settings',
+    });
+    return;
+  }
+  if (!PRINCIPAL_ID_PATTERN.test(req.params.id)) {
+    sendApiError(res, 400, 'INVALID_PRINCIPAL_ID', 'connector id must be a full UUID');
+    return;
+  }
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    sendApiError(res, 422, 'INVALID_DEVICE_NAME', 'Request body must be a JSON object');
+    return;
+  }
+  const bodyObj = req.body as Record<string, unknown>;
+  const unknownFields = Object.keys(bodyObj).filter((k) => !['deviceName', 'shareOsHostname'].includes(k));
+  if (unknownFields.length > 0 || (!('deviceName' in bodyObj) && !('shareOsHostname' in bodyObj))) {
+    sendApiError(
+      res,
+      422,
+      'INVALID_DEVICE_NAME',
+      unknownFields.length > 0
+        ? `Unknown field(s): ${unknownFields.join(', ')}`
+        : 'Provide deviceName or shareOsHostname',
+    );
+    return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const updated = await ownConnectorsService.updateDeviceSettings(client, {
+      connectorId: req.params.id,
+      accountPrincipalId: req.principal.id,
+      deviceName: bodyObj.deviceName,
+      shareOsHostname: bodyObj.shareOsHostname,
+      actor: auditActorFromRequest(req),
+    });
+    await client.query('COMMIT');
+    res.json({ success: true, ...updated });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (err instanceof ConnectorObjectCapError) {
+      sendApiError(res, err.status, err.code, err.message, undefined, err.field ? { field: err.field } : undefined);
+      return;
+    }
+    const errorId = logCaughtFailure('[Principals API] connector device update failed:', err);
+    res.status(500).json({ error: 'Internal Server Error', code: 'CONNECTOR_DEVICE_UPDATE_FAILED', message: 'Failed to update Connector device settings', errorId });
+  } finally {
+    client.release();
+  }
+});
+
+router.post('/me/connectors/:id/credentials', async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!isLoginSessionKind(req.authMethod) || !req.principal
+    || req.principal.kind !== 'human' || Boolean(req.principal.parentPrincipalId)) {
+    await auditService.record({
+      action: 'credential.mint',
+      actor: auditActorFromRequest(req),
+      outcome: 'denied',
+      resourceType: 'principal',
+      resourceId: PRINCIPAL_ID_PATTERN.test(req.params.id) ? req.params.id.toLowerCase() : null,
+      metadata: { refusal: 'SESSION_ONLY' },
+    }).catch(() => undefined);
+    sendApiError(res, 403, 'SESSION_ONLY', 'Creating a Connector credential requires a login session of the owning Account');
+    return;
+  }
+  if (!PRINCIPAL_ID_PATTERN.test(req.params.id)) {
+    sendApiError(res, 400, 'INVALID_PRINCIPAL_ID', 'connector id must be a full UUID');
+    return;
+  }
+  const connectorId = req.params.id.toLowerCase();
+  const humanPrincipalId = req.principal.id;
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    sendApiError(res, 400, 'INVALID_ISSUE_REQUEST', 'Request body must be a JSON object');
+    return;
+  }
+  const unknownFields = Object.keys(req.body).filter((k) => !['label', 'scopes', 'transport', 'expiresAt'].includes(k));
+  if (unknownFields.length > 0) {
+    sendApiError(res, 400, 'UNKNOWN_FIELD', `Unknown field(s): ${unknownFields.join(', ')}`);
+    return;
+  }
+
+  try {
+    const targetRes = await pool.query(
+      `SELECT p.id::text AS id, p.kind, p.status, p.parent_principal_id::text AS parent_principal_id,
+              p.bound_task_id::text AS bound_task_id, p.legacy_identity, p.source_tag,
+              p.handle, p.display_name
+         FROM principals p
+        WHERE p.id = $1::uuid
+          AND p.parent_principal_id = $2::uuid
+          AND p.kind = 'service'
+          AND p.bound_task_id IS NULL
+        LIMIT 1`,
+      [connectorId, humanPrincipalId],
+    );
+    const target = targetRes.rows[0];
+    if (!target) {
+      res.status(404).json({ error: 'Not Found', code: 'CONNECTOR_NOT_FOUND', message: 'Connector not found' });
+      return;
+    }
+    const svcRes = await pool.query(
+      `SELECT id, kind FROM services WHERE principal_id = $1::uuid LIMIT 1`,
+      [target.id],
+    );
+    const isRegistryConnector = svcRes.rows[0]?.kind === 'connector';
+    const isOauthConnector = svcRes.rows.length === 0 && typeof target.source_tag === 'string' && target.source_tag.startsWith('oauth:');
+    if (!isRegistryConnector && !isOauthConnector) {
+      res.status(404).json({ error: 'Not Found', code: 'CONNECTOR_NOT_FOUND', message: 'Connector not found' });
+      return;
+    }
+
+    const auditMintDenial = async (refusal: string, extra?: Record<string, unknown>): Promise<void> => {
+      await auditService.record({
+        action: 'credential.mint',
+        actor: auditActorFromRequest(req),
+        outcome: 'denied',
+        resourceType: 'principal',
+        resourceId: target.id,
+        metadata: { refusal, ...(extra ?? {}), chain: await auditChainFor(pool, target.id) },
+      }).catch(() => undefined);
+    };
+
+    if (target.status === 'terminated') {
+      await auditMintDenial('PRINCIPAL_TERMINATED');
+      sendApiError(res, 409, 'PRINCIPAL_TERMINATED', 'Credential issuance refuses terminated principals (A17.10)');
+      return;
+    }
+    if (target.status !== 'active') {
+      await auditMintDenial('PRINCIPAL_NOT_ACTIVE');
+      sendApiError(res, 400, 'PRINCIPAL_NOT_ACTIVE', 'Cannot issue credentials for a disabled connector');
+      return;
+    }
+
+    const rawScopes = req.body.scopes;
+    if (!Array.isArray(rawScopes) || rawScopes.length === 0 || !rawScopes.every((s: unknown) => typeof s === 'string')) {
+      await auditMintDenial('INVALID_SCOPES');
+      sendApiError(res, 400, 'INVALID_SCOPES', 'scopes must be a non-empty array of scope strings');
+      return;
+    }
+    if (rawScopes.includes(ROOT_SCOPE)) {
+      await auditMintDenial('ROOT_NOT_MINTABLE', { scopes: rawScopes });
+      sendApiError(res, 422, 'ROOT_NOT_MINTABLE', 'root is never delegable to a bearer credential (design 4d961e37 §5.2 rule 2 / AZ-18)');
+      return;
+    }
+    const scopeCheck = validateRequestedScopes(rawScopes, { canManage: true, grantableScopes: null });
+    if (!scopeCheck.ok) {
+      await auditMintDenial('INVALID_SCOPES', { scopes: rawScopes });
+      sendApiError(res, 400, 'INVALID_SCOPES', scopeCheck.error);
+      return;
+    }
+    const sessionDelegable = new Set<string>(delegableScopesForCaller(req.authMethod, req.scopes));
+    const exceeding = scopeCheck.scopes.filter((s) => !sessionDelegable.has(s));
+    if (exceeding.length > 0) {
+      await auditMintDenial('ISSUE_EXCEEDS_SESSION', { scopes: scopeCheck.scopes, exceeding });
+      sendApiError(
+        res,
+        403,
+        'ISSUE_EXCEEDS_SESSION',
+        `requested credential scopes exceed the session's delegable set (§5.2 rule 1): ${exceeding.join(', ')}`,
+      );
+      return;
+    }
+
+    const transport = req.body.transport === undefined ? 'any' : req.body.transport;
+    if (!['any', 'mcp', 'api'].includes(transport)) {
+      await auditMintDenial('INVALID_TRANSPORT');
+      sendApiError(res, 400, 'INVALID_TRANSPORT', "transport must be 'any', 'mcp' or 'api' (§7.5)");
+      return;
+    }
+
+    let expiresAt: Date | null = null;
+    if (req.body.expiresAt !== undefined && req.body.expiresAt !== null && req.body.expiresAt !== '') {
+      if (typeof req.body.expiresAt !== 'string') {
+        await auditMintDenial('INVALID_EXPIRY');
+        sendApiError(res, 400, 'INVALID_EXPIRY', 'expiresAt must be an ISO timestamp');
+        return;
+      }
+      const parsed = new Date(req.body.expiresAt);
+      if (Number.isNaN(parsed.getTime()) || parsed.getTime() <= Date.now()) {
+        await auditMintDenial('INVALID_EXPIRY');
+        sendApiError(res, 400, 'INVALID_EXPIRY', 'expiresAt must be a future ISO timestamp');
+        return;
+      }
+      expiresAt = parsed;
+    }
+
+    if (req.body.label !== undefined && req.body.label !== null && typeof req.body.label !== 'string') {
+      await auditMintDenial('INVALID_LABEL');
+      sendApiError(res, 400, 'INVALID_LABEL', 'label must be a string or null');
+      return;
+    }
+    const label = typeof req.body.label === 'string' && req.body.label.trim().length > 0
+      ? req.body.label.trim().slice(0, 128)
+      : null;
+
+    const issued = await principalService.issueCredential({
+      principalId: target.id,
+      scopes: scopeCheck.scopes,
+      label,
+      expiresAt,
+      transport,
+      createdByPrincipalId: humanPrincipalId,
+    }, auditActorFromRequest(req));
+
+    // Deliberately never log issued.fullKey.
+    console.log(`[Principals API] issued own-connector credential ${issued.keyId} for ${target.handle}`);
+    res.status(201).json({
+      success: true,
+      credential: {
+        id: issued.credentialId,
+        keyId: issued.keyId,
+        label,
+        scopes: scopeCheck.scopes,
+        transport,
+        expiresAt: expiresAt ? expiresAt.toISOString() : null,
+        state: 'live',
+      },
+      secretOnce: issued.fullKey,
+      warning: 'This is the only time the full key is shown. Store it now.',
+    });
+  } catch (err) {
+    if (err instanceof CredentialPolicyError) {
+      res.status(err.status).json({ error: 'Refused', code: err.code, message: err.message });
+      return;
+    }
+    if (credentialKeysRefusal(err)) {
+      res.status(503).json({
+        error: 'Service Unavailable',
+        code: CREDENTIAL_KEYS_NOT_CONFIGURED,
+        message: 'Credential encryption keys are not provisioned; run ./setup.sh (answer "no" to keep .env) and restart RelayHall.',
+      });
+      return;
+    }
+    if (isMissingRelationError(err)) {
+      res.status(503).json({ error: 'Service Unavailable', message: 'Identity substrate is not migrated yet' });
+      return;
+    }
+    const errorId = logCaughtFailure('[Principals API] own-connector credential issuance failed:', err);
+    res.status(500).json({ error: 'Internal Server Error', code: 'CREDENTIAL_ISSUE_FAILED', message: 'Failed to issue credential', errorId });
+  }
+});
+
+/**
+ * POST /principals/me/connectors/:id/retire — allow the owning human Account
+ * to retire its own direct registry Connector from Settings > Connections
+ * (cc4f503e; login session only; structural ownership concealment).
+ */
+router.post('/me/connectors/:id/retire', async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!isLoginSessionKind(req.authMethod) || !req.principal
+    || req.principal.kind !== 'human' || Boolean(req.principal.parentPrincipalId)) {
+    await auditService.record({
+      action: 'service.retire',
+      actor: auditActorFromRequest(req),
+      outcome: 'denied',
+      resourceType: 'principal',
+      resourceId: PRINCIPAL_ID_PATTERN.test(req.params.id) ? req.params.id.toLowerCase() : null,
+      metadata: { refusal: 'SESSION_ONLY' },
+    }).catch(() => undefined);
+    sendApiError(res, 403, 'SESSION_ONLY', 'Retiring a Connector requires a login session of the owning Account');
+    return;
+  }
+  if (!PRINCIPAL_ID_PATTERN.test(req.params.id)) {
+    sendApiError(res, 400, 'INVALID_PRINCIPAL_ID', 'connector id must be a full UUID');
+    return;
+  }
+  const unknownQuery = Object.keys(req.query).filter((k) => k !== 'dryRun');
+  if (unknownQuery.length > 0) {
+    sendApiError(res, 400, 'INVALID_QUERY_VALUE', `Unknown query parameter(s): ${unknownQuery.join(', ')}`);
+    return;
+  }
+  const dryRunRaw = req.query.dryRun;
+  if (dryRunRaw !== undefined && dryRunRaw !== 'true' && dryRunRaw !== 'false') {
+    sendApiError(res, 400, 'INVALID_QUERY_VALUE', 'dryRun must be true or false');
+    return;
+  }
+  const dryRun = dryRunRaw === 'true';
+  if (req.body !== undefined) {
+    if (typeof req.body !== 'object' || req.body === null || Array.isArray(req.body)) {
+      sendApiError(res, 400, 'INVALID_REQUEST', 'Request body must be an empty JSON object');
+      return;
+    }
+    const extraFields = Object.keys(req.body);
+    if (extraFields.length > 0) {
+      sendApiError(res, 400, 'UNKNOWN_FIELD', `Unknown field(s): ${extraFields.join(', ')}`);
+      return;
+    }
+  }
+
+  const connectorId = req.params.id.toLowerCase();
+  const humanPrincipalId = req.principal.id;
+  const rawIfMatch = (req.headers['if-match'] as string | undefined) ?? '';
+  const revision = rawIfMatch.replace(/^"+|"+$/g, '').trim() || undefined;
+
+  try {
+    const targetRes = await pool.query(
+      `SELECT p.id::text AS id, p.kind, p.status, p.parent_principal_id::text AS parent_principal_id,
+              p.bound_task_id::text AS bound_task_id, s.id::text AS service_id, s.kind AS service_kind
+         FROM principals p
+         JOIN services s ON s.principal_id = p.id
+        WHERE p.id = $1::uuid
+          AND p.parent_principal_id = $2::uuid
+          AND p.kind = 'service'
+          AND p.bound_task_id IS NULL
+          AND s.kind = 'connector'
+        LIMIT 1`,
+      [connectorId, humanPrincipalId],
+    );
+    const target = targetRes.rows[0];
+    if (!target) {
+      res.status(404).json({ error: 'Not Found', code: 'CONNECTOR_NOT_FOUND', message: 'Connector not found' });
+      return;
+    }
+
+    const retired = await serviceRegistry.retireService(
+      String(target.service_id),
+      revision,
+      humanPrincipalId,
+      { dryRun },
+      auditActorFromRequest(req),
+    );
+    res.json({ success: true, service: retired, ...(dryRun ? { dryRun: true } : {}) });
+  } catch (err) {
+    if (sendServiceError(res, err)) return;
+    if (isMissingRelationError(err)) {
+      res.status(503).json({ error: 'Service Unavailable', message: 'Identity substrate is not migrated yet' });
+      return;
+    }
+    const errorId = logCaughtFailure('[Principals API] own-connector retirement failed:', err);
+    res.status(500).json({ error: 'Internal Server Error', code: 'CONNECTOR_RETIRE_FAILED', message: 'Failed to retire connector', errorId });
+  }
+});
+
 router.get('/remediation-queue', async (_req: AuthRequest, res: Response): Promise<void> => {
   try {
     // AZ-30 / AZ-A4 clause 2 (RH-P5.SSO.W4): the deprovision-detected flag is
@@ -1544,6 +1902,86 @@ router.post('/:id/role', async (req: AuthRequest, res: Response): Promise<void> 
   }
 });
 
+// ── F7-QUOTA S2 (design v1.1 sections 4-6; card 5908f92c) ─────────────────
+// GET    /principals/me/quotas            the caller's own limits and headroom (any credential)
+// GET    /principals/:id/quotas           one principal's limits: self; an Account's login session for its
+//                                           own subtree; an administrator session for any; else 404 PRINCIPAL_NOT_FOUND
+// PUT    /principals/:id/quotas/:quota    set an override (login session; a raise above the default is an
+//                                           administrator's, with step-up quota.override.set)
+// DELETE /principals/:id/quotas/:quota    clear it (the owning Account or an administrator; login session)
+// A bearer never writes a limit (V-F7Q-1): it is refused SESSION_ONLY with the
+// principal.quota request named as the way to ask (human act Q1).
+// The viewer (human session, administrator) is decided by `quotaViewerOf`
+// (utils/quotaViewer.ts), the one predicate every limit-setting surface uses.
+
+function sendQuotaError(res: Response, err: unknown, where: string): void {
+  if (err instanceof QuotaOverrideError) {
+    res.status(err.status).json({ success: false, error: err.status === 404 ? 'Not Found' : 'Refused', code: err.code, message: err.message, ...err.detail });
+    return;
+  }
+  if (err instanceof StepUpError) {
+    res.status(err.status).json({ success: false, error: 'Refused', code: err.code, message: err.message, ...stepUpChallengeBody(err) });
+    return;
+  }
+  const errorId = logCaughtFailure(`[Principals API] ${where} failed`, err);
+  res.status(503).json({ success: false, code: 'QUOTA_UNAVAILABLE', message: 'The limits could not be read or written', errorId });
+}
+
+router.get('/me/quotas', async (req: AuthRequest, res: Response): Promise<void> => {
+  res.set('Cache-Control', 'private, no-store');
+  try {
+    res.json(await quotaOverrideService.read(quotaViewerOf(req), String(req.principal?.id ?? '')));
+  } catch (err) {
+    sendQuotaError(res, err, 'quota read');
+  }
+});
+
+router.get('/:id/quotas', async (req: AuthRequest, res: Response): Promise<void> => {
+  res.set('Cache-Control', 'private, no-store');
+  try {
+    res.json(await quotaOverrideService.read(quotaViewerOf(req), String(req.params.id)));
+  } catch (err) {
+    sendQuotaError(res, err, 'quota read');
+  }
+});
+
+async function quotaWrite(req: AuthRequest, res: Response, act: 'set' | 'clear'): Promise<void> {
+  res.set('Cache-Control', 'private, no-store');
+  const viewer = quotaViewerOf(req);
+  if (!viewer.humanSession) {
+    const message = `${act === 'set' ? 'Setting' : 'Clearing'} a limit is a login-session act: sign in at the dashboard or run \`relayhall login\`; a Connector or Agent asks with a principal.quota request`;
+    await auditService.record({
+      action: act === 'set' ? 'quota.override.set' : 'quota.override.clear', actor: auditActorFromRequest(req), outcome: 'denied',
+      resourceType: 'principal', resourceId: PRINCIPAL_ID_PATTERN.test(String(req.params.id)) ? String(req.params.id) : null,
+      metadata: { refusal: 'SESSION_ONLY', quota: String(req.params.quota ?? ''), authMethod: req.authMethod ?? 'unknown' },
+    }).catch(() => undefined);
+    refuseHumanAct(req, res, 'Q1', {
+      status: 403, code: 'SESSION_ONLY', error: 'Refused', message,
+      ...(PRINCIPAL_ID_PATTERN.test(String(req.params.id)) ? { targetId: String(req.params.id) } : {}),
+    });
+    return;
+  }
+  try {
+    const actor = auditActorFromRequest(req);
+    const out = act === 'set'
+      ? await quotaOverrideService.set({ viewer, principalId: String(req.params.id), quota: String(req.params.quota), body: (req.body ?? {}) as Record<string, unknown>, actor })
+      : await quotaOverrideService.clear({ viewer, principalId: String(req.params.id), quota: String(req.params.quota), actor });
+    res.json(out);
+  } catch (err) {
+    if (err instanceof QuotaOverrideError && err.status !== 404) {
+      await auditService.record({
+        action: act === 'set' ? 'quota.override.set' : 'quota.override.clear', actor: auditActorFromRequest(req), outcome: 'denied',
+        resourceType: 'principal', resourceId: PRINCIPAL_ID_PATTERN.test(String(req.params.id)) ? String(req.params.id) : null,
+        metadata: { refusal: err.code, quota: String(req.params.quota ?? '') },
+      }).catch(() => undefined);
+    }
+    sendQuotaError(res, err, `quota ${act}`);
+  }
+}
+
+router.put('/:id/quotas/:quota', (req: AuthRequest, res: Response) => quotaWrite(req, res, 'set'));
+router.delete('/:id/quotas/:quota', (req: AuthRequest, res: Response) => quotaWrite(req, res, 'clear'));
+
 // GET /principals/:id/credentials — never includes secrets. A caller may
 // introspect its OWN grants with principals:read (A12.5 / §5.2: introspection
 // is agent-plane-readable); listing another principal's credentials remains a
@@ -1596,6 +2034,45 @@ router.get('/:id/grants', async (req: AuthRequest, res: Response): Promise<void>
     // Secret-safe sink (P2.1/P2.2 standard): fixed text + bounded category.
     const errorId = logCaughtFailure('[Principals API] grant introspection failed', err);
     res.status(500).json({ error: 'Internal Server Error', code: 'GRANTS_READ_FAILED', message: 'Failed to list grants', errorId });
+  }
+});
+
+// GET /principals/:id/groups — a principal's Group memberships and steward roles
+// (AM2-4, §5). Uses the same own-or-manage gate as /:id/grants and /:id/credentials
+// so a non-administrator cannot scrape another person's non-shared Groups.
+router.get('/:id/groups', async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!PRINCIPAL_ID_PATTERN.test(req.params.id)) {
+    sendApiError(res, 400, 'INVALID_PRINCIPAL_ID', 'principal id must be a full UUID');
+    return;
+  }
+  const isOwn = req.principal?.id != null && req.principal.id === req.params.id;
+  if (!isOwn && !requireManageAuthority(req, res)) return;
+  try {
+    const listed = await principalService.listPrincipals(true, undefined, { principalIds: [req.params.id] });
+    if (listed.length !== 1) {
+      sendApiError(res, 404, 'PRINCIPAL_NOT_FOUND', 'No such principal');
+      return;
+    }
+    const memberships = await groupService.listForPrincipal(req.params.id);
+    const groups = await Promise.all(
+      memberships.map(async (m) => {
+        const stewards = await groupStewardService.list(m.groupId);
+        const match = stewards.find((s) => s.accountPrincipalId === req.params.id);
+        return {
+          ...m,
+          stewardRole: match?.role ?? null,
+          stewardLive: match?.live ?? false,
+        };
+      }),
+    );
+    res.json({ success: true, groups });
+  } catch (err) {
+    if (isMissingRelationError(err)) {
+      res.status(503).json({ error: 'Service Unavailable', message: 'Identity substrate is not migrated yet' });
+      return;
+    }
+    const errorId = logCaughtFailure('[Principals API] group membership read failed:', err);
+    res.status(500).json({ error: 'Internal Server Error', code: 'GROUPS_READ_FAILED', message: 'Failed to list principal groups', errorId });
   }
 });
 
@@ -1700,6 +2177,14 @@ router.post('/:id/credentials', async (req: AuthRequest, res: Response): Promise
   } catch (err) {
     if (err instanceof CredentialPolicyError) {
       res.status(err.status).json({ error: 'Refused', code: err.code, message: err.message });
+      return;
+    }
+    if (credentialKeysRefusal(err)) {
+      res.status(503).json({
+        error: 'Service Unavailable',
+        code: CREDENTIAL_KEYS_NOT_CONFIGURED,
+        message: 'Credential encryption keys are not provisioned; run ./setup.sh (answer "no" to keep .env) and restart RelayHall.',
+      });
       return;
     }
     if (isMissingRelationError(err)) {

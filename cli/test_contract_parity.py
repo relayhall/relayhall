@@ -74,6 +74,12 @@ def test_embedded_self_test_exits_zero():
     assert 'Failed: 0' in result.stdout
 
 
+def test_embedded_self_test_only_runs_for_exact_flag():
+    result = subprocess.run([sys.executable, str(CLI_PATH), 'list', '--test'], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 2
+    assert 'Failed: 0' not in result.stdout
+
+
 def test_self_test_oracle_is_the_icon_table():
     # review is the yellow marker in the docstring, the table and the docs; the
     # in-progress marker is the arrows. The oracle checks both, by name.
@@ -278,6 +284,27 @@ def test_bulk_archive_refuses_more_than_two_hundred_before_sending(monkeypatch):
     assert code == 2 and calls == []
 
 
+def test_bulk_unarchive_names_every_task_in_input_order_and_key_and_read_back(monkeypatch, capsys):
+    calls, code = run(monkeypatch, ['bulk-unarchive', T2, T, '--reason', 'reopened', '--idempotency-key', KEY],
+                      {'success': True, 'results': [], 'readBack': {'checked': 0, 'clean': True, 'drift': []}})
+    assert code == 0
+    assert calls == [('POST', '/tasks/bulk-unarchive', {'taskIds': [T2, T], 'reason': 'reopened'},
+                      {'Idempotency-Key': KEY})]
+    assert 'Read-back: 0 Task(s) checked, no drift' in capsys.readouterr().err
+
+    calls, code = run(monkeypatch, ['bulk-unarchive', T], {'success': True, 'results': []})
+    assert code == 0
+    sent = calls[0][3]['Idempotency-Key']
+    assert sent.startswith('cli-bulk-unarchive-') and 16 <= len(sent) <= 128
+    assert f'Retry key: {sent}' in capsys.readouterr().err
+
+    calls, code = run(monkeypatch, ['bulk-unarchive', T, '--idempotency-key', 'short'])
+    assert code == 2 and calls == []
+
+    calls, code = run(monkeypatch, ['bulk-unarchive', *([T] * 201)])
+    assert code == 2 and calls == []
+
+
 def test_knowledge_note_propose_preview_commit(monkeypatch):
     calls, _ = run(monkeypatch, ['knowledge', 'propose', '--title', 'Parity', '--content', 'Body', '--source', T,
                                  '--note-type', 'decision', '--tag', 'cli', '--target', 'personal', '--task', T2,
@@ -330,6 +357,38 @@ def test_knowledge_document_preview_commit_and_status_parity(monkeypatch):
                       {'Idempotency-Key': KEY})]
     calls, _ = run(monkeypatch, ['knowledge', 'status', 'sealed.doc.handle'])
     assert calls == [('POST', '/knowledge-sources/by-handle/documents/status', {'handle': 'sealed.doc.handle'}, None)]
+    calls, _ = run(monkeypatch, ['knowledge', 'resolve', 'c' * 64])
+    assert calls == [('POST', '/knowledge-sources/by-hash/documents/resolve', {'sha256': 'c' * 64}, None)]
+
+
+def test_knowledge_document_retire_and_upload_target_parity(monkeypatch, tmp_path, capsys):
+    import base64
+    calls, code = run(monkeypatch, ['knowledge', 'retire', 'sealed.doc.handle', '--source', T, '--task', T2, '--nonce', 'n-retire'])
+    assert code == 0
+    assert calls == [('POST', '/knowledge-writes/propose', {
+        'kind': 'document', 'action': 'retire', 'ref': 'sealed.doc.handle',
+        'source': T, 'taskId': T2, 'nonce': 'n-retire',
+    }, None)]
+    capsys.readouterr()
+
+    sample = tmp_path / 'parity.txt'
+    sample.write_bytes(b'parity-doc')
+    calls, code = run(monkeypatch, ['knowledge', 'upload', str(sample), '--group', T2, '--commit'],
+                      response=lambda method, path: (
+                          {'success': True, 'result': {'proposal_id': T, 'preview_digest': 'a' * 64}}
+                          if method == 'PUT'
+                          else {'success': True, 'result': {'handle': 'sealed.parity.doc'}}
+                      ))
+    assert code == 0
+    assert calls[0][0:2] == ('PUT', '/knowledge-writes/documents/propose')
+    raw_meta = calls[0][3]['X-RH-Document-Meta']
+    meta = json.loads(base64.urlsafe_b64decode(raw_meta + '=' * ((4 - len(raw_meta) % 4) % 4)).decode('utf-8'))
+    assert meta['target'] == {'groupId': T2}
+    assert calls[1][0:2] == ('POST', '/knowledge-writes/commit')
+    assert calls[1][3]['Idempotency-Key'].startswith('doc-commit-')
+    captured = capsys.readouterr()
+    assert T in captured.err and ('a' * 64) in captured.err and calls[1][3]['Idempotency-Key'] in captured.err
+    assert json.loads(captured.out)['handle'] == 'sealed.parity.doc'
 
 
 def test_access_request_actions(monkeypatch, tmp_path):
@@ -384,6 +443,19 @@ def test_access_request_status_lists_every_kind_with_the_mints(monkeypatch, caps
     calls, _ = run(monkeypatch, ['access-request', 'status', '--status', 'pending'], response)
     assert [query_of(c[1]) for c in calls] == [{'status': 'pending'}, {'status': 'pending', 'kind': 'agent-mint'}]
     assert [row['id'] for row in json.loads(capsys.readouterr().out)['approvals']] == ['mint', 'grant']
+
+
+def test_access_request_status_scope_subtree_is_one_list(monkeypatch, capsys):
+    """My requests S4 (card aa3f2a58): --scope subtree is ONE read of yours and your Agents' requests, as the MCP status."""
+    calls, code = run(monkeypatch, ['access-request', 'status', '--scope', 'subtree', '--status', 'pending'],
+                      {'success': True, 'scope': 'subtree', 'approvals': [{'id': 'a'}]})
+    assert code == 0
+    assert [(c[0], query_of(c[1])) for c in calls] == [('GET', {'status': 'pending', 'scope': 'subtree'})]
+    assert json.loads(capsys.readouterr().out)['scope'] == 'subtree'
+    calls, code = run(monkeypatch, ['access-request', 'status', '--scope', 'own'])
+    assert [query_of(c[1]) for c in calls] == [{}, {'kind': 'agent-mint'}]
+    calls, code = run(monkeypatch, ['access-request', 'status', '--scope', 'subtree', '--approval', T])
+    assert (calls, code != 0) == ([], True)
 
 
 def test_credential_reveal(monkeypatch):
@@ -449,15 +521,19 @@ def test_task_reference_add_forwards_metadata_and_the_retry_key(monkeypatch):
     assert calls == [('POST', f'/tasks/{T}/references', {
         'kind': 'report', 'targetId': T2, 'targetUri': None, 'label': 'Evidence', 'dryRun': False,
         'metadata': {'pinned': True}}, {'Idempotency-Key': KEY})]
+    calls, _ = run(monkeypatch, ['task-reference', 'add', T, '--kind', 'knowledge-document', '--handle', 'sealed.doc.handle',
+                                 '--idempotency-key', KEY])
+    assert calls == [('POST', f'/tasks/{T}/references', {
+        'kind': 'knowledge-document', 'targetId': None, 'targetUri': None, 'dryRun': False,
+        'handle': 'sealed.doc.handle'}, {'Idempotency-Key': KEY})]
 
 
-def test_move_with_notes_appends_a_note_and_never_replaces_the_task_notes(monkeypatch):
+def test_move_with_notes_appends_atomically_via_feedback_and_never_replaces_task_notes(monkeypatch):
     calls, code = run(monkeypatch, ['move', T, 'review', '--notes', 'Ready for review', '--idempotency-key', KEY],
                       {'success': True, 'task': {'id': T, 'status': 'review', 'title': 't'}})
     assert code == 0
     assert calls == [
-        ('POST', f'/tasks/{T}/notes', {'text': 'Ready for review'}, {'Idempotency-Key': KEY}),
-        ('PATCH', f'/tasks/{T}', {'status': 'review'}, {'Idempotency-Key': KEY}),
+        ('PATCH', f'/tasks/{T}', {'status': 'review', 'feedback': 'Ready for review'}, {'Idempotency-Key': KEY}),
     ]
 
 
@@ -466,7 +542,7 @@ def test_move_with_notes_and_no_key_mints_one_and_prints_it(monkeypatch, capsys)
                       {'success': True, 'task': {'id': T, 'status': 'review', 'title': 't'}})
     assert code == 0
     note_key = calls[0][3]['Idempotency-Key']
-    assert calls[1][3] == {'Idempotency-Key': note_key} and 16 <= len(note_key) <= 128
+    assert calls[0][2] == {'status': 'review', 'feedback': 'Ready'} and 16 <= len(note_key) <= 128
     assert note_key in capsys.readouterr().err
 
 
@@ -512,6 +588,11 @@ def test_report_project_phase_and_resource_creates_forward_the_retry_key(monkeyp
                                  '--idempotency-key', KEY],
                    resource=(201, json.dumps({'success': True, 'resource': {'id': T}})))
     assert (calls[-1][0], calls[-1][1], calls[-1][3]) == ('POST', f'/projects/P/resources', {'Idempotency-Key': KEY})
+    calls, _ = run(monkeypatch, ['project', 'resource', 'add-document', 'P', '--handle', 'sealed.doc.handle',
+                                 '--idempotency-key', KEY],
+                   resource=(201, json.dumps({'success': True, 'resource': {'id': T}})))
+    assert (calls[-1][0], calls[-1][1], calls[-1][2], calls[-1][3]) == (
+        'POST', '/projects/P/resources', {'kind': 'document', 'details': {'handle': 'sealed.doc.handle'}}, {'Idempotency-Key': KEY})
 
 
 def test_creates_without_a_key_send_no_header(monkeypatch):
@@ -595,12 +676,11 @@ def test_wire_arm_carries_the_header_and_body(stub):
     assert _Recorder.seen == [{'method': 'PATCH', 'path': f'/tasks/{T}', 'key': KEY, 'body': {'autoStart': True}}]
 
 
-def test_wire_move_with_notes_is_two_limbs_under_one_key(stub):
+def test_wire_move_with_notes_is_one_atomic_patch_under_one_key(stub):
     result = stub('move', T, 'review', '--notes', 'Ready for independent review', '--idempotency-key', KEY)
     assert result.returncode == 0, result.stderr
     assert [(r['method'], r['path'], r['key'], r['body']) for r in _Recorder.seen] == [
-        ('POST', f'/tasks/{T}/notes', KEY, {'text': 'Ready for independent review'}),
-        ('PATCH', f'/tasks/{T}', KEY, {'status': 'review'}),
+        ('PATCH', f'/tasks/{T}', KEY, {'status': 'review', 'feedback': 'Ready for independent review'}),
     ]
 
 
@@ -609,3 +689,180 @@ def test_wire_refusal_prints_the_stable_code(stub):
     result = stub('task-release', T)
     assert result.returncode == 1
     assert 'API error: Recovery needs a Connector [REASSIGNMENT_REQUIRED]' in result.stderr
+
+
+def test_access_request_bulk_parity_and_negative_uuid_checks(monkeypatch, tmp_path):
+    change = tmp_path / 'change.json'
+    change.write_text(json.dumps({'verifierPrincipalId': T}), encoding='utf-8')
+    selector = tmp_path / 'selector.json'
+    selector.write_text(json.dumps({'scopeType': 'task', 'projectId': T2}), encoding='utf-8')
+
+    calls, code = run(monkeypatch, [
+        'access-request', 'preview-bulk', '--target-type', 'task.roles',
+        '--target-ids', f'{T},{T2},{T}', '--change-file', str(change), '--on-ineligible', 'skip',
+    ])
+    assert code == 0
+    assert calls == [('POST', '/delegation/access-requests/preview-bulk', {
+        'targetType': 'task.roles', 'change': {'verifierPrincipalId': T},
+        'targetIds': [T, T2], 'onIneligible': 'skip',
+    }, None)]
+
+    digest = 'a' * 64
+    calls, code = run(monkeypatch, [
+        'access-request', 'file-bulk', '--target-type', 'task.roles',
+        '--selector-file', str(selector), '--change-file', str(change),
+        '--reason', 'Bulk task roles assignment for verification', '--expected-preview-hash', digest,
+    ])
+    assert code == 0
+    assert calls == [('POST', '/delegation/access-requests/bulk', {
+        'targetType': 'task.roles', 'change': {'verifierPrincipalId': T},
+        'selector': {'scopeType': 'task', 'projectId': T2},
+        'reason': 'Bulk task roles assignment for verification', 'expectedPreviewHash': digest,
+    }, None)]
+
+    calls, code = run(monkeypatch, [
+        'access-request', 'bulk-items', T, '--cursor', '10', '--limit', '25', '--filter', 'actionable',
+    ])
+    assert code == 0
+    assert calls[0][0] == 'GET' and calls[0][1].split('?')[0] == f'/delegation/access-requests/{T}/bulk-items'
+    assert query_of(calls[0][1]) == {'cursor': '10', 'limit': '25', 'filter': 'actionable'}
+
+    # Negative checks fail closed before sending any request
+    calls, code = run(monkeypatch, [
+        'access-request', 'preview-bulk', '--target-type', 'task.roles',
+        '--target-ids', 'not-a-uuid', '--change-file', str(change),
+    ])
+    assert code == 2 and calls == []
+    calls, code = run(monkeypatch, [
+        'access-request', 'file-bulk', '--target-type', 'task.roles',
+        '--target-id', T, '--selector-file', str(selector), '--change-file', str(change),
+        '--reason', 'Bulk task roles assignment for verification',
+    ])
+    assert code == 2 and calls == []
+    calls, code = run(monkeypatch, [
+        'access-request', 'file-bulk', '--target-type', 'task.roles',
+        '--target-id', T, '--change-file', str(change),
+        '--reason', 'Bulk task roles assignment for verification', '--expected-preview-hash', 'bad-hash',
+    ])
+    assert code == 2 and calls == []
+    calls, code = run(monkeypatch, ['access-request', 'bulk-items', 'not-a-uuid'])
+    assert code == 2 and calls == []
+
+def test_task_content_consent_and_discard(monkeypatch):
+    calls, code = run(monkeypatch, ['task-content-consent', T], {'success': True, 'taskId': T, 'records': []})
+    assert code == 0
+    assert calls == [('GET', f'/tasks/{T}/content-consent', None, None)]
+
+    calls, code = run(monkeypatch, ['task-content-discard', T], {'success': True, 'taskId': T, 'discardedFields': 0})
+    assert code == 0
+    assert calls == [('POST', f'/tasks/{T}/content-consent/discard', {}, None)]
+
+    calls, code = run(monkeypatch, ['task-content-diff', T], {'success': True, 'taskId': T, 'records': []})
+    assert code == 0
+    assert calls == [('GET', f'/tasks/{T}/content-consent', None, None)]
+
+    calls, code = run(monkeypatch, [
+        'task-content-discard', T, '--role', 'implementer', '--field', 'description',
+    ], {'success': True, 'taskId': T, 'discardedFields': 1})
+    assert code == 0
+    assert calls == [('POST', f'/tasks/{T}/content-consent/discard', {'role': 'implementer', 'field': 'description'}, None)]
+
+    digests = {'description': 'a' * 64}
+    calls, code = run(monkeypatch, [
+        'task-content-confirm', T, '--consent-digests', json.dumps(digests), '--role', 'shepherd', '--field', 'description',
+    ], {'success': True, 'taskId': T, 'confirmedFields': ['description']})
+    assert code == 0
+    assert calls == [('POST', f'/tasks/{T}/content-confirm', {
+        'consentDigests': digests, 'role': 'shepherd', 'fields': ['description'],
+    }, None)]
+
+
+def test_task_invoker_pulls_assertion_and_decodes_locally(monkeypatch, capsys):
+    import base64
+
+    def b64u(obj):
+        raw = json.dumps(obj).encode('utf-8')
+        return base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+
+    token = f"{b64u({'alg': 'EdDSA', 'typ': 'rh-invoker-assertion+jwt', 'kid': 'k1'})}.{b64u({'sub': 'gw_sub_abc', 'bas': 'armed', 'tsk': T, 'run': 'run-1'})}.sig"
+    resp = {
+        'success': True,
+        'assertion': token,
+        'typ': 'rh-invoker-assertion+jwt',
+        'jti': 'j-1',
+        'expiresAt': '2026-12-07T01:00:00Z',
+        'claims': {'sub': 'gw_sub_abc', 'bas': 'armed', 'tsk': T, 'run': 'run-1'},
+    }
+    calls, code = run(monkeypatch, ['task-invoker', T, '--run-id', 'run-1', '--ttl', '120', '--decode', '--json'], resp)
+    assert code == 0
+    assert calls == [('POST', f'/tasks/{T}/invoker-assertion', {'runId': 'run-1', 'ttlSeconds': 120}, None)]
+    decoded_out = json.loads(capsys.readouterr().out)
+    assert decoded_out['assertion'] == token
+    assert decoded_out['decodedUnverified']['header']['typ'] == 'rh-invoker-assertion+jwt'
+    assert decoded_out['decodedUnverified']['claims']['run'] == 'run-1'
+
+    calls, code = run(monkeypatch, ['task-invoker', T, '--decode'], resp)
+    assert code == 0
+    assert calls == [('POST', f'/tasks/{T}/invoker-assertion', {}, None)]
+    human_out = capsys.readouterr().out
+    assert 'Invoker statement jti=j-1' in human_out
+    assert 'rh-invoker-assertion+jwt' in human_out
+
+    calls, code = run(monkeypatch, ['task-invoker', T, '--json'], resp)
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)['jti'] == 'j-1'
+
+
+def test_principals_query_and_pagination_envelope_parity(monkeypatch, capsys):
+    page_env = {
+        'success': True,
+        'principals': [
+            {'id': 'p-1', 'kind': 'human', 'handle': 'ada', 'role': 'admin', 'status': 'active', 'lastSeenAt': '2026-12-08T00:00:00Z'},
+        ],
+        'pagination': {
+            'limit': 1, 'offset': 2, 'sort': 'handle', 'returned': 1, 'total': 5, 'hasMore': True, 'nextCursor': 'pc1.next',
+        },
+    }
+    calls, code = run(monkeypatch, [
+        'principals', '--limit', '1', '--offset', '2', '--kind', 'human', '--status', 'active', '--sort', 'handle', '--q', 'ada',
+    ], page_env)
+    assert code == 0
+    assert calls[0][0] == 'GET' and calls[0][1].startswith('/principals?')
+    assert query_of(calls[0][1]) == {
+        'limit': '1', 'offset': '2', 'kind': 'human', 'status': 'active', 'sort': 'handle', 'q': 'ada',
+    }
+    out = capsys.readouterr().out
+    assert '3-3 of 5' in out
+    assert 'more: --cursor pc1.next --sort=handle' in out
+
+    calls, code = run(monkeypatch, ['principals', '--limit', '1', '--cursor', 'pc1.next', '--json'], page_env)
+    assert code == 0
+    assert query_of(calls[0][1]) == {'limit': '1', 'cursor': 'pc1.next'}
+    assert json.loads(capsys.readouterr().out)['pagination'] == page_env['pagination']
+
+    calls, code = run(monkeypatch, ['principals', '--offset', '1', '--cursor', 'pc1.next'])
+    assert code == 2 and calls == []
+def test_principals_server_side_paging_params(monkeypatch, capsys):
+    resp = {
+        'success': True,
+        'principals': [{'id': T, 'handle': 'ada', 'kind': 'human', 'role': 'admin', 'status': 'active', 'lastSeenAt': None}],
+        'pagination': {'limit': 25, 'offset': 50, 'returned': 1, 'total': 90, 'nextCursor': 'pc1.next'},
+    }
+    calls, code = run(monkeypatch, ['principals', '--limit', '25', '--offset', '50'], resp)
+    assert code == 0
+    method, path, data, headers = calls[0]
+    assert (method, path.split('?')[0], data, headers) == ('GET', '/principals', None, None)
+    assert query_of(path) == {'limit': '25', 'offset': '50'}
+    out = capsys.readouterr().out
+    assert '51-51 of 90' in out
+    assert 'more: --cursor pc1.next' in out
+
+    calls, code = run(monkeypatch, ['principals', '--cursor', 'pc1.next', '--json'], resp)
+    assert code == 0
+    assert query_of(calls[0][1]) == {'cursor': 'pc1.next'}
+    assert json.loads(capsys.readouterr().out)['pagination']['total'] == 90
+
+    calls, code = run(monkeypatch, ['principals', '--offset', '10', '--cursor', 'pc1.next'], resp)
+    assert code == 2
+    assert calls == []
+

@@ -1,5 +1,8 @@
 import type { Pool } from 'pg';
-import { pool as defaultPool } from '../db/connection';
+import { pool as mainPool, telemetryReadPool } from '../db/connection';
+
+// Item 25: a read-only telemetry projection: the telemetry read pool.
+const defaultPool: Pool = telemetryReadPool ?? mainPool;
 import type { ReviewHistoryEntry } from './TaskManagerDB';
 
 export interface TaskSessionEvidence {

@@ -57,6 +57,9 @@ import {
   derivePresenceState,
   deriveSessionState,
   statedEfforts,
+  ceilUtcHour,
+  decodeSessionCursor,
+  encodeSessionCursor,
 } from '../services/TelemetryProjectionService';
 import { TELEMETRY_REASONING_EFFORTS } from '../types/TelemetryEnvelope';
 import { decodeOtlpJson, decodeOtlpProtobuf } from '../utils/otlp/otlpDecode';
@@ -78,6 +81,7 @@ import {
 import { TELEMETRY_COARSE_STATUSES, TELEMETRY_STALE_MS } from '../services/TelemetryService';
 import { ALL_SCOPES, requiredScopeFor } from '../utils/scopeMap';
 import { isTelemetryPseudonym, TELEMETRY_PSEUDONYM_PREFIX } from '../utils/telemetryPepper';
+import { statsScopeFromOwn } from '../services/StatsAudience';
 import type { AuthorizationActor } from '../services/AuthorizationService';
 
 const ACCOUNT = '11111111-1111-4111-8111-111111111111';
@@ -210,7 +214,7 @@ describe('the narrowing reaches the SQL — every statement, not a sample', () =
     await service.presence(OWN);
     await service.sessions(OWN);
     await service.session(OWN, key(`${TELEMETRY_PSEUDONYM_PREFIX}${'a'.repeat(27)}`));
-    await service.stats(OWN);
+    await service.stats(statsScopeFromOwn(OWN), OWN);
 
     // Non-vacuity: the run must actually have issued statements, or an
     // assertion over an empty list would pass by saying nothing.
@@ -269,7 +273,7 @@ describe('the narrowing reaches the SQL — every statement, not a sample', () =
     await service.presence(OWN);
     await service.sessions(OWN);
     await service.session(OWN, key(`${TELEMETRY_PSEUDONYM_PREFIX}${'f'.repeat(27)}`));
-    await service.stats(OWN);
+    await service.stats(statsScopeFromOwn(OWN), OWN);
     expect(statements.length).toBeGreaterThanOrEqual(4);
     for (const statement of statements) {
       const reads = readsOf(statement.text);
@@ -320,7 +324,7 @@ describe('the narrowing reaches the SQL — every statement, not a sample', () =
     await service.presence(OWN);
     await service.sessions(OWN);
     await service.session(OWN, key(`${TELEMETRY_PSEUDONYM_PREFIX}${'b'.repeat(27)}`));
-    await service.stats(OWN);
+    await service.stats(statsScopeFromOwn(OWN), OWN);
     const grouped = statements.flatMap((statement) => statement.text.match(/GROUP BY [^\n]*/g) ?? []);
     // Non-vacuity: there ARE grouping clauses to inspect.
     expect(grouped.length).toBeGreaterThanOrEqual(3);
@@ -392,7 +396,7 @@ describe('the narrowing reaches the SQL — every statement, not a sample', () =
 
   test('S-D2: the effort mix is merged into one narrowed, windowed, capped summary read keyed by the TRIPLE', async () => {
     const { statements, service } = recordingPool();
-    await service.stats(OWN);
+    await service.stats(statsScopeFromOwn(OWN), OWN);
     const mix = statements.find((statement) => /efforts_mix AS/.test(statement.text));
     expect(mix).toBeDefined();
     expect(readsOf(mix!.text)).toHaveLength(1);
@@ -413,7 +417,7 @@ describe('the narrowing reaches the SQL — every statement, not a sample', () =
     const { statements, service } = recordingPool((text) => (/WITH grouped/.test(text) && /e\.session_ref = \$1/.test(text) ? [head] : []));
     await service.sessions(OWN);
     await service.session(OWN, key(ref));
-    await service.stats(OWN);
+    await service.stats(statsScopeFromOwn(OWN), OWN);
 
     // Telemetry design v3 section 2.3 (BL-5, E961): google joins the known providers, and the
     // Antigravity transcript adapter is cache-ADDITIVE for every model it runs.
@@ -470,7 +474,7 @@ describe('the narrowing reaches the SQL — every statement, not a sample', () =
           { row_kind: 'effort', effort: 'low', effort_sessions: '3' },
         ]
       : []));
-    const stats = await service.stats(OWN);
+    const stats = await service.stats(statsScopeFromOwn(OWN), OWN);
     expect(stats.effortMix).toEqual([
       { effort: 'low', sessions: 3 }, { effort: 'xhigh', sessions: 2 }, { effort: null, sessions: 0 },
     ]);
@@ -493,7 +497,7 @@ describe('the narrowing reaches the SQL — every statement, not a sample', () =
 
   test('the estate-wide totals count the COMPOSITE grain, not the pseudonym', async () => {
     const { statements, service } = recordingPool();
-    await service.stats(OWN);
+    await service.stats(statsScopeFromOwn(OWN), OWN);
     const totals = statements.find((statement) => /AS sessions/.test(statement.text))!;
     expect(totals.text).toContain('GROUP BY e.session_ref, e.connector_id, e.source_product');
     expect(totals.text).toContain('COUNT(*) FILTER (WHERE c.session_ref IS NOT NULL)                   AS sessions');
@@ -507,7 +511,7 @@ describe('the narrowing reaches the SQL — every statement, not a sample', () =
     const { statements, service } = recordingPool();
     await service.presence(ROOT);
     await service.sessions(ROOT);
-    await service.stats(ROOT);
+    await service.stats(statsScopeFromOwn(ROOT), ROOT);
     expect(statements.length).toBeGreaterThanOrEqual(3);
     for (const statement of statements) {
       expect(statement.params).not.toContain(ACCOUNT);
@@ -578,7 +582,7 @@ describe('the bounds are narrow-only', () => {
     const { statements, service } = recordingPool();
     await service.presence(OWN);
     await service.sessions(OWN);
-    await service.stats(OWN);
+    await service.stats(statsScopeFromOwn(OWN), OWN);
     expect(statements.length).toBeGreaterThanOrEqual(3);
     for (const statement of statements) {
       // The window applies to all of them, aggregates included.
@@ -811,7 +815,7 @@ describe('short sessions, the filter and paging — the statement (card 0ac41d40
 
     const { statements, service } = recordingPool();
     await service.sessions(OWN);
-    await service.stats(OWN);
+    await service.stats(statsScopeFromOwn(OWN), OWN);
     const classifying = statements.filter((statement) => /AS is_short/.test(statement.text));
     // The list's statement and the Stats split.
     expect(classifying).toHaveLength(2);
@@ -1141,7 +1145,7 @@ describe('S-D3: All tokens contract across every translation and connector envel
     const { statements, service } = recordingPool((text) => (/WITH grouped/.test(text) && /e\.session_ref = \$1/.test(text) ? [head] : []));
     await service.sessions(OWN);
     await service.session(OWN, key(ref));
-    await service.stats(OWN);
+    await service.stats(statsScopeFromOwn(OWN), OWN);
 
     const extractColumnExpr = (sql: string, alias: string): string | null => {
       const m = new RegExp(`\\s+AS\\s+${alias}\\b`).exec(sql);
@@ -1655,7 +1659,7 @@ describe('E1089 telemetry perf fast slice: merged stats, bounded concurrency, mo
       }),
     };
     const service = new TelemetryProjectionService(pool as never);
-    const stats = await service.stats(OWN);
+    const stats = await service.stats(statsScopeFromOwn(OWN), OWN);
 
     // 4 statements total: merged summary, merged modelMix, cost, coverage (down from 6 sequential scans).
     expect(statements).toHaveLength(4);
@@ -1710,5 +1714,80 @@ describe('E1089 telemetry perf fast slice: merged stats, bounded concurrency, mo
     expect(page2.shortCount).toBeNull();
     expect(page2.nextOffset).toBe(4);
     expect(page2.offset).toBe(2);
+  });
+});
+
+describe('E1114 keyset cursor codec, ceilUtcHour, and split sessionsCounts contract', () => {
+  test('encodeSessionCursor / decodeSessionCursor round-trips cleanly and rejects malformed tokens', () => {
+    const token = encodeSessionCursor({
+      lastSeenAt: '2026-11-27T12:34:56.789Z',
+      connectorId: '11111111-1111-4111-8111-111111111111',
+      sourceProduct: 'claude-code',
+      sessionRef: 'rhp_session_abc',
+    });
+    expect(decodeSessionCursor(token)).toEqual({
+      v: 1,
+      lastSeenAt: '2026-11-27T12:34:56.789Z',
+      connectorId: '11111111-1111-4111-8111-111111111111',
+      sourceProduct: 'claude-code',
+      sessionRef: 'rhp_session_abc',
+    });
+
+    expect(decodeSessionCursor('')).toBeNull();
+    expect(decodeSessionCursor('not-base64url!!')).toBeNull();
+    expect(decodeSessionCursor(Buffer.from('{"v":2}').toString('base64url'))).toBeNull();
+    expect(decodeSessionCursor(Buffer.from(JSON.stringify({
+      v: 1, lastSeenAt: 'not-a-date', connectorId: '11111111-1111-4111-8111-111111111111',
+      sourceProduct: 'claude-code', sessionRef: 'rhp_1',
+    })).toString('base64url'))).toBeNull();
+    expect(decodeSessionCursor(Buffer.from(JSON.stringify({
+      v: 1, lastSeenAt: '2026-11-27T12:00:00.000Z', connectorId: 'bad-uuid',
+      sourceProduct: 'claude-code', sessionRef: 'rhp_1',
+    })).toString('base64url'))).toBeNull();
+  });
+
+  test('ceilUtcHour preserves exact top-of-hour instants and rounds partial hours up', () => {
+    expect(ceilUtcHour(new Date('2026-11-27T12:00:00.000Z')).toISOString()).toBe('2026-11-27T12:00:00.000Z');
+    expect(ceilUtcHour(new Date('2026-11-27T12:00:00.001Z')).toISOString()).toBe('2026-11-27T13:00:00.000Z');
+    expect(ceilUtcHour(new Date('2026-11-27T12:45:00.000Z')).toISOString()).toBe('2026-11-27T13:00:00.000Z');
+  });
+
+  test('sessionsCounts narrows every query by account_id when scope is OWN', async () => {
+    const { statements, service } = recordingPool(() => [{ short_count: 2, listed_total: 5 }]);
+    const counts = await service.sessionsCounts(OWN, { includeShort: false });
+    expect(counts.shortCount).toBe(2);
+    expect(counts.hiddenCount).toBe(2);
+    expect(counts.total).toBe(5);
+    expect(statements).toHaveLength(1);
+    expect(statements[0].params).toContain(ACCOUNT);
+  });
+});
+
+describe('E1492 activeSessionCounts presence counter contract', () => {
+  test('narrows by OWN account, excludes terminal session-kind closures, and bounds by TELEMETRY_STALE_MS', async () => {
+    const now = new Date('2026-12-07T12:00:00.000Z');
+    const { statements, service } = recordingPool(() => [
+      { connector_id: CONNECTOR, source_product: 'claude-code', active_count: '2' },
+      { connector_id: CONNECTOR, source_product: 'mcp', active_count: '1' },
+    ]);
+    const counts = await service.activeSessionCounts(OWN, { now });
+    expect(counts.get(`${CONNECTOR}:claude-code`)).toBe(2);
+    expect(counts.get(`${CONNECTOR}:mcp`)).toBe(1);
+    expect(statements).toHaveLength(1);
+    const [stmt] = statements;
+    expect(stmt.text).toContain('e.schema_version IS NOT NULL');
+    expect(stmt.text).toMatch(/e\.account_id = \$\d+/);
+    expect(stmt.text).toContain('e.observed_at >= $1');
+    expect(stmt.text).toContain("WHERE NOT (event_kind = 'session' AND last_phase IN ('completed', 'failed', 'cancelled'))");
+    expect((stmt.params[0] as Date).getTime()).toBe(now.getTime() - TELEMETRY_STALE_MS);
+    expect(stmt.params).toContain(ACCOUNT);
+  });
+
+  test('under ROOT binds no account_id and narrows with AND TRUE', async () => {
+    const { statements, service } = recordingPool(() => []);
+    await service.activeSessionCounts(ROOT);
+    expect(statements).toHaveLength(1);
+    expect(statements[0].params).not.toContain(ACCOUNT);
+    expect(statements[0].text).toContain('AND TRUE');
   });
 });

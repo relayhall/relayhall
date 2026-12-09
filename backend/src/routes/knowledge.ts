@@ -31,7 +31,6 @@ import { ROOT_SCOPE, requiredScopeFor, scopesSatisfy } from '../utils/scopeMap';
 import { isBearerCredentialKind } from '../utils/administratorSession';
 import { changeRequestService } from '../services/ChangeRequestService';
 import { knowledgeSourceService, type KnowledgeSourceSummary } from '../services/KnowledgeSourceService';
-import { pool } from '../db/connection';
 import { executeKnowledgeGet } from '../services/KnowledgeGetExecutor';
 import { executeKnowledgeNeighbourhood } from '../services/KnowledgeNeighbourhoodExecutor';
 import { executeKnowledgeLinks } from '../services/KnowledgeLinksExecutor';
@@ -53,16 +52,18 @@ import {
   type KnowledgeCodemapSelection,
 } from '../services/KnowledgeFanoutExecutor';
 import { KNOWLEDGE_CONTENT_KINDS, type KnowledgeContentKind } from '../utils/serviceDescriptor';
-import { oauthIssuer } from '../utils/oauthMetadata';
-import { boardEndpointFor } from '../utils/onboardingPack';
 import { sendApiError } from '../utils/apiErrors';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import {
   executeKnowledgeWrite,
   executeKnowledgeDocumentProposeStream,
+  executeKnowledgeMediaProposeStream,
   type KnowledgeWriteOutcome,
 } from '../services/KnowledgeWriteExecutor';
 import { executeKnowledgeDocumentStatus } from '../services/KnowledgeDocumentStatusExecutor';
+import { executeKnowledgeDocumentsResolve } from '../services/KnowledgeDocumentsResolveExecutor';
+import { knowledgeAssertionIssuer, callerGroupIds } from '../services/KnowledgeChannelContext';
+export { knowledgeAssertionIssuer, callerGroupIds };
 import type { KnowledgeWriteOp } from '../services/KnowledgeArmEvaluator';
 import { idempotent } from '../middleware/idempotency';
 import { knowledgeSourceUseService } from '../services/KnowledgeSourceUse';
@@ -162,6 +163,9 @@ export async function listQueryableSources(req: AuthRequest): Promise<KnowledgeS
       actor,
       'service',
       visible.map((source) => source.id),
+      'read',
+      undefined,
+      { projectArm: true },
     );
 
   return visible.filter((source) => covered.has(source.id));
@@ -259,6 +263,66 @@ router.post('/:id/documents/status', async (req: AuthRequest, res: Response): Pr
   }
 });
 
+/**
+ * POST /api/knowledge-sources/:id/documents/resolve — ATT-B3 (9b30eb36, DD-5 §5).
+ *
+ * Accepts `{ sha256 }` in the JSON POST body, runs §5.2 read arms, dials the
+ * source's `/knowledge/documents/resolve`, and seals the live readable copy
+ * into a handle for THIS reader. Any denied, absent, retired, or erased copy
+ * returns ONE uniform 404 not_found (no existence oracle).
+ */
+router.post('/:id/documents/resolve', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const outcome = await executeKnowledgeDocumentsResolve(
+      req,
+      { sourceIdParam: req.params.id, body: req.body },
+      { issuer: knowledgeAssertionIssuer(req), callerGroupIds: await callerGroupIds(req) },
+    );
+    if (!outcome.ok) {
+      const isCallerInput = outcome.refused === 'invalid_source_id' || outcome.refused === 'invalid_body';
+      if (isCallerInput) {
+        res.status(400).json({
+          success: false,
+          refused: outcome.refused,
+          protocol_version: 2,
+          status: 'refused',
+          code: outcome.refused,
+          auditRef: outcome.auditRef,
+        });
+        return;
+      }
+      if (outcome.refused === 'not_found') {
+        res.status(404).json({
+          success: false,
+          protocol_version: 2,
+          status: 'refused',
+          code: 'not_found',
+          error: 'Knowledge document not found',
+        });
+        return;
+      }
+      const status = outcome.refused === 'source_protocol_error'
+        ? 502
+        : outcome.refused === 'source_timed_out'
+          ? 504
+          : 503;
+      res.status(status).json({
+        success: false,
+        refused: outcome.refused,
+        protocol_version: 2,
+        status: 'refused',
+        code: outcome.refused,
+        auditRef: outcome.auditRef,
+      });
+      return;
+    }
+    res.json({ success: true, ...outcome });
+  } catch (e) {
+    const errorId = logCaughtFailure('resolve knowledge document by sha256', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to resolve knowledge document', undefined, { errorId });
+  }
+});
+
 
 /**
  * §10.2 pins THREE knowledge paths and owner decision D8 puts them in ONE
@@ -267,31 +331,7 @@ router.post('/:id/documents/status', async (req: AuthRequest, res: Response): Pr
  * the source list. One module, one router per pinned path.
  */
 export const knowledgeContentsRouter = Router();
-/**
- * The deployment identity that issues assertions (§5.2 `iss`). The board's
- * own public API endpoint, exactly as the OAuth issuer is derived, so a source
- * can tie an assertion to the deployment it already talks to.
- */
-export function knowledgeAssertionIssuer(req: AuthRequest): string {
-  return oauthIssuer(boardEndpointFor(req));
-}
 
-/**
- * The caller's group ids. The signer intersects these with the source's
- * `knowledge_relevant_groups` (§5.3 minimization) — a source never learns a
- * group its owner did not declare relevant.
- */
-export async function callerGroupIds(req: AuthRequest): Promise<string[]> {
-  const principalId = knowledgeAccountPrincipalId(req);
-  if (!principalId) return [];
-  const result = await pool.query(
-    `SELECT gm.group_id FROM group_members gm
-       JOIN principals mp ON mp.id = gm.account_principal_id AND mp.status = 'active'
-      WHERE gm.account_principal_id = $1`,
-    [principalId],
-  );
-  return result.rows.map((row) => String(row.group_id));
-}
 
 /**
  * GET /api/knowledge-contents — §8.2's drill-down.
@@ -323,7 +363,12 @@ knowledgeContentsRouter.get('/', async (req: AuthRequest, res: Response): Promis
       { issuer: knowledgeAssertionIssuer(req), callerGroupIds: await callerGroupIds(req) },
     );
     if (!outcome.ok) {
-      res.status(403).json({ success: false, refused: outcome.refused, ...(outcome.protocol_version === 2 ? { protocol_version: 2, status: outcome.status, code: outcome.code, auditRef: outcome.auditRef } : {}) });
+      res.status(403).json({
+        success: false,
+        refused: outcome.refused,
+        ...(outcome.message ? { error: outcome.message, message: outcome.message } : {}),
+        ...(outcome.protocol_version === 2 ? { protocol_version: 2, status: outcome.status, code: outcome.code, auditRef: outcome.auditRef } : {}),
+      });
       return;
     }
     res.json({ success: true, ...outcome });
@@ -497,6 +542,11 @@ knowledgeNotesRouter.get('/', async (req: AuthRequest, res: Response): Promise<v
         group: req.query.group,
         order: req.query.order,
         after: req.query.after,
+        clustersOnly: req.query.clustersOnly,
+        clusterOrder: req.query.clusterOrder,
+        clusterKind: req.query.clusterKind,
+        clusterQuery: req.query.clusterQuery,
+        clusterAfter: req.query.clusterAfter,
       },
       { issuer: knowledgeAssertionIssuer(req), callerGroupIds: await callerGroupIds(req) },
     );
@@ -745,6 +795,21 @@ knowledgeWritesRouter.put('/documents/propose', async (req: AuthRequest, res: Re
   } catch (e) {
     const errorId = logCaughtFailure('relay knowledge document propose', e);
     sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to relay the knowledge document proposal', undefined, { errorId });
+  }
+});
+knowledgeWritesRouter.put('/media/propose', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const outcome = await executeKnowledgeMediaProposeStream(req, {
+      issuer: knowledgeAssertionIssuer(req),
+      callerGroupIds: await callerGroupIds(req),
+    });
+    if (!outcome.ok) {
+      res.setHeader('Connection', 'close');
+    }
+    sendKnowledgeWriteOutcome(res, outcome);
+  } catch (e) {
+    const errorId = logCaughtFailure('relay knowledge media propose', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to relay the knowledge media proposal', undefined, { errorId });
   }
 });
 knowledgeWritesRouter.post('/propose', (req: AuthRequest, res: Response) => relayKnowledgeWrite(req, res, 'propose'));

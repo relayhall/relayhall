@@ -39,7 +39,9 @@ import { pool } from '../db/connection';
 import { KnowledgeFixtureSource } from './support/knowledgeFixtureSource';
 import * as fanout from '../services/KnowledgeFanoutExecutor';
 import { KnowledgeCoverageBuilder } from '../services/KnowledgeCoverage';
-import { groupNoStrongMatch, renderGroup, renderResult } from '../services/KnowledgeProvenanceWrapper';
+import {
+  NO_CLOSE_MATCH_TEXT, answerNoCloseMatch, groupNoStrongMatch, knowledgeResultsCountText, renderGroup, renderKnowledgeResponse, renderResult,
+} from '../services/KnowledgeProvenanceWrapper';
 import { unsealKnowledgeHandle, resetKnowledgeHandleKeysetCache } from '../services/KnowledgeHandleSealer';
 import { resetKnowledgeAssertionKeysetCache } from '../services/KnowledgeAssertionSigner';
 import { authorizationRepository } from '../services/AuthorizationRepository';
@@ -474,5 +476,64 @@ describe('card 44f6f690 — amendment v1.5 (SR-S1 + SR-S2): match, reading, Rank
     expect(stripped).not.toContain('forged');
     expect(stripped).toContain('No strong match');
     expect(stripped).toContain('- Rank 1 — result from ratings-source (a9111111)');
+  });
+});
+
+/**
+ * E1191 (RELAYHAL-6): the count line and "No close match" under "# Results" in
+ * the MCP rendering. The parity fixture
+ * docs/contracts/knowledge-v2/fixtures-results-summary-v1.json is read here, by
+ * the dashboard suite and by the CLI suite. The floor itself is the source's
+ * (`match.strength`); nothing here drops or re-orders a result.
+ */
+const SUMMARY = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', '..', 'docs', 'contracts', 'knowledge-v2', 'fixtures-results-summary-v1.json'), 'utf8')) as {
+  rules: { noCloseMatchText: string };
+  cases: Array<{ name: string; groups: Array<{ results: Array<{ strength?: string }> }>; countText: string | null; noCloseMatch: boolean }>;
+};
+const summaryGroups = (groups: Array<{ results: Array<{ strength?: string }> }>) =>
+  groups.map((g) => ({ results: g.results.map((r) => (r.strength ? { match: { words: 0, strength: r.strength } } : {})) }));
+
+describe('E1191 — results summary: count line and No close match (MCP plane)', () => {
+  it('PARITY: every fixture case gives the fixture count text and no-close-match verdict', () => {
+    expect(NO_CLOSE_MATCH_TEXT).toBe(SUMMARY.rules.noCloseMatchText);
+    for (const entry of SUMMARY.cases) {
+      const groups = summaryGroups(entry.groups);
+      expect([entry.name, knowledgeResultsCountText(groups)]).toEqual([entry.name, entry.countText]);
+      expect([entry.name, answerNoCloseMatch(groups)]).toEqual([entry.name, entry.noCloseMatch]);
+    }
+  });
+
+  it('through the real executor: weak-only hits print the count and No close match under # Results, every hit kept in order', async () => {
+    serve([
+      hit({ match: { meaning: 0.64, words: 0, strength: 'weak' } }, 'kf:knowledge/shared/w1.md'),
+      hit({ match: { meaning: 0.61, words: 0, strength: 'weak' } }, 'kf:knowledge/shared/w2.md'),
+    ]);
+    const response = await search();
+    expect(response.groups[0].results).toHaveLength(2);
+    const text = renderKnowledgeResponse(response.coverage, response.groups, response.auditRef);
+    const results = text.slice(text.indexOf('# Results'));
+    expect(results.startsWith(`# Results\n2 results from 1 source\n${NO_CLOSE_MATCH_TEXT}\n## ratings-source`)).toBe(true);
+    expect(results.indexOf('- Rank 1')).toBeLessThan(results.indexOf('- Rank 2'));
+  });
+
+  it('through the real executor: one strong hit, or a source that rates nothing, prints the count and no No close match', async () => {
+    serve([hit({ match: { meaning: 0.81, words: 1, strength: 'strong' } }), hit({ match: { meaning: 0.6, words: 0, strength: 'weak' } }, 'kf:knowledge/shared/w.md')]);
+    let response = await search();
+    let text = renderKnowledgeResponse(response.coverage, response.groups, response.auditRef);
+    expect(text).toContain('# Results\n2 results from 1 source\n## ratings-source');
+    expect(text).not.toContain('No close match');
+    fixture.reset();
+    serve([hit({ match: { meaning: 0.6, words: 0 } })]);
+    response = await search();
+    text = renderKnowledgeResponse(response.coverage, response.groups, response.auditRef);
+    expect(text).toContain('# Results\n1 result from 1 source\n## ratings-source');
+    expect(text).not.toContain('No close match');
+  });
+
+  it('an empty answer prints no count line', async () => {
+    serve([]);
+    const response = await search();
+    const text = renderKnowledgeResponse(response.coverage, response.groups, response.auditRef);
+    expect(text).toMatch(/# Results\n## ratings-source[^\n]*\nno matching authorized results/);
   });
 });

@@ -45,6 +45,7 @@ import { BeforeAndAfter, ChangeRequestDetail, editedChangeOf, exactIdsOf, narrow
 import { RequestChangeDialog } from './RequestChangeDialog';
 import { MyRequests, RequestRoleChange } from './MyRequests';
 import type { ApprovalItem } from './approvals';
+import { chooseIdentityValue } from '../principals/identityPickerTestUtils';
 
 const P1 = '11111111-1111-4111-8111-111111111111';
 const P2 = '22222222-2222-4222-8222-222222222222';
@@ -207,7 +208,7 @@ describe('the Request a change dialog', () => {
     await userEvent.click(await screen.findByRole('checkbox', { name: 'read' }));
     const forSelect = screen.getByLabelText('For');
     expect(within(forSelect).queryByText('gone')).not.toBeInTheDocument();
-    await userEvent.selectOptions(forSelect, 'p-reader');
+    chooseIdentityValue(forSelect, 'p-reader');
     await userEvent.type(screen.getByLabelText(/^Reason/), 'The reader needs to read this project for the handover.');
     await userEvent.click(screen.getByRole('button', { name: 'File the request' }));
     await screen.findByText(/Filed\. Request bbbbbbbb waits for a decision: Root, or the owner, with step-up\./);
@@ -288,16 +289,26 @@ describe('the Request a change dialog', () => {
 });
 
 describe('My requests', () => {
-  test('lists only the requester side, and withdraws a pending request its own Account filed', async () => {
-    const mine = item({ targetType: 'grant.rows', requested: { rules: [] }, view: 'requester', relationships: null, requesterPrincipalId: 'p-me' });
-    const decided = item({ id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', targetType: 'grant.rows', requested: {}, view: 'decider' });
+  // Replaced by design v0.2 (cards aa3f2a58 / 86bdd138, slice S3): the list reads
+  // `view=mine`, where the server sends only the viewer's chain and says which row
+  // is withdrawable; the hub's requester filter is gone. MyRequests.test.tsx holds the rest.
+  test('lists the rows view=mine returns, and withdraws the one the server marks withdrawable', async () => {
+    const row = (id: string, withdrawable: boolean) => ({
+      id, kind: 'change', targetType: 'grant.rows', summary: `Grant rows ${id}`, filedBy: { principalId: 'p-me', handle: 'me', layer: 'account' },
+      forWhom: null, status: 'pending', statusReason: null, reason: null, requestedAt: new Date().toISOString(), lapsesAt: IN_14_DAYS,
+      decidedAt: null, deciders: { rule: 'An administrator.' }, decidableByYou: false, needsSomeoneElse: true, collect: null,
+      refs: { task: null, phase: null, project: null }, fieldDiff: [], withdrawable, openIn: null,
+    });
+    const mine = row('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', true);
     replies = [
-      { match: (url) => url.includes('/approvals?view=hub&status=all&kind=change'), status: 200, body: { success: true, approvals: [mine, decided] } },
+      { match: (url) => url.includes('/approvals?view=mine&status=open'), status: 200, body: { success: true, view: 'mine', approvals: [mine, row('cccccccc-cccc-4ccc-8ccc-cccccccccccc', false)], limit: 50, nextCursor: null } },
       { match: (url, method) => url.includes('/withdraw') && method === 'POST', status: 200, body: { success: true } },
     ];
     render(<MemoryRouter><MyRequests /></MemoryRouter>);
-    const list = await screen.findByRole('list');
-    expect(within(list).getAllByRole('listitem')).toHaveLength(1);
+    await screen.findByText(`Grant rows ${mine.id}`);
+    const list = screen.getByRole('list');
+    expect(within(list).getAllByRole('listitem')).toHaveLength(2);
+    expect(within(list).getAllByRole('button', { name: /^Withdraw: Grant rows/ })).toHaveLength(1);
     await userEvent.click(within(list).getByRole('button', { name: /^Withdraw: Grant rows/ }));
     await waitFor(() => expect(calls.some((call) => call.method === 'POST' && call.url.endsWith(`/approvals/${mine.id}/withdraw`))).toBe(true));
   });
@@ -444,7 +455,7 @@ describe('the lifetime choice (card 9ce0b0b0, slice S6; design sections 5.4 and 
     await userEvent.selectOptions(screen.getByLabelText('Lifetime'), 'until-task');
     await userEvent.type(screen.getByLabelText(/^Reason/), 'The handover needs this project until the task ends.');
     expect(screen.getByRole('button', { name: 'File the request' })).toBeDisabled();
-    await userEvent.type(screen.getByLabelText('Related task id'), TASK);
+    await userEvent.type(screen.getByLabelText('Task id'), TASK);
     await userEvent.click(screen.getByRole('button', { name: 'File the request' }));
     await screen.findByText(/Filed\./);
     expect(calls.find((call) => call.method === 'POST')?.body).toMatchObject({ lifetime: { choice: 'until-task' }, relatedTaskId: TASK });
@@ -524,6 +535,7 @@ describe('the knowledge-source drawers (KA-2, owner ruling E612)', () => {
     fingerprintConfirmation: { required: true as const, typedRequired: false } } as ApprovalItem;
     const { unmount } = render(<MemoryRouter><ChangeRequestDetail approval={certificate} mayDecide busy={false} onDecide={vi.fn()} /></MemoryRouter>);
     const facts = screen.getByLabelText('What this replacement would record');
+    expect(within(facts).getByText('Current fingerprint (as filed; re-checked at decide)')).toBeInTheDocument();
     expect(within(facts).getByText(SHOWN)).toBeInTheDocument();
     expect(within(facts).getByText((('cd'.repeat(32)).toUpperCase().match(/.{2}/g) ?? []).join(':'))).toBeInTheDocument();
     expect(screen.queryByLabelText(/^Slug/)).not.toBeInTheDocument();
@@ -728,5 +740,79 @@ describe('an identity.terminate change (F2-MAIN T3d, Check Note N6)', () => {
     expect(within(facts).getByText('yes')).toBeInTheDocument();
     expect(within(facts).getByText('alice, alice-conn, alice-agent')).toBeInTheDocument();
     expect(screen.getByText(/approved or denied as filed/)).toBeInTheDocument();
+  });
+
+  test('CC-2: renders Task content snapshot and forwards 11-field consentDigests on task.connector_selection approve', async () => {
+    const user = userEvent.setup();
+    const onDecide = vi.fn();
+    const digests = {
+      title: 'a'.repeat(64),
+      description: 'b'.repeat(64),
+      notes: 'c'.repeat(64),
+      subtasks: 'd'.repeat(64),
+      definitionOfDone: 'e'.repeat(64),
+      constraints: 'f'.repeat(64),
+      links: '0'.repeat(64),
+      tags: '1'.repeat(64),
+      personality: '2'.repeat(64),
+      projectId: '3'.repeat(64),
+      phaseId: '4'.repeat(64),
+    };
+    const selection = item({
+      targetType: 'task.connector_selection',
+      requested: { targetType: 'task', targetId: P1, role: 'implementer', serviceId: P2, consentDigests: null },
+    });
+    selection.change!.targetId = P2;
+    selection.contentConsentSnapshot = {
+      taskId: P1,
+      currentDigest: '9'.repeat(64),
+      fields: {
+        title: { value: 'Snapshot Task Title', sha256: digests.title },
+        description: { value: 'Snapshot Task Description', sha256: digests.description },
+      },
+      consentDigests: digests,
+      requiredFields: Object.keys(digests),
+    };
+    render(<MemoryRouter><ChangeRequestDetail approval={selection} mayDecide busy={false} onDecide={onDecide} /></MemoryRouter>);
+    expect(screen.getByText('Snapshot Task Title')).toBeInTheDocument();
+    expect(screen.getByText('Snapshot Task Description')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Approve as requested/i }));
+    expect(onDecide).toHaveBeenCalledWith(expect.objectContaining({ decision: 'approve', consentDigests: digests }));
+  });
+
+  test('X5 (§7, §18 row 20, E1369): renders task.execution_settings facts, Warrant decider notice, and selfApproved summary', () => {
+    const req = item({
+      targetType: 'task.execution_settings',
+      requested: {
+        role: 'implementer',
+        serviceId: 'svc-new',
+        unitRef: 'build-unit',
+        unitInputs: { repo: 'nim/relayhall' },
+        model: 'gpt-5',
+        effort: 'high',
+        executionWarrantId: P2,
+      },
+      selfCases: ['a'],
+    });
+    req.change!.spec.before = { role: 'implementer', serviceId: 'svc-old', unitRef: 'old-unit', model: 'm1', effort: 'low' };
+    render(<MemoryRouter><ChangeRequestDetail approval={req} mayDecide busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.getByRole('heading', { name: "A Task role's execution settings" })).toBeInTheDocument();
+    expect(screen.getByText('Assignee')).toBeInTheDocument();
+    expect(screen.getByText('build-unit')).toBeInTheDocument();
+    expect(screen.getByText('repo: nim/relayhall')).toBeInTheDocument();
+    expect(screen.getByText(/only someone who may pick this Warrant/i)).toBeInTheDocument();
+    expect(screen.getByText(/approving records a self-approval/i)).toBeInTheDocument();
+
+    cleanup();
+    const decided = item({
+      targetType: 'task.execution_settings',
+      requested: { role: 'shepherd', effort: 'high' },
+    });
+    decided.change!.spec.before = { role: 'shepherd', effort: 'low' };
+    decided.change!.spec.approved = { role: 'shepherd', effort: 'high' };
+    decided.status = 'approved';
+    decided.selfApproved = true;
+    render(<MemoryRouter><ChangeRequestDetail approval={decided} mayDecide={false} busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.getByText(/Self-approved/i)).toBeInTheDocument();
   });
 });

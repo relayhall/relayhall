@@ -32,7 +32,9 @@ Object.assign(process.env, {
   RELAYHALL_SESSIONS: 'on',
   JWT_SECRET: crypto.randomBytes(32).toString('hex'),
   RELAYHALL_PUBLIC_APP_URL: 'https://app.relayhall.test',
+  RELAYHALL_GATEWAY_BORDER_ENABLED: 'true',
   RELAYHALL_GATEWAY_ISOLATION_SECRET: crypto.randomBytes(32).toString('hex'),
+  RELAYHALL_GATEWAY_ALLOW_ATTESTED_NONPROD: 'true',
 });
 
 /* eslint-disable @typescript-eslint/no-var-requires */

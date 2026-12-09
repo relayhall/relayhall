@@ -158,6 +158,18 @@ for(const [name,pattern] of [['email',/UPDATE principals/],['link',/INSERT INTO 
 test('successful provisioning subsequent resolution reuses exact link',async()=> {
   const first=await provision();const again=await provision();expect(again.id).toBe(first.id);expect(again.accountPrincipalId).toBe(first.accountPrincipalId);expect(await accountCount()).toBe(1);expect(await links()).toBe(1);
 });
+test('9f59a4ad: concurrent JIT first logins for same subject converge on one Account and link',async()=> {
+  const [a,b]=await Promise.all([provision(),provision()]);
+  expect(a.id).toBe(b.id);expect(a.accountPrincipalId).toBe(b.accountPrincipalId);
+  expect(await accountCount()).toBe(1);expect(await links()).toBe(1);
+});
+test('9f59a4ad: concurrent directory expectation first logins converge on the promoted link',async()=> {
+  const dirAccount=await fixtureAccount();
+  await rawQuery("INSERT INTO identity_links(account_principal_id,link_kind,state,identity_provider_id,subject) VALUES($1,'sso','expected',$2,$3)",[dirAccount,provider.id,subject]);
+  const dirProvider={...provider,provisioningMode:'directory' as const};
+  const [a,b]=await Promise.all([provision(dirProvider),provision(dirProvider)]);
+  expect(a.id).toBe(b.id);expect(a.accountPrincipalId).toBe(dirAccount);expect(await links()).toBe(1);
+});
 test('independent handle collision remains refused without link',async()=> {
   await rawQuery("INSERT INTO principals(kind,handle,role) VALUES('human',$1,'agent')",[handle]);await expect(provision()).rejects.toMatchObject({code:'SSO_HANDLE_COLLISION'});expect(await accountCount()).toBe(1);expect(await links()).toBe(0);
 });

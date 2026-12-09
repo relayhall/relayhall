@@ -22,6 +22,7 @@ import {
   isBoardSource,
   type KnowledgeSourceArmRow,
 } from './KnowledgeArmEvaluator';
+import { admitKnowledgeItem, knowledgeProjectNarrowing, narrowingAdmitsUnplacedRead, readCompartmentPlacement } from './KnowledgeProjectNarrowing';
 import { signKnowledgeAssertion } from './KnowledgeAssertionSigner';
 import { validateRetrieval, KnowledgeCompartment, RetrievalStatus } from './KnowledgeV2';
 import { unsealKnowledgeHandle, sealKnowledgeHandle, KnowledgeHandlePayload, KnowledgeHandleError } from './KnowledgeHandleSealer';
@@ -55,7 +56,8 @@ export type KnowledgeGetRefusal =
   | 'not_authorized'
   // ── ABOUT THE REQUEST'S OWN CONSISTENCY, AND THE SOURCE'S ANSWER ──
   | 'continuation_without_content_hash' | 'content_changed'
-  | 'source_refused' | 'source_response_invalid' | 'transport';
+  | 'source_refused' | 'source_response_invalid' | 'transport'
+  | 'SOURCE_CATEGORY_NOT_DECLARED';
 
 export interface KnowledgeV2Content {
   protocol_version: 2; status: 'content'; content_base64: string; sha256: string;
@@ -67,7 +69,7 @@ export type KnowledgeGetResult =
   | ({ ok: true } & KnowledgeV2Content)
   | { ok: true; content: string; sha256: string; compartment: string; truncated?: boolean }
   | { ok: true; notModified: true }
-  | { ok: false; refused: KnowledgeGetRefusal };
+  | { ok: false; refused: KnowledgeGetRefusal; message?: string };
 
 export interface KnowledgeGetInput {
   handle: unknown;
@@ -214,6 +216,18 @@ async function executeKnowledgeGetInner(
   if (!arms) {
     await auditGet('not_authorized');
     return conceal('an arm of the §5.2 set was false');
+  }
+  // S0a (card 029705b4): the Project-coverage ALLOW-LIST. The board's own
+  // source is exempt (its branch below re-runs per-object authorization); a
+  // relayed answer is released to a Project-only caller only from a matched
+  // Project's compartment, decided on the answer's placement below. A v1
+  // answer carries no placement, so it is concealed before anything is dialled.
+  const narrowing = isBoardSource(row.slug)
+    ? knowledgeProjectNarrowing(req, row.id, 'service')
+    : knowledgeProjectNarrowing(req, row.id, arms);
+  if (payload.v !== 2 && !narrowingAdmitsUnplacedRead(narrowing)) {
+    await auditGet('not_authorized');
+    return conceal('project coverage admits only placed Project items');
   }
 
   // ── 5. THE COMPARTMENT, AGAINST THE HANDLE'S PINNED VERSION (§8.1) ──
@@ -392,7 +406,12 @@ async function executeKnowledgeGetInner(
       await auditGet('source_refused');
       return refuse(answer.code === 'content_changed' && continuation ? 'content_changed' : 'source_refused');
     }
-    const v2 = validateV2KnowledgeContent(answer, payload, continueFrom, contentHash, pinnedBlock.categories ?? []);
+    const pinnedDeclaredCategories = pinnedBlock.categories ?? [];
+    const v2 = validateV2KnowledgeContent(answer, payload, continueFrom, contentHash, pinnedDeclaredCategories, pinnedDeclaredCategories);
+    if (v2.ok && !(await admitKnowledgeItem(narrowing, readCompartmentPlacement(answer.compartment)))) {
+      await auditGet('not_authorized');
+      return conceal('project coverage admits only items in a matched Project compartment');
+    }
     await auditGet(v2.ok ? 'ok' : v2.refused);
     return v2;
   }
@@ -460,14 +479,32 @@ async function executeKnowledgeGetInner(
 
 /** Validate byte-window metadata before releasing any source byte. Partial windows
  * cannot be full-document-hash-verified by core; the satellite owns that proof. */
-export function validateV2KnowledgeContent(answer: Record<string, unknown>, payload: KnowledgeHandlePayload, offset: number, contentHash: string | undefined, declaredCategories: readonly string[]): KnowledgeGetResult {
+export function validateV2KnowledgeContent(
+  answer: Record<string, unknown>,
+  payload: KnowledgeHandlePayload,
+  offset: number,
+  contentHash: string | undefined,
+  declaredCategories: readonly string[],
+  descriptorCategories: readonly string[] = declaredCategories,
+): KnowledgeGetResult {
   const invalid = (): KnowledgeGetResult => refuse('source_protocol_error');
   const compartment = answer.compartment as KnowledgeCompartment | null;
   const retrieval = validateRetrieval(answer.retrieval);
+  const category = answer.category;
   if (answer.status !== 'content' || typeof answer.content_base64 !== 'string' || typeof answer.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(answer.sha256)
     || !compartment || compartment.id !== payload.c || (compartment.label !== undefined && (typeof compartment.label !== 'string' || compartment.label.length > 128))
-    || !payload.f?.kinds.includes(answer.contentKind as never) || typeof answer.category !== 'string' || !declaredCategories.includes(answer.category)
-    || (payload.f.categories !== undefined && !payload.f.categories.includes(answer.category)) || !retrieval) return invalid();
+    || readCompartmentPlacement(compartment) === null
+    || !payload.f?.kinds.includes(answer.contentKind as never)
+    || typeof category !== 'string' || category.length > 128 || !/^[a-z][a-z0-9-]*:[a-z][a-z0-9._-]*$/.test(category)
+    || !retrieval) return invalid();
+  if (!descriptorCategories.includes(category)) {
+    return {
+      ok: false,
+      refused: 'SOURCE_CATEGORY_NOT_DECLARED',
+      message: `Source answer category "${category}" is not declared by pinned descriptor version ${payload.dv}.`,
+    };
+  }
+  if (!declaredCategories.includes(category) || (payload.f.categories !== undefined && !payload.f.categories.includes(category))) return invalid();
   const bytes = Buffer.from(answer.content_base64, 'base64');
   if (bytes.toString('base64') !== answer.content_base64 || bytes.length > KNOWLEDGE_GET_MAX_BYTES
     || ![answer.offset, answer.byteLength, answer.totalBytes].every(n => Number.isSafeInteger(n) && Number(n) >= 0)
@@ -475,12 +512,14 @@ export function validateV2KnowledgeContent(answer: Record<string, unknown>, payl
   const total = answer.totalBytes as number;
   const end = offset + bytes.length;
   if ((bytes.length === 0 && (total !== 0 || offset !== 0)) || !Number.isSafeInteger(end) || end > total || (answer.truncated ? bytes.length === 0 || end >= total : end !== total)) return invalid();
+  if (answer.fileSha256 !== undefined && (typeof answer.fileSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(answer.fileSha256))) return invalid();
+  const downloadSha = (typeof answer.fileSha256 === 'string' ? answer.fileSha256 : answer.sha256) as string;
   if (contentHash && contentHash !== answer.sha256) return refuse('content_changed');
-  if (offset === 0 && !answer.truncated && crypto.createHash('sha256').update(bytes).digest('hex') !== answer.sha256) return invalid();
-  return { ok: true, protocol_version: 2, status: 'content', content_base64: answer.content_base64, sha256: answer.sha256,
+  if (offset === 0 && !answer.truncated && crypto.createHash('sha256').update(bytes).digest('hex') !== downloadSha) return invalid();
+  return { ok: true, protocol_version: 2, status: 'content', content_base64: answer.content_base64, sha256: downloadSha,
     offset, byteLength: bytes.length, totalBytes: total, truncated: answer.truncated,
     ...(answer.truncated ? { continuation: sealKnowledgeHandle({ s: payload.s, dv: payload.dv, c: payload.c, r: payload.r, f: payload.f, domain: 'continuation', h: answer.sha256, next: end }) } : {}),
-    provenance: { sourceId: payload.s, compartment: { id: compartment.id, ...(compartment.label ? { label: compartment.label } : {}) }, contentKind: answer.contentKind as string, category: answer.category },
+    provenance: { sourceId: payload.s, compartment: { id: compartment.id, ...(compartment.label ? { label: compartment.label } : {}) }, contentKind: answer.contentKind as string, category },
     retrieval };
 }
 

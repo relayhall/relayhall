@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { ChevronRight, Folder } from 'lucide-react';
 import { authenticatedFetch } from '../../utils/auth';
-import { Task } from '../../types/task';
+import { Project } from '../../types/project';
 import './ProjectOverview.css';
 import { isIntentionalAbort } from '../../utils/fetchAbort';
 
@@ -30,34 +30,26 @@ export const ProjectOverview: React.FC = () => {
 
   const fetchProjectData = async () => {
     try {
-      // Fetch tasks and compute project stats client-side
-      const response = await authenticatedFetch(`${API_BASE_URL}/tasks`);
+      const response = await authenticatedFetch(`${API_BASE_URL}/projects?includeStats=true`);
       if (!response.ok) return;
       const data = await response.json();
-      if (!data.success) return;
-
-      const tasks: Task[] = data.tasks;
-      const projectMap = new Map<string, Task[]>();
-
-      for (const task of tasks) {
-        if (task.project) {
-          const existing = projectMap.get(task.project) || [];
-          existing.push(task);
-          projectMap.set(task.project, existing);
-        }
-      }
+      if (!data.success || !Array.isArray(data.projects)) return;
 
       const projectInfos: ProjectInfo[] = [];
-      for (const [name, ptasks] of projectMap) {
-        if (HIDDEN_PROJECTS.includes(name)) continue;
-        const completed = ptasks.filter(t => t.status === 'completed' || t.status === 'archived').length;
-        const inProgress = ptasks.filter(t => t.status === 'in-progress').length;
-        const stuck = ptasks.filter(t => t.status === 'stuck').length;
-        const total = ptasks.length;
-        const completionPct = total > 0 ? Math.round((completed / total) * 100) : 0;
+      for (const project of data.projects as Project[]) {
+        if (project.status === 'archived') continue;
+        if (HIDDEN_PROJECTS.includes(project.name)) continue;
+        const stats = project.stats;
+        if (!stats || stats.total_tasks <= 0) continue;
+
+        const total = stats.total_tasks;
+        const completed = stats.completed_tasks;
+        const inProgress = stats.in_progress_tasks;
+        const stuck = stats.stuck_tasks ?? 0;
+        const completionPct = Math.round((completed / total) * 100);
 
         projectInfos.push({
-          name,
+          name: project.name,
           totalTasks: total,
           completedTasks: completed,
           inProgressTasks: inProgress,

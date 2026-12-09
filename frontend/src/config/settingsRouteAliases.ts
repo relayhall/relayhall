@@ -98,6 +98,21 @@ export const SETTINGS_ROUTE_ALIASES: readonly SettingsRouteAlias[] = [
     note: 'Card 94e78d19, slice ADM-S2: the Services page moved into the Administration shell. The published `/settings/services` values stay and resolve here, `?fulfils=` and `?connector=` included.',
   },
   {
+    from: '/connections',
+    to: '/settings/connections',
+    note: 'Convenience top-level alias for Settings -> My connections (preserving query and fragment).',
+  },
+  {
+    from: '/services',
+    to: '/admin/services',
+    note: 'Convenience top-level alias for Administration -> Services (preserving query and fragment).',
+  },
+  {
+    from: '/agents',
+    to: '/settings/agents',
+    note: 'Convenience top-level alias for Settings -> Agents and warrants (preserving query and fragment).',
+  },
+  {
     from: '/settings/access-manager',
     // Design section 4: a stored approval link (the published
     // `/dashboard/settings/access-manager?approval=<id>`, ApprovalService)

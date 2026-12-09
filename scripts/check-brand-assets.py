@@ -9,9 +9,11 @@ against a stock `python3` with no pip step:
 
   1. **Completeness and shape.** Every declared asset exists, at exactly its
      declared geometry and format: PNG dimensions read from the IHDR chunk, ICO
-     member sizes from the icon directory, and each SVG's viewBox compared
-     against the value declared in `SVG_VIEW_BOXES`. An SVG with no declared
-     geometry is itself a failure, so a new asset cannot slip in unchecked.
+     member sizes from the icon directory, each SVG's viewBox compared against
+     the value declared in `SVG_VIEW_BOXES`, and each SVG's accessible name
+     verified by parsing its XML root (`svg_accessible_title_error`). An SVG with
+     no declared geometry is itself a failure, so a new asset cannot slip in
+     unchecked.
   2. **The retired marks stay dead, three ways.** By basename; by the spiral's own
      gradient stops (renaming a file is not deleting it); and by CONTENT HASH of
      the exact retired bytes. On top of that the brand directories are a CLOSED
@@ -71,6 +73,7 @@ import hashlib
 import re
 import struct
 import sys
+import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 
@@ -525,6 +528,52 @@ def mark_shape_report(width, height, pixels, palette) -> tuple[float, float, flo
             len(largest) / box_area, len(components))
 
 
+def svg_accessible_title_error(text: str) -> str | None:
+    """Verify the SVG root exposes an accessible name naming RelayHall (a7923589).
+
+    A literal substring check passes on HTML comments or nested `<defs><title>`
+    elements that do not name the root graphic, and rejects legitimate XML
+    title variations like `<title id="..."> RelayHall </title>`.
+    """
+    try:
+        svg_root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        return f"invalid XML prevents reading accessible <title>: {exc}"
+
+    local_tag = svg_root.tag.rsplit("}", 1)[-1]
+    if local_tag != "svg":
+        return f"root element is <{local_tag}>, expected <svg> with accessible <title>"
+
+    if (svg_root.attrib.get("aria-hidden") or "").strip().lower() == "true":
+        return "root <svg> sets aria-hidden='true' (suppresses accessible <title>)"
+
+    direct_titles = [
+        " ".join("".join(child.itertext()).split())
+        for child in svg_root
+        if child.tag.rsplit("}", 1)[-1] == "title"
+    ]
+    if "RelayHall" not in direct_titles:
+        return "no accessible <title> naming the product"
+
+    if "aria-label" in svg_root.attrib:
+        aria_label = " ".join(svg_root.attrib["aria-label"].split())
+        if aria_label != "RelayHall":
+            return f"root <svg> aria-label overrides accessible name with {aria_label!r}"
+
+    if "aria-labelledby" in svg_root.attrib:
+        id_map = {
+            el.attrib["id"]: " ".join("".join(el.itertext()).split())
+            for el in svg_root.iter()
+            if "id" in el.attrib
+        }
+        ref_ids = svg_root.attrib["aria-labelledby"].split()
+        resolved = " ".join(id_map.get(ref, "") for ref in ref_ids).strip()
+        if resolved != "RelayHall":
+            return f"root <svg> aria-labelledby overrides accessible name with {resolved!r}"
+
+    return None
+
+
 # --------------------------------------------------------------------------
 
 def main() -> int:
@@ -569,8 +618,9 @@ def main() -> int:
             fail(f"{relative}: viewBox is {found.group(1)!r}, declared {declared!r}. "
                  "Regenerate with scripts/make-brand-assets.py rather than hand-editing, and "
                  "update the declaration deliberately if the generator's metrics changed.")
-        if "<title>RelayHall</title>" not in text:
-            fail(f"{relative}: no accessible <title> naming the product")
+        title_error = svg_accessible_title_error(text)
+        if title_error:
+            fail(f"{relative}: {title_error}")
 
     for relative, (want_width, want_height) in PNG_ASSETS.items():
         path = ROOT / relative

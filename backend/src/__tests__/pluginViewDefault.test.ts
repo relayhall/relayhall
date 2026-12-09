@@ -160,11 +160,34 @@ describe('deployment view default through the loader, registry, bridge and proxy
     expect((await call('/plugins/sample-plugin/generate', 'operator', { method: 'POST' })).status).toBe(200);
     expect(assertion()).toMatchObject({ sub: 'operator', capability: 'generate' });
   });
-  it('serves the bridge to an Account that holds only the default', async () => {
+  it('serves the bridge to an Account that holds only the default and includes appearance.orbBranding safely', async () => {
     const response = await call('/plugin-host/sample-plugin/bridge', 'newcomer-read');
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ schemaVersion: 'rh.plugin.bridge/1', quotas: { account: 'newcomer' } });
+    expect(await response.json()).toMatchObject({
+      schemaVersion: 'rh.plugin.bridge/1',
+      quotas: { account: 'newcomer' },
+      appearance: { orbBranding: { mode: 'default', text: null, svg: null, colors: null } },
+    });
     expect((await call('/plugin-host/plain-plugin/bridge', 'newcomer-read')).status).toBe(404);
+
+    const { appearanceService } = require('../services/AppearanceService');
+    const customSpy = jest.spyOn(appearanceService, 'getOrbBranding').mockResolvedValueOnce({
+      mode: 'text', text: 'CORP', svg: null, colors: ['#14b8a6'],
+    });
+    const rCustom = await call('/plugin-host/sample-plugin/bridge', 'newcomer-read');
+    expect(rCustom.status).toBe(200);
+    expect(((await rCustom.json()) as any).appearance).toEqual({
+      orbBranding: { mode: 'text', text: 'CORP', svg: null, colors: ['#14b8a6'] },
+    });
+    customSpy.mockRestore();
+
+    const errSpy = jest.spyOn(appearanceService, 'getOrbBranding').mockRejectedValueOnce(new Error('appearance boom'));
+    const rFallback = await call('/plugin-host/sample-plugin/bridge', 'newcomer-read');
+    expect(rFallback.status).toBe(200);
+    expect(((await rFallback.json()) as any).appearance).toEqual({
+      orbBranding: { mode: 'default', text: null, svg: null, colors: null },
+    });
+    errSpy.mockRestore();
   });
   it('gives an inactive Account nothing from the default', async () => {
     (principalService.getPrincipalById as jest.Mock).mockResolvedValueOnce({ id: 'newcomer', status: 'disabled', kind: 'human', parentPrincipalId: null });

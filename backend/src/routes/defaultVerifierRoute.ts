@@ -45,6 +45,10 @@
  * the seam admits exactly whom this route admits. A change carries the
  * decision's one step-up (section 5.3) and its ledger on the act's audit row.
  */
+import {
+  VerifierProfileConnectorMismatchError, followScopeDefaultVerifierProfile, verifierProfileMatches,
+  type VerifierProfileFollowed,
+} from '../services/VerifierProfileConnector';
 import type { Request, Response } from 'express';
 import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
@@ -56,12 +60,20 @@ import { auditActorFromRequest } from '../utils/auditActor';
 import { auditChainFor } from '../utils/auditChain';
 import { administratorSessionOf, isLoginSessionKind, type AdministratorAct } from '../utils/administratorSession';
 import { resolveActorRole } from '../utils/taskAutomationRole';
+import { roleCeiling } from '../services/AuthorizationService';
 import { sendApiError } from '../utils/apiErrors';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { RequestFaultError } from '../utils/httpErrors';
 import { scopesSatisfy } from '../utils/scopeMap';
 import { DEFAULT_VERIFIER_POINT_REFUSED } from '../middleware/sharedAuthorization';
 import { objectRoleService } from '../services/ObjectRoleService';
+import {
+  canReadConnectorServiceIfEnforced,
+  connectorSelectabilityService,
+  ConnectorPendingApprovalRequired,
+  ConnectorNotSelectableError,
+  serviceIdForPrincipal,
+} from '../services/ConnectorSelectabilityService';
 
 export type DefaultVerifierTarget = 'project' | 'phase';
 
@@ -140,8 +152,16 @@ function standingOf(facts: DefaultVerifierStandingFacts, owner: { id: string | n
     sessionRole: facts.sessionRole ?? null,
   }, resolveActorRole, DEFAULT_VERIFIER_ACT);
   if (administrator.ok) return 'administrator';
-  // Q3 (a): a Group-owned Project admits no owner arm in v1.
-  if (owner.kind === 'human' && owner.id && facts.principalId && owner.id === facts.principalId) return 'owner';
+  // Q3 (a): a Group-owned Project admits no owner arm in v1; a read-only
+  // Account (`roleCeiling < 2`, e.g. viewer) never mutates Project/Phase defaults.
+  const actorRole = resolveActorRole({
+    handle: facts.handle ?? '',
+    principalRole: facts.principalRole ?? null,
+    sessionRole: facts.sessionRole ?? null,
+  });
+  if (owner.kind === 'human' && owner.id && facts.principalId && owner.id === facts.principalId && roleCeiling(actorRole) >= 2) {
+    return 'owner';
+  }
   return null;
 }
 
@@ -167,6 +187,10 @@ export async function setDefaultVerifierWithin(client: PoolClient, target: Defau
   input: {
     facts: DefaultVerifierStandingFacts; audit: AuditActor; revision: string | null; refusedByPoint?: boolean;
     ledger?: Record<string, unknown> | null;
+    // Card 3402be18 (E1255): the direct door (a person's login session) lets
+    // this scope's own default verifier profile follow instead of refusing.
+    // A change decision passes nothing: the refusal stands there.
+    followProfile?: { result?: VerifierProfileFollowed };
   }): Promise<DefaultVerifierWritten> {
   // 3. The row, locked, with the owning Project's owner.
   const found = target === 'project'
@@ -222,7 +246,68 @@ export async function setDefaultVerifierWithin(client: PoolClient, target: Defau
       `The ${target === 'project' ? 'Project' : 'Phase'} is archived and read-only; restore it first`);
   }
   // 5. The value.
-  if (next) await validateValue(client, next);
+  let verifierSvcId: string | null = null;
+  let verifierNamingEv: Awaited<ReturnType<typeof connectorSelectabilityService.evaluateNaming>> | null = null;
+  if (next) {
+    verifierSvcId = await serviceIdForPrincipal(client, next);
+    const callerActor = {
+      principalId: input.facts.principalId,
+      handle: input.facts.handle ?? input.audit.handle,
+      role: null,
+      scopes: input.facts.scopes ? [...input.facts.scopes] : null,
+      authenticated: true,
+    };
+    if (verifierSvcId && !(await canReadConnectorServiceIfEnforced(client, callerActor, verifierSvcId))) {
+      throw new DefaultVerifierRefusal(422, 'DEFAULT_VERIFIER_UNUSABLE', 'The principal cannot judge cards: principal');
+    }
+    await validateValue(client, next);
+    if (verifierSvcId) {
+      verifierNamingEv = await connectorSelectabilityService.evaluateNaming(client, {
+        targetType: target,
+        targetId: id,
+        role: 'verifier',
+        serviceId: verifierSvcId,
+        actor: callerActor,
+        authMethod: input.facts.authMethod,
+        scopes: input.facts.scopes ?? null,
+        sessionRole: input.facts.sessionRole ?? null,
+        auditActor: input.audit,
+        beforeServiceId: row.default_verifier_principal_id ? await serviceIdForPrincipal(client, String(row.default_verifier_principal_id)) : null,
+      });
+      if (verifierNamingEv.isConnector) {
+        if (verifierNamingEv.outcome === 'conceal_nonexistent') {
+          throw new DefaultVerifierRefusal(422, 'DEFAULT_VERIFIER_UNUSABLE', 'The principal cannot judge cards: principal');
+        }
+        if (verifierNamingEv.outcome === 'needs_approval') {
+          if (input.ledger) {
+            throw new ConnectorNotSelectableError('verifier', verifierNamingEv.service.id);
+          }
+          throw new ConnectorPendingApprovalRequired('verifier', '', verifierNamingEv.service.id, verifierNamingEv.beforeServiceId);
+        }
+      }
+    }
+  }
+  // E1190 S3 (delta v2 D1; Verifier note: the check sits in this one writer,
+  // so the direct door and a change decision answer the same): the change may
+  // not contradict this scope's own default verifier profile. A Phase's
+  // effective default without its own value is its Project's.
+  let followEffective: string | null | undefined;
+  {
+    const own = (await client.query(
+      `SELECT service_id::text AS service_id FROM scope_default_role_profiles
+        WHERE scope_type = $1 AND scope_id = $2 AND role = 'verifier'`, [target, String(row.id)])).rows[0];
+    if (own?.service_id) {
+      let effective = next;
+      if (!effective && target === 'phase') {
+        effective = (await client.query('SELECT default_verifier_principal_id::text AS v FROM projects WHERE id = $1',
+          [String(row.project_id)])).rows[0]?.v ?? null;
+      }
+      if (!(await verifierProfileMatches(client, String(own.service_id), effective))) {
+        if (!input.followProfile) throw new VerifierProfileConnectorMismatchError('principalId');
+        followEffective = effective;
+      }
+    }
+  }
   const previous = row.default_verifier_principal_id ? String(row.default_verifier_principal_id) : null;
   const updated = target === 'project'
     ? await client.query(
@@ -231,6 +316,12 @@ export async function setDefaultVerifierWithin(client: PoolClient, target: Defau
     : await client.query(
       `UPDATE phases SET default_verifier_principal_id = $2, revision = gen_random_uuid(), updated_at = NOW()
         WHERE id = $1 RETURNING id, revision, default_verifier_principal_id`, [id, next]);
+  // Card 3402be18: the scope's default verifier profile follows on this
+  // transaction, under the scope row lock taken above.
+  if (followEffective !== undefined && input.followProfile) {
+    input.followProfile.result = (await followScopeDefaultVerifierProfile(client, target, String(row.id),
+      followEffective, input.facts.principalId ?? null)) ?? undefined;
+  }
   const projectId = String(row.project_id);
   await auditService.record({
     action: auditAction(target), actor: input.audit,
@@ -240,6 +331,9 @@ export async function setDefaultVerifierWithin(client: PoolClient, target: Defau
       ...(input.ledger ?? {}),
       previous, next, projectId, phaseId: target === 'phase' ? String(row.id) : null,
       standing, sessionId: input.facts.sessionId ?? null,
+      ...(input.followProfile?.result ? { verifierProfileFollowed: {
+        action: input.followProfile.result.action, serviceId: input.followProfile.result.serviceId,
+        previousServiceId: input.followProfile.result.previousServiceId } } : {}),
     },
   }, client);
   const feedActor = { actorPrincipalId: input.facts.principalId, actorHandle: input.audit.handle ?? input.facts.handle ?? null };
@@ -251,6 +345,21 @@ export async function setDefaultVerifierWithin(client: PoolClient, target: Defau
     await feedEventService.emit(client, {
       name: 'phase.updated', objectType: 'phase', objectId: String(row.id), ...feedActor, projectId, payload: {},
     });
+  }
+  if (verifierNamingEv?.isConnector && verifierNamingEv.outcome === 'allowed') {
+    await connectorSelectabilityService.writeNaming(client, {
+      targetType: target,
+      targetId: id,
+      role: 'verifier',
+      serviceId: verifierNamingEv.service.id,
+      namedByPrincipalId: verifierNamingEv.namedByPrincipalId,
+      basis: verifierNamingEv.basis,
+      approvalId: verifierNamingEv.approvalId,
+    });
+    await connectorSelectabilityService.supersedePendingProposals(client, { targetType: target, targetId: id, role: 'verifier', actor: input.audit, exceptApprovalId: verifierNamingEv.approvalId ?? null });
+  } else {
+    await connectorSelectabilityService.clearNaming(client, target, id, 'verifier');
+    await connectorSelectabilityService.supersedePendingProposals(client, { targetType: target, targetId: id, role: 'verifier', actor: input.audit });
   }
   return {
     id: String(updated.rows[0].id), projectId, defaultVerifierPrincipalId: updated.rows[0].default_verifier_principal_id ?? null,
@@ -296,14 +405,17 @@ export async function listDefaultVerifierCandidates(req: Request, res: Response)
   }
   try {
     const rows = await pool.query(
-      `SELECT id, kind, handle, display_name FROM principals
+      `SELECT id, kind, handle, display_name, parent_principal_id FROM principals
         WHERE status = 'active' AND (kind = 'human' OR kind = 'service' OR (kind = 'agent' AND legacy_identity))
         ORDER BY lower(COALESCE(display_name, handle)), id`);
-    const candidates: Array<{ id: string; kind: string; handle: string; displayName: string | null }> = [];
+    // `parentPrincipalId` (card c081e504, additive) lets the shared identity
+    // picker place a Connector under its Account; it changes no admission.
+    const candidates: Array<{ id: string; kind: string; handle: string; displayName: string | null; parentPrincipalId: string | null }> = [];
     for (const row of rows.rows) {
       if ((await principalVerifierUsability(pool, String(row.id))).usable) {
         candidates.push({ id: String(row.id), kind: String(row.kind), handle: String(row.handle),
-          displayName: row.display_name ?? null });
+          displayName: row.display_name ?? null,
+          parentPrincipalId: row.parent_principal_id ? String(row.parent_principal_id) : null });
       }
     }
     res.json({ success: true, candidates });
@@ -355,11 +467,16 @@ export async function setDefaultVerifier(req: Request, res: Response, target: De
   }
 
   const client = await pool.connect();
+  let pendingServiceId: string | null = null;
+  let pendingBeforeServiceId: string | null = null;
   try {
     await client.query('BEGIN');
+    // Card 3402be18 (E1255): this door is a person's login session (step 1).
+    const followProfile: { result?: VerifierProfileFollowed } = {};
     const written = await setDefaultVerifierWithin(client, target, id, next, {
       facts: defaultVerifierFactsOf(authReq), audit: auditActorFromRequest(authReq), revision,
       refusedByPoint: res.locals[DEFAULT_VERIFIER_POINT_REFUSED] === true,
+      followProfile,
     });
     const projectId = written.projectId;
     const previous = written.previous;
@@ -374,11 +491,18 @@ export async function setDefaultVerifier(req: Request, res: Response, target: De
         revision: String(updated.rows[0].revision),
       },
       previousDefaultVerifierPrincipalId: previous,
+      ...(followProfile.result ? { warnings: [followProfile.result] } : {}),
     });
+    return;
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
+    if (error instanceof ConnectorPendingApprovalRequired) {
+      pendingServiceId = error.serviceId;
+      pendingBeforeServiceId = error.beforeServiceId;
+    } else {
     if (error instanceof RequestFaultError) {
-      const details = error instanceof DefaultVerifierRefusal ? error.details : {};
+      const details = error instanceof DefaultVerifierRefusal ? error.details
+        : error instanceof VerifierProfileConnectorMismatchError ? { field: error.field } : {};
       await auditDenied(authReq, target, id, error.code, details);
       sendApiError(res, error.status, error.code, error.message, undefined,
         Object.keys(details).length > 0 ? details : undefined);
@@ -386,7 +510,32 @@ export async function setDefaultVerifier(req: Request, res: Response, target: De
     }
     const errorId = logCaughtFailure('[Default Verifier] write failed', error);
     sendApiError(res, 503, 'DEFAULT_VERIFIER_UNAVAILABLE', 'The default Verifier could not be set', undefined, { errorId });
+    }
   } finally {
     client.release();
+  }
+  if (pendingServiceId) {
+    const pClient = await pool.connect();
+    try {
+      await pClient.query('BEGIN');
+      const approvalId = await connectorSelectabilityService.fileSelectionProposalInTx(pClient, {
+        targetType: target,
+        targetId: id,
+        role: 'verifier',
+        serviceId: pendingServiceId,
+        beforeServiceId: pendingBeforeServiceId,
+        requesterPrincipalId: authReq.principal.id,
+        authMethod: authReq.authMethod,
+        sessionId: authReq.sessionId ?? null,
+        actor: auditActorFromRequest(authReq),
+      });
+      await pClient.query('COMMIT');
+      res.status(202).json({ success: true, pendingApproval: { role: 'verifier', approvalId } });
+    } catch (pErr) {
+      await pClient.query('ROLLBACK').catch(() => undefined);
+      throw pErr;
+    } finally {
+      pClient.release();
+    }
   }
 }

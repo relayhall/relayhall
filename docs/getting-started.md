@@ -56,7 +56,7 @@ The script:
 5. hashes the dashboard password without writing its plaintext to disk;
 6. asks for the public address (host name, scheme and port; by default
    `localhost`, `http` and the frontend port) and writes `CORS_ORIGIN` from it,
-   and for `https` also `RELAYHALL_PUBLIC_API_URL`;
+   and for `https` also `RELAYHALL_PUBLIC_API_URL` (single sign-on needs it);
 7. generates the backend's four key sets into the gitignored
    `relayhall.keys.env` (mode `600`), only for a set Compose would not already
    pass to the backend, and never changing one that exists;
@@ -166,7 +166,39 @@ The dashboard password you entered during setup remains as **break-glass**: a
 permanent way in that no configuration can disable, for the day single sign-on
 breaks or an administrator locks themselves out. It is not an everyday login.
 Using it while an administrator account exists is recorded in the audit ledger
-and announced on the dashboard.
+and announced on the dashboard. The same holds for the CLI: plain
+`relayhall login` is that break-glass sign-in (scope `root`), not the way to
+work every day.
+
+### Connect your first agent or the CLI
+
+Agents and the CLI act through a **Connector credential**, an `rh_` credential
+of a Connector registered under your Account. Accounts themselves hold no
+credential. In the dashboard use **Connect your agent** (My connections); from
+the CLI:
+
+```bash
+relayhall login --account <your handle>
+relayhall connectors create --name "My laptop CLI"
+export RELAYHALL_TOKEN=<the rh_ credential it shows once>
+relayhall whoami
+```
+
+See [Using an external harness](../README.md#using-an-external-harness) and
+[connector-onboarding.md](connector-onboarding.md).
+
+### Optional: single sign-on and knowledge search
+
+- Single sign-on (for example Microsoft Entra ID) needs
+  `RELAYHALL_PUBLIC_API_URL`, which `./setup.sh` writes only for `https`; see
+  [Before you connect an identity provider](principals.md#before-you-connect-an-identity-provider).
+- Search over your own documents and notes, including Search by Meaning, comes
+  from the default knowledge connector, RelayBrain, installed beside the stack.
+  Its host needs root, systemd and rootful Docker Engine (not rootless, not
+  Docker Desktop) and about 1.5 hours of soaks; `./setup.sh
+  --with-default-knowledge` checks the host and prints the steps. See
+  [Knowledge search over your own documents](../README.md#knowledge-search-over-your-own-documents-optional)
+  and [INSTALL-FOR-AGENTS.md](../INSTALL-FOR-AGENTS.md).
 
 ## 5. Create a first backup
 

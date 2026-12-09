@@ -20,6 +20,16 @@
   background: var(--bg-surface);
 }
 
+.editable-frame:has(> .editable-frame-edit:disabled) {
+  border-style: solid;
+  border-color: var(--border-subtle);
+}
+
+.editable-frame-edit:is(.editable-frame-edit):disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .editable-frame-edit:is(.editable-frame-edit) {
   position: absolute;
   inset-block-start: var(--space-1);

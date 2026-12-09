@@ -3,6 +3,7 @@ import net from 'net';
 import { pool } from '../db/connection';
 import { encryptCredentialSecret } from '../utils/credentialCrypto';
 import { presenceWriter, PRESENCE_THROTTLE_MS } from '../db/boundedPresenceWrites';
+import { cancelOpenPairingReservationsForPrincipal, cancelOpenPairingReservationsForSession } from '../utils/connectorPairingCancellation';
 
 /**
  * Per-Account login sessions — SS-W1 of the SSO design (`d95136d7` §8.1,
@@ -312,6 +313,9 @@ export class LoginSessionService {
         WHERE id = $1 AND revoked_at IS NULL`,
       [sessionId, reason],
     );
+    if ((result.rowCount ?? 0) > 0) {
+      await cancelOpenPairingReservationsForSession(sessionId, reason);
+    }
     return (result.rowCount ?? 0) > 0;
   }
 
@@ -330,6 +334,7 @@ export class LoginSessionService {
           AND ($3::uuid IS NULL OR id <> $3::uuid)`,
       [principalId, reason, exceptSessionId ?? null],
     );
+    await cancelOpenPairingReservationsForPrincipal(principalId, reason, exceptSessionId ?? null, queryable as any);
     return result.rowCount ?? 0;
   }
 

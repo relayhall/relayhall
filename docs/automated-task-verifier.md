@@ -51,6 +51,22 @@ via `TASK_REVIEW_TIMEOUT_MS`.
   preflight through the API.
 - `relayhall reject <task-id> --reason "..."` — structured rejection with
   attempt tracking.
+- `relayhall review-escalate <task-id> --reason "..."` — explicit Verifier
+  escalation directly to `stuck` without advancing review attempts.
+
+## Verifier scope and read boundary (`(B2)` / `Q15 A`)
+
+Verifier-role Agents are minted with `tasks:verify` (forbidding `tasks:write`;
+active pre-migration `tasks:write` Warrants remain grandfathered until expiry or
+revocation). RelayHall Core enforces strict write/action separation via
+`bound_task_role = 'verifier'`, `G(Task)`, and server-written (`server_written = TRUE`)
+current-round checks; Core does **not** impose a board-wide read fence confining a
+Verifier solely to the bound Task and its linked Reports. Claim and finish rows
+written before migration `214` (so `server_written = FALSE` only because of the
+column default) still count against the chain guard `G(Task)` and the `(B1)`
+"every claimant and finisher" check, so a Connector that worked a Task directly
+before `214` cannot verify it afterwards; they never count as positive `(B1)`
+evidence, and client-authored rows written after `214` never count at all.
 
 ## Evidence expectations and disposition contract
 

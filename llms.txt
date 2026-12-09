@@ -1,0 +1,33 @@
+# RelayHall
+
+> Self-hosted governance control plane and optional Solo-Compose Knowledge Source (RelayBrain) installer.
+
+## Quick Links
+
+- [Agent Installation Guide](INSTALL-FOR-AGENTS.md): Exact commands, exit-code branches (`0`, `1`, `2`), human browser links, health endpoints, and final verification command.
+- [Unified Stack Installer](install-stack.sh): At the repository root (`./install-stack.sh`, not `scripts/`). Builds RelayHall from source, refuses `.env.example` placeholder secrets and `/tmp` estate/venv paths, drives RelayBrain Solo-Compose setup (`--accept-measured-bounds`, `--read-only`, `--keyword-only`, `--with-digester`), and verifies readiness.
+- [Deployment Guide](DEPLOYMENT.md): Reverse proxy / TLS, upgrades, and backup/restore contracts.
+- [Observability Guide](docs/observability.md): Telemetry ingest, presence, sessions, stats, and rollups.
+
+## Agent Install Sequence
+
+1. Provision real `.env` secrets and `relayhall.keys.env` (never start with `.env.example` placeholders):
+   ```bash
+   ./setup.sh
+   ```
+2. Run the unified installer (estate and any `--init-arg --venv=` path must not be under `/tmp` or `/var/tmp`: `relaybrain-clockd.service` uses `PrivateTmp=yes` and fails with `status=203/EXEC`):
+   ```bash
+   sudo ./install-stack.sh --estate /var/lib/relaybrain --non-interactive --accept-measured-bounds --keyword-only --with-digester
+   ```
+   `--with-digester` runs `relaybrain install digester --weight-free` before registration, so the pinned descriptor declares `write.document` and document upload works. Enabling it after registration needs a descriptor re-pin: see "Enabling document upload after registration" in INSTALL-FOR-AGENTS.md.
+3. Branch on exit code:
+   - `0`: Stack healthy and verified.
+   - `1`: Prerequisite error, placeholder secret, or `/tmp` path refused; inspect stderr and fix before retrying.
+   - `2`: Human action required (`[GATE:<id>]`). Prompt the user with the printed browser links:
+     - Create the first administrator: `<public-origin>/dashboard/`
+     - Approve Knowledge Source registration: `<public-origin>/dashboard/admin/services?connector=relaybrain`
+     Then re-run the exact same `./install-stack.sh` command to resume.
+4. Final verification command (backend health is `/health` on `BACKEND_PORT`; `/api/health` is the frontend's proxied path on `FRONTEND_PORT`):
+   ```bash
+   relaybrain install verify --estate /var/lib/relaybrain && curl -fsS http://127.0.0.1:3001/health
+   ```

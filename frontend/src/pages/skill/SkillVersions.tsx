@@ -8,6 +8,7 @@ import { shortPrincipalId } from '../../components/principals/principalDirectory
 import { Button } from '../../components/Button';
 import { SkillVersionActions } from '../../components/skills/SkillVersionActions';
 import { skillApiPath } from './skillReads';
+import { ScrollTable } from '../../components/ui/ScrollTable';
 
 type VersionsState =
   | { kind: 'loading' }
@@ -79,7 +80,7 @@ export function SkillVersions({ skill, refreshKey, onChanged, onUnavailable }: {
   }
   if (state.versions.length === 0) return <p className="skill-page-note">No Versions available.</p>;
   return (
-    <div className="skill-page-table-scroll">
+    <ScrollTable caption={`Versions of ${skill.name}`}>
       <table className="skill-page-versions">
         <caption className="sr-only">Versions of {skill.name}</caption>
         <thead>
@@ -98,6 +99,6 @@ export function SkillVersions({ skill, refreshKey, onChanged, onUnavailable }: {
           ))}
         </tbody>
       </table>
-    </div>
+    </ScrollTable>
   );
 }

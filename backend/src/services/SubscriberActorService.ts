@@ -346,6 +346,7 @@ export class SubscriberActorService {
       role: resolveActorRole({ handle: row.handle, principalRole: row.role ?? undefined }),
       scopes,
       authenticated: true,
+      authMethod: 'principal_api_key',
       delegation: links
         ? {
           links: links.map((link) => ({

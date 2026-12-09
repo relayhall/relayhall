@@ -41,10 +41,10 @@ async function human(role = 'user') {
   const session = await loginSessionService.mint({ principalId: id });
   return { id, headers: { Cookie: `${SESSION_COOKIE_NAME}=${session.token}` } };
 }
-async function connector(parent: any, own: any = { scopes: 'parent', objects: 'parent' }, transport = 'any') {
+async function connector(parent: any, own: any = { scopes: 'parent', objects: 'parent' }, transport = 'any', connScopes: string[] = scopes) {
   const id = (await pool.query(`INSERT INTO principals(kind,handle,status,parent_principal_id,purpose,own_expression)
     VALUES('service',$1,'active',$2,'P2-D fixture',$3) RETURNING id`, [tag(), parent.id, JSON.stringify(own)])).rows[0].id;
-  const issued = await principalService.issueCredential({ principalId: id, scopes, transport }, system);
+  const issued = await principalService.issueCredential({ principalId: id, scopes: connScopes, transport }, system);
   return { id, credentialId: issued.credentialId, token: issued.fullKey, headers: { Authorization: `Bearer ${issued.fullKey}` } };
 }
 async function project() {
@@ -323,10 +323,10 @@ test('task evidence reader is displayed using the report predicate and concealed
 });
 
 test.each(['verifier','shepherd'])('Agent %s role scope and act cap never display generic Task writes', async role => {
-  const parent = await human(), conn = await connector(parent), id = await task();
+  const roleScopes = [...scopes.filter(scope => scope !== 'tasks:write'), role === 'verifier' ? 'tasks:verify' : 'tasks:shepherd'];
+  const parent = await human(), conn = await connector(parent, { scopes: 'parent', objects: 'parent' }, 'any', roleScopes), id = await task();
   await pool.query(`INSERT INTO grants(grantee_type,grantee_id,resource_type,resource_id,verb,granted_by_principal_id)
     VALUES('principal',$1,'task',$2,'write',$1)`, [parent.id, id]);
-  const roleScopes = role === 'shepherd' ? scopes.filter(scope=>scope!=='tasks:write') : scopes;
   const client = await pool.connect(); let pack:any;
   try { await client.query('BEGIN'); pack=await agentMintService.executeMint(client,{ parentPrincipalId:conn.id,targetTaskId:id,role,
     authority:{scopes:roleScopes,rules:[{resourceType:'task',selectorForm:'exact',selectorIds:[id],verbs:['read','write']}] } },system);
@@ -336,6 +336,6 @@ test.each(['verifier','shepherd'])('Agent %s role scope and act cap never displa
   const access=await previewOf(who,id);
   expect(actions(access,id)).not.toContain('write'); expect(actions(access,id)).not.toContain('claim');
   expect(actions(access,id)).toContain('read');
-  expect(actions(access,id)).toEqual(role==='verifier' ? ['read','verify'] : ['read']);
+  expect(actions(access,id)).toEqual(role==='verifier' ? ['read','verify'] : ['read','shepherd']);
   if(role==='verifier') expect((await call(who,`/tasks/${id}`,'PATCH',{description:'Must refuse'})).body.code).toBe('VERIFIER_ACT_CAP');
 });

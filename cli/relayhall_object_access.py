@@ -89,7 +89,7 @@ def run_access_verb(args, api):
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return result
     except ValueError as error:
-        print(f"❌ {error}", file=sys.stderr)
+        print(f"❌ {inert_error(error)}", file=sys.stderr)
         raise SystemExit(2)
     raise SystemExit("Use relayhall access preview|request|targets|show")
 
@@ -127,5 +127,5 @@ def run_share(args, api):
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return result
     except ValueError as error:
-        print(f"❌ {error}", file=sys.stderr)
+        print(f"❌ {inert_error(error)}", file=sys.stderr)
         raise SystemExit(2)

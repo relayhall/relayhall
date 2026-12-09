@@ -106,6 +106,7 @@ describe('AZ.PROJ-a — the query seam that feeds the point mapping', () => {
       + ' t.project_id, t.restricted_access,'
       + ' ph.restricted_access AS phase_restricted_access,'
       + ' p.visibility AS project_visibility, p.status AS project_status,'
+      + " to_jsonb(t)->>'intended_assignee_principal_id' AS intended_assignee_principal_id,"
       + " to_jsonb(t)->>'shepherd_principal_id' AS shepherd_principal_id,"
       + " to_jsonb(t)->>'verifier_principal_id' AS verifier_principal_id,"
       // Owner ruling E462 S4b (migration 170): `none` keeps the legacy arm off the Task.

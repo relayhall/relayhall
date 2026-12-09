@@ -70,6 +70,12 @@ documents the current `database/backup.sh` / `database/restore.sh` helpers.
   destructive and prompt for confirmation.
 - `relayhall-doctor-weekly.sh` — wraps the CLI doctor for scheduled runs;
   scheduling is deployment-specific and not preconfigured.
+- `repair-tasks-updated-at.sh` (+ `repair-tasks-updated-at.sql` and
+  `repair-tasks-updated-at-hash.sql`) — exports pre-deploy Task `updated_at`
+  and row hashes from an isolated backup restore and transactionally restores
+  `tasks.updated_at` for Tasks unmodified since a deploy backfill (dry-run by
+  default; `--apply` commits; switches `update_tasks_updated_at` off and back
+  on inside the same transaction).
 
 ## Setup helpers
 

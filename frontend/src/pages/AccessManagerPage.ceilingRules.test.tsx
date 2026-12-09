@@ -131,9 +131,9 @@ async function fillTheRest(form: ReturnType<typeof within>) {
   await enter(form.getByLabelText('Name'), 'Main phase 10');
   await userEvent.click(form.getByLabelText('Holder (connector or service account)'));
   await userEvent.type(screen.getByRole('searchbox', { name: 'Search Holder (connector or service account)' }), 'Main');
-  await userEvent.click(screen.getByRole('option', { name: /Main connector/ }));
+  await userEvent.click(screen.getByRole('treeitem', { name: /Main connector/ }));
   await userEvent.selectOptions(form.getByLabelText('Anchor'), 'phase');
-  await enter(form.getByLabelText('Anchor id'), PHASE);
+  await enter(form.getByLabelText('Phase id'), PHASE);
   fireEvent.change(form.getByLabelText(/^Expiry/), { target: { value: '2026-11-09T12:00' } });
   await enter(form.getByLabelText(/^Scope ceiling/), 'tasks:read, reports:read');
   await enter(form.getByLabelText(/^Max concurrent/), '3');
@@ -346,6 +346,34 @@ describe('the warrant form ceiling-rules field', () => {
     await fillTheRest(form);
     await userEvent.click(form.getByRole('button', { name: 'Create warrant' }));
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  test('review V-67 C1: an empty anchor blocks the form with an announced error; a chosen anchor submits', async () => {
+    const form = await openForm();
+    await fillTheRest(form);
+    await pasteRules(form, JSON.stringify(PACKET));
+    fireEvent.change(form.getByLabelText('Phase id'), { target: { value: '' } });
+    await userEvent.click(form.getByRole('button', { name: 'Create warrant' }));
+    expect(await form.findByRole('alert')).toHaveTextContent('Choose a Phase.');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(createCalls()).toHaveLength(0);
+    fireEvent.change(form.getByLabelText('Phase id'), { target: { value: PHASE } });
+    expect(form.queryByText('Choose a Phase.')).toBeNull();
+    await userEvent.click(form.getByRole('button', { name: 'Create warrant' }));
+    await stepUp();
+    await waitFor(() => expect(createCalls()).toHaveLength(1));
+    expect(JSON.parse(String(createCalls()[0].options?.body)).anchors).toEqual([{ anchorType: 'phase', anchorId: PHASE }]);
+  });
+
+  test('review V-67 C1: a Task anchor is required too: nothing chosen, nothing sent', async () => {
+    const form = await openForm();
+    await fillTheRest(form);
+    await pasteRules(form, JSON.stringify(PACKET));
+    await userEvent.selectOptions(form.getByLabelText('Anchor'), 'task');
+    await userEvent.click(form.getByRole('button', { name: 'Create warrant' }));
+    expect(await form.findByRole('alert')).toHaveTextContent('Choose a Task from the search results.');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(createCalls()).toHaveLength(0);
   });
 
   test('the request carries ceilingRules exactly as pasted, and no profile beside them', async () => {

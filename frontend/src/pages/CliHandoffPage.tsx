@@ -25,7 +25,7 @@ import { StepUpDialog } from '../components/access/StepUpDialog';
 import { authenticatedFetch } from '../utils/auth';
 import { formatDateTime } from '../utils/dateFormat';
 import {
-  CliHandoffTarget, registrationConfirmation, type FingerprintDraft,
+  CliHandoffTarget, bulkRevokeHashMismatch, registrationConfirmation, type FingerprintDraft,
 } from '../components/cliHandoff/CliHandoffTarget';
 import {
   TYPED_BACK_WARNING, actWords, loopbackRedirect, targetVerdict, type HandoffTarget, type HandoffView,
@@ -43,7 +43,7 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
  * case-insensitively by default, so without this the page would render
  * under that weaker policy.
  */
-export const CLI_HANDOFF_ROUTE = { path: '/cli-handoff/:id', caseSensitive: true } as const;
+export { CLI_HANDOFF_ROUTE } from '../config/linkOnlyRoutes';
 
 type Load =
   | { status: 'loading' }
@@ -220,7 +220,9 @@ export const CliHandoffPage: React.FC = () => {
   const confirmation = verdict.show === 'render' && verdict.renderer === 'knowledge-source-registration'
     ? registrationConfirmation(verdict.view, draft) : null;
   const needsConfirmation = verdict.show === 'render' && verdict.renderer === 'knowledge-source-registration';
-  const mayApprove = pending && verdict.show === 'render' && (!needsConfirmation || confirmation !== null);
+  const bulkHashMismatch = verdict.show === 'render' && verdict.renderer === 'grant-bulk-revoke'
+    && bulkRevokeHashMismatch(verdict.view, handoff.stepUp?.targetId ?? null);
+  const mayApprove = pending && verdict.show === 'render' && !bulkHashMismatch && (!needsConfirmation || confirmation !== null);
 
   if (outcome.status !== 'deciding') {
     return (

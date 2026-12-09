@@ -343,14 +343,13 @@ describe('(1) a Connector files a credential request: pending, kind credential, 
     expect([row.requested_transport, row.credential_label]).toEqual(['mcp', 'release handover']);
   });
 
-  it('the endpoint notice names the credential kind', async () => {
-    const spy = jest.spyOn(notificationEndpointService, 'dispatchException').mockResolvedValue(undefined as any);
+  it('E1085: filing a credential request dispatches ZERO outbound approval webhooks', async () => {
+    const spy = jest.spyOn(notificationEndpointService, 'dispatchException').mockResolvedValue(0);
     try {
       const FRESH = await registerConnector(OWNER);
       const filed = await fileOk(FRESH, { requestedScopes: ['phases:read'], relatedTaskId: RELATED });
       const notices = spy.mock.calls.map((args: any[]) => args[0]).filter((notice: any) => notice.objectId === filed.id);
-      expect(notices.map((notice: any) => notice.reason)).toEqual([
-        `credential approval requested by connector-${FRESH.label}; decide on the board: /dashboard/settings/access-manager?approval=${filed.id}`]);
+      expect(notices).toEqual([]);
     } finally {
       spy.mockRestore();
     }
@@ -763,6 +762,7 @@ describe('(9) clause 12a: the issued credential is revoked at task-terminal and 
     const uncollected = await approvedRequest(CONNECTOR, ROOT, { relatedTaskId: RELATED }, {}, { requestedScopes: ['projects:write'] });
     const pending = await fileOk(CONNECTOR, { requestedScopes: ['skills:read'], relatedTaskId: RELATED });
 
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [RELATED, OWNER.principalId]);
     const completed = await call(OWNER, 'PATCH', `/tasks/${RELATED}`, { status: 'completed' }, { 'Idempotency-Key': key('complete') });
     expect(completed.status).toBe(200);
 

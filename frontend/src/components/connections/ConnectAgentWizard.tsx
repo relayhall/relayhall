@@ -1,18 +1,28 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, ArrowRight, Loader2, Plug, ShieldCheck } from 'lucide-react';
 import { Button } from '../Button';
+import { ConfirmationModal } from '../ConfirmationModal';
 import { authenticatedFetch } from '../../utils/auth';
 import { useMyPrincipal } from '../../hooks/usePrincipals';
 import {
-  CONNECTION_TEMPLATES, ConnectionTemplate, OnboardingPack, SCOPE_DISCLOSURE_LABEL,
+  ClientDistributionStatus,
+  CONNECTION_TEMPLATES, ConnectionTemplate, OnboardingPack, PairingComputerOs,
+  SCOPE_DISCLOSURE_LABEL, ONE_TIME_TOKEN_CLOSE_WARNING, UNPAIRED_CLOSE_REMINDER,
   chosenAuthoritySentence, connectableScopes, connectorDescriptorFor, defaultAuthoritySentence,
-  defaultScopesFor, harnessAuthoritySentence, harnessDelegationWarning, harnessScopesMissing, holdsRoot,
-  installLineFor, installNoteFor, isHarnessTemplate, lostCredentialRecovery, recommendedScopesFor,
-  scopeCeilingFor,
+  defaultScopesFor, detectDefaultComputerOs, harnessAuthoritySentence, harnessDelegationWarning,
+  harnessScopesMissing, holdsRoot, installLineFor, installNoteFor, isHarnessTemplate,
+  lostCredentialRecovery, recommendedScopesFor, scopeCeilingFor, servablePlatformForOs,
   connectionRefusalMessage, slugForName, slugIsLegal, slugRefusal,
 } from '../../types/connections';
+import {
+  AGENT_FIRST_HEADER, INSTALLER_TOKEN_RULE, ManualReason, VERIFIER_SEAT_HINT, WHERE,
+  confirmationSwitchedOffNote, manualSetupHeader, pairingFallbackNote, pairingUnavailableReason,
+  setupPlaceFor,
+} from '../../types/connectionSteps';
 import { BootstrapPane } from './BootstrapPane';
+import { PairingSetupPane, PairingSetupData } from './PairingSetupPane';
 import { ScopeNarrowing } from './ScopeNarrowing';
+import { SetupStep } from './StepWhere';
 import './connections.css';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -79,6 +89,15 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
  *
  * THE PACK IS NEVER FETCHED AGAIN. It is not stored server-side (§7.4), so step
  * 3 holds the only copy there will ever be, in this page, until it is closed.
+ *
+ * THE AGENT-FIRST PATH NEEDS DEVICE CONFIRMATION (card 008d6ef1; design D-5,
+ * Verifier K3). The pairing arm is offered only when a signed client is
+ * served for the chosen computer AND "Confirm each new device" is on
+ * (`GET /connectors/pairing/policy`): with it off, the code alone would release
+ * a token, and the code sits in the agent's chat. The policy is read again
+ * when the computer asks, so the wizard also reads `confirmNewDevice` from the
+ * reservation answer; if that says off (or says nothing), the code is
+ * cancelled, never shown, and step 3 is the manual path.
  */
 
 export interface ConnectAgentWizardProps {
@@ -106,9 +125,70 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
    */
   const [scopesEdited, setScopesEdited] = useState(false);
   const [name, setName] = useState('');
+  const [deviceName, setDeviceName] = useState('');
+  const [shareOsHostname, setShareOsHostname] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pack, setPack] = useState<OnboardingPack | null>(null);
+  const [computerOs, setComputerOs] = useState<PairingComputerOs>(() => detectDefaultComputerOs());
+  const [manualSetup, setManualSetup] = useState(false);
+  const [automationChoice, setAutomationChoice] = useState<boolean | null>(null);
+  const [clientStatus, setClientStatus] = useState<ClientDistributionStatus | null>(null);
+  const [clientLoading, setClientLoading] = useState(true);
+  const [pairingState, setPairingState] = useState<PairingSetupData | null>(null);
+  const [pairingConnected, setPairingConnected] = useState(false);
+  const [manualSecretShown, setManualSecretShown] = useState(false);
+  const [closeGuard, setCloseGuard] = useState<'token' | 'unpaired' | null>(null);
+  /** "Confirm each new device", as the board answered; null while unread or unreadable. */
+  const [confirmNewDevice, setConfirmNewDevice] = useState<boolean | null>(null);
+  const [policyLoading, setPolicyLoading] = useState(true);
+  /** Why step 3 is the manual path, fixed when the connection is created. */
+  const [manualReason, setManualReason] = useState<ManualReason | null>(null);
+  /** K3: the reservation answer said confirmation is off; was the code cancelled? */
+  const [switchedOff, setSwitchedOff] = useState<null | { cancelled: boolean }>(null);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await authenticatedFetch(`${API_BASE}/connectors/client/status`);
+        if (!res.ok) {
+          if (active) setClientStatus({ configured: false, instanceKeyFingerprint: null, platforms: [] });
+          return;
+        }
+        const data = await res.json().catch(() => null);
+        if (active) {
+          if (data && typeof data === 'object' && Array.isArray(data.platforms)) {
+            setClientStatus(data as ClientDistributionStatus);
+          } else {
+            setClientStatus({ configured: false, instanceKeyFingerprint: null, platforms: [] });
+          }
+        }
+      } catch {
+        if (active) setClientStatus({ configured: false, instanceKeyFingerprint: null, platforms: [] });
+      } finally {
+        if (active) setClientLoading(false);
+      }
+    })();
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await authenticatedFetch(`${API_BASE}/connectors/pairing/policy`);
+        const data = res.ok ? await res.json().catch(() => null) : null;
+        const value = data?.policy?.confirmNewDevice;
+        if (active) setConfirmNewDevice(typeof value === 'boolean' ? value : null);
+      } catch {
+        if (active) setConfirmNewDevice(null);
+      } finally {
+        if (active) setPolicyLoading(false);
+      }
+    })();
+    return () => { active = false; };
+  }, []);
 
   /** Whether this session holds the sentinel it can never pass on. */
   const sessionHoldsRoot = useMemo(() => holdsRoot(scopes), [scopes]);
@@ -129,6 +209,29 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
     [template, connectable],
   );
   const harness = isHarnessTemplate(template);
+  const pairingPlatform = useMemo(
+    () => (harness && clientStatus?.configured ? servablePlatformForOs(computerOs, clientStatus.platforms) : null),
+    [harness, clientStatus, computerOs],
+  );
+  const unavailableReason = pairingUnavailableReason({
+    harness,
+    manualSetup,
+    clientStatus,
+    platformServable: Boolean(pairingPlatform),
+    confirmNewDevice,
+    os: computerOs,
+  });
+  const usesPairingPath = Boolean(
+    harness && unavailableReason === null && pairingPlatform && clientStatus?.instanceKeyFingerprint && template?.harness,
+  );
+  const usesExchangeBootstrapPath = Boolean(
+    harness && !manualSetup && confirmNewDevice === true && unavailableReason === 'no-signing-key' && template?.harness,
+  );
+  const usesOnboardingCodePath = usesPairingPath || usesExchangeBootstrapPath;
+  const fallbackNote = harness && !clientLoading && !policyLoading && unavailableReason
+    ? pairingFallbackNote(unavailableReason, computerOs)
+    : null;
+  const automationMarked = automationChoice ?? !usesOnboardingCodePath;
   /** The harness scopes this session cannot pass on, named (E462 S2). */
   const harnessMissing = useMemo(
     () => (harness && !principalLoading ? harnessScopesMissing(connectable) : []),
@@ -142,6 +245,7 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
    *  ceiling does not offer. Harness to harness keeps it, the menu is identical. */
   const selectTemplate = (candidate: ConnectionTemplate) => {
     if (isHarnessTemplate(candidate) !== harness) setScopesEdited(false);
+    setAutomationChoice(null);
     setTemplate(candidate);
   };
 
@@ -170,16 +274,125 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
   const slug = slugForName(name);
   const nameIsUsable = name.trim().length > 0 && slugIsLegal(slug);
 
+  const handleCloseRequest = useCallback(() => {
+    if (step === 3 && (pack || manualSecretShown)) {
+      setCloseGuard('token');
+      return;
+    }
+    if (step === 3 && pairingState && !pairingConnected) {
+      setCloseGuard('unpaired');
+      return;
+    }
+    onClose?.();
+  }, [step, pack, manualSecretShown, pairingState, pairingConnected, onClose]);
+
+  useEffect(() => {
+    if (step !== 3 || !onClose || closeGuard !== null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      handleCloseRequest();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [step, onClose, closeGuard, handleCloseRequest]);
+
   const create = async () => {
     if (!template || !nameIsUsable) return;
     setSubmitting(true);
     setError(null);
+    const filteredScopes = chosenScopes.filter((scope) => available.includes(scope));
     try {
-      // A harness template registers AND publishes in this one call: the first
-      // descriptor (telemetry tier and product) rides the registration, so the
-      // connector is never left unpublished. The scopes are cut to the ceiling
-      // once more here, so nothing outside it can reach the request.
       const descriptor = connectorDescriptorFor(template);
+      if (usesOnboardingCodePath && template.harness) {
+        const regRes = await authenticatedFetch(`${API_BASE}/services`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            slug,
+            name: name.trim(),
+            description: template.registrationText,
+            kind: 'connector',
+            automationMarked,
+            creationFlow: 'pairing',
+            ...(descriptor ? { descriptor } : {}),
+            ...(deviceName.trim() ? { deviceName: deviceName.trim() } : {}),
+            ...(!shareOsHostname ? { shareOsHostname: false } : {}),
+          }),
+        });
+        const regData = await regRes.json().catch(() => ({}));
+        if (!regRes.ok) {
+          setError(connectionRefusalMessage(regRes.status, regData, name.trim()));
+          return;
+        }
+        const connectorPrincipalId = String(
+          regData?.connectorPrincipalId ?? regData?.service?.principalId ?? regData?.service?.id ?? '',
+        );
+        if (!connectorPrincipalId) {
+          setError('The connection was registered, but the board did not return its pairing handle. Check My connections to pair it.');
+          onCreated?.();
+          return;
+        }
+        const pairRes = await authenticatedFetch(`${API_BASE}/connectors/${connectorPrincipalId}/pairing`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            scopes: filteredScopes,
+            transport: template.transport,
+            label: name.trim().slice(0, 128),
+            automationMarked,
+          }),
+        });
+        const pairData = await pairRes.json().catch(() => ({}));
+        if (!pairRes.ok || !pairData?.reservation) {
+          setError(
+            pairData?.message
+              ? `${pairData.message} Check My connections to start a new pairing code.`
+              : 'The connection was registered, but starting a pairing code failed. Check My connections to pair it.',
+          );
+          onCreated?.();
+          return;
+        }
+        if (pairData.reservation.confirmNewDevice !== true) {
+          // K3: confirmation is read again at exchange, and this answer says
+          // it is off (or does not say). The code alone would then release the
+          // token, so it is cancelled and never shown; step 3 is the manual path.
+          const cancel = await authenticatedFetch(
+            `${API_BASE}/connectors/${connectorPrincipalId}/pairing/${String(pairData.reservation.id)}`,
+            { method: 'DELETE' },
+          ).catch(() => null);
+          setSwitchedOff({ cancelled: Boolean(cancel?.ok) });
+          setStep(3);
+          onCreated?.();
+          return;
+        }
+        setPairingState({
+          connectorPrincipalId,
+          connectorName: name.trim(),
+          slug,
+          harness: template.harness.key,
+          harnessLabel: template.label,
+          platform: pairingPlatform?.platform ?? null,
+          archiveFilename: pairingPlatform?.archiveFilename ?? null,
+          archiveSha256: pairingPlatform?.archiveSha256 ?? null,
+          sourceDigest: pairingPlatform?.sourceDigest ?? null,
+          instanceKeyFingerprint: clientStatus?.instanceKeyFingerprint ?? null,
+          os: computerOs,
+          unavailableReason,
+          reservationId: String(pairData.reservation.id),
+          pairingCode: String(pairData.reservation.pairingCode),
+          expiresAt: String(pairData.reservation.expiresAt),
+          scopes: filteredScopes,
+          transport: template.transport,
+        });
+        setPairingConnected(false);
+        setManualSecretShown(false);
+        setStep(3);
+        onCreated?.();
+        return;
+      }
+
+      // Path B (token shown once): non-harness templates, "Set up by hand instead", or when no signed bundle is served.
       const response = await authenticatedFetch(`${API_BASE}/services`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -188,9 +401,13 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
           name: name.trim(),
           description: template.registrationText,
           kind: 'connector',
+          automationMarked,
+          creationFlow: 'token',
           ...(descriptor ? { descriptor } : {}),
+          ...(deviceName.trim() ? { deviceName: deviceName.trim() } : {}),
+          ...(!shareOsHostname ? { shareOsHostname: false } : {}),
           issueCredential: {
-            scopes: chosenScopes.filter((scope) => available.includes(scope)),
+            scopes: filteredScopes,
             label: name.trim().slice(0, 128),
             transport: template.transport,
           },
@@ -198,30 +415,20 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
-        setError(connectionRefusalMessage(response.status, data));
+        setError(connectionRefusalMessage(response.status, data, name.trim()));
         return;
       }
       if (!data?.onboarding) {
-        // The registry row exists but no pack came back. Say exactly that:
-        // pretending the flow succeeded would leave a connection with a
-        // credential nobody ever saw.
         setError(`The connection was registered but the board returned no setup pack. To recover, ${lostCredentialRecovery(scopes)}.`);
         onCreated?.();
         return;
       }
       setPack(data.onboarding as OnboardingPack);
+      setManualReason(unavailableReason ?? 'by-hand');
       setStep(3);
       onCreated?.();
     } catch {
-      // The request may have COMMITTED before the response was lost — the
-      // client cannot tell a refused connection from a lost reply. Claiming
-      // "nothing was created" would send a person to retry the same name,
-      // collect the global-slug 409, and never see the one-time credential the
-      // committed call already issued.
-      // The recovery instruction is derived from the SAME predicate that
-      // enables My connections' Regenerate control, so this sentence cannot
-      // send a person to an action the next screen refuses them (P3-R2).
-      setError(`Could not confirm whether the connection was created. Check My connections before trying again — if it is there, its credential was shown only in the reply that was lost, so ${lostCredentialRecovery(scopes)}.`);
+      setError(`Could not confirm whether the connection was created. Check My connections before trying again — if it is there, ${usesPairingPath ? 'start a pairing code there' : `its credential was shown only in the reply that was lost, so ${lostCredentialRecovery(scopes)}`}.`);
       onCreated?.();
     } finally {
       setSubmitting(false);
@@ -276,6 +483,46 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
             })}
           </div>
 
+          {harness && (
+            <div className="conn-fieldset" data-testid="computer-os-picker">
+              <h4 className="conn-field-label">Which computer is this for?</h4>
+              <div className="conn-templates" role="radiogroup" aria-label="Which computer is this for?">
+                {([
+                  { key: 'windows', label: 'Windows' },
+                  { key: 'macos', label: 'macOS' },
+                  { key: 'linux', label: 'Linux' },
+                ] as Array<{ key: PairingComputerOs; label: string }>).map((opt) => (
+                  <div key={opt.key} className="conn-template">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={computerOs === opt.key}
+                      className={computerOs === opt.key ? 'conn-template-btn conn-template-btn--on' : 'conn-template-btn'}
+                      onClick={() => setComputerOs(opt.key)}
+                    >
+                      <span className="conn-template-label">{opt.label}</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <div className="conn-actions">
+                <button
+                  id="conn-manual-setup"
+                  type="button"
+                  role="switch"
+                  aria-checked={manualSetup}
+                  className={manualSetup ? 'conn-scope conn-scope--on' : 'conn-scope'}
+                  onClick={() => setManualSetup((prev) => !prev)}
+                >
+                  Set up by hand instead (show a one-time token)
+                </button>
+              </div>
+              {fallbackNote && (
+                <p className="conn-note" data-testid="pairing-fallback-note">{fallbackNote}</p>
+              )}
+            </div>
+          )}
+
           <div className="conn-authority">
             <p className="conn-authority-line">
               <ShieldCheck size={16} aria-hidden="true" />
@@ -286,6 +533,9 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
                 </button>
               )}
             </p>
+            {harness && (
+              <p className="conn-note" data-testid="verifier-seat-hint">{VERIFIER_SEAT_HINT}</p>
+            )}
             {delegationWarning && (
               <p className="conn-warn" role="status" data-testid="harness-delegation-warning">
                 {delegationWarning}
@@ -351,6 +601,60 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
           {nameIsUsable && (
             <p className="conn-note">Board address: <code className="conn-inline-code">{slug}</code></p>
           )}
+          <label className="conn-field" htmlFor="conn-device-name">
+            <span className="conn-field-label">Device name (optional)</span>
+            <input
+              id="conn-device-name"
+              className="form-input"
+              value={deviceName}
+              onChange={(event) => setDeviceName(event.target.value)}
+              placeholder="e.g. Work Laptop (defaults to OS hostname when connected)"
+              maxLength={128}
+              autoComplete="off"
+            />
+          </label>
+          <p className="conn-note">
+            Advisory display label shown on Sessions &amp; My connections — never used for permissions or identity. An explicit name always overrides OS hostname.
+          </p>
+          <label className="conn-check">
+            <input
+              type="checkbox"
+              checked={shareOsHostname}
+              onChange={(event) => setShareOsHostname(event.target.checked)}
+            />
+            <span>Allow connector to report OS hostname automatically</span>
+          </label>
+          <fieldset className="conn-fieldset">
+            <legend className="conn-field-label">
+              Does a person work through this Connector, or does it run unattended?
+            </legend>
+            <label className="conn-check">
+              <input
+                type="radio"
+                name="conn-automation-mode"
+                value="person"
+                checked={!automationMarked}
+                onChange={() => setAutomationChoice(false)}
+              />
+              <span>
+                <strong>A person works through it</strong>
+                {usesOnboardingCodePath ? ' (suggested for pairing)' : ''} — interactive session where a person oversees its turns.
+              </span>
+            </label>
+            <label className="conn-check">
+              <input
+                type="radio"
+                name="conn-automation-mode"
+                value="automation"
+                checked={automationMarked}
+                onChange={() => setAutomationChoice(true)}
+              />
+              <span>
+                <strong>It runs unattended (Automation Connector)</strong>
+                {!usesOnboardingCodePath ? ' (suggested for token setup)' : ''} — runs automated jobs or background steps without a person driving each turn.
+              </span>
+            </label>
+          </fieldset>
           <div className="conn-actions">
             <Button variant="secondary" onClick={() => setStep(1)} icon={<ArrowLeft size={16} />}>Back</Button>
             <Button onClick={create} disabled={!nameIsUsable || submitting}>
@@ -360,9 +664,65 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
         </div>
       )}
 
+      {step === 3 && pairingState && (
+        <div className="conn-step">
+          <h3 className="conn-step-title">Set up {name.trim()}</h3>
+          <p className="conn-path-line" data-testid="setup-path-line">
+            {pairingState.platform
+              ? AGENT_FIRST_HEADER
+              : 'Agent-first setup: use your short-lived onboarding code or choose Technical details for manual setup.'}
+          </p>
+          <PairingSetupPane
+            mode="wizard"
+            data={pairingState}
+            origin={typeof window !== 'undefined' ? window.location.origin : ''}
+            onPairedChange={setPairingConnected}
+            onSecretShown={setManualSecretShown}
+          />
+          <div className="conn-actions">
+            <Button onClick={handleCloseRequest}>Done</Button>
+          </div>
+        </div>
+      )}
+
+      {step === 3 && switchedOff && (
+        <div className="conn-step">
+          <h3 className="conn-step-title">Set up {name.trim()}</h3>
+          <p className="conn-path-line" data-testid="setup-path-line">
+            {manualSetupHeader('confirmation-switched-off', computerOs)}
+          </p>
+          <p className="conn-warn" role="alert" data-testid="pairing-switched-off">
+            {confirmationSwitchedOffNote(name.trim(), switchedOff.cancelled)}
+          </p>
+          <div className="conn-bootstrap">
+            <SetupStep number={1} title="Make a one-time token" where={WHERE.makeToken(name.trim())} startHere />
+            {setupPlaceFor(template, computerOs) === 'harness-windows' && installLineFor(template, `${window.location.origin}/api`) ? (
+              <>
+                <SetupStep number={2} title="Run the install line in a terminal" where={WHERE.installLine}>
+                  <pre className="conn-install-body" data-testid="install-line">
+                    <code>{installLineFor(template, `${window.location.origin}/api`)}</code>
+                  </pre>
+                </SetupStep>
+                <SetupStep number={3} title="Give the installer its token" where={WHERE.installerToken}>
+                  <p className="conn-bootstrap-hint">{INSTALLER_TOKEN_RULE}</p>
+                </SetupStep>
+              </>
+            ) : (
+              <SetupStep number={2} title="Set up the client" where={WHERE.manualClient} />
+            )}
+          </div>
+          <div className="conn-actions">
+            <Button onClick={handleCloseRequest}>Done</Button>
+          </div>
+        </div>
+      )}
+
       {step === 3 && pack && (
         <div className="conn-step">
           <h3 className="conn-step-title">Set up {name.trim()}</h3>
+          <p className="conn-path-line" data-testid="setup-path-line">
+            {manualSetupHeader(manualReason ?? 'by-hand', computerOs)}
+          </p>
           <BootstrapPane
             mcpConfig={pack.mcpConfig}
             cliEnv={pack.cliEnv}
@@ -374,13 +734,42 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
             boardEndpoint={pack.boardEndpoint}
             transport={template?.transport ?? 'any'}
             initialTab={template?.defaultTab}
+            place={setupPlaceFor(template, computerOs)}
             carriesSecret
             recovery={lostCredentialRecovery(scopes)}
           />
           <div className="conn-actions">
-            <Button onClick={() => onClose?.()}>Done</Button>
+            <Button onClick={handleCloseRequest}>Done</Button>
           </div>
         </div>
+      )}
+
+      {closeGuard === 'token' && (
+        <ConfirmationModal
+          title="Did you save the token before exiting?"
+          message={ONE_TIME_TOKEN_CLOSE_WARNING}
+          cancelLabel="Go back"
+          confirmLabel="I saved it, close"
+          onCancel={() => setCloseGuard(null)}
+          onConfirm={() => {
+            setCloseGuard(null);
+            onClose?.();
+          }}
+        />
+      )}
+
+      {closeGuard === 'unpaired' && (
+        <ConfirmationModal
+          title="Your computer has not connected yet"
+          message={UNPAIRED_CLOSE_REMINDER}
+          cancelLabel="Stay here"
+          confirmLabel="Close anyway"
+          onCancel={() => setCloseGuard(null)}
+          onConfirm={() => {
+            setCloseGuard(null);
+            onClose?.();
+          }}
+        />
       )}
     </section>
   );

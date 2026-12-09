@@ -19,7 +19,7 @@
   padding: var(--space-4) var(--space-5);
   min-width: 320px;
   max-width: 480px;
-  background: var(--scrim);
+  background: var(--bg-elevated);
   backdrop-filter: blur(12px);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
@@ -46,6 +46,14 @@
   justify-content: center;
 }
 
+.toast-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
 .toast-message {
   flex: 1;
   font-size: var(--text-sm);
@@ -67,6 +75,18 @@
 .toast-close:hover {
   background: var(--overlay-strong);
   color: var(--text-primary);
+}
+
+/* Follow-up actions (card 861605b5): the shared compact buttons, in a row
+   under the message that wraps on a narrow screen. */
+.toast-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.toast-action-link {
+  text-decoration: none;
 }
 
 /* Toast Types */

@@ -137,9 +137,27 @@ const FILE_198 = path.join(MIGRATIONS, '198_connector_object_cap_target.sql');
 const FILE_200 = path.join(MIGRATIONS, '200_gateway_change_targets.sql');
 // CodeMap v2 RM-1b (E961(b)): 202 restates 200's vocabulary plus knowledge.repository_rebuild; it is now the newest.
 const FILE_202 = path.join(MIGRATIONS, '202_codemap_cq2_cq3_contract.sql');
+const FILE_207 = path.join(MIGRATIONS, '207_tool_registry.sql');
+const FILE_208 = path.join(MIGRATIONS, '208_bulk_change_requests.sql');
+const FILE_209 = path.join(MIGRATIONS, '209_decision_wake.sql');
+const FILE_215 = path.join(MIGRATIONS, '215_f8_messaging_gateway_completion.sql');
+const FILE_216 = path.join(MIGRATIONS, '216_rc_approvals_target_type_union.sql');
+const FILE_219 = path.join(MIGRATIONS, '219_connector_selectability.sql');
+const FILE_228 = path.join(MIGRATIONS, '228_execution_setting_change_requests.sql');
+// F7-QUOTA S2 (card 5908f92c) - reserved slot 232 (230-231 held in RESERVED): principal.quota appended.
+const FILE_232 = path.join(MIGRATIONS, '232_principal_quota_overrides.sql');
+// Runner identity S1 (card 7ad3f3f0) - reserved slot 234 (233 held in RESERVED): connector.invoker_disclosure appended.
+const FILE_234 = path.join(MIGRATIONS, '234_invoker_provenance_and_disclosure.sql');
 /** The file whose text is the LIVE definition of each object 158 restated and a later migration restated again. */
 const LATEST_TEXT: Readonly<Record<string, string>> = {
-  approvals_lifecycle_stamps: FILE_177, enforce_approval_one_way: FILE_177,
+  approvals_kind_shape: FILE_208,
+  approvals_change_columns_only: FILE_208,
+  approvals_lifecycle_stamps: FILE_208,
+  enforce_approval_request_immutable: FILE_208,
+  enforce_approval_one_way: FILE_208,
+  approval_events_action_check: FILE_208,
+  approvals_target_type_check: FILE_234,
+  approvals_decider_standing_check: FILE_207,
 };
 const FILE_148 = path.join(MIGRATIONS, '148_authority_edit_in_place.sql');
 const FILE_145 = path.join(MIGRATIONS, '145_access_requests_credential_kind.sql');
@@ -476,6 +494,18 @@ async function under158<T>(fn: (client: any) => Promise<T>): Promise<T | null> {
         await client.query(fs.readFileSync(FILE_198, 'utf8'));
         await client.query(fs.readFileSync(FILE_200, 'utf8'));
         await client.query(fs.readFileSync(FILE_202, 'utf8'));
+        await client.query('ALTER TABLE feed_events DISABLE TRIGGER trg_feed_events_no_update_delete');
+        await setAsideRowsOnlyLaterMigrationsAdmit(client, '207_tool_registry.sql');
+        await client.query('ALTER TABLE feed_events ENABLE TRIGGER trg_feed_events_no_update_delete');
+        await client.query(fs.readFileSync(FILE_207, 'utf8'));
+        await client.query(fs.readFileSync(FILE_208, 'utf8'));
+        await client.query(fs.readFileSync(FILE_209, 'utf8'));
+        await client.query(fs.readFileSync(FILE_215, 'utf8'));
+        await client.query(fs.readFileSync(FILE_216, 'utf8'));
+        await client.query(fs.readFileSync(FILE_219, 'utf8'));
+        await client.query(fs.readFileSync(FILE_228, 'utf8'));
+        await client.query(fs.readFileSync(FILE_232, 'utf8'));
+        await client.query(fs.readFileSync(FILE_234, 'utf8'));
       } catch (e: any) {
         replay = String(e?.message ?? e);
       }
@@ -575,7 +605,7 @@ describe('(M) migration 158', () => {
         };
         const live = async (name: string): Promise<string> => String((await client.query(
           `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = $1 AND conrelid = 'approvals'::regclass`, [name])).rows[0].def);
-        expect(await live('approvals_kind_shape')).toBe(await deparse(checkBody(FILE_158, 'approvals_kind_shape'), 'probe_kind_shape'));
+        expect(await live('approvals_kind_shape')).toBe(await deparse(checkBody(LATEST_TEXT.approvals_kind_shape ?? FILE_158, 'approvals_kind_shape'), 'probe_kind_shape'));
         // 177 restated the stamps by name (KA-4 part C): the live definition is 177's text.
         expect(await live('approvals_lifecycle_stamps')).toBe(await deparse(checkBody(LATEST_TEXT.approvals_lifecycle_stamps, 'approvals_lifecycle_stamps'), 'probe_stamps'));
         // ...and 177's is 158's with exactly the fulfilled conjunct added.

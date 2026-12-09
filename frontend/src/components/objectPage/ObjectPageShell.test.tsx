@@ -7,6 +7,9 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { ContextPreviewTrigger } from '../BriefContextPreview';
@@ -150,6 +153,33 @@ describe('ObjectPageShell', () => {
   test('without a context preview there is no panel', () => {
     render(<Shell section="overview" />);
     expect(document.querySelector('.element-context-panel')).toBeNull();
+  });
+
+  // Triage row 8b: New Skill passes sections=[]; with no nav the content must not
+  // land in the nav's 180-220px grid track.
+  test('a page with no sections draws no nav and a single-column layout', () => {
+    render(
+      <MemoryRouter initialEntries={['/things/new']}>
+        <ObjectPageShell<'new'> noun="Thing" header={{ backTo: '/things', backLabel: 'Things', title: 'New Thing' }}
+          sections={[]} pathFor={() => '/things/new'} activeSection="new" titleFor={() => 'New Thing'} sectionHeading={false}>
+          <p>Form</p>
+        </ObjectPageShell>
+      </MemoryRouter>,
+    );
+    expect(screen.queryByRole('navigation')).toBeNull();
+    expect(screen.getByText('Form').closest('.object-page-layout')).toHaveClass('object-page-layout--single');
+  });
+
+  test('a page with sections keeps the two-column layout', () => {
+    render(<Shell section="overview" />);
+    expect(screen.getByText('Section body').closest('.object-page-layout')).not.toHaveClass('object-page-layout--single');
+  });
+
+  test('the single-column modifier is one full-width track in the stylesheet', () => {
+    const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'ObjectPageShell.css'), 'utf8');
+    const rule = /\n\.object-page-layout--single \{([^}]*)\}/.exec(css);
+    expect(rule?.[1]).toMatch(/grid-template-columns:\s*minmax\(0, 1fr\);/);
+    expect(css.indexOf('\n.object-page-layout--single {')).toBeGreaterThan(css.indexOf('\n.object-page-layout {'));
   });
 });
 

@@ -163,8 +163,8 @@ describe('the bell counts the action list\'s total, and nothing else', () => {
 describe('the arithmetic, directly', () => {
   const ready = (summary: ActionsSummary): PolledState<ActionsSummary> => ({ status: 'ready', value: summary });
   const summary = (total: number, capped = false, unseen = total): ActionsSummary => ({
-    items: [], counts: { decision: 0, verify: total, stuck: 0, skill: 0, total, unseen },
-    capped: { decision: false, verify: capped, stuck: false, skill: false },
+    items: [], counts: { decision: 0, verify: total, stuck: 0, skill: 0, adjust: 0, total, unseen },
+    capped: { decision: false, verify: capped, stuck: false, skill: false, adjust: false },
   });
 
   test('the badge is the unseen count; zero hides it; an error is unknown; loading is nothing', () => {

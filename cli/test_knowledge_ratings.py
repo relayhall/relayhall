@@ -8,6 +8,52 @@ from pathlib import Path
 
 FIXTURES = json.loads((Path(__file__).resolve().parent.parent / "docs" / "contracts" / "knowledge-v2" / "fixtures-ratings-v1.4.json").read_text(encoding="utf-8"))
 FIXTURES_V15 = json.loads((Path(__file__).resolve().parent.parent / "docs" / "contracts" / "knowledge-v2" / "fixtures-ratings-v1.5.json").read_text(encoding="utf-8"))
+# E1191 (RELAYHAL-6): the count line and No close match, read here as by the backend (MCP) and dashboard suites.
+SUMMARY = json.loads((Path(__file__).resolve().parent.parent / "docs" / "contracts" / "knowledge-v2" / "fixtures-results-summary-v1.json").read_text(encoding="utf-8"))
+
+
+def _summary_groups(case):
+    return [{"results": [{"match": {"words": 0, "strength": r["strength"]}} if r.get("strength") else {} for r in g["results"]]}
+            for g in case["groups"]]
+
+
+def test_results_summary_parity_fixture():
+    cli = load()
+    assert cli.NO_CLOSE_MATCH_TEXT == SUMMARY["rules"]["noCloseMatchText"]
+    for case in SUMMARY["cases"]:
+        groups = _summary_groups(case)
+        assert (case["name"], cli._results_count_text(groups)) == (case["name"], case["countText"])
+        assert (case["name"], cli._answer_no_close_match(groups)) == (case["name"], case["noCloseMatch"])
+
+
+def test_explain_prints_count_and_no_close_match_first_and_keeps_every_hit(monkeypatch, capsys):
+    cli = load()
+    weak = lambda i: {"handle": "w%d.k" % i, "title": "weak %d" % i, "score": 0.5, "match": {"meaning": 0.64, "words": 0, "strength": "weak"}}
+    answer = {"coverage": {"answered": ["s", "t"], "consulted": ["s", "t"]}, "auditRef": "ka_x", "groups": [
+        {"sourceId": "s", "sourceSlug": "notes", "results": [weak(1), weak(2)]},
+        {"sourceId": "t", "sourceSlug": "code", "results": []},
+    ]}
+    monkeypatch.setattr(cli, "api", lambda *a, **k: answer)
+    monkeypatch.setattr(sys, "argv", ["relayhall", "knowledge", "search", "blorptak vemmish", "--explain"])
+    cli.main()
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:3] == ["2 results from 1 source", cli.NO_CLOSE_MATCH_TEXT, "== notes"]
+    assert [l for l in lines if l.startswith("Rank ")] == ['Rank 1 "weak 1"', 'Rank 2 "weak 2"']
+
+
+def test_explain_says_nothing_about_closeness_when_a_hit_is_strong_or_unrated(monkeypatch, capsys):
+    cli = load()
+    answer = {"coverage": {"answered": ["s"], "consulted": ["s"]}, "auditRef": "ka_x", "groups": [
+        {"sourceId": "s", "sourceSlug": "notes", "results": [
+            {"handle": "a.k", "title": "a", "score": 0.5, "match": {"meaning": 0.8, "words": 1, "strength": "strong"}},
+            {"handle": "b.k", "title": "b", "score": 0.5}]},
+    ]}
+    monkeypatch.setattr(cli, "api", lambda *a, **k: answer)
+    monkeypatch.setattr(sys, "argv", ["relayhall", "knowledge", "search", "needle", "--explain", "--limit-per-source", "25"])
+    cli.main()
+    out = capsys.readouterr().out
+    assert out.startswith("2 results from 1 source\n== notes\n")
+    assert "No close match" not in out
 
 
 def load():

@@ -12,12 +12,13 @@
 .chip-trigger[aria-pressed="true"] {
   background: var(--accent-color);
   border-color: var(--accent-color);
-  color: var(--bg-app);
+  color: var(--text-on-fill);
 }
 
 .chip-trigger[aria-pressed="true"]:hover:not(:disabled) {
-  background: var(--accent-color);
-  border-color: var(--accent-color);
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: var(--text-on-fill);
 }
 
 .chip-chevron {

@@ -61,6 +61,12 @@ Object.assign(process.env, {
 process.env.RELAYHALL_TELEMETRY_PEPPERS = process.env.RELAYHALL_TELEMETRY_PEPPERS
   || JSON.stringify({ testpepper: Buffer.alloc(32, 37).toString('base64') });
 process.env.RELAYHALL_TELEMETRY_ACTIVE_PEPPER = process.env.RELAYHALL_TELEMETRY_ACTIVE_PEPPER || 'testpepper';
+// RM-4 (Q4=A): an approved repository erase signs its order, as note and document erase do; U3 measures it.
+const ASSERTION_KEYS = JSON.stringify({
+  'rm-live': (crypto.generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'der' }) as Buffer).toString('base64'),
+});
+process.env.RELAYHALL_KNOWLEDGE_ASSERTION_KEYS = ASSERTION_KEYS;
+process.env.RELAYHALL_KNOWLEDGE_ASSERTION_ACTIVE_KEY = 'rm-live';
 
 const express = require('express');
 const { pool } = require('../db/connection');
@@ -73,6 +79,7 @@ const { loginSessionService, SESSION_COOKIE_NAME } = require('../services/LoginS
 const { stepUpService } = require('../services/StepUpService');
 const { principalService } = require('../services/PrincipalService');
 const { CHANGE_TARGET_TYPES } = require('../utils/changeTargets');
+const { resetKnowledgeAssertionKeysetCache } = require('../services/KnowledgeAssertionSigner');
 const { insertGroupRow } = require('./support/groupRows');
 const {
   validateLifecycleConfig, prepareLifecycleGeneration, commitLifecycleGeneration, parseLifecycleJson,
@@ -108,7 +115,19 @@ const FILE_190 = path.join(MIGRATIONS, '190_knowledge_document_erase_target.sql'
 const FILE_198 = path.join(MIGRATIONS, '198_connector_object_cap_target.sql');
 const FILE_200 = path.join(MIGRATIONS, '200_gateway_change_targets.sql');
 // CodeMap v2 RM-1b (E961(b)): 202 restates 200's vocabulary plus knowledge.repository_rebuild; it is now the newest.
-const FILE_202 = path.join(MIGRATIONS, '202_codemap_cq2_cq3_contract.sql');
+const FILE_202 = path.join(MIGRATIONS, '215_f8_messaging_gateway_completion.sql');
+// The store rules CM-S3/CM-S4 and the lock probes measure live in migration 202 itself (the owner-shape and
+// immutability triggers); FILE_202 above names the newest vocabulary restatement, which redefines neither, so the
+// store replay reads 202 by name (the knowledge-repository drill mutates this file).
+const FILE_202_STORE = path.join(MIGRATIONS, '202_codemap_cq2_cq3_contract.sql');
+const FILE_207 = path.join(MIGRATIONS, '207_tool_registry.sql');
+const FILE_216 = path.join(MIGRATIONS, '216_rc_approvals_target_type_union.sql');
+const FILE_219 = path.join(MIGRATIONS, '219_connector_selectability.sql');
+const FILE_228 = path.join(MIGRATIONS, '228_execution_setting_change_requests.sql');
+// F7-QUOTA S2 (card 5908f92c) - reserved slot 232 (230-231 held in RESERVED): principal.quota appended.
+const FILE_232 = path.join(MIGRATIONS, '232_principal_quota_overrides.sql');
+// Runner identity S1 (card 7ad3f3f0) - reserved slot 234 (233 held in RESERVED): connector.invoker_disclosure appended.
+const FILE_234 = path.join(MIGRATIONS, '234_invoker_provenance_and_disclosure.sql');
 const ATTACH = 'knowledge.repository_attach';
 const UNREGISTER = 'knowledge.repository_unregister';
 const ERASE = 'knowledge.repository_erase';
@@ -699,6 +718,90 @@ describe('(C) concealment and readers (design sections 3.2 N6 and 4.1)', () => {
     expect((await call(OWNER, 'DELETE', `/knowledge-repositories/${repo}/attachments/${attachment.id}`)).status).toBe(200);
     expect((await call(OUTSIDER, 'GET', `/knowledge-repositories/${repo}`)).status).toBe(404);
   });
+
+  it('C4: a dormant attachment (outside narrowed credential ceiling or dropped from Service relevant Groups) confers no read', async () => {
+    const priv = await registerOk(REGISTRANT, 'c4-dormant', { url: `https://${PRIVATE_HOST}/team/c4-${tag()}.git`, credentialRef: CREDENTIAL });
+    const attachId = await fileOk(REGISTRANT, 'session', { targetType: ATTACH, targetId: priv, change: { group: G } });
+    expect((await decide(GOWNER, attachId, 'approve')).status).toBe(200);
+    expect((await call(READER, 'GET', `/knowledge-repositories/${priv}`)).status).toBe(200);
+    expect((await call(READER, 'GET', `/code-map/repos/${priv}/status`)).status).toBe(503);
+
+    // Narrow the credential ceiling -> attachment remains on the row, dormant: READER is concealed; registrant still reads.
+    expect((await call(OPERATOR, 'PATCH', `/knowledge-repositories/forge-credentials/${CREDENTIAL_ID}`, {
+      audienceCeiling: { groups: [], projects: [] }, stepUpToken: await stepUp(OPERATOR, 'knowledge.forge.credential.change', CREDENTIAL_ID),
+    })).status).toBe(200);
+    expect((await call(READER, 'GET', `/knowledge-repositories/${priv}`)).status).toBe(404);
+    expect((await call(READER, 'GET', `/code-map/repos/${priv}/status`)).status).toBe(404);
+    expect((await call(READER, 'GET', '/knowledge-repositories')).json.repositories.map((r: any) => r.id)).not.toContain(priv);
+    expect((await call(REGISTRANT, 'GET', `/knowledge-repositories/${priv}`)).status).toBe(200);
+
+    // Widen back -> READER reads again.
+    expect((await call(OPERATOR, 'PATCH', `/knowledge-repositories/forge-credentials/${CREDENTIAL_ID}`, {
+      audienceCeiling: { groups: [G], projects: [] }, stepUpToken: await stepUp(OPERATOR, 'knowledge.forge.credential.change', CREDENTIAL_ID),
+    })).status).toBe(200);
+    expect((await call(READER, 'GET', `/knowledge-repositories/${priv}`)).status).toBe(200);
+
+    // Remove G from the Service's relevant Groups -> attachment is dormant for relevance too.
+    await pool.query('UPDATE services SET knowledge_relevant_groups = $2::uuid[] WHERE id = $1', [SOURCE.id, [G_REG]]);
+    try {
+      expect((await call(READER, 'GET', `/knowledge-repositories/${priv}`)).status).toBe(404);
+      expect((await call(READER, 'GET', `/code-map/repos/${priv}/status`)).status).toBe(404);
+      expect((await call(READER, 'GET', '/knowledge-repositories')).json.repositories.map((r: any) => r.id)).not.toContain(priv);
+    } finally {
+      await pool.query('UPDATE services SET knowledge_relevant_groups = $2::uuid[] WHERE id = $1', [SOURCE.id, [G, G_REG]]);
+    }
+    expect((await call(READER, 'GET', `/knowledge-repositories/${priv}`)).status).toBe(200);
+  });
+
+  it('C5: GET /knowledge-repositories supports limit/offset pagination and forge-credentials validates ceiling id lists strictly', async () => {
+    await registerOk(REGISTRANT, 'c5-page-1');
+    await registerOk(REGISTRANT, 'c5-page-2');
+    await registerOk(REGISTRANT, 'c5-page-3');
+    const full = await call(REGISTRANT, 'GET', '/knowledge-repositories');
+    const allIds = full.json.repositories.map((r: any) => r.id);
+    expect(allIds.length).toBeGreaterThanOrEqual(3);
+
+    const page1 = await call(REGISTRANT, 'GET', '/knowledge-repositories?limit=2&offset=0');
+    expect(page1.status).toBe(200);
+    expect(page1.json.repositories.map((r: any) => r.id)).toEqual(allIds.slice(0, 2));
+    expect(page1.json.total).toBe(allIds.length);
+    expect(page1.json.hasMore).toBe(true);
+    expect(page1.json.nextOffset).toBe(2);
+
+    const page2 = await call(REGISTRANT, 'GET', '/knowledge-repositories?limit=2&offset=2');
+    expect(page2.status).toBe(200);
+    expect(page2.json.repositories.map((r: any) => r.id)).toEqual(allIds.slice(2, 4));
+    expect(page2.json.total).toBe(allIds.length);
+
+    for (const bad of ['limit=0', 'limit=201', 'offset=-1', 'limit=abc']) {
+      const invalid = await call(REGISTRANT, 'GET', `/knowledge-repositories?${bad}`);
+      expect({ bad, status: invalid.status, code: invalid.json?.code }).toEqual({ bad, status: 400, code: 'REPOSITORY_FIELD_INVALID' });
+    }
+
+    const baseCred = {
+      name: `forge/c5-invalid-${tag()}`, host: HOST_PRIVATE, allowedUrlPrefixes: [`https://${PRIVATE_HOST}/team/`],
+    };
+    const nullCeiling = await call(OPERATOR, 'POST', '/knowledge-repositories/forge-credentials', {
+      ...baseCred, usableBy: [UG], audienceCeiling: { groups: null, projects: [] },
+      stepUpToken: await stepUp(OPERATOR, 'knowledge.forge.credential.declare', baseCred.name),
+    });
+    expect({ status: nullCeiling.status, code: nullCeiling.json?.code, field: nullCeiling.json?.field })
+      .toEqual({ status: 422, code: 'FORGE_CREDENTIAL_INVALID', field: 'audienceCeiling.groups' });
+
+    const nullUsable = await call(OPERATOR, 'POST', '/knowledge-repositories/forge-credentials', {
+      ...baseCred, usableBy: null, audienceCeiling: { groups: [G], projects: [] },
+      stepUpToken: await stepUp(OPERATOR, 'knowledge.forge.credential.declare', baseCred.name),
+    });
+    expect({ status: nullUsable.status, code: nullUsable.json?.code, field: nullUsable.json?.field })
+      .toEqual({ status: 422, code: 'FORGE_CREDENTIAL_INVALID', field: 'usableBy' });
+
+    const missingCeilingGroup = await call(OPERATOR, 'POST', '/knowledge-repositories/forge-credentials', {
+      ...baseCred, usableBy: [UG], audienceCeiling: { groups: [crypto.randomUUID()], projects: [] },
+      stepUpToken: await stepUp(OPERATOR, 'knowledge.forge.credential.declare', baseCred.name),
+    });
+    expect({ status: missingCeilingGroup.status, code: missingCeilingGroup.json?.code, field: missingCeilingGroup.json?.field })
+      .toEqual({ status: 422, code: 'FORGE_CREDENTIAL_INVALID', field: 'audienceCeiling' });
+  });
 });
 
 // ═════════════════════════════ (U) unregister and erase ═════════════════════════════
@@ -739,10 +842,42 @@ describe('(U) unregister and erase (design sections 9.1-9.2)', () => {
     const id = await fileOk(REGISTRANT, 'session', { targetType: ERASE, targetId: gone, change: {} });
     expect([403, 404]).toContain((await decide(REGISTRANT, id, 'approve')).status);
     expect([403, 404]).toContain((await decide(OWNER, id, 'approve')).status);
+    // B3 (as note erase, test 11): with the keyset unset the decide is refused and writes nothing; never an unsigned order.
+    delete process.env.RELAYHALL_KNOWLEDGE_ASSERTION_KEYS;
+    resetKnowledgeAssertionKeysetCache();
+    try {
+      const unsigned = await decide(OPERATOR, id, 'approve');
+      expect([unsigned.status, unsigned.json?.code]).toEqual([503, 'KNOWLEDGE_ASSERTION_KEYSET_MISSING']);
+    } finally {
+      process.env.RELAYHALL_KNOWLEDGE_ASSERTION_KEYS = ASSERTION_KEYS;
+      resetKnowledgeAssertionKeysetCache();
+    }
+    const pending = await approvalRow(id);
+    expect([pending.status, pending.applied_effect]).toEqual(['pending', null]);
+    expect(await audits('knowledge.repository.erasure.order', gone)).toHaveLength(0);
     const approved = await decide(OPERATOR, id, 'approve');
     expect(approved.status).toBe(200);
     const row = await approvalRow(id);
-    expect(row.applied_effect.order).toEqual({ requestId: id, sourceId: SOURCE.id, repositoryId: gone });
+    const order = row.applied_effect.order;
+    const refSha256 = crypto.createHash('sha256').update(`repo:${gone}`).digest('hex');
+    expect(Object.keys(order).sort()).toEqual(['exp', 'iat', 'jti', 'kid', 'refSha256', 'repositoryId', 'requestId', 'signedOrder', 'sourceId']);
+    expect(order).toMatchObject({ requestId: id, sourceId: SOURCE.id, repositoryId: gone, refSha256, kid: 'rm-live' });
+    const signed = String(order.signedOrder);
+    // B3: signed for the deployment issuer the decide route derives (the note-erase source), never a placeholder.
+    const claims = JSON.parse(Buffer.from(signed.split('.')[1], 'base64url').toString('utf8'));
+    expect(claims).toMatchObject({ rid: id, src: SOURCE.id, aud: SOURCE.id, rsh: refSha256, jti: order.jti });
+    expect(String(claims.iss)).not.toContain('relayhall.local');
+    expect(String(claims.iss)).toMatch(/^https?:\/\//);
+    // B2: the token lives in applied_effect only; no approval event and no audit row carries it.
+    const events = (await pool.query('SELECT action, metadata FROM approval_events WHERE approval_id = $1', [id])).rows;
+    expect(events.map((e: any) => e.action)).toEqual(expect.arrayContaining(['approval.requested', 'approval.approved']));
+    expect(JSON.stringify(events)).not.toContain(signed);
+    const audited = (await pool.query(
+      `SELECT action, metadata FROM audit_events WHERE resource_id = $1 OR resource_id = $2 OR metadata->>'approvalId' = $1`, [id, gone])).rows;
+    expect(audited.map((a: any) => a.action)).toEqual(expect.arrayContaining(['approval.approve', 'knowledge.repository.erasure.order']));
+    expect(JSON.stringify(audited)).not.toContain(signed);
+    expect((await audits('knowledge.repository.erasure.order', gone)).map((r) => r.metadata))
+      .toEqual([expect.objectContaining({ approvalId: id, sourceId: SOURCE.id, repositoryId: gone, refSha256, kid: 'rm-live', jti: order.jti })]);
     // The core erases nothing: the record stays, unregistered.
     expect((await recordRow(gone)).state).toBe('unregistered');
   });
@@ -840,15 +975,23 @@ describe('(M) migration 178', () => {
     expect((await pool.query('SELECT count(*)::int AS n FROM knowledge_repositories')).rows[0].n).toBe(before.rows[0].n);
   });
 
-  it("M2: its CHECK is 176's, in 176's order, with exactly the three repository targets appended, and that is the live vocabulary", async () => {
+  it("M2: 178's CHECK is 176's in order plus the three repository targets, and the live CHECK matches CHANGE_TARGET_TYPES through 234", async () => {
     expect(vocabularyOf(FILE_178)).toEqual([...vocabularyOf(FILE_176), ATTACH, UNREGISTER, ERASE]);
     const def = String((await pool.query(
       `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'approvals_target_type_check' AND conrelid = 'approvals'::regclass`)).rows[0].def);
     expect([...def.matchAll(/'([a-z_.]+)'::text/g)].map((m) => m[1])).toEqual([...CHANGE_TARGET_TYPES]);
     expect(vocabularyOf(FILE_198)).toEqual([...vocabularyOf(FILE_190), 'connector.object_cap']);
     // CodeMap v2 RM-1b (migration 202): 200's vocabulary with knowledge.repository_rebuild appended is the live one.
-    expect([...def.matchAll(/'([a-z_.]+)'::text/g)].map((m) => m[1])).toEqual(vocabularyOf(FILE_202));
-    expect(vocabularyOf(FILE_202)).toEqual([...vocabularyOf(FILE_200), 'knowledge.repository_rebuild']);
+    expect([...def.matchAll(/'([a-z_.]+)'::text/g)].map((m) => m[1])).toEqual(vocabularyOf(FILE_234));
+    expect(vocabularyOf(FILE_228)).toEqual([...vocabularyOf(FILE_219), 'task.execution_settings']);
+    expect(vocabularyOf(FILE_232)).toEqual([...vocabularyOf(FILE_228), 'principal.quota']);
+    expect(vocabularyOf(FILE_234)).toEqual([...vocabularyOf(FILE_232), 'connector.invoker_disclosure']);
+    expect(vocabularyOf(FILE_219)).toEqual([...vocabularyOf(FILE_216), 'task.connector_selection', 'service.selectability_share']);
+    expect(vocabularyOf(FILE_216)).toEqual([...vocabularyOf(FILE_207), 'gateway.broker_audience', 'gateway.watchdog_override']);
+    expect(vocabularyOf(FILE_202)).toEqual([...vocabularyOf(FILE_200), 'knowledge.repository_rebuild', 'gateway.broker_audience', 'gateway.watchdog_override']);
+    // Migration 202 itself, by name: 200's vocabulary with exactly knowledge.repository_rebuild appended (the
+    // knowledge-repository drill mutates this file; FILE_202 now names 215, the newest restatement).
+    expect(vocabularyOf(FILE_202_STORE)).toEqual([...vocabularyOf(FILE_200), 'knowledge.repository_rebuild']);
     // F8 (migration 200): 198's vocabulary with the four gateway/identity change targets appended.
     expect(vocabularyOf(FILE_200)).toEqual([
       ...vocabularyOf(FILE_198),
@@ -930,8 +1073,8 @@ describe('(CM) CodeMap v2 RM-1b: binding, ceilings, branch policy, 197 parity, d
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      await setAsideRowsOnlyLaterMigrationsAdmit(client, path.basename(FILE_202));
-      await client.query(fs.readFileSync(FILE_202, 'utf8'));
+      await setAsideRowsOnlyLaterMigrationsAdmit(client, path.basename(FILE_202_STORE));
+      await client.query(fs.readFileSync(FILE_202_STORE, 'utf8'));
       try { await client.query(sql, params); return null; } catch (e: any) { return `${e.code}:${String(e.message).split(':')[0]}`; }
     } finally {
       await client.query('ROLLBACK');
@@ -1158,10 +1301,51 @@ describe('(CM) CodeMap v2 RM-1b: binding, ceilings, branch policy, 197 parity, d
     expect({ status: capped.status, code: capped.json?.code }).toEqual({ status: 429, code: 'REBUILD_DAILY_LIMIT_EXCEEDED' });
   });
 
+  it('CM-M9 (RM-4 B1): with CodeMap OFF, on the real schema, all five map reads and org discovery answer 503 CODEMAP_EXTENSION_NOT_ENABLED and Rebuild now leaves no unhandled rejection', async () => {
+    // SOURCE's current descriptor declares no relaybrain:codemap category: the extension is off for it.
+    const made = await register(REGISTRANT, { displayName: 'CM off path', url: `https://${PUBLIC_HOST}/team/cm-off-${tag()}.git`, ...bound() });
+    expect(made.status).toBe(201);
+    const id = String(made.json.repository.id);
+    const attached = await call(REGISTRANT, 'POST', `/knowledge-repositories/${id}/attachments`, { project: P_REG, stepUpToken: await stepUp(REGISTRANT, 'knowledge.repository.attach', id) });
+    expect(attached.status).toBe(201);
+    const manager = await person('cm-off-manager', 'user');
+    await pool.query(
+      `INSERT INTO object_role_grants (object_type, object_id, subject_type, subject_id, role) VALUES ('project', $1, 'account', $2, 'manager')`,
+      [P_REG, manager.accountId]);
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => { rejections.push(reason); };
+    process.on('unhandledRejection', onRejection);
+    try {
+      const routes: Record<string, string> = {
+        status: 'status', search: 'search?q=x', neighborhood: `nodes/${crypto.randomUUID()}/neighborhood`,
+        path: 'path?src=a&dst=b', file: 'file?path=README.md',
+      };
+      const answers: Record<string, unknown> = {};
+      for (const [name, route] of Object.entries(routes)) {
+        const read = await call(manager, 'GET', `/code-map/repos/${id}/${route}`);
+        answers[name] = [read.status, read.json?.code];
+      }
+      const discover = await call(REGISTRANT, 'POST', `/knowledge-repositories/forge-credentials/${ORG_CONNECTOR_ID}/discover`, {});
+      answers.discover = [discover.status, discover.json?.code];
+      const off = [503, 'CODEMAP_EXTENSION_NOT_ENABLED'];
+      expect(answers).toEqual({ status: off, search: off, neighborhood: off, path: off, file: off, discover: off });
+      const rebuilt = await call(REGISTRANT, 'POST', `/knowledge-repositories/${id}/rebuild`, { stepUpToken: await stepUp(REGISTRANT, 'knowledge.repository.rebuild', id) });
+      expect([rebuilt.status, rebuilt.json?.rebuild?.syncState]).toEqual([202, 'pending']);
+      // The rebuild hint runs after the response: let it settle; no rejection may have escaped.
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onRejection);
+    }
+  });
+
   it('CM-M8: the applied approvals_target_type_check admits every predecessor target and knowledge.repository_rebuild, and nothing else', async () => {
     const predecessor = vocabularyOf(FILE_200);
     expect(predecessor).toHaveLength(77);
-    expect(vocabularyOf(FILE_202)).toEqual([...predecessor, 'knowledge.repository_rebuild']);
+    expect(vocabularyOf(FILE_202)).toEqual([...predecessor, 'knowledge.repository_rebuild', 'gateway.broker_audience', 'gateway.watchdog_override']);
+    // Migration 202 itself, by name: 200's vocabulary with exactly knowledge.repository_rebuild appended (the
+    // knowledge-repository drill mutates this file; FILE_202 now names 215, the newest restatement).
+    expect(vocabularyOf(FILE_202_STORE)).toEqual([...predecessor, 'knowledge.repository_rebuild']);
     const probe = async (client: any, targetType: string): Promise<string | null> => {
       await client.query('SAVEPOINT probe');
       try {

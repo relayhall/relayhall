@@ -1,4 +1,4 @@
-import { FileKey2, GitFork, KeyRound, LucideIcon, Network, Palette, Plug, Server, Users, UsersRound } from 'lucide-react';
+import { FileKey2, GitFork, KeyRound, LucideIcon, Network, Palette, Plug, Server, SlidersHorizontal, Users, UsersRound, Wrench } from 'lucide-react';
 import {
   SettingsNavAudience,
   SettingsNavEntry,
@@ -63,8 +63,11 @@ export type AdminNavEntryId =
   | 'access-review'
   | 'access-map'
   | 'services'
+  | 'tools'
   | 'plugins'
-  | 'appearance';
+  | 'appearance'
+  | 'digestion'
+  | 'forge';
 
 export interface AdminNavGroupMeta {
   id: AdminNavGroupId;
@@ -273,6 +276,19 @@ export const adminNavEntries: AdminNavEntry[] = [
     visible: catalogueGate('services'),
   },
   {
+    // F9 Tool Registry Slice 2 (E1053, ADMIN-AREA K10): Connector unit
+    // dispatch switch, ownership, and local Tool Managers Group.
+    id: 'tools',
+    path: '/admin/tools',
+    surfaceKey: null,
+    label: 'Tools',
+    description: 'Connector unit dispatch, ownership and Tool Managers Group.',
+    icon: Wrench,
+    group: 'deployment',
+    order: 1,
+    visible: (audience) => audience.canManage || roleActIssuer(audience),
+  },
+  {
     // Slice ADM-S4: the plugin administration panel and, for a session at the
     // floor, the deployment plugin settings (Q-C A). The board decides who may
     // administer plugins (`GET /plugin-admin`, design K3) — it refuses an
@@ -285,7 +301,7 @@ export const adminNavEntries: AdminNavEntry[] = [
     description: 'Plugin availability and shared plugin settings.',
     icon: Plug,
     group: 'deployment',
-    order: 1,
+    order: 2,
     visible: (audience) => audience.pluginAdmin || deploymentPluginSettingsInAdministration(audience),
   },
   {
@@ -296,8 +312,30 @@ export const adminNavEntries: AdminNavEntry[] = [
     description: 'Deployment-wide branding, logo and default Theme.',
     icon: Palette,
     group: 'deployment',
-    order: 2,
+    order: 3,
     visible: catalogueGate('appearance'),
+  },
+  {
+    id: 'digestion',
+    path: '/admin/digestion',
+    surfaceKey: null,
+    label: 'Digestion',
+    description: 'Deployment-wide embeddings, OCR and audio transcription.',
+    icon: SlidersHorizontal,
+    group: 'deployment',
+    order: 4,
+    visible: (audience) => audience.canManage,
+  },
+  {
+    id: 'forge',
+    path: '/admin/forge',
+    surfaceKey: null,
+    label: 'Forge',
+    description: 'Git forge host and sealed credential declarations for CodeMap.',
+    icon: GitFork,
+    group: 'deployment',
+    order: 5,
+    visible: (audience) => audience.canManage,
   },
 ];
 
@@ -309,7 +347,7 @@ export const adminNavEntries: AdminNavEntry[] = [
  * the same commit. The census requires this list to equal the entries whose
  * path is under the shell.
  */
-export const ADMIN_PAGE_IDS = ['identities', 'groups', 'directory', 'access-grants', 'access-review', 'access-map', 'services', 'plugins', 'appearance'] as const;
+export const ADMIN_PAGE_IDS = ['identities', 'groups', 'directory', 'access-grants', 'access-review', 'access-map', 'services', 'tools', 'plugins', 'appearance', 'digestion', 'forge'] as const;
 export type AdminPageId = (typeof ADMIN_PAGE_IDS)[number];
 
 function isAdminPage(entry: AdminNavEntry): entry is AdminNavEntry & { id: AdminPageId } {

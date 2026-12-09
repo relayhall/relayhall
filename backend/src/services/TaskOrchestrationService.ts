@@ -1,8 +1,14 @@
 import type { Pool, PoolClient } from 'pg';
 import { pool as defaultPool } from '../db/connection';
+import type { AuthorizationActor } from './AuthorizationService';
+import { connectorSelectabilityService } from './ConnectorSelectabilityService';
+import { executionDriftService } from './ExecutionDriftService';
 import { feedEventService, feedActorFields } from './FeedEventService';
 import { syncTaskReadiness } from '../utils/taskReadiness';
 import { withPgAdvisoryLock } from '../db/migrate';
+import { shepherdAcknowledgeService } from './ShepherdAcknowledgeService';
+import type { TaskActor } from './TaskHistoryService';
+import { taskContentConsentService } from './TaskContentConsentService';
 
 export type LeaseHarness = 'hermes' | 'openclaw';
 
@@ -27,6 +33,7 @@ export interface ClaimTaskInput {
    * passes what it resolved.
    */
   claimantPrincipalId?: string | null;
+  actor?: TaskActor;
 }
 
 export interface TaskExecutionLease {
@@ -141,7 +148,8 @@ export class TaskOrchestrationService {
       const taskResult = await client.query(
         `SELECT id, title, status, auto_start, updated_at, project_id,
                 execution_mode, execution_profile, archive_disposition,
-                verifier_principal_id
+                verifier_principal_id,
+                (SELECT p.status FROM projects p WHERE p.id = tasks.project_id) AS project_status
            FROM tasks
           WHERE id = $1
           FOR UPDATE`,
@@ -183,6 +191,12 @@ export class TaskOrchestrationService {
           'CLAIMANT_VERIFIER_CONFLICT',
         );
       }
+      if (task.project_status === 'archived') {
+        throw new OrchestrationConflictError(
+          'Project is archived; task cannot be claimed while project is archived',
+          'PROJECT_ARCHIVED',
+        );
+      }
 
       // A retry of the exact successful request is idempotent even though the
       // first request has already moved the task to in-progress.
@@ -217,6 +231,10 @@ export class TaskOrchestrationService {
       if (!sameTimestamp(task.updated_at, input.snapshotUpdatedAt)) {
         throw new OrchestrationConflictError('Task snapshot changed before claim', 'STALE_TASK_SNAPSHOT');
       }
+      await connectorSelectabilityService.assertTaskSelectionsValid(client, input.taskId, ['implementer'], input.actor?.authorization ?? null);
+      // Card e8abb985 OL-2 (design §4.1): a withdrawn Connector choice holds the ready-claim.
+      await executionDriftService.assertNoRoleNeedsAdjustment(client, input.taskId, ['implementer'], input.actor?.authorization ?? null);
+      await taskContentConsentService.assertTaskRoleConfirmedWithin(client, input.taskId, 'implementer');
 
       const configuredHarness = task.execution_profile?.harness;
       if (configuredHarness && configuredHarness !== input.harness) {
@@ -283,6 +301,13 @@ export class TaskOrchestrationService {
         }
       }
 
+      if (input.actor) {
+        await shepherdAcknowledgeService.enforceByTaskId(client, input.taskId, input.actor, {
+          act: 'claim',
+          category: 'claim',
+        });
+      }
+
       const leaseResult = await client.query(
         `INSERT INTO task_execution_leases (
            task_id, resource_key, harness, session_key,
@@ -342,6 +367,11 @@ export class TaskOrchestrationService {
         [input.taskId, `lease=${leaseResult.rows[0].id} | harness=${input.harness} | resource=${input.resourceKey}`],
       );
 
+      await taskContentConsentService.recordClaimFingerprintsWithin(client, {
+        taskId: input.taskId,
+        claimantPrincipalId: input.claimantPrincipalId ?? null,
+        leaseId: String(leaseResult.rows[0].id),
+      });
       await client.query('COMMIT');
       return { lease: mapLease(leaseResult.rows[0]), acquired: true };
     } catch (error: any) {
@@ -355,7 +385,16 @@ export class TaskOrchestrationService {
     }
   }
 
-  async heartbeatLease(taskId: string, leaseId: string, sessionKey?: string, ttlSeconds = 900): Promise<TaskExecutionLease> {
+  async heartbeatLease(
+    taskId: string,
+    leaseId: string,
+    sessionKey?: string,
+    ttlSeconds = 900,
+    actor: AuthorizationActor | null = null,
+  ): Promise<TaskExecutionLease> {
+    await connectorSelectabilityService.assertTaskSelectionsValid(this.pool, taskId, ['implementer'], actor);
+    // Card e8abb985 OL-2 (design §4.1, §11 Q8): the drift check is deliberately NOT here: a run
+    // already started keeps the values it was given; a publish never stops a running run.
     const boundedTtl = Math.max(30, Math.min(ttlSeconds, 3600));
     const result = await this.pool.query(
       `UPDATE task_execution_leases
@@ -387,6 +426,7 @@ export class TaskOrchestrationService {
       if (existing.rowCount) return mapLease(existing.rows[0]);
       throw new OrchestrationConflictError('Active lease not found', 'LEASE_NOT_ACTIVE');
     }
+    await taskContentConsentService.endRunFingerprintsWithin(this.pool, { taskId, leaseId });
     return mapLease(result.rows[0]);
   }
 
@@ -397,8 +437,18 @@ export class TaskOrchestrationService {
         const result = await client.query(
           `UPDATE task_execution_leases
               SET status = 'expired', released_at = NOW()
-            WHERE status = 'active' AND expires_at <= NOW()`,
+            WHERE status = 'active' AND expires_at <= NOW()
+            RETURNING id`,
         );
+        const expiredIds = result.rows.map((r: any) => String(r.id));
+        if (expiredIds.length > 0) {
+          await client.query(
+            `UPDATE task_run_content_fingerprints
+                SET ended_at = NOW()
+              WHERE lease_id = ANY($1::uuid[]) AND ended_at IS NULL`,
+            [expiredIds],
+          );
+        }
         return result.rowCount || 0;
       },
       this.pool,

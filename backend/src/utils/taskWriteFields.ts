@@ -3,6 +3,7 @@
  * result must reproduce the submitted wall clock at microsecond precision.
  * Zoned writes echo PostgreSQL’s deterministic policy and actual offset. */
 import { Response } from 'express';
+import { UUID_RE } from '../middleware/validate';
 import { sendApiError } from './apiErrors';
 import type { DueAtCandidate, DueAtResolver } from './dueAtResolver';
 
@@ -17,6 +18,8 @@ export class TaskFieldError extends Error {
   }
 }
 
+export const TASK_NOTE_MAX_LENGTH = 20000;
+
 export function normalizeTaskNotesWrite(value: unknown): string | null | undefined {
   if (value === undefined) return undefined;
   if (value === null) return null;
@@ -28,6 +31,54 @@ export function normalizeTaskNotesWrite(value: unknown): string | null | undefin
     );
   }
   return value;
+}
+
+/** Format an attributed append-only Task note line block using server clock + handle. */
+export function formatAttributedTaskNoteEntry(
+  text: string,
+  actorHandle: string,
+  stamp: string = new Date().toISOString(),
+): string {
+  // Split on CR, LF and CRLF: a lone \r still starts a new rendered line in
+  // terminals and CSS segment-break handling, so every line is indented.
+  const indented = text.split(/\r\n|\r|\n/).map((line: string) => `  ${line}`).join('\n');
+  return `\n\n[${stamp}] ${actorHandle}:\n${indented}`;
+}
+
+export function normalizeTaskFeedbackWrite(value: unknown, hasStatus: boolean): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new TaskFieldError('INVALID_TASK_FEEDBACK', 'feedback', 'feedback must be a string');
+  }
+  const trimmed = value.trim();
+  if (trimmed.length > TASK_NOTE_MAX_LENGTH) {
+    throw new TaskFieldError(
+      'INVALID_TASK_FEEDBACK',
+      'feedback',
+      `feedback must be ${TASK_NOTE_MAX_LENGTH} characters or fewer`,
+    );
+  }
+  if (trimmed.length > 0 && !hasStatus) {
+    throw new TaskFieldError(
+      'FEEDBACK_REQUIRES_STATUS',
+      'feedback',
+      'feedback may only accompany a status update',
+    );
+  }
+  return trimmed || undefined;
+}
+
+export function normalizeTaskParentIdWrite(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'string' || !UUID_RE.test(value)) {
+    throw new TaskFieldError(
+      'INVALID_PARENT_ID',
+      'parentId',
+      'parentId must be a full Task UUID or null',
+    );
+  }
+  return value.toLowerCase();
 }
 
 /* ────────────────────────────── dueAt ────────────────────────────── */

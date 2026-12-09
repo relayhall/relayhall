@@ -76,8 +76,8 @@ export const MUTATIONS: Mutation[] = [
     id: 'M1',
     reintroduces: 'the reported defect itself — /dashboard/summary counts the whole estate again',
     file: SUMMARY,
-    find: '      FROM ${authorization.from}\n      WHERE ${predicate.sql}',
-    replace: '      FROM ${authorization.from}\n      WHERE TRUE OR ${predicate.sql}',
+    find: '      FROM ${predicate.from}\n      WHERE ${predicate.sql}',
+    replace: '      FROM ${predicate.from}\n      WHERE TRUE OR ${predicate.sql}',
     expects: ['counts the population belonging to the caller'],
   },
   {
@@ -286,8 +286,8 @@ export const MUTATIONS: Mutation[] = [
     id: 'M12',
     reintroduces: 'THE VACUITY CONTROL — the summary is closed to everyone, including its owner',
     file: SUMMARY,
-    find: '      FROM ${authorization.from}\n      WHERE ${predicate.sql}',
-    replace: '      FROM ${authorization.from}\n      WHERE FALSE AND ${predicate.sql}',
+    find: '      FROM ${predicate.from}\n      WHERE ${predicate.sql}',
+    replace: '      FROM ${predicate.from}\n      WHERE FALSE AND ${predicate.sql}',
     expects: ['counts the population belonging to the caller'],
   },
 ];

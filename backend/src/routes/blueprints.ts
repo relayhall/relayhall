@@ -2,7 +2,8 @@ import { WarrantError } from '../services/WarrantService';
 import { StepUpError, stepUpChallengeBody } from '../services/StepUpService';
 import { blueprintReferenceRegistry } from '../services/BlueprintReferenceRegistry';
 import { BlueprintCaptureService } from '../services/BlueprintCaptureService';
-import { BlueprintSetupService } from '../services/BlueprintSetupService';
+import { BlueprintSetupService, type BlueprintSetupCaller } from '../services/BlueprintSetupService';
+import { quotaViewerOf } from '../utils/quotaViewer';
 import { GrantError } from '../services/GrantService';
 import { GroupOwnershipTransferError, groupTransferStandingOf, sendGroupTransferRefusal } from '../services/GroupOwnershipTransfer';
 import { AssignmentAccessError } from '../services/AccessVehicleService';
@@ -17,6 +18,8 @@ import { ResourceContractError } from '../services/ProjectResourceService';
 import { jsonBodyOptions } from '../utils/jsonBodyTypes';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { requiredScopesDetail } from '../utils/apiErrors';
+import { RequestFaultError } from '../utils/httpErrors';
+import { sendShepherdAcknowledgeError } from '../services/ShepherdAcknowledgeService';
 import { BlueprintRegistryService, requireBlueprintScope } from '../services/BlueprintRegistryService';
 import { BlueprintResolutionService } from '../services/BlueprintResolutionService';
 import { BlueprintInstantiationService, BlueprintCreationCaller } from '../services/BlueprintInstantiationService';
@@ -48,8 +51,9 @@ function handle(operation: (req: Request,res: Response) => Promise<void>) {
   return async (req: Request,res: Response): Promise<void> => {
     try { await operation(req,res); }
     catch (error) {
+      if (sendShepherdAcknowledgeError(res, error)) return;
       if (error instanceof GroupOwnershipTransferError) { sendGroupTransferRefusal(res, error); return; }
-      if (error instanceof WarrantError || error instanceof StepUpError || error instanceof BlueprintError || error instanceof ResourceContractError || error instanceof GrantError || error instanceof AssignmentAccessError || error instanceof ProfileValidationError) { const scopes = requiredScopesDetail(error); res.status(error.status).json({ success:false,code:error.code,error:error.message,...('field' in error && error.field ? {field:error.field} : {}),...(scopes ? {details:scopes} : {}),...stepUpChallengeBody(error) }); return; }
+      if (error instanceof WarrantError || error instanceof StepUpError || error instanceof BlueprintError || error instanceof ResourceContractError || error instanceof GrantError || error instanceof AssignmentAccessError || error instanceof ProfileValidationError || error instanceof RequestFaultError) { const scopes = requiredScopesDetail(error); const details = scopes ?? ('details' in error && error.details ? error.details : undefined); res.status(error.status).json({ success:false,code:error.code,error:error.message,...('field' in error && error.field ? {field:error.field} : {}),...(details ? {details} : {}),...stepUpChallengeBody(error) }); return; }
       const errorId = logCaughtFailure('[Blueprint API] operation failed',error);
       res.status(503).json({ success:false,code:'BLUEPRINT_OPERATION_UNAVAILABLE',error:'Blueprint operation is unavailable',errorId });
     }
@@ -59,7 +63,9 @@ router.get('/',handle(async(req,res) => { keys(req.query,[]); res.json({success:
 router.post('/',handle(async(req,res) => { res.status(201).json({success:true,blueprint:await blueprintRegistry.save(caller(req),req.body)}); }));
 router.post('/capture',handle(async(req,res) => {
   keys(req.body,['phaseId','projectId','name','key']);
-  res.status(201).json({success:true,blueprint:await new BlueprintCaptureService(blueprintRegistry).capture(caller(req),req.body)});
+  const captured = await new BlueprintCaptureService(blueprintRegistry).capture(caller(req),req.body);
+  const omittedUnitInputs = Array.isArray((captured as any).omittedUnitInputs) ? (captured as any).omittedUnitInputs : undefined;
+  res.status(201).json({success:true,blueprint:captured,...(omittedUnitInputs ? {omittedUnitInputs} : {})});
 }));
 router.post('/import',handle(async(req,res) => { keys(req.body,['document','rename']); if (req.body.rename !== undefined && typeof req.body.rename !== 'string') throw new BlueprintError(422,'BLUEPRINT_INPUT_INVALID','Rename must be text'); res.status(201).json({success:true,blueprint:await blueprintRegistry.importDocument(caller(req),req.body.document,req.body.rename)}); }));
 router.post('/validate',handle(async(req,res) => {
@@ -96,6 +102,10 @@ router.delete('/:id',handle(async(req,res) => {
   res.json({success:true,deleted});
 }));
 instantiationsRouter.get('/:id',handle(async(req,res) => { keys(req.query,[]); res.json({success:true,instantiation:await ledger.get(req.params.id,caller(req))}); }));
-instantiationsRouter.post('/:id/setup/preview',handle(async(req,res) => { res.json({success:true,plan:await setup.preview(req.params.id,req.body,caller(req))}); }));
-instantiationsRouter.post('/:id/setup',handle(async(req,res) => { const result=await setup.apply(req.params.id,req.body,req.get('Idempotency-Key'),caller(req)); res.status(result.status).json({success:true,...result}); }));
+// F7-QUOTA S3 (design 4, C1): setup's new Warrant may carry an agentQuota above
+// the deployment default only for an administrator session, decided from the
+// authentication by the one predicate the limit routes use.
+const setupCaller=(req: Request): BlueprintSetupCaller => ({...caller(req),quotaAdministrator:quotaViewerOf(req as AuthRequest).administrator});
+instantiationsRouter.post('/:id/setup/preview',handle(async(req,res) => { res.json({success:true,plan:await setup.preview(req.params.id,req.body,setupCaller(req))}); }));
+instantiationsRouter.post('/:id/setup',handle(async(req,res) => { const result=await setup.apply(req.params.id,req.body,req.get('Idempotency-Key'),setupCaller(req)); res.status(result.status).json({success:true,...result}); }));
 export default router;

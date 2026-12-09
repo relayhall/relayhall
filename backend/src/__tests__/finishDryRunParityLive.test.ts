@@ -317,7 +317,7 @@ const CASES: ParityCase[] = [
   {
     name: 'no claimant: the shepherd hands the Task back',
     arrange: async () => ({ taskId: await makeTask({ claimant: null, shepherd: WORKER.principalId }), who: WORKER, body: inlineReport }),
-    real: { status: 200, code: 'FINISHED' },
+    real: { status: 403, code: 'TASK_ROLE_REQUIRED' },
   },
   {
     name: 'actor is the assigned Verifier and the shepherd (observed case)',
@@ -515,5 +515,41 @@ describe('(D) the MCP answer to a dry run never claims the Task was finished', (
     const real = await finish('mcp', WORKER, realTask, inlineReport);
     expect([real.status, real.code]).toEqual([200, 'FINISHED']);
     expect(real.text).toContain('finished to Review');
+  });
+});
+
+describe('(E) finish emits live task.updated after commit so Map tiles move without refresh (RELAYHAL-14)', () => {
+  test('real finish emits task.updated with review (and completed for verification: none); dryRun emits nothing', async () => {
+    const { taskManagerDB } = require('../services/TaskManagerDB');
+    const dryTask = await makeTask({});
+    const reviewTask = await makeTask({});
+    const noneTask = await makeTask({});
+    await pool.query("UPDATE tasks SET verification_none = TRUE, verification_none_set_by = $2, verification_none_set_at = NOW(), verification_none_basis = 'role-authority', verifier_principal_id = NULL WHERE id = $1", [noneTask, OWNER.principalId]);
+
+    const emitted: Array<{ id: string; status: string }> = [];
+    const onUpdated = (t: any) => {
+      if ([dryTask, reviewTask, noneTask].includes(String(t?.id))) {
+        emitted.push({ id: String(t.id), status: String(t.status) });
+      }
+    };
+    taskManagerDB.on('task.updated', onUpdated);
+    try {
+      const dry = await finish('rest', WORKER, dryTask, { ...inlineReport, dryRun: true });
+      expect([dry.status, dry.code]).toEqual([200, 'DRY_RUN_VALID']);
+      expect(emitted).toEqual([]);
+
+      const rev = await finish('rest', WORKER, reviewTask, inlineReport);
+      expect([rev.status, rev.code]).toEqual([200, 'FINISHED']);
+
+      const done = await finish('rest', WORKER, noneTask, inlineReport);
+      expect([done.status, done.code]).toEqual([200, 'FINISHED']);
+
+      expect(emitted).toEqual([
+        { id: reviewTask, status: 'review' },
+        { id: noneTask, status: 'completed' },
+      ]);
+    } finally {
+      taskManagerDB.removeListener('task.updated', onUpdated);
+    }
   });
 });

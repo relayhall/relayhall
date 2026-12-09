@@ -41,14 +41,20 @@ export type HandoffActName =
   | 'grant.bulk_revoke'
   | 'knowledge.source.register'
   | 'knowledge.shared-writer.add'
-  | 'knowledge.shared-writer.remove';
+  | 'knowledge.shared-writer.remove'
+  | 'knowledge.repository.rebuild'
+  | 'knowledge.repository.attach'
+  | 'knowledge.repository.unregister';
 
 export type HandoffRenderer =
   | 'approval-decision'
   | 'grant-revoke'
   | 'grant-bulk-revoke'
   | 'knowledge-source-registration'
-  | 'knowledge-shared-writer';
+  | 'knowledge-shared-writer'
+  | 'knowledge-repository-rebuild'
+  | 'knowledge-repository-attach'
+  | 'knowledge-repository-unregister';
 
 export class HandoffActError extends Error {
   constructor(public readonly status: number, public readonly code: string, message: string, public readonly field?: string) {
@@ -126,6 +132,8 @@ export const RENDERABLE_CHANGE_TARGET_TYPES = [
   'project.default_verifier', 'phase.default_verifier',
   'task.roles', 'charter.revision', 'phase.goal', 'task.access', 'phase.access', 'report.visibility',
   'plugin.capability', 'knowledge.compartment', 'knowledge.shared_writer',
+  'knowledge.repository_register', 'knowledge.repository_update', 'knowledge.repository_attach',
+  'knowledge.repository_detach', 'knowledge.repository_unregister', 'knowledge.repository_rebuild',
 ] as const;
 
 /**
@@ -137,8 +145,8 @@ export const RENDERABLE_CHANGE_TARGET_TYPES = [
  */
 export const UNRENDERED_CHANGE_TARGET_TYPES = [
   'knowledge.source_register', 'knowledge.source_certificate',
-  // Repository map RM-1 (E538): the three repository targets have no hand-off renderer in RM-1; the CLI is RM-5's.
-  'knowledge.repository_attach', 'knowledge.repository_unregister', 'knowledge.repository_erase',
+  // Repository map RM-5 (E1175, Q2=A): knowledge.repository_erase remains dashboard-only (matching note_erase / document_erase).
+  'knowledge.repository_erase',
   // Note erase design v1.4 section 6: a note erasure is decided on the dashboard only; no renderer in v1.
   'knowledge.note_erase',
   // DD-7 (document door section 10): a document erasure is decided on the dashboard too.
@@ -147,7 +155,6 @@ export const UNRENDERED_CHANGE_TARGET_TYPES = [
   'knowledge.source_configuration',
   // F2-MAIN S1 tranche 1 (E699, E700, E701, E711): decided on the dashboard.
   'service.lifecycle', 'knowledge.source_retire',
-  'knowledge.repository_register', 'knowledge.repository_update', 'knowledge.repository_detach',
   'blueprint.lifecycle',
   // F2-MAIN T2a (E721, section 7 row T2a): decided on the dashboard.
   'task.archive', 'task.delete', 'phase.delete', 'report.delete', 'task.owner_completion',
@@ -170,9 +177,18 @@ export const UNRENDERED_CHANGE_TARGET_TYPES = [
   // Wave 10 F8 (E944): gateway and platform link revocations are dashboard-only step-up acts.
   'gateway.installation_bind', 'gateway.venue_bind', 'gateway.venue_override',
   'identity.platform_link_revoke',
-  // CodeMap design v2 RM-1b (E961(b), section 4.3): a rebuild request is decided on the dashboard; its
-  // CLI hand-off row (`knowledge.repository.rebuild`) and page renderer ship with the four-plane slice RM-6.
-  'knowledge.repository_rebuild',
+  // F9 Tool Registry Slice 1 (E1053): decided via Approvals Hub / REST, no CLI hand-off renderer.
+  'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner', 'tool.manager_group.set',
+  // F8 v1.1 (E1116, migration 215): broker audience & watchdog override are decided on the dashboard.
+  'gateway.broker_audience', 'gateway.watchdog_override',
+  // SD-C1 (E1298, migration 219): Connector selection and selectability share are decided on the dashboard.
+  'task.connector_selection', 'service.selectability_share',
+  // Execution Options v3.8 Slice X5 (E1368, migration 228): decided on the dashboard with step-up (never over MCP).
+  'task.execution_settings',
+  // F7-QUOTA S2 (migration 232): an administrator decides it on the dashboard with step-up.
+  'principal.quota',
+  // Runner identity S1 (migration 234): an administrator decides it on the dashboard with step-up.
+  'connector.invoker_disclosure',
 ] as const;
 
 /**
@@ -273,6 +289,24 @@ export const HANDOFF_ACTS: readonly HandoffActRow[] = Object.freeze([
       if (!accountId) throw new HandoffActError(422, 'HANDOFF_BODY_INVALID', 'accountId must be a full UUID', 'accountId');
       return accountId;
     },
+  },
+  {
+    name: 'knowledge.repository.rebuild', method: 'POST', template: '/knowledge-repositories/:id/rebuild',
+    stepUpAction: 'knowledge.repository.rebuild',
+    startFields: [], browserFields: [], renderer: 'knowledge-repository-rebuild',
+    targetId: (pathId) => pathTarget(pathId),
+  },
+  {
+    name: 'knowledge.repository.attach', method: 'POST', template: '/knowledge-repositories/:id/attachments',
+    stepUpAction: 'knowledge.repository.attach',
+    startFields: ['targetType', 'targetId'], browserFields: [], renderer: 'knowledge-repository-attach',
+    targetId: (pathId) => pathTarget(pathId),
+  },
+  {
+    name: 'knowledge.repository.unregister', method: 'POST', template: '/knowledge-repositories/:id/unregister',
+    stepUpAction: 'knowledge.repository.unregister',
+    startFields: [], browserFields: [], renderer: 'knowledge-repository-unregister',
+    targetId: (pathId) => pathTarget(pathId),
   },
 ] as HandoffActRow[]);
 

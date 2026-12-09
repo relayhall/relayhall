@@ -26,7 +26,7 @@ jest.mock('../services/TaskManagerDB', () => {
   return {
     ...actual,
     taskManagerDB: {
-      getTask: jest.fn(async (taskId: string) => ({ id: taskId, ownerPrincipalId: null, verifierPrincipalId: null })),
+      getTask: jest.fn(async (taskId: string) => ({ id: taskId, status: 'review', ownerPrincipalId: null, verifierPrincipalId: null })),
       updateSubtaskStatusById: jest.fn(async (taskId: string) => ({ id: taskId, title: 'T', subtasks: [] })),
       updateSubtaskStatus: jest.fn(async (taskId: string) => ({ id: taskId, title: 'T', subtasks: [] })),
       approveSubtask: jest.fn(async (taskId: string) => ({ id: taskId, title: 'T', subtasks: [] })),
@@ -142,6 +142,31 @@ describe('stable-id Subtask verb aliases (228441cf)', () => {
       undefined, undefined, undefined, false, expect.objectContaining({ principalId: '99999999-9999-4999-8999-999999999999' }));
   });
 
+  test('skip by id forwards optional note/reason when provided', async () => {
+    handle = 'dashboard_user'; principalRole = 'admin';
+    const ok = await call('POST', `/tasks/${TASK}/subtasks/by-id/7/skip`, { note: 'Re-homed under E1465' });
+    expect(ok.status).toBe(200);
+    expect(taskManagerDB.updateSubtaskStatusById).toHaveBeenCalledWith(TASK, '7', 'skipped', 'orchestrator',
+      'Re-homed under E1465', undefined, undefined, false, expect.objectContaining({ principalId: '99999999-9999-4999-8999-999999999999' }));
+  });
+
+  test('D-73: approve & reject succeed on in-progress parent, todo refuses 409, and escalate on in-progress refuses 409', async () => {
+    handle = 'dashboard_user';
+    const inProg = { id: TASK, status: 'in-progress', ownerPrincipalId: '22222222-2222-4222-8222-222222222222', verifierPrincipalId: null };
+    (taskManagerDB.getTask as jest.Mock).mockResolvedValueOnce(inProg).mockResolvedValueOnce(inProg);
+    expect((await call('POST', `/tasks/${TASK}/subtasks/by-id/7/approve`)).status).toBe(200);
+    (taskManagerDB.getTask as jest.Mock).mockResolvedValueOnce(inProg).mockResolvedValueOnce(inProg);
+    expect((await call('POST', `/tasks/${TASK}/subtasks/by-id/7/reject`, { note: 'slice redo' })).status).toBe(200);
+    (taskManagerDB.getTask as jest.Mock).mockResolvedValueOnce(inProg).mockResolvedValueOnce(inProg);
+    const esc = await call('POST', `/tasks/${TASK}/subtasks/by-id/7/escalate`, { reason: 'blocked' });
+    expect([esc.status, esc.body.code]).toEqual([409, 'SUBTASK_REVIEW_REQUIRES_TASK_REVIEW']);
+
+    const todoTask = { id: TASK, status: 'todo', ownerPrincipalId: '22222222-2222-4222-8222-222222222222', verifierPrincipalId: null };
+    (taskManagerDB.getTask as jest.Mock).mockResolvedValueOnce(todoTask).mockResolvedValueOnce(todoTask);
+    const todoApp = await call('POST', `/tasks/${TASK}/subtasks/by-id/7/approve`);
+    expect([todoApp.status, todoApp.body.code]).toEqual([409, 'SUBTASK_REVIEW_REQUIRES_TASK_REVIEW']);
+  });
+
   test('PUT by id: legacy {completed} body maps; identity-derived authority (no body escape hatch)', async () => {
     // The manager now checks actual owner/Main authority under its row lock.
     // This route test checks propagation of that refusal and trusted actor.
@@ -208,7 +233,7 @@ describe('stable approve: assigned independent Verifier gate and optional eviden
   const OTHER = '33333333-3333-4333-8333-333333333333';
   const approve = (body?: unknown) => call('POST', `/tasks/${TASK}/subtasks/by-id/7/approve`, body);
   const taskWith = (ownerPrincipalId: string | null, verifierPrincipalId: string | null) => {
-    (taskManagerDB.getTask as jest.Mock).mockResolvedValueOnce({ id: TASK, ownerPrincipalId, verifierPrincipalId });
+    (taskManagerDB.getTask as jest.Mock).mockResolvedValueOnce({ id: TASK, status: 'review', ownerPrincipalId, verifierPrincipalId });
   };
 
   test('arbitrary connector handle with null principalRole succeeds when it is the assigned Verifier', async () => {

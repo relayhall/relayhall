@@ -1,0 +1,100 @@
+/* Runner identity S2 / V-219 R5: "What this Connector is told" disclosure panel. */
+.invoker-disclosure-panel {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.invoker-disclosure-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.invoker-disclosure-title {
+  margin: var(--space-0);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+}
+
+.invoker-disclosure-note {
+  margin: var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.invoker-disclosure-error {
+  margin: var(--space-0);
+  color: var(--text-error);
+  font-size: var(--text-sm);
+}
+
+.invoker-disclosure-grid {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.invoker-disclosure-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.invoker-disclosure-groups {
+  display: grid;
+  gap: var(--space-1);
+  margin: var(--space-0);
+  padding: var(--space-0);
+  list-style: none;
+}
+
+.invoker-disclosure-group-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-0);
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--text-sm);
+}
+
+.invoker-disclosure-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.invoker-disclosure-field {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 12rem;
+  flex: 1 1 14rem;
+}
+
+.invoker-disclosure-field label {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.invoker-disclosure-input {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}

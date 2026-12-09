@@ -70,7 +70,7 @@ export function buildCanonicalReviewSlice(
   if (subtasks.length === 0) {
     if (!flatEvidence || !/^[0-9a-f]{64}$/.test(flatEvidence.implementationReceiptHash)
       || !/^[0-9a-f]{64}$/.test(flatEvidence.reportDigest)) {
-      throw new Error('Flat Task review requires an immutable evidence and Report digest');
+      throw new ConflictFault('Flat Task review requires an immutable evidence and Report digest', 'REVIEW_SLICE_INVALID');
     }
     return [{
       kind: 'flat_task_review',
@@ -81,23 +81,23 @@ export function buildCanonicalReviewSlice(
     }];
   }
   const firstReview = subtasks.findIndex((subtask) => subtask.status === 'review');
-  if (firstReview < 0) throw new Error('No subtask is ready for review');
+  if (firstReview < 0) throw new ConflictFault('No subtask is ready for review', 'REVIEW_SLICE_INVALID');
   const invalidPrefix = subtasks.slice(0, firstReview).find((subtask) => !['completed', 'skipped'].includes(subtask.status));
-  if (invalidPrefix) throw new Error('Review slice is not preceded by a completed/skipped prefix');
+  if (invalidPrefix) throw new ConflictFault('Review slice is not preceded by a completed/skipped prefix', 'REVIEW_SLICE_INVALID');
 
   const reviewed: Array<{ subtask: Subtask; index: number }> = [];
   for (let index = firstReview; index < subtasks.length && subtasks[index].status === 'review'; index += 1) {
     reviewed.push({ subtask: subtasks[index], index });
   }
   if (subtasks.slice(firstReview + reviewed.length).some((subtask) => subtask.status === 'review')) {
-    throw new Error('Review subtasks must form one contiguous slice');
+    throw new ConflictFault('Review subtasks must form one contiguous slice', 'REVIEW_SLICE_INVALID');
   }
 
   const fallbackReceipt = executionEvidence?.completedBy?.sessionKey
     || executionEvidence?.sessionRefs?.[executionEvidence.sessionRefs.length - 1] || task.notes;
   return reviewed.map(({ subtask, index }) => {
     const evidenceReceipt = subtask.reviewNote || subtask.sessionRef || fallbackReceipt;
-    if (!evidenceReceipt) throw new Error(`Review subtask ${index} has no immutable evidence receipt`);
+    if (!evidenceReceipt) throw new ConflictFault(`Review subtask ${index} has no immutable evidence receipt`, 'REVIEW_SLICE_INVALID');
     return {
       subtaskId: String(subtask.id),
       index,
@@ -124,11 +124,30 @@ export interface TaskReviewAttemptOptions {
   referenceBusyPause?: (attempt: number) => Promise<void>;
 }
 
-const jitteredReferenceBusyPause = (attempt: number): Promise<void> =>
+export const jitteredReferenceBusyPause = (attempt: number): Promise<void> =>
   new Promise(resolve => setTimeout(resolve, 15 * attempt + Math.floor(Math.random() * 35)));
 
-const isReferenceBusy = (error: unknown): boolean =>
+export const isReferenceBusy = (error: unknown): boolean =>
   error instanceof AssignmentAccessError && error.code === 'ASSIGNMENT_REFERENCE_BUSY';
+
+/**
+ * Run a rollback-safe transaction owner callback with bounded retries on
+ * transient `ASSIGNMENT_REFERENCE_BUSY` contention, rethrowing after
+ * `VERDICT_REFERENCE_BUSY_RETRIES` retries or on any other error.
+ */
+export async function retryOnReferenceBusy<T>(
+  run: () => Promise<T>,
+  referenceBusyPause?: (attempt: number) => Promise<void>,
+): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await run();
+    } catch (error) {
+      if (!isReferenceBusy(error) || attempt > VERDICT_REFERENCE_BUSY_RETRIES) throw error;
+      await (referenceBusyPause ?? jitteredReferenceBusyPause)(attempt);
+    }
+  }
+}
 
 export class TaskReviewAttemptService {
   constructor(
@@ -237,14 +256,10 @@ export class TaskReviewAttemptService {
     if (transaction) {
       return this.applyVerdict(attemptId, decision, findings, verdict, reviewerSessionKey, incrementAttempt, transaction, feedActor);
     }
-    for (let attempt = 1; ; attempt += 1) {
-      try {
-        return await this.applyVerdict(attemptId, decision, findings, verdict, reviewerSessionKey, incrementAttempt, undefined, feedActor);
-      } catch (error) {
-        if (!isReferenceBusy(error) || attempt > VERDICT_REFERENCE_BUSY_RETRIES) throw error;
-        await (this.options.referenceBusyPause ?? jitteredReferenceBusyPause)(attempt);
-      }
-    }
+    return retryOnReferenceBusy(
+      () => this.applyVerdict(attemptId, decision, findings, verdict, reviewerSessionKey, incrementAttempt, undefined, feedActor),
+      this.options.referenceBusyPause,
+    );
   }
 
   private async applyVerdict(
@@ -303,7 +318,7 @@ export class TaskReviewAttemptService {
           || marker.taskId !== row.task_id
           || iso(marker.taskSnapshotUpdatedAt) !== iso(row.task_snapshot_updated_at)
           || marker.evidenceReceipt !== row.implementation_receipt_hash) {
-          throw new Error('Flat Task review snapshot is invalid');
+          throw new ConflictFault('Flat Task review snapshot is invalid', 'REVIEW_SLICE_INVALID');
         }
         const reports = await client.query(
           `SELECT id, title, summary, content FROM reports
@@ -314,7 +329,7 @@ export class TaskReviewAttemptService {
         const subtasks = await client.query('SELECT id FROM subtasks WHERE task_id=$1 LIMIT 1 FOR UPDATE', [row.task_id]);
         if (subtasks.rowCount) throw new ConflictFault('Flat Task gained a subtask before Verifier verdict');
       } else if (!nativeReview && Number(row.review_slice_version) !== 1) {
-        throw new Error('Unsupported review slice version');
+        throw new ConflictFault('Unsupported review slice version', 'REVIEW_SLICE_INVALID');
       }
 
       let finalDecision = decision;
@@ -381,6 +396,18 @@ export class TaskReviewAttemptService {
           WHERE id=$1 AND status='review'
           RETURNING project_id, owner_principal_id`,
         [row.task_id, nextStatus, attemptCount, finalDecision === 'escalate']);
+      if (nextStatus !== 'review') {
+        await client.query(
+          `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, author_principal_id, metadata, server_written)
+           VALUES ($1, 'system', 'task.transitioned', $2, $3, $4, TRUE)`,
+          [
+            row.task_id,
+            `review -> ${nextStatus}`,
+            feedActor?.principalId ?? null,
+            { from: 'review', to: nextStatus, attemptId: String(row.id), decision: finalDecision },
+          ],
+        );
+      }
       // Feed lock last (card 5752ccb0): a verdict that completes the Task reaps
       // its related requests below, so they are locked now, before the feed row.
       if (nextStatus === 'completed') {

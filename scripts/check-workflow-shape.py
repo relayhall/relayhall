@@ -48,11 +48,14 @@ WHAT IT ENFORCES, over both `.github/workflows/*.yml` and `.gitea/workflows/*.ym
      file's own deletion is caught by this gate's control,
      `scripts/test-workflow-shape-gate.py`, which requires it to exist and be
      non-empty in the real repository;
-  9. THE FULL TIER HAS NO CONDITIONS. No job and no step in `ci-full.yml`
-     carries an `if:`. Its trigger is the only thing that decides whether it
-     runs. This is the whole reason the split is safe to make: the owner ruling
-     of 2026-09-07 moved the full matrix off every push, and the guard on that
-     ruling is that when the full matrix DOES run, nothing in it can be skipped.
+  9. THE FULL TIER HAS NO CONDITIONS. No job in `ci-full.yml` (nor, since
+     E1230, in the drill tier `ci-drills.yml`) carries an `if:`, and no step
+     carries one other than the two forms rule 12 states. Its trigger is the
+     only thing that decides whether it runs. This is the whole reason the
+     split is safe to make: the owner ruling of 2026-09-07 moved the full
+     matrix off every push, and the guard on that ruling is that when the full
+     matrix DOES run, nothing in it can be skipped - except the gates of a job
+     whose own SETUP failed, which rule 12 says is the one honest skip.
 
  10. THE FRONTEND UNIT TESTS ARE SHARDED WITHOUT LOSING A SHARD. When
      `scripts/frontend-test-shards.json` exists, `ci.yml` must carry the job
@@ -69,6 +72,73 @@ WHAT IT ENFORCES, over both `.github/workflows/*.yml` and `.gitea/workflows/*.ym
      `scripts/test-frontend-test-shard-gate.py`. Keyed on the plan file's
      presence, like rules 8 and 9, and the control requires the real repository
      to carry it.
+
+ 11. THE DRILL TIER KEEPS ITS CADENCE (E1230, drill cadence N2). When
+     `ci-drills.yml` exists it fires on exactly three events - a `schedule`
+     with at least one cron line, `workflow_dispatch`, and a `push` whose only
+     branch pattern is `ci-drills/**` - and the fast tier `ci.yml` excludes
+     `!ci-drills/**` from its push branches. A drill tier that lost its schedule
+     would stop running without a single red; one that also fired on ordinary
+     pushes would race the fast tier on one ref (runs 1025-1032).
+
+ 12. A RED GATE DOES NOT HIDE THE GATES AFTER IT, AND STILL FAILS ITS JOB
+     (E1169; run 9418 stopped at one red gate and twenty later gates never
+     ran). Keyed on the census like rules 8 and 9, for every job of the full
+     and drill tiers:
+       - its steps are SETUP steps (ids `setup_*`), then GATE steps (ids
+         `gate_*`), then exactly one last step `verdict`; every step has an
+         id, and no id repeats;
+       - a setup step carries no `if:`, so a red setup step stops the job;
+       - every gate step carries EXACTLY
+         `${{ !cancelled() && steps.<s1>.outcome == 'success' && ... }}` over
+         EVERY setup step of its job, in order. The status function replaces
+         the implicit `success()`, so a red gate does not skip the next one;
+         the setup outcomes skip every gate when the setup broke, so no gate
+         reports on a broken setup;
+       - `continue-on-error` appears NOWHERE (job or step): it is what turns a
+         red step into a green job, the one outcome this rule exists to rule
+         out. A failed gate step fails its job by the runner's own rule;
+       - the `verdict` step is exactly the canonical one (`if:
+         ${{ !cancelled() }}`, `STEPS_JSON: ${{ toJSON(steps) }}`, run
+         `scripts/ci-step-verdict.py` for this file and job): it names every
+         red or skipped step and exits non-zero if there is one, a second,
+         independent reason for the job to be red;
+       - the verdict script's own step reader (it runs without PyYAML) reads
+         exactly the ids and names a real YAML parse reads, for every job.
+     Both runner lines were measured to evaluate this as stated (act_runner
+     0.2.13 on act 0.261.7, and the 5.x runner):
+     `scripts/drill-gate-continuation.py` runs the real jobs' conditions under
+     a real runner binary. Which steps are setup is a judgement this rule
+     cannot make: a step any gate depends on (install, build, readiness,
+     schema) is setup, so a broken one stops the job.
+
+ 13. A GATE STEP WITH SEVERAL TEST COMMANDS RUNS ALL OF THEM (ci-full 9439,
+     card 9b761f09). A step body runs under `bash -e`, so in a gate step whose
+     `run:` lists two or more test commands the first red one ends the step
+     and the commands after it never run: the F8 gateway step stopped at a
+     suite whose database guard refused the CI database, and the six suites
+     after it had not run in CI since they were added. Keyed on the census
+     like rule 12, for every gate step of the full and drill tiers: at most
+     ONE bare test command; more than one go through `scripts/ci-run-all.py`,
+     one argument each, which runs every command, reddens a jest or node test
+     run that passed no test (a refused or empty suite), and fails at the end
+     naming each red command. A step that calls the wrapper may run NO test
+     command outside it: a bare one after a red wrapper would never run (the
+     original defect again), and one before it would hide the wrapper. A test
+     command inside a `for`/`while`/`until` loop counts as several. A step
+     that calls the wrapper while the tree lacks it is refused too. The step
+     stays one gate, so the census does not change.
+
+     What counts as a test command (`TEST_COMMAND`), after quoted text is
+     blanked, continuation lines are joined, each line is split at `&&`,
+     `||`, `;` and `|`, and leading `if`/`then`/`else`/`elif`/`do`/`while`/
+     `until`/`time`/`!`/`{`/`(` and `NAME=value` assignments (quoted values
+     too) are stripped: `npm test`, `npm run test*`/`drill*`, `npx jest`/
+     `vitest`/`playwright`, `jest`, `vitest`, `pytest`, `node --test`, `node
+     <file>.js|mjs|cjs|ts`, `python[3] -m pytest|unittest`, `python[3]
+     <file>.py`, `bash|sh <file>.sh`, `./<anything>`, and a path to a `.sh` or
+     `.py` file. What it cannot see: a test command reached through `bash -c`,
+     `eval`, a variable, or a function defined in the step.
 
 Rules 7-9 arrived with card 5de6ed89 (RH-CI.SPEED), which split one hour-long
 workflow into two. Rule 10 arrived with E473, which split the Frontend job's
@@ -128,6 +198,94 @@ GATE_CENSUS = 'scripts/ci-gate-steps.txt'
 # file the owner ruling made conditional-by-trigger; `ci.yml` is expected to
 # carry `if:` (that is what the path focus IS).
 FULL_TIER = 'ci-full.yml'
+
+# The drill tier (E1230). Rule 9 holds for it too; rule 11 is about its triggers.
+DRILL_TIER = 'ci-drills.yml'
+DRILL_REF = 'ci-drills/**'
+
+# Rule 12 (E1169): gate continuation in the full and drill tiers.
+SETUP_PREFIX = 'setup_'
+GATE_PREFIX = 'gate_'
+VERDICT_ID = 'verdict'
+VERDICT_NAME = 'Name every red or skipped step'
+VERDICT_IF = '${{ !cancelled() }}'
+VERDICT_ENV = {'STEPS_JSON': '${{ toJSON(steps) }}'}
+VERDICT_SCRIPT = 'scripts/ci-step-verdict.py'
+
+# Rule 13 (ci-full 9439): several test commands in one gate step run through this wrapper.
+RUN_ALL_SCRIPT = 'scripts/ci-run-all.py'
+TEST_COMMAND = re.compile(
+    r'^(?:npm\s+(?:test\b|run\s+(?:test|drill)\w*)'
+    r'|npx\s+(?:jest|vitest|playwright)\b|jest\b|vitest\b|pytest\b'
+    r'|node\s+(?:--test\b|\S+\.(?:m?js|cjs|ts)\b)'
+    r'|python3?\s+(?:-m\s+(?:pytest|unittest)\b|\S+\.py\b)'
+    r'|(?:bash|sh)\s+\S+\.sh\b|\./\S+|\S+/\S+\.(?:sh|py)\b)')
+_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
+_LEAD = re.compile(r'^(?:(?:if|then|else|elif|do|while|until|time|!|\{|\()\s+)+')
+_ASSIGN = re.compile(r'^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+')
+_LOOP_START = re.compile(r'^(?:for|while|until)\b')
+
+
+def _segments(run: str) -> list[str]:
+    """Every simple command of a `run:` body, quoted text blanked, continuations joined."""
+    text = re.sub(r'\\\n', ' ', run)
+    found = []
+    for line in text.splitlines():
+        if line.lstrip().startswith('#'):
+            continue
+        line = _QUOTED.sub("''", line).split(' #')[0]
+        for segment in re.split(r'&&|\|\||;|\|', line):
+            found.append(segment.strip())
+    return [segment for segment in found if segment]
+
+
+def bare_test_commands(run: str) -> list[str]:
+    """The test commands a `run:` body executes itself (not through the wrapper).
+
+    A test command inside a loop is listed twice: a loop runs it more than once."""
+    found = []
+    depth = 0
+    for segment in _segments(run):
+        if _LOOP_START.match(segment):
+            depth += 1
+        if segment == 'done' and depth:
+            depth -= 1
+            continue
+        command = _ASSIGN.sub('', _LEAD.sub('', segment))
+        if 'ci-run-all.py' in command:
+            continue
+        if TEST_COMMAND.match(command):
+            found.extend([command] * (2 if depth else 1))
+    return found
+
+
+def gate_condition(setup_ids: list[str]) -> str:
+    """The one condition a gate step may carry: run unless cancelled, and only on a whole setup."""
+    return '${{ !cancelled() && ' + ' && '.join(
+        f"steps.{step_id}.outcome == 'success'" for step_id in setup_ids) + ' }}'
+
+
+def verdict_run(tier: str, job: str) -> str:
+    return f'python3 {VERDICT_SCRIPT} --workflow {tier} --job {job}'
+
+
+def _ids(job: dict) -> list:
+    return [step.get('id') if isinstance(step, dict) else None for step in (job.get('steps') or [])]
+
+
+def expected_step_conditions(job: dict) -> list:
+    """Per step of a full- or drill-tier job: the only `if:` it may carry (None = none)."""
+    ids = _ids(job)
+    setup = [i for i in ids if isinstance(i, str) and i.startswith(SETUP_PREFIX)]
+    expected = []
+    for step_id in ids:
+        if isinstance(step_id, str) and step_id.startswith(GATE_PREFIX):
+            expected.append(gate_condition(setup))
+        elif step_id == VERDICT_ID:
+            expected.append(VERDICT_IF)
+        else:
+            expected.append(None)
+    return expected
 
 # Rule 10. The plan file whose presence puts the Frontend shards under the
 # contract, and the two jobs of `ci.yml` the rule is about.
@@ -277,7 +435,7 @@ def _step_names(document: dict) -> list[str]:
 
 
 def _conditions(document: dict) -> list[str]:
-    """Every `if:` in this document, named by where it sits (rule 9)."""
+    """Every `if:` in this document other than rule 12's two forms, named by where it sits (rule 9)."""
     found: list[str] = []
     jobs = document.get('jobs')
     if not isinstance(jobs, dict):
@@ -286,8 +444,9 @@ def _conditions(document: dict) -> list[str]:
         job = job or {}
         if 'if' in job:
             found.append(f'job {job_name!r} carries `if: {job["if"]!r}`')
+        expected = expected_step_conditions(job)
         for index, step in enumerate((job.get('steps') or [])):
-            if isinstance(step, dict) and 'if' in step:
+            if isinstance(step, dict) and 'if' in step and step['if'] != expected[index]:
                 named = step.get('name', f'<step {index}>')
                 found.append(f'job {job_name!r} step {named!r} carries `if: {step["if"]!r}`')
     return found
@@ -342,10 +501,12 @@ def check_gate_census(root: pathlib.Path, documents: dict) -> list[str]:
             f'{FULL_TIER} is missing. The gate census exists, so this repository is '
             'under the two-tier contract and the full tier is where most of that '
             'census lives — without it every gate below is simply gone.')
-    else:
-        for where in _conditions(documents[FULL_TIER]):
+    for tier in (FULL_TIER, DRILL_TIER):
+        if tier not in documents:
+            continue
+        for where in _conditions(documents[tier]):
             problems.append(
-                f'{FULL_TIER}: {where}. Nothing in the full tier may be conditional: '
+                f'{tier}: {where}. Nothing in the full or drill tier may be conditional: '
                 'its TRIGGER decides whether it runs, and a gate that can be skipped '
                 'is a gate that will be skipped on the promotion it was written for.')
 
@@ -366,6 +527,142 @@ def check_gate_census(root: pathlib.Path, documents: dict) -> list[str]:
             problems.append(
                 f'GATE DUPLICATED: {name!r} runs in {sorted(set(where))} — the census '
                 'requires exactly one tier per gate.')
+    return problems
+
+
+def _load_verdict_reader(root: pathlib.Path):
+    """`steps_of` from the verdict script, loaded from THIS tree (rule 12's cross-check)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('ci_step_verdict', root / VERDICT_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.steps_of
+
+
+def check_gate_continuation(root: pathlib.Path, documents: dict) -> list[str]:
+    """Rule 12: a red gate step never hides the gates after it, and still fails its job."""
+    if not (root / GATE_CENSUS).exists():
+        return []
+    tiers = [tier for tier in (FULL_TIER, DRILL_TIER) if tier in documents]
+    if not tiers:
+        return []
+    if not (root / VERDICT_SCRIPT).exists():
+        return [f'GATE CONTINUATION: {VERDICT_SCRIPT} is missing, so no job can name its red steps']
+    reader = _load_verdict_reader(root)
+    problems: list[str] = []
+    for tier in tiers:
+        text = next((root / d / tier).read_text(encoding='utf-8')
+                    for d in WORKFLOW_DIRS if (root / d / tier).exists())
+        for job_name, job in (documents[tier].get('jobs') or {}).items():
+            job = job or {}
+            where = f'GATE CONTINUATION: {tier} job {job_name!r}'
+            steps = [step for step in (job.get('steps') or []) if isinstance(step, dict)]
+            if not steps:
+                continue
+            if 'continue-on-error' in job:
+                problems.append(f'{where} sets `continue-on-error`, which turns a red step into a GREEN JOB')
+            ids = _ids(job)
+            if any(not isinstance(i, str) or not i for i in ids):
+                problems.append(f'{where}: every step needs an `id` (setup_*, gate_* or verdict); '
+                                f'ids found {ids}')
+                continue
+            if len(set(ids)) != len(ids):
+                problems.append(f'{where}: a step id repeats in {ids}')
+            kinds = ['setup' if i.startswith(SETUP_PREFIX) else 'gate' if i.startswith(GATE_PREFIX)
+                     else 'verdict' if i == VERDICT_ID else 'other' for i in ids]
+            shape = ''.join({'setup': 's', 'gate': 'g', 'verdict': 'v', 'other': 'x'}[k] for k in kinds)
+            if not re.fullmatch(r's+g+v', shape):
+                problems.append(
+                    f'{where}: its steps must be setup_* steps, then gate_* steps, then one last `verdict` '
+                    f'step; found {list(zip(ids, kinds))}')
+            setup = [i for i, k in zip(ids, kinds) if k == 'setup']
+            for step, step_id, kind in zip(steps, ids, kinds):
+                named = step.get('name', step_id)
+                if 'continue-on-error' in step:
+                    problems.append(
+                        f'{where} step {named!r} sets `continue-on-error`, which turns a red step into a '
+                        'GREEN JOB; a red gate must fail its job, and the conditions already run the next one')
+                if kind == 'setup' and 'if' in step:
+                    problems.append(f'{where} setup step {named!r} carries `if:`; a setup step must stop the '
+                                    'job when it is red, and must never be skipped')
+                if kind == 'gate' and step.get('if') != gate_condition(setup):
+                    problems.append(
+                        f'{where} gate step {named!r} has `if: {step.get("if")!r}`; it must be exactly '
+                        f'{gate_condition(setup)!r} - without it the first red gate stops the job, and '
+                        'without every setup outcome a gate runs on a broken setup')
+                if kind == 'gate' and isinstance(step.get('run'), str):
+                    bare = bare_test_commands(step['run'])
+                    if 'ci-run-all.py' in step['run'] and bare:
+                        problems.append(
+                            f'MULTI-COMMAND GATE: {tier} job {job_name!r} step {named!r} calls '
+                            f'{RUN_ALL_SCRIPT} and ALSO runs {bare[0]!r} outside it; a red wrapper stops the '
+                            'step before it (or it hides the wrapper). Pass it to the wrapper as one more argument')
+                    elif len(bare) > 1:
+                        problems.append(
+                            f'MULTI-COMMAND GATE: {tier} job {job_name!r} step {named!r} runs {len(bare)} test '
+                            f'commands bare ({bare[0]!r}, ...); under `bash -e` it STOPS AT FIRST red one and the '
+                            f'rest never run. Pass them to `python3 ../{RUN_ALL_SCRIPT}`, one argument each')
+                    if 'ci-run-all.py' in step['run'] and not (root / RUN_ALL_SCRIPT).exists():
+                        problems.append(
+                            f'MULTI-COMMAND GATE: {tier} job {job_name!r} step {named!r} calls '
+                            f'{RUN_ALL_SCRIPT}, which is missing')
+                if kind == 'verdict':
+                    wanted = {'id': VERDICT_ID, 'name': VERDICT_NAME, 'if': VERDICT_IF,
+                              'working-directory': '.', 'env': VERDICT_ENV,
+                              'run': verdict_run(tier, job_name)}
+                    if step != wanted:
+                        problems.append(f'{where}: the verdict step is {step!r}; it must be exactly {wanted!r}')
+            try:
+                scanned = reader(text, job_name)
+            except SystemExit as error:
+                scanned = f'<unreadable: {error}>'
+            parsed = [{'id': s.get('id'), 'name': s.get('name'), 'uses': s.get('uses')} for s in steps]
+            if scanned != parsed:
+                problems.append(
+                    f'{where}: {VERDICT_SCRIPT} reads its steps as {scanned!r} but YAML reads {parsed!r}; '
+                    'the verdict would name the wrong steps')
+    return problems
+
+
+def _trigger(document: dict):
+    """The `on:` block, under either spelling (see rule 3)."""
+    if True in document:
+        return document[True]
+    return document.get('on')
+
+
+def check_drill_cadence(documents: dict) -> list[str]:
+    """Rule 11: the drill tier fires nightly, on dispatch and on its own ref only."""
+    if DRILL_TIER not in documents:
+        return []
+    problems: list[str] = []
+    trigger = _trigger(documents[DRILL_TIER])
+    if not isinstance(trigger, dict):
+        return [f'{DRILL_TIER}: its `on:` must be a mapping of schedule, workflow_dispatch and push']
+    events = set(trigger)
+    if events != {'schedule', 'workflow_dispatch', 'push'}:
+        problems.append(
+            f'{DRILL_TIER}: DRILL CADENCE fires on {sorted(events)}; it must fire on exactly '
+            "['push', 'schedule', 'workflow_dispatch'] - a drill tier without its schedule "
+            'stops running without a single red')
+    schedule = trigger.get('schedule')
+    if not (isinstance(schedule, list) and schedule
+            and all(isinstance(item, dict) and isinstance(item.get('cron'), str) and item['cron'].strip()
+                    for item in schedule)):
+        problems.append(f'{DRILL_TIER}: DRILL CADENCE needs a `schedule` list of `cron:` lines')
+    push = trigger.get('push')
+    branches = push.get('branches') if isinstance(push, dict) else None
+    if branches != [DRILL_REF] or set(push) != {'branches'}:
+        problems.append(
+            f'{DRILL_TIER}: DRILL CADENCE push must be exactly `branches: [{DRILL_REF!r}]`, '
+            f'found {push!r}')
+    fast = documents.get(FAST_TIER)
+    fast_push = (_trigger(fast) or {}).get('push') if isinstance(fast, dict) else None
+    fast_branches = fast_push.get('branches') if isinstance(fast_push, dict) else None
+    if fast is not None and (not isinstance(fast_branches, list) or f'!{DRILL_REF}' not in fast_branches):
+        problems.append(
+            f'{FAST_TIER}: DRILL CADENCE - its push branches must exclude `!{DRILL_REF}`, or a '
+            'drill ref schedules two workflows on one ref and the forge cancels one')
     return problems
 
 
@@ -491,6 +788,8 @@ def main() -> int:
     problems.extend(check_forge_parity(root))
     problems.extend(check_gate_census(root, documents))
     problems.extend(check_frontend_shards(root, documents))
+    problems.extend(check_drill_cadence(documents))
+    problems.extend(check_gate_continuation(root, documents))
 
     if problems:
         print('Workflow shape contract FAILED:', file=sys.stderr)

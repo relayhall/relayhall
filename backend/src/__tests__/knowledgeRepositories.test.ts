@@ -463,17 +463,31 @@ describe('(CM) CodeMap v2 RM-1b: the pure halves', () => {
     };
     const predecessor = vocabulary('200_gateway_change_targets.sql');
     const restated = vocabulary('202_codemap_cq2_cq3_contract.sql');
+    const latest = vocabulary('215_f8_messaging_gateway_completion.sql');
     expect(predecessor).toHaveLength(77);
     const dropped = predecessor.filter((type) => !restated.includes(type));
     expect({ dropped }).toEqual({ dropped: [] });
     expect(restated).toEqual([...predecessor, 'knowledge.repository_rebuild']);
     expect(restated).toHaveLength(78);
-    expect([...CHANGE_TARGET_TYPES]).toEqual(restated);
+    const f9ToolTargets = vocabulary('207_tool_registry.sql');
+    expect(f9ToolTargets).toEqual([...restated, 'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner', 'tool.manager_group.set']);
+    expect(latest).toEqual([...restated, 'gateway.broker_audience', 'gateway.watchdog_override']);
+    const unionTargets = vocabulary('216_rc_approvals_target_type_union.sql');
+    expect(unionTargets).toEqual([...f9ToolTargets, 'gateway.broker_audience', 'gateway.watchdog_override']);
+    const latestSdC1 = vocabulary('219_connector_selectability.sql');
+    expect(latestSdC1).toEqual([...unionTargets, 'task.connector_selection', 'service.selectability_share']);
+    const latestX5 = vocabulary('228_execution_setting_change_requests.sql');
+    expect(latestX5).toEqual([...latestSdC1, 'task.execution_settings']);
+    const latestF7Q = vocabulary('232_principal_quota_overrides.sql');
+    expect(latestF7Q).toEqual([...latestX5, 'principal.quota']);
+    const latestRunnerS1 = vocabulary('234_invoker_provenance_and_disclosure.sql');
+    expect(latestRunnerS1).toEqual([...latestF7Q, 'connector.invoker_disclosure']);
+    expect([...CHANGE_TARGET_TYPES]).toEqual(latestRunnerS1);
   });
 
   it('CM8: the rebuild target is IN, registered and decided by the owner tier or an administrator', () => {
     expect(CHANGE_TARGET_TYPES).toContain('knowledge.repository_rebuild');
-    expect(CHANGE_TARGET_TYPES[CHANGE_TARGET_TYPES.length - 1]).toBe('knowledge.repository_rebuild');
+    expect(CHANGE_TARGET_TYPES).toContain('knowledge.repository_rebuild');
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     require('../services/KnowledgeRepositoryRebuildChangeTargets');
     expect(changeDecidersRule('knowledge.repository_rebuild')).toContain('a live owner of a Group it is attached to');

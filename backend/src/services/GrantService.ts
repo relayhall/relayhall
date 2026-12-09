@@ -20,7 +20,9 @@
 // Attribution is server-written; grant changes join the board-wide audit
 // log when RH-P2.7 builds it (declared deferral, as in RH-P2.1).
 import { pool } from '../db/connection';
+import { roleLinkSelectionAllowedSql } from '../utils/verificationGuardSql';
 import type { AssumedGroupMembership } from '../utils/liveStewardCondition';
+import type { AssumedGrantSimulation } from '../utils/simulationAssumption';
 import type { PoolClient } from 'pg';
 import { resolveActorRole } from '../utils/taskAutomationRole';
 import { authorizationService, type AuthorizationActor } from './AuthorizationService';
@@ -42,7 +44,7 @@ import {
 // migration 109. A deliberate contract change, not a weakening: the closure
 // below is stricter for `surface` than for any of the eight.
 export const GRANT_RESOURCE_TYPES = [
-  'task', 'phase', 'project', 'report', 'skill', 'personality', 'service', 'plugin', 'surface', 'blueprint',
+  'task', 'phase', 'project', 'report', 'skill', 'personality', 'service', 'plugin', 'surface', 'blueprint', 'tool',
 ] as const;
 export type GrantResourceType = (typeof GRANT_RESOURCE_TYPES)[number];
 
@@ -785,9 +787,108 @@ export class GrantService {
    * Account loses every group-derived authority on its very next request
    * (T34); no denormalized membership cache exists to go stale.
    */
+  /** Active-member group IDs subquery shared by `activeGrantCondition` and CTE-backed list queries. */
+  activeMemberGroupIdsSql(principalParam: string): string {
+    return `SELECT gm.group_id FROM group_members gm ` +
+      `JOIN principals mp ON mp.id = gm.account_principal_id AND mp.status = 'active' ` +
+      `WHERE gm.account_principal_id = ${principalParam}`;
+  }
+
+  private grantCoreWhereSql(input: {
+    granteeClauseSql: string;
+    resourceTypeExpr: string;
+    verbFilterSql: string;
+    resourceIdClauseSql?: string;
+    excludeVehicleRole?: boolean;
+  }): string {
+    return `${input.granteeClauseSql}` +
+      `AND g.resource_type = ${input.resourceTypeExpr} AND ${input.verbFilterSql} ` +
+      (input.resourceIdClauseSql ?? '') +
+      `AND (g.expires_at IS NULL OR g.expires_at > NOW()) ` +
+      (input.excludeVehicleRole
+        ? `AND NOT (g.provenance = 'assignment:grant' AND EXISTS (` +
+          `SELECT 1 FROM access_vehicle_links role_l WHERE role_l.target_kind = 'grant' ` +
+          `AND role_l.target_id = g.id AND role_l.vehicle_kind = 'role' ` +
+          `AND role_l.created_by_vehicle)) `
+        : '');
+  }
+
+  private cteGranteeClauseSql(principalParam: string, memberGroupsCte?: string): string {
+    const groupIdsSql = memberGroupsCte
+      ? `SELECT group_id FROM ${memberGroupsCte}`
+      : this.activeMemberGroupIdsSql(principalParam);
+    return `((g.grantee_type = 'principal' AND g.grantee_id = ${principalParam}) ` +
+      `OR (g.grantee_type = 'group' AND g.grantee_id IN (${groupIdsSql}))) `;
+  }
+
+  /** Non-correlated SELECT of exact `g.resource_id` rows granted for `resourceType` and `verbsParam`. */
+  activeGrantExactIdsSql(input: {
+    principalParam: string;
+    resourceType: GrantResourceType;
+    verbsParam: string;
+    excludeRoleRows?: boolean;
+    memberGroupsCte?: string;
+  }): string {
+    const core = this.grantCoreWhereSql({
+      granteeClauseSql: this.cteGranteeClauseSql(input.principalParam, input.memberGroupsCte),
+      resourceTypeExpr: `'${input.resourceType}'`,
+      verbFilterSql: `g.verb = ANY(${input.verbsParam}::text[])`,
+      resourceIdClauseSql: 'AND g.resource_id IS NOT NULL ',
+      excludeVehicleRole: input.excludeRoleRows,
+    });
+    return `SELECT g.resource_id FROM grants g WHERE ${core.trimEnd()}`;
+  }
+
+  /** Non-correlated EXISTS checking wildcard grant (`g.resource_id IS NULL`) for `resourceType` and `verbsParam`. */
+  activeGrantWildcardExistsSql(input: {
+    principalParam: string;
+    resourceType: GrantResourceType;
+    verbsParam: string;
+    excludeRoleRows?: boolean;
+    memberGroupsCte?: string;
+  }): string {
+    const core = this.grantCoreWhereSql({
+      granteeClauseSql: this.cteGranteeClauseSql(input.principalParam, input.memberGroupsCte),
+      resourceTypeExpr: `'${input.resourceType}'`,
+      verbFilterSql: `g.verb = ANY(${input.verbsParam}::text[])`,
+      resourceIdClauseSql: `AND g.resource_id IS NULL AND g.resource_type <> 'surface' `,
+      excludeVehicleRole: input.excludeRoleRows,
+    });
+    return `EXISTS (SELECT 1 FROM grants g WHERE ${core.trimEnd()})`;
+  }
+
+  private roleLinkedTaskFromAndWhereSql(granteeIdsParam: string, taskMatchSql: string, verbsParam: string): string {
+    return `FROM access_vehicle_links role_link ` +
+      `JOIN grants role_grant ON role_grant.id = role_link.target_id ` +
+      `JOIN tasks role_task ON role_task.id = role_link.task_id ` +
+      `WHERE role_link.vehicle_kind = 'role' AND role_link.target_kind = 'grant' ` +
+      `AND role_task.status NOT IN ('completed', 'archived') ` +
+      `AND role_grant.grantee_type = 'principal' AND role_grant.grantee_id = ANY(${granteeIdsParam}::uuid[]) ` +
+      `AND role_grant.resource_type = 'task' AND ${taskMatchSql} ` +
+      `AND role_grant.verb = ANY(${verbsParam}::text[]) ` +
+      `AND (role_grant.expires_at IS NULL OR role_grant.expires_at > clock_timestamp()) ` +
+      `AND (role_link.expires_at IS NULL OR role_link.expires_at > clock_timestamp()) ` +
+      `AND ${roleLinkSelectionAllowedSql('role_link', 'role_task')}`;
+  }
+
+  /** Non-correlated SELECT of Task ids granted via live assignment role links. */
+  activeRoleLinkedTaskIdsSql(granteeIdsParam: string, verbsParam: string): string {
+    return `SELECT role_grant.resource_id AS id ${this.roleLinkedTaskFromAndWhereSql(granteeIdsParam, 'role_grant.resource_id IS NOT NULL', verbsParam)}`;
+  }
+
+  /** EXISTS predicate for live assignment role-linked Task grant matching `taskIdCol`. */
+  activeRoleLinkedTaskExistsSql(granteeIdsParam: string, taskIdCol: string, verbsParam: string): string {
+    return `EXISTS (SELECT 1 ${this.roleLinkedTaskFromAndWhereSql(granteeIdsParam, `role_grant.resource_id = ${taskIdCol}`, verbsParam)})`;
+  }
+
   activeGrantCondition(
     paramOffset: number,
-    options: { exactOnly?: boolean; excludeVehicleRole?: boolean; assumeMembership?: AssumedGroupMembership } = {},
+    options: {
+      exactOnly?: boolean;
+      excludeVehicleRole?: boolean;
+      assumeMembership?: AssumedGroupMembership;
+      assumeGrant?: AssumedGrantSimulation;
+    } = {},
   ): {
     sql: string;
     bind: (principalId: string, resourceType: GrantResourceType, verb: GrantVerb) => unknown[];
@@ -796,38 +897,56 @@ export class GrantService {
     const p2 = `$${paramOffset + 1}`;
     const p3 = `$${paramOffset + 2}`;
     const assumed = options.assumeMembership;
+    const ag = options.assumeGrant;
     const p4 = assumed ? `$${paramOffset + 3}` : null;
+    const agBase = paramOffset + 3 + (assumed ? 1 : 0);
+    const agType = ag ? `$${agBase}` : null;
+    const agGranteeId = ag ? `$${agBase + 1}` : null;
+    const agResType = ag ? `$${agBase + 2}` : null;
+    const agResId = ag ? `$${agBase + 3}` : null;
+    const agVerb = ag ? `$${agBase + 4}` : null;
     const assumedUnion = assumed && p4
       ? ` UNION ALL SELECT ${p4}::uuid WHERE EXISTS (SELECT 1 FROM principals gp_assumed WHERE gp_assumed.id = ${p4}::uuid AND gp_assumed.kind = 'group' AND gp_assumed.status = 'active')`
         + (assumed.syntheticBlank ? '' : ` AND EXISTS (SELECT 1 FROM principals mp_assumed WHERE mp_assumed.id = ${p1} AND mp_assumed.status = 'active')`)
-      : '';
-    return {
-      sql:
-        `EXISTS (SELECT 1 FROM grants g WHERE ` +
-        `((g.grantee_type = 'principal' AND g.grantee_id = ${p1}) ` +
-        `OR (g.grantee_type = 'group' AND g.grantee_id IN (` +
-        `SELECT gm.group_id FROM group_members gm ` +
-        `JOIN principals mp ON mp.id = gm.account_principal_id AND mp.status = 'active' ` +
-        `WHERE gm.account_principal_id = ${p1}${assumedUnion}))) ` +
-        `AND g.resource_type = ${p2} AND g.verb = ${p3} ` +
-        // The typed wildcard stays exactly as ratified for the eight object
-        // types, and is IGNORED for `surface` (AZ-A5 clause 3, annex D19): a
-        // NULL-`resource_id` surface row inserted by any path that bypasses
-        // `create` above confers nothing on any surface.
-        // The approved Project-to-Task arm uses the same live Grant evaluator
-        // with an exact coordinate; existing callers retain typed wildcards.
-        (options.exactOnly
-          ? `AND g.resource_id = <RESOURCE_ID_COLUMN> `
-          : `AND (g.resource_id = <RESOURCE_ID_COLUMN> `
+      : ag && ag.syntheticBlank && agType && agGranteeId
+        ? ` UNION ALL SELECT ${agGranteeId}::uuid WHERE ${agType} = 'group' AND EXISTS (SELECT 1 FROM principals gp_assumed WHERE gp_assumed.id = ${agGranteeId}::uuid AND gp_assumed.kind = 'group' AND gp_assumed.status = 'active')`
+        : '';
+    const grantsFrom = ag && agType && agGranteeId && agResType && agResId && agVerb
+      ? `(SELECT id, grantee_type, grantee_id, resource_type, resource_id, verb, expires_at, provenance FROM grants `
+        + `UNION ALL SELECT NULL::uuid AS id, ${agType}::text AS grantee_type, ${agGranteeId}::uuid AS grantee_id, `
+        + `${agResType}::text AS resource_type, ${agResId}::uuid AS resource_id, ${agVerb}::text AS verb, `
+        + `NULL::timestamptz AS expires_at, 'manual'::text AS provenance) g`
+      : 'grants g';
+    const granteeClauseSql =
+      `((g.grantee_type = 'principal' AND g.grantee_id = ${p1}) ` +
+      `OR (g.grantee_type = 'group' AND g.grantee_id IN (` +
+      `SELECT gm.group_id FROM group_members gm ` +
+      `JOIN principals mp ON mp.id = gm.account_principal_id AND mp.status = 'active' ` +
+      `WHERE gm.account_principal_id = ${p1}${assumedUnion}))) `;
+    // The typed wildcard stays exactly as ratified for the eight object
+    // types, and is IGNORED for `surface` (AZ-A5 clause 3, annex D19): a
+    // NULL-`resource_id` surface row inserted by any path that bypasses
+    // `create` above confers nothing on any surface.
+    // The approved Project-to-Task arm uses the same live Grant evaluator
+    // with an exact coordinate; existing callers retain typed wildcards.
+    const resourceIdClauseSql = (options.exactOnly
+      ? `AND g.resource_id = <RESOURCE_ID_COLUMN> `
+      : `AND (g.resource_id = <RESOURCE_ID_COLUMN> `
             + `OR (g.resource_id IS NULL AND g.resource_type <> 'surface')) `) +
-        `AND (g.expires_at IS NULL OR g.expires_at > NOW()) ` +
-        (options.excludeVehicleRole
-          ? `AND NOT (g.provenance = 'assignment:grant' AND EXISTS (` +
-            `SELECT 1 FROM access_vehicle_links role_l WHERE role_l.target_kind = 'grant' ` +
-            `AND role_l.target_id = g.id AND role_l.vehicle_kind = 'role' ` +
-            `AND role_l.created_by_vehicle)) `
-          : '') + `)`,
-      bind: (principalId, resourceType, verb) => (assumed ? [principalId, resourceType, verb, assumed.groupId] : [principalId, resourceType, verb]),
+      '';
+    const whereClause = this.grantCoreWhereSql({
+      granteeClauseSql,
+      resourceTypeExpr: p2,
+      verbFilterSql: `g.verb = ${p3}`,
+      resourceIdClauseSql,
+      excludeVehicleRole: options.excludeVehicleRole,
+    });
+    return {
+      sql: `EXISTS (SELECT 1 FROM ${grantsFrom} WHERE ${whereClause})`,
+      bind: (principalId, resourceType, verb) => {
+        const base = assumed ? [principalId, resourceType, verb, assumed.groupId] : [principalId, resourceType, verb];
+        return ag ? [...base, ag.granteeType, ag.granteeId, ag.resourceType, ag.resourceId, ag.verb] : base;
+      },
     };
   }
 }

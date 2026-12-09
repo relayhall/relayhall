@@ -377,10 +377,11 @@ describe('authority attributes are REFUSED, not ignored', () => {
     expect(response.body.preferredLanguage).toBeUndefined();
   });
 
-  it('refuses creating an already-inactive Account (the lifecycle rung owns `active`)', async () => {
-    const response = await call('POST', '/scim/v2/Users', { userName: 'ada', active: false });
+  it('refuses a non-boolean `active` at creation (an active=false create is G4, scimLifecycleContract)', async () => {
+    const response = await call('POST', '/scim/v2/Users', { userName: 'ada', active: 'later' });
     expect(response.status).toBe(400);
     expect(response.body.scimType).toBe('invalidValue');
+    expect(statements.some((s) => s.sql.startsWith('INSERT INTO principals'))).toBe(false);
   });
 
   it('refuses a userName that survives folding as nothing', async () => {
