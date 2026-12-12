@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import axe from 'axe-core';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { AppearancePage } from './AppearancePage';
+import { AppearanceAdvancedTab } from '../components/appearance/AppearanceAdvancedTab';
+import type { AppearanceView } from '../services/appearance';
 import { applyAppearanceRuntime, canBypassCustomAssets } from '../utils/appearanceRuntime';
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -19,6 +21,7 @@ const saveCustomCss = vi.fn();
 const clearCustomCss = vi.fn();
 const saveCustomJs = vi.fn();
 const clearCustomJs = vi.fn();
+const loadAdvancedAssetText = vi.fn();
 const useMyPrincipal = vi.fn();
 
 vi.mock('../services/appearance', () => ({
@@ -34,6 +37,7 @@ vi.mock('../services/appearance', () => ({
   clearCustomCss: (...args: unknown[]) => clearCustomCss(...args),
   saveCustomJs: (...args: unknown[]) => saveCustomJs(...args),
   clearCustomJs: (...args: unknown[]) => clearCustomJs(...args),
+  loadAdvancedAssetText: (...args: unknown[]) => loadAdvancedAssetText(...args),
 }));
 
 vi.mock('../hooks/usePrincipals', () => ({
@@ -48,7 +52,7 @@ vi.mock('../components/access/StepUpDialog', () => ({
   ),
 }));
 
-const BASE_VIEW = {
+const BASE_VIEW: AppearanceView = {
   overrides: {
     displayName: 'Enterprise Hall',
     loginTitle: null,
@@ -142,6 +146,54 @@ describe('AppearancePage Enterprise v2 (56a1a803 / E1534)', () => {
     await waitFor(() => {
       expect(saveCustomJs).toHaveBeenCalledWith({ jsText: 'console.info("hi");', includeLogin: false, stepUpToken: 'su_appearance_tok' });
     });
+  });
+
+  test('Advanced tab opens the Custom CSS editor on the active stylesheet', async () => {
+    const sha = 'a'.repeat(64);
+    const url = `/api/appearance/assets/custom-css/${sha}`;
+    loadAppearance.mockResolvedValue({
+      ...BASE_VIEW,
+      assets: { 'custom-css': { kind: 'custom-css', mime: 'text/css', byteSize: 24, sha256: sha, url } },
+    });
+    loadAdvancedAssetText.mockResolvedValue('.live { color: red; }');
+    render(<AppearancePage />);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Advanced (Custom CSS & JS)' }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Custom CSS rules/i)).toHaveValue('.live { color: red; }');
+    });
+    expect(loadAdvancedAssetText).toHaveBeenCalledWith(url);
+  });
+
+  test('ignores a file read completed after the active stylesheet revision changed', async () => {
+    const cssRevision = (hex: string): AppearanceView => {
+      const sha = hex.repeat(64);
+      return {
+        ...BASE_VIEW,
+        assets: { 'custom-css': { id: sha, kind: 'custom-css', mime: 'text/css', byteSize: 24,
+          width: null, height: null, sha256: sha, url: `/api/appearance/assets/custom-css/${sha}` } },
+      };
+    };
+    const onError = vi.fn();
+    const props = { safeAppearanceActive: false, onUpdated: vi.fn(), onError, onStatus: vi.fn() };
+    loadAdvancedAssetText.mockResolvedValueOnce('.first { color: red; }').mockResolvedValueOnce('.second { color: blue; }');
+    const { rerender } = render(<AppearanceAdvancedTab {...props} appearance={cssRevision('a')} />);
+    const editor = screen.getByLabelText(/Custom CSS rules/i);
+    await waitFor(() => expect(editor).toHaveValue('.first { color: red; }'));
+
+    let resolveSelection!: (value: string) => void;
+    const file = new File(['.stale {}'], 'example.css', { type: 'text/css' });
+    Object.defineProperty(file, 'text', { value: () => new Promise<string>((resolve) => { resolveSelection = resolve; }) });
+    fireEvent.change(screen.getByLabelText('Load .css file'), { target: { files: [file] } });
+
+    rerender(<AppearanceAdvancedTab {...props} appearance={cssRevision('b')} />);
+    await waitFor(() => expect(editor).toHaveValue('.second { color: blue; }'));
+    await act(async () => { resolveSelection('.stale {}'); });
+
+    expect(editor).toHaveValue('.second { color: blue; }');
+    expect(editor).toBeEnabled();
+    expect(screen.queryByText('Loading active Custom CSS…')).not.toBeInTheDocument();
+    expect(onError).not.toHaveBeenCalled();
   });
 
   test('appearanceRuntime bypasses Custom CSS/JS on /cli-handoff and ?safeAppearance=1', () => {

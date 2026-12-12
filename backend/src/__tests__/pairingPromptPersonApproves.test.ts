@@ -33,7 +33,7 @@ function render(input: FixtureCase): string {
 
 describe('pairing setup prompt: one fixture for three renderers (backend side)', () => {
   it('has a case for Windows, macOS and Linux', () => {
-    expect(CASES.map(([name]) => name).sort()).toEqual(['darwin-arm64', 'linux-x64', 'windows-x64']);
+    expect(CASES.map(([name]) => name).sort()).toEqual(['darwin-arm64', 'linux-x64', 'windows-x64', 'windows-x64-instance-trust']);
   });
 
   it.each(CASES)('%s: the backend composer equals the committed fixture byte for byte', (name, input) => {

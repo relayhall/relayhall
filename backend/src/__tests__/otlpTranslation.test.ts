@@ -15,6 +15,7 @@ import {
   type OtlpTranslationResult,
 } from '../services/otlp/otlpTranslation';
 import { applyTelemetryPolicy, type TelemetryTier0Record } from '../services/TelemetryPolicyEngine';
+import { productIsDeclared } from '../services/TelemetryDescriptorPolicy';
 import { validateTelemetryEnvelope } from '../utils/telemetryEnvelopeValidator';
 import { loadOtlpFixtures, type OtlpFixture } from './support/otlpFixtures';
 import { isTelemetryPseudonym } from '../utils/telemetryPepper';
@@ -221,6 +222,82 @@ describe('the second producer: the OpenTelemetry Python SDK', () => {
   it('refuses a plain application log record by name', () => {
     const logs = python.filter((f) => f.signal === 'logs').flatMap(decode);
     expect(logs.map(store)).toEqual([{ ok: false, refused: 'OTLP_NO_TRANSLATION', translation: null }]);
+  });
+});
+
+describe('GitHub Copilot (VS Code) GenAI chat spans', () => {
+  // The attribute set VS Code Copilot's agent host exports (service.name github-copilot); values are synthetic.
+  const copilotChat = (extra: Array<{ key: string; value: Record<string, unknown> }> = []) => decodeOtlpJson('traces', {
+    resourceSpans: [{
+      resource: { attributes: [{ key: 'service.name', value: { stringValue: 'github-copilot' } }] },
+      scopeSpans: [{
+        scope: { name: 'github.copilot' },
+        spans: [{
+          traceId: '0af7651916cd43dd8448eb211c80319c', spanId: 'b7ad6b7169203331', name: 'chat example-model', kind: 3,
+          startTimeUnixNano: '1796937820000000000', endTimeUnixNano: '1796937821000000000',
+          attributes: [
+            { key: 'gen_ai.operation.name', value: { stringValue: 'chat' } },
+            { key: 'gen_ai.provider.name', value: { stringValue: 'github' } },
+            { key: 'gen_ai.request.model', value: { stringValue: 'example-model' } },
+            { key: 'gen_ai.usage.input_tokens', value: { intValue: '1200' } },
+            { key: 'gen_ai.usage.output_tokens', value: { intValue: '35' } },
+            { key: 'gen_ai.usage.cache_read.input_tokens', value: { intValue: '1100' } },
+            { key: 'gen_ai.usage.cache_write.input_tokens', value: { intValue: '90' } },
+            { key: 'gen_ai.usage.reasoning.output_tokens', value: { intValue: '12' } },
+            ...extra,
+          ],
+        }],
+      }],
+    }],
+  }).items[0] as OtlpItem;
+
+  it('stores cache writes, reasoning tokens and reasoning effort', () => {
+    const out = store(copilotChat([{ key: 'gen_ai.request.reasoning.level', value: { stringValue: 'medium' } }]));
+    if (!out.ok) throw new Error('the Copilot chat span was refused');
+    expect(out.record.usage).toEqual({
+      input_tokens: 1200, output_tokens: 35, cached_read_tokens: 1100, cached_write_tokens: 90, reasoning_tokens: 12,
+    });
+    expect(out.record.model.reasoning_effort).toBe('medium');
+  });
+
+  it('never maps an effort outside the closed list', () => {
+    const out = store(copilotChat([{ key: 'gen_ai.request.reasoning.level', value: { stringValue: 'turbo' } }]));
+    if (!out.ok) throw new Error('the Copilot chat span was refused');
+    expect(out.record.model.reasoning_effort).toBeUndefined();
+  });
+
+  it('keeps the session running for a step inside an agent invocation, and completes it on a root span', () => {
+    const withParent = (parent: string | undefined, operation = 'chat') => decodeOtlpJson('traces', {
+      resourceSpans: [{
+        resource: { attributes: [{ key: 'service.name', value: { stringValue: 'github-copilot' } }] },
+        scopeSpans: [{ scope: { name: 'github.copilot' }, spans: [{
+          traceId: '0af7651916cd43dd8448eb211c80319c', spanId: 'b7ad6b7169203332', name: 'chat example-model', kind: 3,
+          ...(parent ? { parentSpanId: parent } : {}),
+          startTimeUnixNano: '1796937820000000000', endTimeUnixNano: '1796937821000000000',
+          attributes: [
+            { key: 'gen_ai.operation.name', value: { stringValue: operation } },
+            { key: 'gen_ai.request.model', value: { stringValue: 'example-model' } },
+          ],
+        }] }],
+      }],
+    }).items[0] as OtlpItem;
+    const child = store(withParent('a1b2c3d4e5f60718'));
+    const modelRoot = store(withParent(undefined));
+    const root = store(withParent(undefined, 'invoke_agent'));
+    expect(child.ok && child.record.phase).toBe('running');
+    expect(modelRoot.ok && modelRoot.record.phase).toBe('running');
+    expect(root.ok && root.record.phase).toBe('completed');
+  });
+
+  it('maps Copilot service names to the declared vscode product, never widening the allowlist', () => {
+    const policy = (products: string[] | null) => ({
+      declared: true, descriptorTier: 'full' as const, policyTier: 0 as const, products, descriptorVersion: 1,
+    });
+    const product = otlpProductOf(copilotChat());
+    expect(product).toBe('vscode');
+    expect(productIsDeclared(policy(['vscode']), product!)).toBe(true);
+    expect(productIsDeclared(policy(['claude-code']), product!)).toBe(false);
+    expect(productIsDeclared(policy(null), product!)).toBe(false);
   });
 });
 

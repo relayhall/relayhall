@@ -177,7 +177,15 @@ request through the same audience check it applies everywhere:
   vector index counts and active embedding generation details, ingestion and
   document digestion pipelines, vault health counters, and time-series vault
   growth (`day` or `week` granularity over `30`, `90`, or `365` days, with
-  compartment, note-type, and author scope filters).
+  compartment, note-type, and author scope filters). For a native RelayBrain
+  store the core also asks for the optional `processing` block. The source
+  Overview shows queue progress, queued, running, retrying and failed work
+  per pipeline, an ETA and inventory totals by category. The card refreshes
+  every 10 seconds while there is work and every minute when idle. The estate
+  response contains operational totals only. A compatible older source may
+  omit the block or answer 400, in which case the core asks again without it.
+  On *All sources*, mirrored Board counts describe the external source's
+  index. Combined totals count the original Board objects once.
 - **`own` (every other caller holding `knowledge-contents:read`):** shows only
   the caller's own readable note, map-of-content, document, wikilink, and orphan
   counts by tier or note type, the caller's own document digestion counters, and

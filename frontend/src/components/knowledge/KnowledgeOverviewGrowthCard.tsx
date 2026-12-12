@@ -437,6 +437,8 @@ export const KnowledgeOverviewGrowthCard: React.FC<KnowledgeOverviewGrowthCardPr
   );
 
   const activeBucket = activeIndex !== null ? growth.buckets[activeIndex] ?? null : null;
+  // Shown always (the latest bucket when nothing is hovered) so the card keeps its height under the pointer.
+  const readoutBucket = activeBucket ?? growth.buckets[growth.buckets.length - 1] ?? null;
 
   const handleRowFilterClick = (item: GrowthFacetItem) => {
     const windowDays = query.windowDays ?? growth.windowDays;
@@ -594,12 +596,12 @@ export const KnowledgeOverviewGrowthCard: React.FC<KnowledgeOverviewGrowthCardPr
             ) : null}
           </div>
 
-          {activeBucket ? (
+          {readoutBucket ? (
             <p className="knowledge-overview-growth-readout" role="status">
-              <strong>{formatGrowthAxisDate(activeBucket.bucketStart)}:</strong>{' '}
+              <strong>{activeBucket ? formatGrowthAxisDate(readoutBucket.bucketStart) : `Latest (${formatGrowthAxisDate(readoutBucket.bucketStart)})`}:</strong>{' '}
               {mode === 'cumulative'
-                ? `${formatCount(activeBucket.cumulativeTotal)} total (${formatCount(activeBucket.newTotal)} added)`
-                : `+${formatCount(activeBucket.newTotal)} added`}
+                ? `${formatCount(readoutBucket.cumulativeTotal)} total (${formatCount(readoutBucket.newTotal)} added)`
+                : `+${formatCount(readoutBucket.newTotal)} added`}
             </p>
           ) : null}
         </div>

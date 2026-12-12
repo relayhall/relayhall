@@ -32,6 +32,18 @@
       "instanceKeyFingerprint": "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234",
       "pairingCode": "RH-7788-99AA-BBCC",
       "connectorName": "build-box"
+    },
+    "windows-x64-instance-trust": {
+      "origin": "https://board.example/",
+      "harness": "vscode",
+      "harnessLabel": "VS Code",
+      "platform": "windows-x64",
+      "archiveFilename": "relayhall-connector-1.9.0-windows-x64.zip",
+      "archiveSha256": "1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd",
+      "instanceKeyFingerprint": "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234",
+      "pairingCode": "RH-AB12-CD34-EF56",
+      "connectorName": "my-laptop",
+      "trustRoot": "instance"
     }
   }
 }

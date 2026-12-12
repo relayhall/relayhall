@@ -395,7 +395,12 @@ describe('card 008d6ef1 slice B: pairing prompt step 0 (T5 control, T6)', () => 
     const install = lines.findIndex((l) => l.includes('connector install'));
     expect(download).toBeGreaterThan(-1);
     expect(status).toBe(download + 1);
-    expect(install).toBe(status + 1);
+    expect(install).toBe(status + (input.trustRoot ? 2 : 1));
+    if (input.trustRoot) {
+      expect(prompt).toContain("Confirm".toLowerCase());
+      expect(lines[install]).toContain("--trust-root instance");
+      expect(lines[install]).not.toContain("--yes");
+    }
     expect(prompt.indexOf('connector status')).toBeLessThan(prompt.indexOf('connector install'));
     expect(lines[status]).toContain(input.platform.startsWith('windows')
       ? `& '<folder>\\relayhall.cmd' connector status`

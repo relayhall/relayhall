@@ -165,7 +165,7 @@ def build_client_state_report(
     identity = client_identity(script_path, platform_name=platform_name, machine_name=machine_name)
     harness = str((manifest or {}).get("harness") or "")
     supports_hook = harness == "claude-code"
-    supports_relay = harness in ("claude-code", "codex")
+    supports_relay = harness in ("claude-code", "codex", "vscode")
     supports_ring = harness in ("claude-code", "codex", "antigravity")
     supports_collector = harness in ("claude-code", "codex", "antigravity")
 

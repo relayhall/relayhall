@@ -217,16 +217,32 @@ def fetch_board_setup(board_json_fn, rt, board, token):
     return None
 
 
+def vscode_reporting_allowed(board_setup):
+    """Only a published VS Code connector with an affirmative current policy may turn on the relay."""
+    if not isinstance(board_setup, dict) or board_setup.get("success") is not True:
+        return False
+    reporting = board_setup.get("reporting")
+    return (isinstance(reporting, dict) and reporting.get("allowed") is True
+            and reporting.get("mode") != "disabled_by_policy"
+            and board_setup.get("status") == "published"
+            and board_setup.get("telemetryTier") in ("presence", "full")
+            and isinstance(reporting.get("products"), list) and "vscode" in reporting["products"])
+
+
 def apply_reporting_setup(rt, manifest, moment, *, folder, board_setup, requested_reporting,
                           home, save_manifest_fn, relay_module, collector_module, iso_fn):
     """Configure §4 step 4 reporting (OTLP relay + collector.json) as descriptor/policy allows."""
     notes = []
     harness = manifest.get("harness")
     board_reporting = (board_setup or {}).get("reporting") if isinstance(board_setup, dict) else None
-    policy_allowed = True if board_reporting is None else bool(board_reporting.get("allowed", True))
-    policy_default_on = True if board_reporting is None else bool(board_reporting.get("defaultOn", True))
-
     prev = manifest.get("reporting") if isinstance(manifest.get("reporting"), dict) else {}
+    if harness == "vscode":
+        # A default, a missing setup response or an unrelated reconfigure is not consent.
+        policy_allowed = vscode_reporting_allowed(board_setup)
+        policy_default_on = bool(manifest.get("telemetry") and prev.get("choice") == "on")
+    else:
+        policy_allowed = True if board_reporting is None else bool(board_reporting.get("allowed", True))
+        policy_default_on = True if board_reporting is None else bool(board_reporting.get("defaultOn", True))
     collector_path = Path(folder) / collector_module.COLLECTOR_FILE
     collector_generated = bool(prev.get("collectorGenerated"))
 
@@ -259,7 +275,7 @@ def apply_reporting_setup(rt, manifest, moment, *, folder, board_setup, requeste
         manifest["reporting"] = {
             "mode": "user" if requested_reporting == "off" else "descriptor",
             "choice": "off",
-            "reason": "off by your choice" if requested_reporting == "off" else "off by policy",
+            "reason": "off by your choice" if requested_reporting == "off" or harness == "vscode" else "off by policy",
             "allowed": True,
             "collectorGenerated": collector_generated and collector_path.is_file(),
         }
@@ -267,13 +283,19 @@ def apply_reporting_setup(rt, manifest, moment, *, folder, board_setup, requeste
         return notes
 
     # Reporting ON
-    if harness == "claude-code" and not manifest.get("telemetry"):
+    if harness in ("claude-code", "vscode") and not manifest.get("telemetry"):
         try:
             notes.extend(relay_module.telemetry_on(
                 manifest, rt.environ, home, save_manifest_fn, now=lambda: iso_fn(moment),
+                vscode_allowed=(harness == "vscode" and policy_allowed),
             ))
         except relay_module.TelemetryRefusal as error:
             notes.append(f"telemetry relay skipped: {error}")
+            if harness == "vscode":
+                manifest["reporting"] = {"mode": "user", "choice": "off", "reason": "relay setup skipped",
+                                         "allowed": True, "collectorGenerated": False}
+                save_manifest_fn(manifest)
+                return notes
 
     if harness in collector_module.SOURCES and not collector_path.is_file():
         cfg = collector_module.discover_collector_config(harness, rt.environ, home, iso_fn(moment))
@@ -283,7 +305,7 @@ def apply_reporting_setup(rt, manifest, moment, *, folder, board_setup, requeste
             notes.append(f"collector: configured {collector_path} from local {harness} profile")
 
     manifest["reporting"] = {
-        "mode": "user" if requested_reporting == "on" else "auto",
+        "mode": "user" if requested_reporting == "on" or harness == "vscode" else "auto",
         "choice": "on",
         "reason": None,
         "allowed": True,

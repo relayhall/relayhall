@@ -201,6 +201,7 @@ export const PairComputerPanel: React.FC<PairComputerPanelProps> = ({
           archiveSha256: platform.archiveSha256,
           sourceDigest: platform.sourceDigest,
           instanceKeyFingerprint: clientStatus.instanceKeyFingerprint,
+          trustRoot: platform.signerKind === 'publisher' || platform.signerKind === 'instance' ? platform.signerKind : null,
           reservationId: String(payload.reservation.id),
           pairingCode: String(payload.reservation.pairingCode),
           expiresAt: String(payload.reservation.expiresAt),

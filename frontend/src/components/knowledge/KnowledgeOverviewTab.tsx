@@ -47,6 +47,7 @@ import {
   type OverviewLoadResult,
 } from './knowledgeOverview';
 import { KnowledgeOverviewGrowthCard } from './KnowledgeOverviewGrowthCard';
+import { KnowledgeProcessingSection } from './KnowledgeProcessingSection';
 import './KnowledgeOverviewTab.css';
 
 const EMPTY_GROWTH_QUERY: GrowthQueryParams = { granularity: 'week', windowDays: 90 };
@@ -231,7 +232,10 @@ function AllSourcesGrowthCard({
     return out;
   }, [dates.length, labelStep]);
 
-  const activeDate = activeIndex !== null ? dates[activeIndex] ?? null : null;
+  // With no point hovered the readout shows the latest bucket, so the line is always there and the card never
+  // changes height as the pointer moves over the chart.
+  const readoutIndex = activeIndex ?? (dates.length > 0 ? dates.length - 1 : null);
+  const activeDate = readoutIndex !== null ? dates[readoutIndex] ?? null : null;
 
   return (
     <section
@@ -390,12 +394,12 @@ function AllSourcesGrowthCard({
           </p>
         )}
 
-        {activeDate && activeIndex !== null ? (
+        {activeDate && readoutIndex !== null ? (
           <p className="knowledge-overview-growth-readout" role="status">
-            <strong>{formatShortUtcDate(activeDate)}:</strong>{' '}
+            <strong>{activeIndex === null ? `Latest (${formatShortUtcDate(activeDate)})` : formatShortUtcDate(activeDate)}:</strong>{' '}
             {visibleAvailableSeries
               .map((s) => {
-                const pt = s.buckets[activeIndex];
+                const pt = s.buckets[readoutIndex];
                 if (!pt) return null;
                 return mode === 'cumulative'
                   ? `${s.sourceName} ${formatCount(pt.cumulativeTotal)} (+${formatCount(pt.newTotal)})`
@@ -544,7 +548,7 @@ function AllSourcesOverviewSection({
                       <>
                         {src.inProcess
                           ? `${src.searchEngine ?? 'pg_trgm'}${typeof src.indexedShare === 'number' ? ` · ${formatPercent(src.indexedShare)}` : ''}`
-                          : `${formatCount(src.notesCount)} notes${typeof src.documentsCount === 'number' ? ` · ${formatCount(src.documentsCount)} docs` : ''}`}
+                          : `${formatCount(src.notesCount)} notes${typeof src.documentsCount === 'number' ? ` · ${formatCount(src.documentsCount)} docs` : ''}${src.mirroredCount ? ` · ${formatCount(src.mirroredCount)} board items` : ''}`}
                         {typeof src.windowAddedTotal === 'number' ? ` · +${formatCount(src.windowAddedTotal)} in ${data.growth.windowDays}d` : ''}
                       </>
                     ) : (
@@ -1286,6 +1290,11 @@ export function KnowledgeOverviewTab({
                         <h3 id="ko-native-digestion" className="knowledge-overview-card-title">Digestion status</h3>
                       </div>
                       <DigestionPanel digestion={data.digestion} />
+                      {data.processing?.available ? (
+                        <p className="knowledge-overview-card-note">
+                          Counts uploaded documents only. Board reports, tasks and notes are under Processing below.
+                        </p>
+                      ) : null}
                     </section>
 
                     <section className="knowledge-overview-card" role="region" aria-label="System health">
@@ -1313,6 +1322,9 @@ export function KnowledgeOverviewTab({
                       ) : null}
                     </section>
                   </div>
+                  {data.processing ? (
+                    <KnowledgeProcessingSection key={data.sourceId} sourceId={data.sourceId} initial={data.processing} />
+                  ) : null}
                 </>
               );
             })()

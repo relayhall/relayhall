@@ -166,6 +166,7 @@ backend/src/__tests__/agentReportGuardLive.test.ts
 backend/src/__tests__/apiImprovements.test.ts
 backend/src/__tests__/apiRoot.test.ts
 backend/src/__tests__/appearanceAssetServing.test.ts
+backend/src/__tests__/appearanceAssetUpload.test.ts
 backend/src/__tests__/appearanceEnterprise.test.ts
 backend/src/__tests__/appearanceObject.test.ts
 backend/src/__tests__/approvalMintOracleUnit.test.ts
@@ -444,6 +445,7 @@ backend/src/__tests__/fixtures/otlp/otel-python-protobuf/009-logs.json
 backend/src/__tests__/fixtures/pairing-bootstrap-prompt/darwin-arm64.txt
 backend/src/__tests__/fixtures/pairing-bootstrap-prompt/inputs.json
 backend/src/__tests__/fixtures/pairing-bootstrap-prompt/linux-x64.txt
+backend/src/__tests__/fixtures/pairing-bootstrap-prompt/windows-x64-instance-trust.txt
 backend/src/__tests__/fixtures/pairing-bootstrap-prompt/windows-x64.txt
 backend/src/__tests__/fixtures/pluginHealth/gpuGatewayHealth.json
 backend/src/__tests__/fixtures/serviceDescriptors.ts
@@ -2415,6 +2417,9 @@ frontend/src/components/knowledge/KnowledgeOverviewGrowthCard.tsx
 frontend/src/components/knowledge/KnowledgeOverviewTab.css
 frontend/src/components/knowledge/KnowledgeOverviewTab.test.tsx
 frontend/src/components/knowledge/KnowledgeOverviewTab.tsx
+frontend/src/components/knowledge/KnowledgeProcessingSection.css
+frontend/src/components/knowledge/KnowledgeProcessingSection.test.tsx
+frontend/src/components/knowledge/KnowledgeProcessingSection.tsx
 frontend/src/components/knowledge/KnowledgeReader.css
 frontend/src/components/knowledge/KnowledgeReader.test.tsx
 frontend/src/components/knowledge/KnowledgeReader.tsx
@@ -2449,6 +2454,7 @@ frontend/src/components/knowledge/knowledgeNoteKey.test.ts
 frontend/src/components/knowledge/knowledgeNoteWrite.ts
 frontend/src/components/knowledge/knowledgeNotes.ts
 frontend/src/components/knowledge/knowledgeOverview.ts
+frontend/src/components/knowledge/knowledgeProcessing.ts
 frontend/src/components/knowledge/knowledgeRead.ts
 frontend/src/components/knowledge/knowledgeSentinels.test.tsx
 frontend/src/components/knowledge/knowledgeSentinels.ts
@@ -2832,6 +2838,7 @@ frontend/src/constants/linkTypes.ts
 frontend/src/contexts/MainLandmarkContext.tsx
 frontend/src/contexts/PluginContext.test.tsx
 frontend/src/contexts/PluginContext.tsx
+frontend/src/contexts/RelayHallConfigContext.test.tsx
 frontend/src/contexts/RelayHallConfigContext.tsx
 frontend/src/contexts/ThemeContext.test.tsx
 frontend/src/contexts/ThemeContext.tsx

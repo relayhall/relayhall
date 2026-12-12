@@ -181,7 +181,7 @@ function App() {
   // login page is themed too, and a principal who set relay-light should not
   // meet a dark login screen on their next visit (RH-DESIGN.6 §5.5).
   return (
-    <RelayHallConfigProvider>
+    <RelayHallConfigProvider authenticated={isAuthenticated}>
       <ConfiguredApp authenticated={isAuthenticated} onLoginSuccess={handleLoginSuccess} />
     </RelayHallConfigProvider>
   );

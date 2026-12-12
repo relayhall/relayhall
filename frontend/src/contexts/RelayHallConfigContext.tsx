@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState, ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, ReactNode } from 'react';
 import { setDeploymentAccentOverride } from '../utils/theme';
 import { RelayHallPublicConfig, DEFAULT_CONFIG, fetchConfig } from '../config/relayhall';
 import { auth } from '../utils/auth';
@@ -29,54 +29,65 @@ export function useRelayHallConfig() {
 
 interface RelayHallConfigProviderProps {
   children: ReactNode;
+  /** The Appearance runtime is only served to a session, so it is fetched again when one starts. */
+  authenticated?: boolean;
 }
 
-export function RelayHallConfigProvider({ children }: RelayHallConfigProviderProps) {
+export function RelayHallConfigProvider({ children, authenticated }: RelayHallConfigProviderProps) {
   const [config, setConfig] = useState<RelayHallPublicConfig>(DEFAULT_CONFIG);
   const [runtime, setRuntime] = useState<AppearanceRuntimeView | null>(null);
   const [loading, setLoading] = useState(true);
+  const requestId = useRef(0);
+  const signedIn = authenticated ?? auth.isAuthenticated();
   const [error, setError] = useState<Error | null>(null);
   const safeAppearanceActive =
     typeof window !== 'undefined' &&
     canBypassCustomAssets(window.location.pathname, window.location.search).safeModeParam;
 
   const refreshConfig = useCallback(async () => {
+    const request = ++requestId.current;
     try {
       const fetchedConfig = await fetchConfig();
-      setConfig(fetchedConfig);
+      const runtimeView = signedIn ? await loadAppearanceRuntime() : null;
+      if (request !== requestId.current) return;
 
-      // Only an EXPLICIT deployment accent override reaches CSS, and it is
-      // theme-aware (68b1e12f): applyTheme keeps it OUT of high-contrast,
-      // whose accent is part of that Theme's contrast contract. null clears
-      // any previous override so the Theme's own accent takes over.
+      setConfig(fetchedConfig);
       const accent = typeof fetchedConfig.accentColor === 'string' && fetchedConfig.accentColor.startsWith('#')
         ? fetchedConfig.accentColor
         : null;
       setDeploymentAccentOverride(accent);
-
-      const authenticated = auth.isAuthenticated();
-      const runtimeView = authenticated ? await loadAppearanceRuntime() : null;
       setRuntime(runtimeView);
       if (typeof window !== 'undefined') {
         applyAppearanceRuntime(runtimeView, {
-          authenticated,
+          authenticated: signedIn,
           pathname: window.location.pathname,
           search: window.location.search,
         });
       }
-
       setError(null);
-      setLoading(false);
     } catch (err) {
+      if (request !== requestId.current) return;
       console.error('Error loading config:', err);
       setError(err instanceof Error ? err : new Error('Unknown error'));
-      setLoading(false);
+    } finally {
+      if (request === requestId.current) setLoading(false);
     }
-  }, []);
+  }, [signedIn]);
 
   useEffect(() => {
+    if (!signedIn) {
+      setRuntime(null);
+      if (typeof window !== 'undefined') {
+        applyAppearanceRuntime(null, {
+          authenticated: false,
+          pathname: window.location.pathname,
+          search: window.location.search,
+        });
+      }
+    }
     void refreshConfig();
-  }, [refreshConfig]);
+    return () => { requestId.current += 1; };
+  }, [refreshConfig, signedIn]);
 
   return (
     <RelayHallConfigContext.Provider value={{ config, runtime, safeAppearanceActive, loading, error, refreshConfig }}>

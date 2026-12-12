@@ -294,7 +294,24 @@ Content-Type: application/x-ndjson
 
 ### OTLP/HTTP ingest — `POST /api/telemetry/otlp/v1/{traces,logs,metrics}`
 
-A tool that already speaks OpenTelemetry needs no outpost: point its OTLP/HTTP
+**VS Code with Copilot on Windows.** Opt in from an installed Connector for the
+default VS Code profile with `relayhall connector telemetry on --name <installed-name>`.
+This requires a current Board policy allowing reporting and a Connector
+descriptor declaring the VS Code product. Restart VS Code with
+`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta` in its launch environment.
+Use `relayhall connector telemetry status --name <installed-name>` to check delivery.
+
+The relay accepts metrics by default. To explicitly add traces and logs from a
+compatible OTLP/HTTP JSON exporter in that profile, run
+`relayhall connector telemetry on --name <installed-name> --all-signals`.
+Copilot appends the signal paths to the same local base endpoint. The relay
+keeps content and identity capture disabled and strips free-form span and
+log fields before forwarding. JSON trace timing, outcome, model and supported
+reasoning and cache measurements can be translated. DELTA metrics supply
+input and output counts. The board still refuses unsupported log events.
+Run `telemetry off` to revoke the endpoint and remove managed settings.
+
+**Direct OTLP/HTTP export.** A tool that already speaks OpenTelemetry needs no outpost: point its OTLP/HTTP
 exporter at the board with a Connector credential, and every record it sends is
 translated into an `rh.ai.telemetry/1.0` envelope and stored through **the same
 pipeline as the native endpoints** — the same validator, the same Tier-0

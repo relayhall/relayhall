@@ -38,7 +38,7 @@ to the board over HTTPS: no inbound port, no SSH. This module is its skeleton:
              minutes in its own process. With the relay enabled
              (`telemetry on`, relayhall_connector_relay) it is long-running
              too: the loopback OTLP relay, beside the ring or alone.
-  telemetry  `on | off | status`: Claude Code's own usage export, pointed
+  telemetry  `on | off | status`: Claude Code or VS Code usage export, pointed
              at the connector's loopback relay (telemetry design S-B2;
              Codex is refused as not yet supported until S-C2).
 
@@ -320,12 +320,17 @@ class Runtime:
         """The loopback OTLP relay for one installed connector (telemetry design S-B). Tests replace it."""
         def current_digest():
             try:
-                return (relay_module.relay_settings(load_manifest(self, name)) or {}).get("digest")
+                current = relay_module.relay_settings(load_manifest(self, name))
+                if not current or current["port"] != settings["port"] or current.get("allSignals", False) != settings.get("allSignals", False):
+                    return None
+                return current["digest"]
             except (relay_module.RelayError, ConnectorError, OSError):
                 return None
         return relay_module.Relay(settings["port"], current_digest, manifest["board"],
                                   lambda: load_custody_token(self, name, manifest),
                                   state_path=state_dir(self, name) / relay_module.STATE_FILE,
+                                  metrics=manifest.get("harness") == "vscode",
+                                  all_signals=settings.get("allSignals", False),
                                   opener=self.opener_for(manifest["board"]))
 
     def relay_daemon(self, name, manifest, relay):
@@ -1532,12 +1537,15 @@ def remove_task(rt, record, name, notes):
 def remove_telemetry(rt, manifest, notes):
     """Uninstall's part of `telemetry off`: the managed settings keys go, exactly as `off` removes them."""
     try:
-        lines, _kept = relay_module.remove_settings(manifest["telemetry"])
+        if manifest.get("harness") == "vscode":
+            lines = relay_module.telemetry_off(manifest, rt.environ, _home(rt), lambda m: save_manifest(rt, m))
+        else:
+            lines, _kept = relay_module.remove_settings(manifest["telemetry"])
     except (relay_module.TelemetryRefusal, OSError) as error:
         notes.append(f"telemetry: {error if isinstance(error, relay_module.TelemetryRefusal) else type(error).__name__}")
         return False
     notes.extend("telemetry: " + line.strip() for line in lines)
-    return True
+    return not manifest.get("telemetryCleanup")
 
 
 def remove_recorded(rt, manifest, notes):
@@ -1547,7 +1555,7 @@ def remove_recorded(rt, manifest, notes):
         ok = setup_module.remove_session_hook(
             manifest["sessionHook"], relay_module._load_settings, relay_module._write_settings, notes
         ) and ok
-    if manifest.get("telemetry"):
+    if manifest.get("telemetry") or manifest.get("telemetryCleanup"):
         ok = remove_telemetry(rt, manifest, notes) and ok
     folder = state_dir(rt, name)
     if (manifest.get("reporting") or {}).get("collectorGenerated"):
@@ -1725,6 +1733,10 @@ def cmd_install(args, rt):
     if pair_stdin and token_stdin:
         raise ConnectorError("Choose either --pair-stdin or --token-stdin, not both. Nothing was changed.")
     pairing_code = read_pairing_code(rt) if pair_stdin else None
+    confirm_pairing_trust = pair_stdin and (bundle_dir is not None or trust_root is not None)
+    initial_trust = resolved_trust
+    if confirm_pairing_trust:
+        confirm_install_trust(rt, board, initial_trust, assume_yes=getattr(args, "yes", False), from_terminal=True)
 
     migrating_from = None
     token = None
@@ -1774,15 +1786,10 @@ def cmd_install(args, rt):
             "switching trust root requires uninstall / a new pairing. Nothing was changed."
         )
     resolved_trust = trust_root or prev_trust or "publisher"
-    if bundle_dir is not None or trust_root is not None:
-        say(rt, f"Trust root for {board}: {resolved_trust}.")
-        if resolved_trust == "publisher":
-            say(rt, "Publisher trust: core client updates require the publisher signature; a compromised board cannot forge core code.")
-        else:
-            say(rt, "Instance trust: this board signs core updates with its instance key.")
-        if not getattr(args, "yes", False):
-            if not _ask_machine_yes(rt, f"Confirm trust root '{resolved_trust}' for {board} and install? [y/N]: "):
-                raise ConnectorError("Install cancelled: trust root confirmation declined. Nothing was changed.")
+    if confirm_pairing_trust and resolved_trust != initial_trust:
+        raise ConnectorError("The installed trust root changed during pairing. Start again using the installed root.")
+    if not confirm_pairing_trust and (bundle_dir is not None or trust_root is not None):
+        confirm_install_trust(rt, board, resolved_trust, assume_yes=getattr(args, "yes", False))
 
     saved_python, saved_script, saved_pythonw = rt.python, rt.script, rt.pythonw
     layout_info = None
@@ -2440,7 +2447,7 @@ def run_ring(rt, name, manifest, policy, moment, relay=None):
     try:
         with collector_module.exclusive(state_dir(rt, name) / ring_module.STATE_DIR / "ring.lock"):
             server, relay_note = start_relay(rt, name, manifest, relay)
-            watch = SettingsWatch(rt, name, (policy is not None, relay["port"] if relay else None))
+            watch = SettingsWatch(rt, name, daemon_settings_shape(policy, relay))
             try:
                 if policy is None:
                     return serve_relay_only(rt, name, manifest, moment, server, relay_note, watch)
@@ -2492,9 +2499,15 @@ def serve_relay_only(rt, name, manifest, moment, server, relay_note, watch):
     return code
 
 
+def daemon_settings_shape(policy, relay):
+    """Settings that require daemon turnover. Per-consent secrets are checked by the running relay."""
+    ring_enabled = policy is not None and bool(policy["enabled"])
+    relay_shape = (relay["port"], relay.get("allSignals", False)) if relay else None
+    return ring_enabled, relay_shape
+
+
 def daemon_shape(rt, name):
-    """(ring on, relay port or None): what `connector run` would start now. A damaged ring.json or relay record
-    counts as off, exactly as cmd_run treats it. A new path secret alone is not a change: the relay re-reads it."""
+    """Reload the normalized settings for the daemon. Invalid records count as off."""
     try:
         policy = ring_module.load_policy(state_dir(rt, name))
     except ring_module.RingError:
@@ -2503,12 +2516,12 @@ def daemon_shape(rt, name):
         relay = relay_module.relay_settings(load_manifest(rt, name))
     except (relay_module.RelayError, ConnectorError):
         relay = None
-    return (policy is not None and bool(policy["enabled"]), relay["port"] if relay else None)
+    return daemon_settings_shape(policy, relay)
 
 
 class SettingsWatch:
     """Review B1: the per-user task ignores a start while a daemon holds the lock, so a running daemon must follow a
-    later `telemetry on|off`, a port change or a ring enable itself. Every `settings_poll_seconds` it compares what
+    later `telemetry on|off`, a port or signal-mode change, or a ring enable itself. Every `settings_poll_seconds` it compares what
     `connector run` would start now with what it started; on a difference it stops cleanly (a ring only once no run
     is in progress), and the task's next start, within five minutes, starts it again in the new shape."""
 
@@ -2581,7 +2594,7 @@ def cmd_statusline(args, rt):
 
 
 def cmd_telemetry(args, rt):
-    """`telemetry on | off | status` (telemetry design S-B2): Claude Code's own export, pointed at the relay."""
+    """`telemetry on | off | status` (telemetry design S-B2): Claude Code or VS Code export, pointed at the relay."""
     name = resolve_name(rt, args.name)
     manifest = load_manifest(rt, name)
     if not manifest:
@@ -2590,9 +2603,18 @@ def cmd_telemetry(args, rt):
     if args.telemetry_command == "status":
         lines = relay_module.telemetry_status(manifest, rt.environ, _home(rt), folder)
     elif args.telemetry_command == "on":
+        vscode_allowed = False
+        if manifest.get("harness") == "vscode":
+            token = load_custody_token(rt, name, manifest)
+            setup = setup_module.fetch_board_setup(board_json, rt, manifest["board"], token)
+            vscode_allowed = setup_module.vscode_reporting_allowed(setup)
+            if not vscode_allowed:
+                raise ConnectorError("VS Code telemetry requires a published vscode product and a current board "
+                                     "policy allowing reporting. Nothing was changed.")
         lines = relay_module.telemetry_on(
             manifest, rt.environ, _home(rt), lambda m: save_manifest(rt, m),
-            port=args.port, statusline_command=statusline_command_for(rt, name),
+            port=args.port, statusline_command=statusline_command_for(rt, name), vscode_allowed=vscode_allowed,
+            all_signals=args.all_signals,
         )
     else:
         lines = relay_module.telemetry_off(manifest, rt.environ, _home(rt), lambda m: save_manifest(rt, m))
@@ -2621,6 +2643,29 @@ def cmd_default(args, rt):
     say(rt, f"Default launcher `relayhall` now points to {switched['alias']} ({switched['board']}, {switched['launcherPath']}).")
     say(rt, f"  {layout_module.MULTI_BOARD_BOUNDARY_NOTICE}")
     return 0
+
+
+def confirm_install_trust(rt, board, trust, *, assume_yes, from_terminal=False):
+    say(rt, f"Trust root for {board}: {trust}.")
+    if trust == "publisher":
+        say(rt, "Publisher trust: core client updates require the publisher signature; a compromised board cannot forge core code.")
+    else:
+        say(rt, "Instance trust: this board signs core updates with its instance key.")
+    if assume_yes:
+        return
+    prompt = f"Confirm trust root '{trust}' for {board} and install? [y/N]: "
+    if from_terminal and not rt.stdin.isatty():
+        terminal = "CONIN$" if rt.platform.startswith("win") else "/dev/tty"
+        try:
+            with open(terminal, encoding="utf-8") as human_input:
+                say(rt, prompt)
+                accepted = human_input.readline().strip().lower() in ("y", "yes")
+        except OSError:
+            raise ConnectorError("Trust root confirmation needs an interactive terminal. Pairing has not started.") from None
+    else:
+        accepted = _ask_machine_yes(rt, prompt)
+    if not accepted:
+        raise ConnectorError("Install cancelled: trust root confirmation declined. Nothing was changed.")
 
 
 def _ask_machine_yes(rt, prompt):
@@ -2919,16 +2964,18 @@ def register(sub):
     mode = collect.add_mutually_exclusive_group(required=True)
     mode.add_argument("--once", action="store_true", help="One cycle: read every configured account and post")
     mode.add_argument("--check", action="store_true", help="Trust check and a dry read: post nothing")
-    telemetry = verbs.add_parser("telemetry", help="Point Claude Code's own usage export at the connector's "
+    telemetry = verbs.add_parser("telemetry", help="Point Claude Code or VS Code usage export at the connector's "
                                                    "loopback relay (on), remove it (off), or show it (status)")
     switch = telemetry.add_subparsers(dest="telemetry_command", required=True)
-    for verb, text in (("on", "Write the managed export keys into Claude Code's user settings and enable the relay "
+    for verb, text in (("on", "Write the managed export keys into user settings and enable the relay "
                               "(again: a new path secret)"),
                        ("off", "Remove exactly the keys `on` wrote and disable the relay"),
                        ("status", "Show the switch and the relay's counts (local only)")):
         child = switch.add_parser(verb, help=text)
         child.add_argument("--name", help="Connector name (default: the only one installed)")
         if verb == "on":
+            child.add_argument("--all-signals", action="store_true",
+                               help="Opt in to content-filtered JSON traces and logs for VS Code as well as metrics")
             child.add_argument("--port", type=int, help="The relay's loopback port (default: the one chosen before, "
                                                          "else a free one)")
     statusline = verbs.add_parser("statusline", help="Ingest Claude Code statusLine stdin JSON and cache rate_limits (not for interactive use)")

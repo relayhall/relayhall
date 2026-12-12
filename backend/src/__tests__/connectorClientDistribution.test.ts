@@ -12,6 +12,7 @@ import {
   ConnectorClientDistributionService,
   MANIFEST_SIG_SCHEMA,
   parseChecksumSidecar,
+  SUPPORTED_CLIENT_PLATFORMS,
 } from '../services/ConnectorClientDistributionService';
 
 function generateEd25519Pkcs8Base64() {
@@ -106,6 +107,72 @@ function makeTempFixture(pubSpkiBase64: string | null, privPubKey?: crypto.KeyOb
 }
 
 describe('LC-L2a ConnectorClientDistributionService & public routes', () => {
+  test('reports all missing prerequisites together and respects a platform filter', () => {
+    const fix = makeTempFixture(null);
+    try {
+      const svc = new ConnectorClientDistributionService({
+        signingKeyEnv: '',
+        bundlesDir: path.join(fix.tmpDir, 'empty'),
+        clientSignaturesDir: fix.sigsDir,
+        publisherKeyPath: fix.pubKeyFile,
+      });
+      const status = svc.getStatus();
+      expect(status.missingBundlePlatforms).toEqual(SUPPORTED_CLIENT_PLATFORMS);
+      expect(status.message).toMatch(/no signing key is set/i);
+      expect(status.message).toMatch(/publisher verification key/i);
+      expect(status.message).toMatch(/missing or incomplete client bundles/i);
+      for (const platform of SUPPORTED_CLIENT_PLATFORMS) expect(status.message).toContain(platform);
+      expect(status.message).not.toContain(fix.tmpDir);
+      const filtered = svc.getStatus('linux-x64');
+      expect(filtered.missingBundlePlatforms).toEqual(['linux-x64']);
+      expect(filtered.message).toContain('linux-x64');
+      expect(filtered.message).not.toContain('windows-x64');
+    } finally {
+      fs.rmSync(fix.tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('keeps invalid signing and missing publisher keys visible for an incomplete target', () => {
+    const fix = makeTempFixture(null);
+    try {
+      fs.unlinkSync(path.join(fix.bundlesDir, 'windows-x64', fix.archiveFilename));
+      const signingKeyEnv = 'invalid-test-input';
+      const status = new ConnectorClientDistributionService({
+        signingKeyEnv,
+        bundlesDir: fix.bundlesDir,
+        publisherKeyPath: path.join(fix.tmpDir, 'absent'),
+      }).getStatus('windows-x64');
+      expect(status.reason).toBe('signing key is invalid');
+      expect(status.message).toContain('RELAYHALL_CONNECTOR_SIGNING_KEY is invalid');
+      expect(status.message).toMatch(/publisher verification key/i);
+      expect(status.missingBundlePlatforms).toEqual(['windows-x64']);
+      expect(status.platforms).toEqual([]);
+      expect(JSON.stringify(status)).not.toContain(signingKeyEnv);
+    } finally {
+      fs.rmSync(fix.tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('distinguishes unverified bundles from missing bundles when signing is configured', () => {
+    const fix = makeTempFixture(null);
+    try {
+      const svc = new ConnectorClientDistributionService({
+        signingKeyEnv: generateEd25519Pkcs8Base64().pkcs8Base64,
+        bundlesDir: fix.bundlesDir,
+        clientSignaturesDir: fix.sigsDir,
+        publisherKeyPath: fix.pubKeyFile,
+      });
+      const status = svc.getStatus('windows-x64');
+      expect(status.configured).toBe(true);
+      expect(status.message).toMatch(/publisher verification key/i);
+      expect(status.missingBundlePlatforms).toEqual([]);
+      expect(status.message).not.toMatch(/missing or incomplete client bundles/i);
+      expect(status.platforms[0]).toMatchObject({ platform: 'windows-x64', verified: false, servable: false });
+    } finally {
+      fs.rmSync(fix.tmpDir, { recursive: true, force: true });
+    }
+  });
+
   test('when signing key is unset, status reports unconfigured and public routes return 503', async () => {
     const pubKp = generateEd25519Pkcs8Base64();
     const fix = makeTempFixture(pubKp.spkiBase64, pubKp.privateKey);
@@ -156,6 +223,9 @@ describe('LC-L2a ConnectorClientDistributionService & public routes', () => {
       expect(status.instanceKeyFingerprint).toBe(instKp.fingerprint);
       expect(status.platforms).toHaveLength(1);
       expect(status.platforms[0].servable).toBe(true);
+      expect(status.message).toContain('linux-x64');
+      expect(status.message).not.toContain('windows-x64');
+      expect(svc.getStatus('windows-x64').message).not.toMatch(/missing|invalid/i);
       // Never expose private key material anywhere in serialized status
       expect(JSON.stringify(status)).not.toContain(instKp.pkcs8Base64);
 
