@@ -1,9 +1,5 @@
 /**
- * RelayBrain's processing snapshot as the Overview shows it: the queue per pipeline, an ETA,
- * the inventory by category and the newest processed items (estate view only, opt-in
- * `processing` block of `GET /api/knowledge-source-content-statistics/:id`).
- *
- * RelayHall includes only Board items the caller may read and looks up their titles locally.
+ * Queue, estimates and inventory from the optional estate processing snapshot.
  */
 export interface ProcessingPipeline {
   name: 'board' | 'notes' | 'documents';
@@ -16,16 +12,6 @@ export interface ProcessingPipeline {
   secondsPerItem: number;
   etaSeconds: number;
   oldestPendingAt: string | null;
-}
-
-export interface ProcessingItem {
-  kind: 'report' | 'task' | 'note' | 'document';
-  id: string;
-  version: number;
-  updatedAt: string | null;
-  chunks: number;
-  vectors: number;
-  title?: string;
 }
 
 export type ProcessingStatus =
@@ -44,8 +30,6 @@ export type ProcessingStatus =
       vectors: number;
       byCategory: Array<{ category: string; items: number; chunks: number; vectors: number }>;
     };
-    items: ProcessingItem[];
-    itemsTruncated: boolean;
   };
 
 export const PIPELINE_LABELS: Record<ProcessingPipeline['name'], string> = {
@@ -66,13 +50,6 @@ const CATEGORY_LABELS: Record<string, string> = {
 export function categoryLabel(category: string): string {
   return CATEGORY_LABELS[category] ?? category;
 }
-
-export const KIND_LABELS: Record<ProcessingItem['kind'], string> = {
-  report: 'Report',
-  task: 'Task',
-  note: 'Note',
-  document: 'Document',
-};
 
 /** "3 min 20 s", "45 s", "2 h 5 min"; "under a second" for 0 < s < 1. */
 export function formatDuration(seconds: number): string {
@@ -96,10 +73,4 @@ export function progressRatio(processing: { pending: number; pipelines: Processi
   const finished = processing.pipelines.reduce((sum, p) => sum + p.completedLastHour, 0);
   const total = finished + processing.pending;
   return total > 0 ? finished / total : 0;
-}
-
-/** How an item stands in search: every chunk embedded, keyword only so far, or no searchable text. */
-export function itemSearchState(item: ProcessingItem): 'searchable' | 'keyword' | 'empty' {
-  if (item.chunks <= 0) return 'empty';
-  return item.vectors >= item.chunks ? 'searchable' : 'keyword';
 }

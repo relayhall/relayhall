@@ -33,9 +33,6 @@
  */
 import { pool } from '../db/connection';
 import type { AuthRequest } from '../middleware/auth';
-import { readableTaskIds } from '../middleware/taskAnswer';
-import { filterVisibleReports, type ReportVisibilityRow } from './ReportVisibility';
-import { scopesSatisfy } from '../utils/scopeMap';
 import { dialKnowledgeSource } from './KnowledgeDialClient';
 import { dialTrustFor, type EndpointTrustRow } from './KnowledgeEndpointTrust';
 import { evaluateKnowledgeArms, isBoardSource, type KnowledgeSourceArmRow } from './KnowledgeArmEvaluator';
@@ -111,21 +108,9 @@ export interface ProcessingPipeline {
   oldestPendingAt: string | null;
 }
 
-/** One processed item: its kind and id (a RelayHall id, or a store id), never a title or path. */
-export interface ProcessingItem {
-  kind: 'report' | 'task' | 'note' | 'document';
-  id: string;
-  version: number;
-  updatedAt: string | null;
-  chunks: number;
-  vectors: number;
-  /** Resolved from RelayHall after enforcing the viewer's object grants. */
-  title?: string;
-}
-
 /**
  * RelayBrain's processing snapshot (estate only, opt-in `processing: true`): the queue per
- * pipeline, an ETA, the inventory by category and the newest processed items.
+ * pipeline, an ETA and the inventory by category.
  */
 export type ProcessingStatus =
   | { available: false; reason: string }
@@ -143,8 +128,9 @@ export type ProcessingStatus =
       vectors: number;
       byCategory: Array<{ category: string; items: number; chunks: number; vectors: number }>;
     };
-    items: ProcessingItem[];
-    itemsTruncated: boolean;
+    /** Compatibility fields for readers that expect the draft response shape. */
+    items: [];
+    itemsTruncated: false;
   };
 
 export interface VectorTierCounts {
@@ -504,8 +490,6 @@ function reqStr(value: unknown, maxLen = 80): string | typeof INVALID {
 }
 
 const PROCESSING_PIPELINES = ['board', 'notes', 'documents'] as const;
-const PROCESSING_KINDS = new Set(['report', 'task', 'note', 'document']);
-const PROCESSING_ID_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$/;
 const PROCESSING_CATEGORIES = new Set([
   'relayhall:report', 'relayhall:task', 'relaybrain:note', 'relaybrain:document',
   'relaybrain:document-text', 'relaybrain:document-transcript',
@@ -518,9 +502,8 @@ function optIso(value: unknown): string | null | typeof INVALID {
 }
 
 /**
- * Validate RelayBrain's processing block field by field (counts, timings, categories and item
- * ids only). Any deviation answers INVALID; the caller then drops the block and keeps the rest
- * of the estate answer, so an older or newer snapshot never blanks the whole Overview.
+ * Validate counts, timings and categories. Discard legacy item previews because the estate channel
+ * cannot attest to object-level authorization. A malformed aggregate does not blank the Overview.
  */
 export function validateProcessing(raw: unknown): ProcessingStatus | typeof INVALID {
   if (!isPlainObject(raw) || typeof raw.available !== 'boolean') return INVALID;
@@ -534,7 +517,7 @@ export function validateProcessing(raw: unknown): ProcessingStatus | typeof INVA
     'inventory', 'items', 'itemsTruncated'])) return INVALID;
   const updatedAt = optIso(raw.updatedAt);
   if (updatedAt === INVALID || updatedAt === null) return INVALID;
-  if (typeof raw.stale !== 'boolean' || typeof raw.itemsTruncated !== 'boolean') return INVALID;
+  if (typeof raw.stale !== 'boolean') return INVALID;
   if (raw.state !== 'idle' && raw.state !== 'working') return INVALID;
   const pending = reqNonNegInt(raw.pending);
   const etaSeconds = reqNonNegInt(raw.etaSeconds);
@@ -570,65 +553,10 @@ export function validateProcessing(raw: unknown): ProcessingStatus | typeof INVA
     if (n.some((x) => x === INVALID)) return INVALID;
     byCategory.push({ category: c.category, items: n[0] as number, chunks: n[1] as number, vectors: n[2] as number });
   }
-  if (!Array.isArray(raw.items) || raw.items.length > 200) return INVALID;
-  const items: ProcessingItem[] = [];
-  for (const it of raw.items) {
-    if (!isPlainObject(it) || !onlyAllowedKeys(it, ['kind', 'id', 'version', 'updatedAt', 'chunks', 'vectors'])) return INVALID;
-    if (typeof it.kind !== 'string' || !PROCESSING_KINDS.has(it.kind)) return INVALID;
-    if (typeof it.id !== 'string' || !PROCESSING_ID_RE.test(it.id)) return INVALID;
-    const n = [it.version, it.chunks, it.vectors].map((v) => reqNonNegInt(v));
-    const updated = optIso(it.updatedAt);
-    if (n.some((x) => x === INVALID) || updated === INVALID) return INVALID;
-    items.push({
-      kind: it.kind as ProcessingItem['kind'], id: it.id, version: n[0] as number, updatedAt: updated,
-      chunks: n[1] as number, vectors: n[2] as number,
-    });
-  }
   return {
     available: true, updatedAt, stale: raw.stale, state: raw.state, pending, etaSeconds, pipelines,
     inventory: { items: invCounts[0] as number, chunks: invCounts[1] as number, vectors: invCounts[2] as number, byCategory },
-    items, itemsTruncated: raw.itemsTruncated,
-  };
-}
-
-/** A source's estate response cannot authorize disclosure of individual objects. */
-async function narrowProcessingItems(
-  req: AuthRequest,
-  processing: Extract<ProcessingStatus, { available: true }>,
-): Promise<ProcessingStatus> {
-  const ids = (kind: 'task' | 'report') => processing.items
-    .filter((item) => item.kind === kind && item.id.length === 36)
-    .map((item) => item.id);
-  const taskIds = scopesSatisfy(req.scopes, 'tasks:read') ? ids('task') : [];
-  const reportIds = scopesSatisfy(req.scopes, 'reports:read') ? ids('report') : [];
-  const readTasks = async () => {
-    const readable = await readableTaskIds(req, taskIds);
-    if (readable.size === 0) return new Map<string, string>();
-    const { rows } = await pool.query<{ id: string; title: string }>(
-      'SELECT id::text, title FROM tasks WHERE id = ANY($1::uuid[])',
-      [[...readable]],
-    );
-    return new Map(rows.map((task) => [task.id, task.title]));
-  };
-  const readReports = async () => {
-    if (reportIds.length === 0) return new Map<string, string>();
-    const { rows } = await pool.query<ReportVisibilityRow & { title: string }>(
-      'SELECT id::text, title, auto_promoted, source_task_id, source_outpost_visibility_tier FROM reports WHERE deleted_at IS NULL AND id = ANY($1::uuid[])',
-      [reportIds],
-    );
-    return new Map((await filterVisibleReports(req, rows)).map((report) => [report.id, report.title]));
-  };
-  const [tasks, reports] = await Promise.all([
-    readTasks().catch(() => new Map<string, string>()),
-    readReports().catch(() => new Map<string, string>()),
-  ]);
-  return {
-    ...processing,
-    items: processing.items.flatMap((item) => {
-      const title = item.kind === 'task' ? tasks.get(item.id) : item.kind === 'report' ? reports.get(item.id) : undefined;
-      return typeof title === 'string' ? [{ ...item, title }] : [];
-    }),
-    itemsTruncated: false,
+    items: [], itemsTruncated: false,
   };
 }
 
@@ -1436,7 +1364,7 @@ async function enrichGrowthAuthorNames(growth: KnowledgeGrowthSeries | null | un
 
 export async function readKnowledgeContentStatistics(
   req: AuthRequest,
-  input: { sourceId: string; audience: ContentStatisticsAudienceKind; growth?: KnowledgeGrowthFilterQuery; includeProcessingItems?: boolean },
+  input: { sourceId: string; audience: ContentStatisticsAudienceKind; growth?: KnowledgeGrowthFilterQuery },
   options: { issuer: string; callerGroupIds?: readonly string[]; trustAnchors?: string | string[] },
 ): Promise<ContentStatisticsResult> {
   const result = await pool.query(
@@ -1554,9 +1482,7 @@ export async function readKnowledgeContentStatistics(
       audience: 'estate',
       growth: growthReq,
       processing: true,
-      ...(input.includeProcessingItems &&
-        (scopesSatisfy(req.scopes, 'tasks:read') || scopesSatisfy(req.scopes, 'reports:read'))
-        ? { processing_board_items: true } : {}),
+
     };
   }
 
@@ -1594,11 +1520,6 @@ export async function readKnowledgeContentStatistics(
   });
 
   let dialed = await dialOnce(requestBody);
-  if (dialed.ok && dialed.status === 400 && requestBody.processing_board_items === true) {
-    const { processing_board_items: _droppedBoardItems, ...aggregateProcessing } = requestBody;
-    requestBody = aggregateProcessing;
-    dialed = await dialOnce(requestBody);
-  }
   // A source that predates the processing block refuses the unknown key with 400: ask again without it first.
   if (dialed.ok && dialed.status === 400 && requestBody.processing === true) {
     const { processing: _droppedProcessing, ...withoutProcessing } = requestBody;
@@ -1695,8 +1616,7 @@ export async function readKnowledgeContentStatistics(
     // Ask once more with the legacy v1 body so the kf-broker estate statistics stay intact;
     // keep the v2 answer if the legacy dial does not yield a valid broker answer.
     if (validated.native?.available === false && (isNativeStoreV3Answer(parsed) || isNativeStoreV2Answer(parsed)) && 'stats_version' in requestBody) {
-      const { stats_version: _droppedV2, growth: _droppedGrowth, processing: _droppedProcessing,
-        processing_board_items: _droppedBoardItems, ...legacyBody } = requestBody;
+      const { stats_version: _droppedV2, growth: _droppedGrowth, processing: _droppedProcessing, ...legacyBody } = requestBody;
       const legacy = await dialOnce(legacyBody);
       if (legacy.ok && legacy.status >= 200 && legacy.status < 300) {
         let legacyParsed: unknown = null;
@@ -1706,11 +1626,6 @@ export async function readKnowledgeContentStatistics(
           : validateEstateStatsResponse(legacyParsed);
         if (legacyValidated) validated = legacyValidated;
       }
-    }
-    if (validated.processing?.available) {
-      validated.processing = input.includeProcessingItems
-        ? await narrowProcessingItems(req, validated.processing)
-        : { ...validated.processing, items: [], itemsTruncated: false };
     }
     await enrichGrowthAuthorNames(validated.native?.growth);
     return {

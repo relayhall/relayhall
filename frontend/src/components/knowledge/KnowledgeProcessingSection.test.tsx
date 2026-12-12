@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import axe from 'axe-core';
 import { KnowledgeProcessingSection } from './KnowledgeProcessingSection';
-import { formatDuration, itemSearchState, progressRatio, type ProcessingStatus } from './knowledgeProcessing';
+import { formatDuration, progressRatio, type ProcessingStatus } from './knowledgeProcessing';
 import { authenticatedFetch } from '../../utils/auth';
 
 vi.mock('../../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
@@ -15,9 +15,6 @@ vi.mock('../../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 vi.setConfig({ testTimeout: 30_000 });
 
 const SOURCE = '10a45c32-2bce-46b6-9474-48fc0c8d5ba1';
-const REPORT = 'c18d9e38-d9e9-4c26-bc7b-8388b0770637';
-const TASK = '33007e73-93a7-4a46-a6bc-33261486dd50';
-const NOTE = 'ab'.repeat(16);
 
 const ok = (body: unknown) => ({ ok: true, status: 200, json: async () => body }) as Response;
 
@@ -45,13 +42,6 @@ function snapshot(over: Partial<Extract<ProcessingStatus, { available: true }>> 
         { category: 'relaybrain:note', items: 1, chunks: 1, vectors: 1 },
       ],
     },
-    items: [
-      { kind: 'report', id: REPORT, title: 'Board report', version: 1, updatedAt: '2026-12-11T11:24:27Z', chunks: 2, vectors: 2 },
-      { kind: 'task', id: 'aaee2e16-d4a1-48fb-8acc-7e6fca7483b6', title: 'Board task', version: 2, updatedAt: null, chunks: 3, vectors: 2 },
-      { kind: 'task', id: TASK, version: 2, updatedAt: '2026-12-11T11:24:26Z', chunks: 3, vectors: 2 },
-      { kind: 'note', id: NOTE, version: 1, updatedAt: '2026-12-10T21:56:57Z', chunks: 1, vectors: 1 },
-    ],
-    itemsTruncated: false,
     ...over,
   };
 }
@@ -78,24 +68,20 @@ describe('knowledgeProcessing helpers', () => {
     expect(progressRatio({ pending: 4, pipelines: [] })).toBe(0);
   });
 
-  test('an item is searchable only when every chunk has a vector', () => {
-    expect(itemSearchState({ kind: 'note', id: NOTE, version: 1, updatedAt: null, chunks: 2, vectors: 2 })).toBe('searchable');
-    expect(itemSearchState({ kind: 'note', id: NOTE, version: 1, updatedAt: null, chunks: 2, vectors: 1 })).toBe('keyword');
-    expect(itemSearchState({ kind: 'note', id: NOTE, version: 1, updatedAt: null, chunks: 0, vectors: 0 })).toBe('empty');
-  });
+
 });
 
 describe('KnowledgeProcessingSection', () => {
-  test('idle: a full bar, an empty queue, the inventory and titled board items', async () => {
-    const { container } = render(<MemoryRouter><KnowledgeProcessingSection sourceId={SOURCE} initial={snapshot()} /></MemoryRouter>);
+  test('idle: a full bar, an empty queue, and inventory without legacy item details', async () => {
+    const legacySnapshot = { ...snapshot(), items: [{ id: 'example-id', title: 'Legacy item preview' }] };
+    const { container } = render(<MemoryRouter><KnowledgeProcessingSection sourceId={SOURCE} initial={legacySnapshot} /></MemoryRouter>);
     expect(screen.getByRole('progressbar', { name: 'Processing progress' })).toHaveAttribute('aria-valuenow', '100');
     expect(screen.getByText('Queue empty, nothing running')).toBeInTheDocument();
     expect(screen.getByText('Nothing to wait for')).toBeInTheDocument();
     expect(screen.getByRole('rowheader', { name: 'Board reports' })).toBeInTheDocument();
-    expect(await screen.findByRole('link', { name: 'Board report' })).toHaveAttribute('href', `/reports/${REPORT}`);
-    expect(screen.queryByText(new RegExp(TASK.slice(0, 8)))).not.toBeInTheDocument();
-    expect(screen.queryByText(new RegExp(NOTE.slice(0, 8)))).not.toBeInTheDocument();
-    expect(screen.getByText('Keyword only')).toBeInTheDocument();
+    expect(screen.getByRole('rowheader', { name: 'Total' })).toBeInTheDocument();
+    expect(screen.queryByText('Legacy item preview')).not.toBeInTheDocument();
+    expect(screen.queryByRole('table', { name: 'Processed items' })).not.toBeInTheDocument();
     const results = await axe.run(container, { rules: { 'color-contrast': { enabled: false } } });
     expect(results.violations).toEqual([]);
   });
@@ -105,11 +91,10 @@ describe('KnowledgeProcessingSection', () => {
     const working = snapshot({
       state: 'working', pending: 5, etaSeconds: 30,
       pipelines: [pipeline('board', { queued: 4, running: 1, completedLastHour: 15, etaSeconds: 30 }), pipeline('notes'), pipeline('documents')],
-      items: [],
     });
     vi.mocked(authenticatedFetch).mockResolvedValue(ok({
       sourceId: SOURCE, sourceName: 'RelayBrain', audience: 'estate', supported: true,
-      broker: { reachable: false, asOf: null }, digestion: { available: true }, processing: snapshot({ items: [] }),
+      broker: { reachable: false, asOf: null }, digestion: { available: true }, processing: snapshot(),
     }));
     render(<MemoryRouter><KnowledgeProcessingSection sourceId={SOURCE} initial={working} /></MemoryRouter>);
     expect(screen.getByText('5 items in the queue')).toBeInTheDocument();
@@ -124,18 +109,18 @@ describe('KnowledgeProcessingSection', () => {
     expect(vi.mocked(authenticatedFetch).mock.calls[0][0]).toContain(`/knowledge-source-content-statistics/${SOURCE}`);
   });
 
-  test('retries after an unavailable refresh and clears stale rows on access loss', async () => {
+  test('retries after an unavailable refresh and clears inventory when access changes', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: false });
     vi.mocked(authenticatedFetch)
       .mockRejectedValueOnce(new Error('temporarily offline'))
       .mockResolvedValueOnce({ ok: false, status: 403, json: async () => ({}) } as Response);
     render(<MemoryRouter><KnowledgeProcessingSection sourceId={SOURCE} initial={snapshot()} /></MemoryRouter>);
-    expect(screen.getByRole('link', { name: 'Board report' })).toBeInTheDocument();
+    expect(screen.getByRole('rowheader', { name: 'Board reports' })).toBeInTheDocument();
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(screen.getByText('Status not updated recently')).toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: 'Board report' })).not.toBeInTheDocument();
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(screen.getByText('Processing status is unavailable for this source.')).toBeInTheDocument();
+    expect(screen.queryByRole('rowheader', { name: 'Board reports' })).not.toBeInTheDocument();
   });
 
   test('stale and unavailable snapshots say so', () => {
@@ -144,17 +129,5 @@ describe('KnowledgeProcessingSection', () => {
     unmount();
     render(<MemoryRouter><KnowledgeProcessingSection sourceId={SOURCE} initial={{ available: false, reason: 'missing' }} /></MemoryRouter>);
     expect(screen.getByText('The ingest worker has not reported its queue yet.')).toBeInTheDocument();
-  });
-
-  test('the type filter and the text filter narrow the list', async () => {
-    render(<MemoryRouter><KnowledgeProcessingSection sourceId={SOURCE} initial={snapshot()} /></MemoryRouter>);
-    await screen.findByRole('link', { name: 'Board report' });
-    fireEvent.change(screen.getByLabelText('Type'), { target: { value: 'task' } });
-    expect(screen.queryByRole('link', { name: 'Board report' })).not.toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Board task' })).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('Type'), { target: { value: 'all' } });
-    fireEvent.change(screen.getByLabelText('Filter'), { target: { value: 'report' } });
-    expect(screen.getByRole('link', { name: 'Board report' })).toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: 'Board task' })).not.toBeInTheDocument();
   });
 });

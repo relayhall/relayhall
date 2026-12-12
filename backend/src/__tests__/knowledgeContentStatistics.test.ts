@@ -16,8 +16,6 @@ import crypto from 'crypto';
 import express from 'express';
 import http from 'http';
 import { pool } from '../db/connection';
-import * as taskAnswer from '../middleware/taskAnswer';
-import * as ReportVisibility from '../services/ReportVisibility';
 import { callerGroupIds, listQueryableSources } from '../routes/knowledge';
 import { knowledgeSourceService } from '../services/KnowledgeSourceService';
 import { knowledgeContentStatisticsRouter } from '../routes/knowledgeContentStatistics';
@@ -401,7 +399,6 @@ describe('GET /knowledge-source-content-statistics/:id — audience & concealmen
       expect(JSON.parse(sent.body)).toEqual({
         protocol_version: 2, stats_version: 3, audience: 'estate',
         growth: { granularity: 'day', windowDays: 90 }, processing: true,
-        ...(caller === ROOT_SESSION ? { processing_board_items: true } : {}),
       });
     }
   });
@@ -1027,7 +1024,7 @@ describe('67d069c5 (Overview v2) — stats_version: 3 estate, own Q8 isolation, 
     });
   });
 
-  it('relays processing aggregates, withholds out-of-scope rows and isolates an invalid optional block', async () => {
+  it('keeps processing aggregate-only and isolates an invalid optional block', async () => {
     auth = ADMIN_SESSION;
     const processing = {
       available: true,
@@ -1058,59 +1055,31 @@ describe('67d069c5 (Overview v2) — stats_version: 3 estate, own Q8 isolation, 
     expect(res.status).toBe(200);
     expect(res.body.processing).toEqual({ ...processing, items: [] });
 
-    const expectedReport = processing.items[0];
-    const visibleTask = '71b00b77-eb72-4804-ad04-7caa770e1f92';
-    const hiddenTask = 'f6b49c73-8199-427e-8eb4-6514edafa94b';
-    const foreignNote = 'ab'.repeat(16);
-    const readTasks = jest.spyOn(taskAnswer, 'readableTaskIds').mockResolvedValue(new Set([visibleTask]));
-    const filterReports = jest.spyOn(ReportVisibility, 'filterVisibleReports').mockResolvedValue([
-      { id: expectedReport.id, title: 'Readable Report' },
-    ] as never);
-    const baselineQuery = query.getMockImplementation()!;
-    query.mockImplementation(async (sql: string, params: unknown[]) => {
-      if (sql.includes('SELECT id::text, title FROM tasks')) return { rows: [{ id: visibleTask, title: 'Readable Task' }] };
-      if (sql.includes('source_outpost_visibility_tier FROM reports')) return { rows: [{ id: expectedReport.id, title: 'Readable Report' }] };
-      return baselineQuery(sql, params);
-    });
-    auth = { ...ADMIN_SESSION, scopes: ['services:read', 'reports:read', 'tasks:read'] };
-    const withRows = { ...estate, processing: { ...processing, itemsTruncated: true, items: [
-      expectedReport,
-      { ...expectedReport, kind: 'task', id: visibleTask },
-      { ...expectedReport, kind: 'task', id: hiddenTask },
-      { ...expectedReport, kind: 'note', id: foreignNote },
-    ] } };
-    dial.mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify(withRows), peerAddress: '93.184.216.34' });
-    const visible = await request(`/knowledge-source-content-statistics/${RB_ID}`);
-    expect(visible.status).toBe(200);
-    expect(visible.body.processing.items.map((it: { id: string; title: string }) => [it.id, it.title])).toEqual([
-      [expectedReport.id, 'Readable Report'], [visibleTask, 'Readable Task'],
-    ]);
-    expect(visible.body.processing.itemsTruncated).toBe(false);
-    expect(JSON.parse(dial.mock.calls.at(-1)![0].body)).toMatchObject({ processing: true, processing_board_items: true });
-    expect(readTasks).toHaveBeenCalledWith(expect.anything(), [visibleTask, hiddenTask]);
-    dial.mockResolvedValueOnce({ ok: true, status: 400, headers: {}, body: '{}', peerAddress: '93.184.216.34' })
-      .mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify({
-        ...estate, processing: { ...processing, items: [] },
-      }), peerAddress: '93.184.216.34' });
-    const backwardsCompatible = await request(`/knowledge-source-content-statistics/${RB_ID}`);
-    expect(backwardsCompatible.body.processing.items).toEqual([]);
-    expect(JSON.parse(dial.mock.calls.at(-2)![0].body)).toMatchObject({ processing: true, processing_board_items: true });
-    const fallback = JSON.parse(dial.mock.calls.at(-1)![0].body);
-    expect(fallback.processing).toBe(true);
-    expect(fallback.processing_board_items).toBeUndefined();
-    readTasks.mockRestore();
-    filterReports.mockRestore();
+    auth = ROOT_SESSION;
+    const draftRef = processing.items[0].id;
+    dial.mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify({
+      ...estate, processing: { ...processing, itemsTruncated: true, items: [
+        { ...processing.items[0], title: 'Legacy preview row' },
+        { kind: 'note', id: 'ab'.repeat(16), version: 1 },
+      ] },
+    }), peerAddress: '93.184.216.34' });
+    const mixedVersion = await request(`/knowledge-source-content-statistics/${RB_ID}`);
+    expect(mixedVersion.status).toBe(200);
+    expect(mixedVersion.body.processing).toEqual({ ...processing, items: [], itemsTruncated: false });
+    expect(JSON.stringify(mixedVersion.body)).not.toContain(draftRef);
+    expect(JSON.parse(dial.mock.calls.at(-1)![0].body)).not.toHaveProperty('processing_board_items');
 
     const tampered = (change: (p: any) => void) => {
       const copy = structuredClone(estate) as any;
       change(copy.processing);
       return validateEstateStatsResponse(copy);
     };
-    expect(tampered((p) => { p.items[0].title = 'Secret plan'; })?.processing).toEqual({ available: false, reason: 'invalid' });
-    expect(tampered((p) => { p.items[0].id = 'not-an-id'; })?.processing).toEqual({ available: false, reason: 'invalid' });
+    expect(tampered((p) => { delete p.items; delete p.itemsTruncated; })?.processing)
+      .toEqual({ ...processing, items: [] });
+    expect(tampered((p) => { p.items = { unknownShape: 'legacy/file/path' }; })?.processing)
+      .toEqual({ ...processing, items: [] });
     expect(tampered((p) => { p.pipelines.reverse(); })?.processing).toEqual({ available: false, reason: 'invalid' });
     expect(tampered((p) => { p.pending = -1; })?.processing).toEqual({ available: false, reason: 'invalid' });
-    expect(tampered((p) => { p.items[0].id = '../../etc'; })?.processing).toEqual({ available: false, reason: 'invalid' });
     expect(validateProcessing({ available: false, reason: 'missing' })).toEqual({ available: false, reason: 'missing' });
     expect(tampered((p) => { p.inventory.byCategory[0].items = 1.5; })?.native).toBeDefined();
   });

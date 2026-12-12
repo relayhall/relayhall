@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AlertTriangle, ShieldAlert } from 'lucide-react';
 import {
   clearCustomCss,
@@ -18,8 +18,13 @@ interface AppearanceAdvancedTabProps {
   onStatus: (msg: string) => void;
 }
 
-function useAdvancedAssetText(url: string | null) {
+function useAdvancedAssetText(url: string | null, onError: (message: string | null) => void) {
   const [draft, setDraft] = useState<{ url: string | null; text: string | null } | null>(null);
+  const fileRead = useRef(0);
+  useLayoutEffect(() => {
+    // A selection belongs to the revision that was active when it started.
+    return () => { fileRead.current += 1; };
+  }, [url]);
   useEffect(() => {
     if (!url) return;
     let current = true;
@@ -35,7 +40,26 @@ function useAdvancedAssetText(url: string | null) {
     text: matching?.text ?? '',
     loading: url !== null && matching === null,
     failed: url !== null && matching?.text === null,
-    update: (text: string) => setDraft({ url, text }),
+    update: (text: string) => {
+      fileRead.current += 1;
+      setDraft({ url, text });
+    },
+    async loadFile(file?: File) {
+      if (!file) return;
+      const request = ++fileRead.current;
+      if (file.size > 64 * 1024) {
+        onError('Custom appearance files must be 64 KB or smaller.');
+        return;
+      }
+      try {
+        const text = await file.text();
+        if (fileRead.current !== request) return;
+        setDraft({ url, text });
+        onError(null);
+      } catch {
+        if (fileRead.current === request) onError('Could not read the selected appearance file.');
+      }
+    },
   };
 }
 
@@ -53,8 +77,8 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
   const customCssAsset = appearance.assets['custom-css'];
   const customJsAsset = appearance.assets['custom-js'];
   const customJsHostEnabled = appearance.customJsHostEnabled === true;
-  const css = useAdvancedAssetText(customCssAsset?.url ?? null);
-  const js = useAdvancedAssetText(customJsHostEnabled ? customJsAsset?.url ?? null : null);
+  const css = useAdvancedAssetText(customCssAsset?.url ?? null, onError);
+  const js = useAdvancedAssetText(customJsHostEnabled ? customJsAsset?.url ?? null : null, onError);
   const cssDisabled = busy || css.loading || css.failed;
   const jsDisabled = busy || js.loading || js.failed;
 
@@ -99,22 +123,6 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
     }
   };
 
-  const handleFileLoad = async (target: 'css' | 'js', file?: File) => {
-    if (!file) return;
-    if (file.size > 64 * 1024) {
-      onError('Custom appearance files must be 64 KB or smaller.');
-      return;
-    }
-    try {
-      const text = await file.text();
-      if (target === 'css') css.update(text);
-      else js.update(text);
-      onError(null);
-    } catch {
-      onError('Could not read the selected appearance file.');
-    }
-  };
-
   return (
     <div className="appearance-advanced-stack">
       <section className="appearance-card appearance-safe-banner" aria-labelledby="appearance-safe-mode-heading">
@@ -155,7 +163,7 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
         <div className="appearance-advanced-actions">
           <label className="appearance-upload">
             Load .css file
-            <input type="file" disabled={cssDisabled} accept=".css,text/css" onChange={(e) => { void handleFileLoad('css', e.target.files?.[0]); e.currentTarget.value = ''; }} />
+            <input type="file" disabled={cssDisabled} accept=".css,text/css" onChange={(e) => { void css.loadFile(e.target.files?.[0]); e.currentTarget.value = ''; }} />
           </label>
           {customCssAsset && (
             <button type="button" className="appearance-button appearance-button--secondary" disabled={busy} onClick={() => { void handleClear('css'); }}>
@@ -224,7 +232,7 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
             <div className="appearance-advanced-actions">
               <label className="appearance-upload">
                 <ShieldAlert size={16} aria-hidden="true" /> Load .js file
-                <input type="file" disabled={jsDisabled} accept=".js,application/javascript" onChange={(e) => { void handleFileLoad('js', e.target.files?.[0]); e.currentTarget.value = ''; }} />
+                <input type="file" disabled={jsDisabled} accept=".js,application/javascript" onChange={(e) => { void js.loadFile(e.target.files?.[0]); e.currentTarget.value = ''; }} />
               </label>
               {customJsAsset && (
                 <button type="button" className="appearance-button appearance-button--secondary" disabled={busy} onClick={() => { void handleClear('js'); }}>

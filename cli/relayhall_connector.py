@@ -2447,7 +2447,7 @@ def run_ring(rt, name, manifest, policy, moment, relay=None):
     try:
         with collector_module.exclusive(state_dir(rt, name) / ring_module.STATE_DIR / "ring.lock"):
             server, relay_note = start_relay(rt, name, manifest, relay)
-            watch = SettingsWatch(rt, name, (policy is not None, relay["port"] if relay else None))
+            watch = SettingsWatch(rt, name, daemon_settings_shape(policy, relay))
             try:
                 if policy is None:
                     return serve_relay_only(rt, name, manifest, moment, server, relay_note, watch)
@@ -2499,9 +2499,15 @@ def serve_relay_only(rt, name, manifest, moment, server, relay_note, watch):
     return code
 
 
+def daemon_settings_shape(policy, relay):
+    """Settings that require daemon turnover. Per-consent secrets are checked by the running relay."""
+    ring_enabled = policy is not None and bool(policy["enabled"])
+    relay_shape = (relay["port"], relay.get("allSignals", False)) if relay else None
+    return ring_enabled, relay_shape
+
+
 def daemon_shape(rt, name):
-    """(ring on, relay port or None): what `connector run` would start now. A damaged ring.json or relay record
-    counts as off, exactly as cmd_run treats it. A new path secret alone is not a change: the relay re-reads it."""
+    """Reload the normalized settings for the daemon. Invalid records count as off."""
     try:
         policy = ring_module.load_policy(state_dir(rt, name))
     except ring_module.RingError:
@@ -2510,12 +2516,12 @@ def daemon_shape(rt, name):
         relay = relay_module.relay_settings(load_manifest(rt, name))
     except (relay_module.RelayError, ConnectorError):
         relay = None
-    return (policy is not None and bool(policy["enabled"]), relay["port"] if relay else None)
+    return daemon_settings_shape(policy, relay)
 
 
 class SettingsWatch:
     """Review B1: the per-user task ignores a start while a daemon holds the lock, so a running daemon must follow a
-    later `telemetry on|off`, a port change or a ring enable itself. Every `settings_poll_seconds` it compares what
+    later `telemetry on|off`, a port or signal-mode change, or a ring enable itself. Every `settings_poll_seconds` it compares what
     `connector run` would start now with what it started; on a difference it stops cleanly (a ring only once no run
     is in progress), and the task's next start, within five minutes, starts it again in the new shape."""
 

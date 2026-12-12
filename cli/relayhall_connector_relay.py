@@ -74,6 +74,11 @@ SIGNALS = {
 PROTOBUF = "application/x-protobuf"
 JSON_TYPE = "application/json"
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
+MAX_FRAMING_LINE_BYTES = 1024
+MAX_TRAILER_BYTES = 8192
+CHUNK_LINE = re.compile(rb"[0-9A-Fa-f]{1,16}(?:;[\t\x20-\x7e]+)?")
+TRAILER_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[\t\x20-\x7e]*")
+BODY_LENGTH = re.compile(r"[0-9]{1,20}")
 MAX_FORWARD_BYTES = 1024 * 1024
 MAX_FORWARD_RECORDS = 1000
 QUEUE_MAX_BYTES = 8 * 1024 * 1024
@@ -296,11 +301,12 @@ def safe_vscode_export(body, signal):
 
 
 class _Export:
-    __slots__ = ("encoding", "body", "document", "records", "signal")
+    __slots__ = ("encoding", "body", "document", "records", "signal", "consent_digest")
 
-    def __init__(self, encoding, body, signal):
+    def __init__(self, encoding, body, signal, consent_digest):
         self.encoding, self.body, self.document, self.records = encoding, body, None, None
         self.signal = signal
+        self.consent_digest = consent_digest
         if signal == SIGNAL_PATH and encoding == JSON_TYPE:
             try:
                 document = json.loads(body.decode("utf-8"))
@@ -386,13 +392,13 @@ class Relay:
         self._write_state()
 
     # ── taking an export ──────────────────────────────────────────────
-    def accept(self, encoding, body, signal=None):
+    def accept(self, encoding, body, signal=None, consent_digest=None):
         """Queue one export. False when the bounded queue is full (the harness is told to retry)."""
         with self.lock:
             if self.queued_bytes + len(body) > QUEUE_MAX_BYTES:
                 self._refused("QUEUE_FULL")
                 return False
-            self.queue.append(_Export(encoding, body, signal or self.signal_path))
+            self.queue.append(_Export(encoding, body, signal or self.signal_path, consent_digest if self.vscode else None))
             self.queued_bytes += len(body)
             self.counts["received"] += 1
             return True
@@ -412,6 +418,7 @@ class Relay:
             if first.document is not None:
                 size, records = len(first.body), first.records
                 while self.queue and self.queue[0].document is not None and self.queue[0].signal == first.signal \
+                        and self.queue[0].consent_digest == first.consent_digest \
                         and size + len(self.queue[0].body) <= MAX_FORWARD_BYTES \
                         and records + self.queue[0].records <= MAX_FORWARD_RECORDS:
                     item = self.queue.pop(0)
@@ -419,10 +426,10 @@ class Relay:
                     size, records = size + len(item.body), records + item.records
             self.queued_bytes -= sum(len(item.body) for item in batch)
         if len(batch) == 1:
-            return first.encoding, first.body, 1, first.records, first.signal
+            return first.encoding, first.body, 1, first.records, first.signal, first.consent_digest
         joined = {"resourceLogs": [resource for item in batch for resource in item.document["resourceLogs"]]}
         return (JSON_TYPE, json.dumps(joined, separators=(",", ":")).encode("utf-8"), len(batch),
-                sum(item.records for item in batch), first.signal)
+                sum(item.records for item in batch), first.signal, first.consent_digest)
 
     def _post(self, encoding, body, signal):
         """(status, answer, Retry-After seconds) for one board call; status None when the board was not reached."""
@@ -471,12 +478,14 @@ class Relay:
         batch = self._take()
         if batch is None:
             return False
-        encoding, body, exports, records, signal = batch
+        encoding, body, exports, records, signal, consent_digest = batch
         tries = waits = 0
         while True:
-            if self.vscode and not self.digest_source():
-                self._drop("RELAY_DISABLED", exports)
-                break
+            if self.vscode:
+                current_digest = self.digest_source()
+                if not current_digest or not consent_digest or not hmac.compare_digest(current_digest, consent_digest):
+                    self._drop("RELAY_DISABLED" if not current_digest else "CONSENT_CHANGED", exports)
+                    break
             status, answer, retry_after = self._post(encoding, body, signal)
             if status is not None and 200 <= status < 300:
                 self.counts["forwarded"] += exports
@@ -587,31 +596,65 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = do_GET
 
+    def _read_framing_line(self):
+        line = self.rfile.readline(MAX_FRAMING_LINE_BYTES + 1)
+        if len(line) > MAX_FRAMING_LINE_BYTES or not line.endswith(b"\r\n"):
+            raise RelayError("MALFORMED_REQUEST_BODY")
+        return line[:-2]
+
+    def _read_exact(self, size):
+        data = self.rfile.read(size)
+        if len(data) != size:
+            raise RelayError("MALFORMED_REQUEST_BODY")
+        return data
+
+    def _read_trailers(self):
+        remaining = MAX_TRAILER_BYTES
+        while True:
+            line = self._read_framing_line()
+            remaining -= len(line) + 2
+            if remaining < 0:
+                raise RelayError("REQUEST_TOO_LARGE")
+            if not line:
+                return
+            if not TRAILER_LINE.fullmatch(line):
+                raise RelayError("MALFORMED_REQUEST_BODY")
+
+    def _read_chunked_body(self):
+        body = bytearray()
+        while True:
+            line = self._read_framing_line()
+            if not CHUNK_LINE.fullmatch(line):
+                raise RelayError("MALFORMED_REQUEST_BODY")
+            size = int(line.split(b";", 1)[0], 16)
+            if not size:
+                self._read_trailers()
+                return bytes(body)
+            if size > MAX_REQUEST_BYTES - len(body):
+                raise RelayError("REQUEST_TOO_LARGE")
+            body.extend(self._read_exact(size))
+            if self._read_exact(2) != b"\r\n":
+                raise RelayError("MALFORMED_REQUEST_BODY")
+
     def _read_body(self):
-        """The request body, at most MAX_REQUEST_BYTES (Content-Length or chunked); None when it is over the limit
-        or malformed."""
-        if (self.headers.get("Transfer-Encoding") or "").strip().lower() == "chunked":
-            body = bytearray()
-            while True:
-                line = self.rfile.readline(64)
-                try:
-                    size = int(line.split(b";", 1)[0].strip(), 16)
-                except ValueError:
-                    return None
-                if size == 0:
-                    self.rfile.readline(64)
-                    return bytes(body)
-                if len(body) + size > MAX_REQUEST_BYTES:
-                    return None
-                body += self.rfile.read(size)
-                self.rfile.readline(64)
-        length = self.headers.get("Content-Length")
-        if length is None or not length.strip().isdigit():
-            return None
-        length = int(length)
-        if length > MAX_REQUEST_BYTES:
-            return None
-        return self.rfile.read(length)
+        """Read a single, unambiguous body bounded before every payload read."""
+        encodings = self.headers.get_all("Transfer-Encoding") or []
+        lengths = self.headers.get_all("Content-Length") or []
+        if encodings:
+            if lengths or len(encodings) != 1 or encodings[0].strip().lower() != "chunked":
+                raise RelayError("MALFORMED_REQUEST_BODY")
+            return self._read_chunked_body()
+        if len(lengths) != 1 or not BODY_LENGTH.fullmatch(lengths[0].strip()):
+            raise RelayError("MALFORMED_REQUEST_BODY")
+        size = int(lengths[0].strip())
+        if size > MAX_REQUEST_BYTES:
+            raise RelayError("REQUEST_TOO_LARGE")
+        return self._read_exact(size)
+
+    def _refuse_body(self, code):
+        self.owner._refused(code)
+        self.close_connection = True
+        return self._empty(413 if code == "REQUEST_TOO_LARGE" else 400)
 
     def do_POST(self):
         relay = self.owner
@@ -631,11 +674,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             relay._refused("UNSUPPORTED_ENCODING")
             self.close_connection = True
             return self._empty(415)
-        body = self._read_body()
-        if body is None:
-            relay._refused("REQUEST_TOO_LARGE")
-            self.close_connection = True
-            return self._empty(413)
+        try:
+            body = self._read_body()
+        except RelayError as error:
+            return self._refuse_body(error.code)
         if relay.redact and signal != METRICS_PATH:
             if encoding != JSON_TYPE:
                 relay._refused("UNSUPPORTED_MEDIA_TYPE")
@@ -645,7 +687,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             except (UnicodeError, ValueError, TypeError, RecursionError):
                 relay._refused("MALFORMED_OTLP_EXPORT")
                 return self._empty(400)
-        if not relay.accept(encoding, body, signal):
+        if len(body) > MAX_REQUEST_BYTES:
+            return self._refuse_body("REQUEST_TOO_LARGE")
+        if not relay.accept(encoding, body, signal, consent_digest=digest):
             return self._empty(503, {"Retry-After": QUEUE_FULL_RETRY_AFTER})
         # The empty OTLP success: `{}` in JSON, the empty message in protobuf.
         data = b"{}" if encoding == JSON_TYPE else b""

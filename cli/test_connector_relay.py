@@ -28,6 +28,7 @@ import re
 import socket
 import threading
 import time
+from email.message import Message
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -1235,3 +1236,91 @@ def test_pair_stdin_trust_confirmation_uses_the_terminal_and_precedes_exchange(m
         connector.confirm_install_trust(runtime, "https://board.example", "instance",
                                         assume_yes=False, from_terminal=True)
     assert runtime.stdin.tell() == 0
+
+
+
+def test_vscode_daemon_watch_follows_mode_changes_on_the_existing_port(tmp_path, board):
+    board.setup = vscode_setup()
+    rt = installed(tmp_path, board, harness="vscode")
+    rt.settings_poll_seconds = 0.02
+    assert run_verb(rt, ["telemetry", "on"]) == 0, output(rt)
+    original_port = manifest(rt)["relay"]["port"]
+    for flags in (["--all-signals"], []):
+        started = connector.daemon_settings_shape(None, relay_module.relay_settings(manifest(rt)))
+        assert started == connector.daemon_shape(rt, HANDLE)
+        stopped = threading.Event()
+        watch = connector.SettingsWatch(rt, HANDLE, started)
+        watch.follow(stopped.set)
+        try:
+            assert run_verb(rt, ["telemetry", "on", *flags]) == 0, output(rt)
+            assert manifest(rt)["relay"]["port"] == original_port
+            assert stopped.wait(2)
+            assert connector.daemon_shape(rt, HANDLE) == (False, (original_port, bool(flags)))
+        finally:
+            watch.close()
+
+
+def test_vscode_queue_does_not_forward_across_an_off_on_transition(tmp_path, board):
+    board.setup = vscode_setup()
+    rt = installed(tmp_path, board, harness="vscode")
+    assert run_verb(rt, ["telemetry", "on"]) == 0, output(rt)
+    port = manifest(rt)["relay"]["port"]
+    relay = rt.relay(HANDLE, manifest(rt), relay_module.relay_settings(manifest(rt)))
+    relay.start()
+    try:
+        def metrics_path():
+            bare = json.loads(vscode_settings(rt).read_text())[relay_module.VSCODE_ENDPOINT]
+            return "/" + bare.rsplit("/", 1)[-1] + "/v1/metrics"
+
+        assert post(port, metrics_path(), b'{"resourceMetrics":[]}')[0] == 200
+        assert run_verb(rt, ["telemetry", "off"]) == 0, output(rt)
+        assert run_verb(rt, ["telemetry", "on"]) == 0, output(rt)
+        assert manifest(rt)["relay"]["port"] == port
+        assert post(port, metrics_path(), b'{"resourceMetrics":[]}')[0] == 200
+
+        assert relay.forward_once() and not board.otlp
+        assert relay.counts["dropped"]["CONSENT_CHANGED"] == 1
+        assert relay.forward_once() and len(board.otlp) == 1
+    finally:
+        relay.stop()
+
+
+def test_body_reader_bounds_fixed_and_chunked_framing(monkeypatch):
+    monkeypatch.setattr(relay_module, "MAX_REQUEST_BYTES", 8)
+
+    def read(headers, data):
+        handler = object.__new__(relay_module._Handler)
+        handler.headers = Message()
+        for name, value in headers:
+            handler.headers[name] = value
+        handler.rfile = io.BytesIO(data)
+        return handler._read_body()
+
+    fixed = [("Content-Length", "8")]
+    chunked = [("Transfer-Encoding", "chunked")]
+    assert read(fixed, b"abcdefgh") == b"abcdefgh"
+    assert read(chunked, b"4\r\nabcd\r\n4\r\nefgh\r\n0\r\nX-Trace: test\r\n\r\n") == b"abcdefgh"
+    with pytest.raises(relay_module.RelayError, match="REQUEST_TOO_LARGE"):
+        read([("Content-Length", "9")], b"")
+    with pytest.raises(relay_module.RelayError, match="REQUEST_TOO_LARGE"):
+        read(chunked, b"9\r\n")
+    with pytest.raises(relay_module.RelayError, match="MALFORMED_REQUEST_BODY"):
+        read(fixed, b"partial")
+    with pytest.raises(relay_module.RelayError, match="MALFORMED_REQUEST_BODY"):
+        read(chunked, b"2\r\nab\r\n0\r\n")
+
+
+def test_vscode_projected_body_uses_the_same_request_limit(tmp_path, board, monkeypatch):
+    monkeypatch.setattr(relay_module, "MAX_REQUEST_BYTES", 64)
+    monkeypatch.setattr(relay_module, "safe_vscode_export", lambda *_: b"{}" + b" " * 62)
+    relay = make_relay(board, tmp_path, metrics=True, all_signals=True).start()
+    try:
+        path = f"/{SECRET}/v1/traces"
+        raw = b'{"resourceSpans":[]}'
+        assert post(relay.port, path, raw)[0] == 200
+        assert relay.counts["received"] == 1
+        monkeypatch.setattr(relay_module, "safe_vscode_export", lambda *_: b" " * 65)
+        assert post(relay.port, path, raw)[0] == 413
+        assert relay.counts["received"] == 1
+    finally:
+        relay.stop()
