@@ -239,7 +239,6 @@ export interface AllSourcesContentStatisticsData {
     boardSkills: number;
     externalNotes: number | null;
     externalDocuments: number | null;
-    externalMirrored?: number;
     boardSearchCoverage: {
       engine: 'pg_trgm';
       extensionInstalled: boolean;

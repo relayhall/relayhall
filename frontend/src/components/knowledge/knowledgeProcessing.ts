@@ -3,14 +3,8 @@
  * the inventory by category and the newest processed items (estate view only, opt-in
  * `processing` block of `GET /api/knowledge-source-content-statistics/:id`).
  *
- * Titles never come from the source: the block carries item kinds and ids only. Reports and
- * Tasks are named from RelayHall's own caller-scoped lists, so a row shows a title only when
- * the viewer may read that Report or Task here.
+ * RelayHall includes only Board items the caller may read and looks up their titles locally.
  */
-import { authenticatedFetch } from '../../utils/auth';
-
-const API = import.meta.env.VITE_API_BASE_URL || '/api';
-
 export interface ProcessingPipeline {
   name: 'board' | 'notes' | 'documents';
   queued: number;
@@ -31,6 +25,7 @@ export interface ProcessingItem {
   updatedAt: string | null;
   chunks: number;
   vectors: number;
+  title?: string;
 }
 
 export type ProcessingStatus =
@@ -107,27 +102,4 @@ export function progressRatio(processing: { pending: number; pipelines: Processi
 export function itemSearchState(item: ProcessingItem): 'searchable' | 'keyword' | 'empty' {
   if (item.chunks <= 0) return 'empty';
   return item.vectors >= item.chunks ? 'searchable' : 'keyword';
-}
-
-/** Titles of the Reports and Tasks the viewer may read, by id (RelayHall's own lists). */
-export async function loadBoardTitles(): Promise<Map<string, string>> {
-  const titles = new Map<string, string>();
-  const read = async (path: string, key: 'reports' | 'tasks') => {
-    try {
-      const response = await authenticatedFetch(`${API}${path}`);
-      if (!response.ok) return;
-      const body = (await response.json()) as Record<string, unknown> | null;
-      const rows = body && Array.isArray(body[key]) ? (body[key] as unknown[]) : [];
-      for (const row of rows) {
-        if (row && typeof row === 'object') {
-          const r = row as Record<string, unknown>;
-          if (typeof r.id === 'string' && typeof r.title === 'string') titles.set(r.id, r.title);
-        }
-      }
-    } catch {
-      // A list that cannot be read leaves its rows untitled; the table still shows them.
-    }
-  };
-  await Promise.all([read('/reports?limit=100', 'reports'), read('/tasks?limit=100', 'tasks')]);
-  return titles;
 }

@@ -517,6 +517,21 @@ export class ConnectorClientDistributionService {
         verificationNote: item.verificationNote,
       }));
 
+    // A discovered but unverified bundle has its own verificationNote. Missing
+    // bundles are scoped to the requested platform(s), independent of signing.
+    const missingBundlePlatforms = candidates.filter((p) => !platforms.some((item) => item.platform === p));
+    const messages = [
+      keyState.configured
+        ? 'Instance distribution signing key is configured.'
+        : keyState.invalid
+          ? 'RELAYHALL_CONNECTOR_SIGNING_KEY is invalid. No clients can be served.'
+          : 'No signing key is set (RELAYHALL_CONNECTOR_SIGNING_KEY). No clients can be served.',
+    ];
+    if (!pubInfo.configured) messages.push('The publisher verification key is missing or invalid.');
+    if (missingBundlePlatforms.length > 0) {
+      messages.push(`Missing or incomplete client bundles for ${missingBundlePlatforms.join(', ')}.`);
+    }
+
     return {
       success: true,
       configured: keyState.configured,
@@ -525,11 +540,8 @@ export class ConnectorClientDistributionService {
         : keyState.invalid
           ? 'signing key is invalid'
           : 'no signing key is set',
-      message: keyState.configured
-        ? 'Instance distribution signing key is loaded from environment memory.'
-        : keyState.invalid
-          ? 'RELAYHALL_CONNECTOR_SIGNING_KEY is invalid; no client artefacts are served.'
-          : 'No signing key is set (RELAYHALL_CONNECTOR_SIGNING_KEY). The board serves no client until configured.',
+      message: messages.join(' '),
+      missingBundlePlatforms,
       trustMode: 'publisher' as const,
       instanceKeyFingerprint: keyState.fingerprint,
       instancePublicKeyBase64: keyState.publicKeySpkiBase64,

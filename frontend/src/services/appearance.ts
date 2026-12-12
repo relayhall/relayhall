@@ -224,8 +224,8 @@ export async function clearCustomCss(): Promise<{ appearance: AppearanceView }> 
 
 /** The stored text of the active Custom CSS or JS, so the Advanced editors open on what is live. */
 export async function loadAdvancedAssetText(url: string): Promise<string | null> {
-  if (!url.startsWith('/api/appearance/assets/')) return null;
-  const response = await authenticatedFetch(url, { cache: 'no-store' });
+  if (!/^\/api\/appearance\/assets\/custom-(?:css|js)\/[a-f0-9]{64}$/.test(url)) return null;
+  const response = await authenticatedFetch(url, { cache: 'no-store', redirect: 'error' });
   return response.ok ? response.text() : null;
 }
 

@@ -107,6 +107,8 @@ export function otlpStatusBody(
 export function otlpRejectionSummary(rejectedBy: Record<string, number>): string {
   return Object.entries(rejectedBy)
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .map(([code, count]) => `${count} ${code}`)
+    .map(([code, count]) => code === 'OTLP_TEMPORALITY_NOT_TRANSLATED'
+      ? `${count} ${code} (send gen_ai.client.token.usage as DELTA)`
+      : `${count} ${code}`)
     .join('; ');
 }

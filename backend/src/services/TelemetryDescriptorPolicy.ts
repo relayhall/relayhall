@@ -152,26 +152,3 @@ export function productIsDeclared(policy: TelemetryDescriptorPolicy, product: st
   if (!policy.products || policy.products.length === 0) return false;
   return policy.products.includes(product);
 }
-
-/**
- * The `service.name` a harness's own OTLP exporter uses, mapped to the product
- * the Connect your agent wizard declares for that harness. VS Code's Copilot
- * runtimes export as `github-copilot` (agent host) or `copilot-chat`
- * (extension); the VS Code connector declares `vscode`.
- */
-export const OTLP_PRODUCT_ALIASES: Readonly<Record<string, string>> = {
-  'github-copilot': 'vscode',
-  'copilot-chat': 'vscode',
-};
-
-/**
- * The declared product an OTLP record reports as, or null. A product the
- * descriptor declares is taken as it is; an alias counts only when the
- * descriptor declares the product it maps to, so the allowlist is never widened.
- */
-export function resolveDeclaredProduct(policy: TelemetryDescriptorPolicy, product: string | null): string | null {
-  if (!product) return null;
-  if (productIsDeclared(policy, product)) return product;
-  const canonical = OTLP_PRODUCT_ALIASES[product];
-  return canonical !== undefined && productIsDeclared(policy, canonical) ? canonical : null;
-}

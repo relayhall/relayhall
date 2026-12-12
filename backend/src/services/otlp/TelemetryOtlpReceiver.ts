@@ -31,7 +31,7 @@
 import type { TelemetryPrincipalBinding } from '../../types/TelemetryEnvelope';
 import { telemetryEnvelopeStore, type TelemetryEnvelopeStore } from '../TelemetryEnvelopeStore';
 import { telemetryQuarantineService, type TelemetryQuarantineService } from '../TelemetryQuarantineService';
-import { resolveDeclaredProduct, type TelemetryDescriptorPolicy } from '../TelemetryDescriptorPolicy';
+import { productIsDeclared, type TelemetryDescriptorPolicy } from '../TelemetryDescriptorPolicy';
 import { logCaughtWarning } from '../../utils/secretSafeLog';
 import type { OtlpDecodedExport } from '../../utils/otlp/otlpDecode';
 import {
@@ -92,8 +92,8 @@ export class TelemetryOtlpReceiver {
     };
 
     for (const item of decoded.items) {
-      const product = resolveDeclaredProduct(descriptor, otlpProductOf(item));
-      if (!product) {
+      const product = otlpProductOf(item);
+      if (!product || !productIsDeclared(descriptor, product)) {
         // Not quarantined: the record may be perfectly well formed, and it is
         // the deployment's own declaration that refused it (§5.2).
         reject('OTLP_PRODUCT_NOT_DECLARED');

@@ -198,10 +198,6 @@ export interface ComposePairingBootstrapPromptInput {
   instanceKeyFingerprint: string;
   pairingCode: string;
   connectorName?: string;
-  /**
-   * The signer of the client the board serves for this platform. The installer asks to confirm its trust root on
-   * stdin, which carries the pairing code, so the prompt names it and confirms it (--trust-root, --yes).
-   */
   trustRoot?: 'publisher' | 'instance';
 }
 
@@ -291,13 +287,19 @@ export function composePairingBootstrapPrompt(input: ComposePairingBootstrapProm
   const origin = assertValidBoardOrigin(input.origin);
   const downloadUrl = `${origin}/connectors/client/${input.platform}/${input.archiveFilename}`;
   const nameFlag = input.connectorName ? ` --name "${input.connectorName}"` : '';
-  const installArgs = `connector install --harness ${input.harness} --board ${origin} --pair-stdin --instance-key ${input.instanceKeyFingerprint}${input.trustRoot ? ` --trust-root ${input.trustRoot} --yes` : ''}${nameFlag}`;
+  const trustFlags = input.trustRoot === 'instance'
+    ? " --trust-root instance --instance-public-key '<verified-instance-key>'"
+    : input.trustRoot === 'publisher' ? ' --trust-root publisher' : '';
+  const installArgs = `connector install --harness ${input.harness} --board ${origin} --pair-stdin --instance-key ${input.instanceKeyFingerprint}${trustFlags}${nameFlag}`;
   const isWindows = input.platform.startsWith('windows');
   const isMac = input.platform.startsWith('darwin');
 
-  const downloadStep = isWindows
-    ? `Download the RelayHall client from ${downloadUrl}, verify its SHA-256 checksum with Get-FileHash -Algorithm SHA256 equals ${input.archiveSha256}, and extract it with Expand-Archive into a folder.`
-    : `Download the RelayHall client from ${downloadUrl}, verify its SHA-256 checksum with ${isMac ? 'shasum -a 256' : 'sha256sum'} equals ${input.archiveSha256}, and extract the archive into a folder.`;
+  const hashTool = isWindows ? 'Get-FileHash -Algorithm SHA256' : isMac ? 'shasum -a 256' : 'sha256sum';
+  const verification = input.harness === 'vscode' || input.trustRoot
+    ? `. Before extraction or execution, fetch ${origin}/connectors/client/served-set without redirects. Require this board, a current validity window and the exact ${input.platform} archive name and SHA-256 above. Verify the Ed25519 signature (signature.signatureBase64) with instancePublicKeyBase64 (DER SPKI), pinning SHA-256 of its raw 32-byte key to ${input.instanceKeyFingerprint}. Signable bytes are UTF-8 relayhall-served-set/v1 followed by LF and compact recursively key-sorted JSON without the top-level signature. Stop on any mismatch or failed check. Then extract`
+    : ', and extract';
+  const downloadStep = `Download the RelayHall client from ${downloadUrl}, verify its SHA-256 checksum with ${hashTool} equals ${input.archiveSha256}${verification}`
+    + (isWindows ? ' it with Expand-Archive into a folder.' : ' the archive into a folder.');
 
   const runCmd = isWindows
     ? `'${input.pairingCode}' | & '<folder>\\relayhall.cmd' ${installArgs}`
@@ -312,9 +314,11 @@ export function composePairingBootstrapPrompt(input: ComposePairingBootstrapProm
     CONNECTOR_READ_BOUNDARY,
     `1. ${downloadStep}`,
     `2. Before installing, run: ${statusCmd}. If it lists a connector with harness ${input.harness} and board ${origin}, stop here, change nothing, and ask me what to do.`,
+    ...(input.trustRoot ? [`Review and confirm the verified signing trust root in an interactive terminal before exchange. If this terminal cannot prompt, stop and ask me to run the command in my terminal. Replace <verified-instance-key> with the verified served-set public key for an instance-signed client.`] : []),
     `3. Run (piping the pairing code via stdin only, never as a command argument): ${runCmd}`,
     `4. ${PAIRING_PERSON_APPROVES}`,
     `5. Confirm setup with: relayhall connector check`,
+    ...(input.harness === 'vscode' ? [`For VS Code, read GET ${origin}/api/connectors/setup locally with the connector credential. Never put a bearer in OTEL_EXPORTER_OTLP_HEADERS. Only if reporting.allowed and telemetrySetup permit the loopback relay, ask me before enabling metrics. For the Copilot extension in the default Windows VS Code profile, with consent and the verified client, run relayhall connector telemetry on --name <installed-name>, restart VS Code with OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta and check relayhall connector telemetry status --name <installed-name> after a Copilot interaction. On other profiles or without this client, use only a trusted local relay with protected credential storage or leave export off and report the missing relay. Distinguish presence from confirmed metrics.`] : []),
     `6. Open the "${MCP_SERVER_ALIAS}" MCP server, call relayhall_brief_compile with {"session": true}, and give me a compact readiness matrix with real ids and any remaining gaps.`,
     `Do not arm or claim unrelated work.`,
   ].join('\n');

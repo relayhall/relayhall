@@ -38,10 +38,11 @@ class L5Board(StubBoard):
                     "connectorPrincipalId": PRINCIPAL_ID,
                     "serviceId": "svc-1",
                     "status": "published",
-                    "telemetryTier": "full" if self.reporting_allowed else "none",
+                    "telemetryTier": ("full" if self.reporting_default_on else "presence") if self.reporting_allowed else "none",
                     "decisionWakeEnabled": True,
                     "reporting": {
-                        "mode": "on_by_default" if self.reporting_allowed else "disabled_by_policy",
+                        "mode": ("on_by_default" if self.reporting_default_on else "off_by_default")
+                        if self.reporting_allowed else "disabled_by_policy",
                         "allowed": self.reporting_allowed,
                         "defaultOn": self.reporting_default_on and self.reporting_allowed,
                         "products": ["claude-code"],

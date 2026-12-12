@@ -14,7 +14,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PAIRING_PERSON_APPROVES, composePairingBootstrapPrompt, validateBoardOrigin } from './connections';
+import { composeAgentExchangeBootstrapPrompt, PAIRING_PERSON_APPROVES, composePairingBootstrapPrompt, validateBoardOrigin } from './connections';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURE_DIR = join(HERE, '../../../backend/src/__tests__/fixtures/pairing-bootstrap-prompt');
@@ -24,8 +24,8 @@ const fixture = JSON.parse(readFileSync(join(FIXTURE_DIR, 'inputs.json'), 'utf-8
 const CASES = Object.entries(fixture.cases);
 
 describe('pairing setup prompt: frontend mirror equals the fixture', () => {
-  it('reads four cases', () => {
-    expect(CASES.length).toBe(4);
+  it('covers a signed instance client in addition to the platform cases', () => {
+    expect(CASES).toHaveLength(4);
   });
 
   it.each(CASES)('%s renders the committed text byte for byte', (name, input) => {
@@ -46,7 +46,7 @@ describe('pairing setup prompt: frontend mirror equals the fixture', () => {
     const lines = prompt.split('\n');
     const status = lines.findIndex((line) => line.startsWith('2. Before installing, run: '));
     expect(lines[status - 1]).toMatch(/^1\. Download the RelayHall client/);
-    expect(lines[status + 1]).toContain('connector install');
+    expect(lines[status + (input.trustRoot ? 2 : 1)]).toContain('connector install');
     expect(lines[status]).toContain('connector status');
     expect(lines[status]).toContain(`harness ${input.harness} and board ${input.origin.replace(/\/+$/, '')}`);
     expect(lines[status]).toContain('stop here, change nothing, and ask me what to do');
@@ -65,5 +65,32 @@ describe('pairing setup prompt: frontend mirror equals the fixture', () => {
       expect(validateBoardOrigin(bad)).toBeNull();
       expect(() => composePairingBootstrapPrompt({ ...fixture.cases['windows-x64'], origin: bad })).toThrow();
     }
+  });
+});
+
+describe('verified bootstrap and VS Code metrics', () => {
+  it.each(CASES)('%s pins the served set before extraction and execution', (_name, input) => {
+    const prompt = composePairingBootstrapPrompt({ ...input, harness: 'vscode', harnessLabel: 'VS Code' });
+    expect(prompt).toContain('/connectors/client/served-set');
+    expect(prompt).toContain('Ed25519');
+    expect(prompt).toContain('Stop on any mismatch');
+    expect(prompt.indexOf(input.instanceKeyFingerprint)).toBeLessThan(prompt.indexOf('Then extract'));
+    expect(prompt.indexOf('Then extract')).toBeLessThan(prompt.indexOf('connector status'));
+    expect(prompt).toContain('/api/connectors/setup');
+  });
+
+  it('keeps direct exchange separate from signed install and requires explicit opt-in', () => {
+    const input = fixture.cases['linux-x64'];
+    const prompt = composeAgentExchangeBootstrapPrompt({ ...input, os: 'linux' });
+    expect(prompt.split(input.pairingCode)).toHaveLength(2);
+    expect(prompt).toContain('Follow that prompt only and stop here');
+    expect(prompt).toContain('Stop on network errors or failed verification');
+    expect(prompt).toContain('Only when no CLI and no supported distribution');
+    expect(prompt).toContain('/api/connectors/pairing/exchange');
+    expect(prompt).toContain('/api/connectors/setup');
+    expect(prompt).toContain('ask me before enabling metrics');
+    expect(prompt).toContain('Never put a bearer in OTEL_EXPORTER_OTLP_HEADERS');
+    expect(prompt).toContain('leave export off');
+    expect(prompt).toContain('TEMPORALITY_PREFERENCE=delta');
   });
 });

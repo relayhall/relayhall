@@ -77,21 +77,27 @@ def compose_pairing_bootstrap_prompt(origin, harness, harness_label, platform, a
     origin = checked_board(origin)
     download_url = f"{origin}/connectors/client/{platform}/{archive_filename}"
     name_flag = f' --name "{connector_name}"' if connector_name else ""
-    trust_flags = f" --trust-root {trust_root} --yes" if trust_root else ""
+    trust_flags = {
+        "instance": " --trust-root instance --instance-public-key '<verified-instance-key>'",
+        "publisher": " --trust-root publisher",
+    }.get(trust_root, "")
     install_args = (f"connector install --harness {harness} --board {origin} --pair-stdin "
                     f"--instance-key {instance_key_fingerprint}{trust_flags}{name_flag}")
     is_windows = platform.startswith("windows")
     is_mac = platform.startswith("darwin")
+    tool = "Get-FileHash -Algorithm SHA256" if is_windows else "shasum -a 256" if is_mac else "sha256sum"
+    verification = (
+        f". Before extraction or execution, fetch {origin}/connectors/client/served-set without redirects. Require this board, a current validity window and the exact {platform} archive name and SHA-256 above. Verify the Ed25519 signature (signature.signatureBase64) with instancePublicKeyBase64 (DER SPKI), pinning SHA-256 of its raw 32-byte key to {instance_key_fingerprint}. Signable bytes are UTF-8 relayhall-served-set/v1 followed by LF and compact recursively key-sorted JSON without the top-level signature. Stop on any mismatch or failed check. Then extract"
+        if harness == "vscode" or trust_flags else ", and extract"
+    )
+    download_step = (
+        f"Download the RelayHall client from {download_url}, verify its SHA-256 checksum with {tool} equals {archive_sha256}{verification}"
+        + (" it with Expand-Archive into a folder." if is_windows else " the archive into a folder.")
+    )
     if is_windows:
-        download_step = (f"Download the RelayHall client from {download_url}, verify its SHA-256 checksum with "
-                         f"Get-FileHash -Algorithm SHA256 equals {archive_sha256}, and extract it with Expand-Archive "
-                         "into a folder.")
         run_cmd = f"'{pairing_code}' | & '<folder>\\relayhall.cmd' {install_args}"
         status_cmd = "& '<folder>\\relayhall.cmd' connector status"
     else:
-        tool = "shasum -a 256" if is_mac else "sha256sum"
-        download_step = (f"Download the RelayHall client from {download_url}, verify its SHA-256 checksum with "
-                         f"{tool} equals {archive_sha256}, and extract the archive into a folder.")
         run_cmd = f"printf '%s\\n' '{pairing_code}' | <folder>/relayhall {install_args}"
         status_cmd = "<folder>/relayhall connector status"
     return "\n".join([
@@ -100,9 +106,11 @@ def compose_pairing_bootstrap_prompt(origin, harness, harness_label, platform, a
         f"1. {download_step}",
         f"2. Before installing, run: {status_cmd}. If it lists a connector with harness {harness} and board {origin}, "
         "stop here, change nothing, and ask me what to do.",
+        *(["Review and confirm the verified signing trust root in an interactive terminal before exchange. If this terminal cannot prompt, stop and ask me to run the command in my terminal. Replace <verified-instance-key> with the verified served-set public key for an instance-signed client."] if trust_flags else []),
         f"3. Run (piping the pairing code via stdin only, never as a command argument): {run_cmd}",
         f"4. {PAIRING_PERSON_APPROVES}",
         "5. Confirm setup with: relayhall connector check",
+        *([f"For VS Code, read GET {origin}/api/connectors/setup locally with the connector credential. Never put a bearer in OTEL_EXPORTER_OTLP_HEADERS. Only if reporting.allowed and telemetrySetup permit the loopback relay, ask me before enabling metrics. For the Copilot extension in the default Windows VS Code profile, with consent and the verified client, run relayhall connector telemetry on --name <installed-name>, restart VS Code with OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta and check relayhall connector telemetry status --name <installed-name> after a Copilot interaction. On other profiles or without this client, use only a trusted local relay with protected credential storage or leave export off and report the missing relay. Distinguish presence from confirmed metrics."] if harness == "vscode" else []),
         f'6. Open the "{MCP_SERVER_ALIAS}" MCP server, call relayhall_brief_compile with {{"session": true}}, and give '
         "me a compact readiness matrix with real ids and any remaining gaps.",
         "Do not arm or claim unrelated work.",
@@ -383,6 +391,7 @@ def run_pair(args, transport, api_url, harnesses, harness_scopes):
         archive_filename=values["archiveFilename"], archive_sha256=values["archiveSha256"],
         instance_key_fingerprint=values["instanceKeyFingerprint"], pairing_code=values["pairingCode"],
         connector_name=slug or None,
+        trust_root=served.get("signerKind") if served.get("signerKind") in ("publisher", "instance") else None,
     )
     if getattr(args, "json", False):
         print(json.dumps({"reservation": reservation, "prompt": prompt}, ensure_ascii=False, indent=2))

@@ -75,7 +75,7 @@ jest.mock('../services/AuditService', () => ({
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const telemetryRouter = require('../routes/telemetry').default;
 // eslint-disable-next-line import/first
-import { loadOtlpFixtures, jsonLogsExport, encodeOtlpJsonAsProtobuf, s, i } from './support/otlpFixtures';
+import { loadOtlpFixtures, jsonLogsExport, jsonTracesExport, encodeOtlpJsonAsProtobuf, s, i } from './support/otlpFixtures';
 import { resetTelemetryPepperCache } from '../utils/telemetryPepper';
 import { decodeOtlpJson, decodeOtlpProtobuf } from '../utils/otlp/otlpDecode';
 import { jsonBodyOptions } from '../utils/jsonBodyTypes';
@@ -221,6 +221,73 @@ describe('accepting real exports', () => {
     await post('/telemetry/otlp/v1/logs', f.contentType, f.body);
     const keys = db.inserts.map((row) => row.key);
     expect(keys.length).toBe(2 * new Set(keys).size);
+  });
+});
+
+describe('VS Code Copilot exports', () => {
+  const chat = (name: string) => jsonTracesExport({
+    attributes: [
+      { key: 'gen_ai.operation.name', value: s('chat') },
+      { key: 'gen_ai.request.model', value: s('sample-model') },
+      { key: 'gen_ai.usage.input_tokens', value: i(42) },
+      { key: 'gen_ai.usage.output_tokens', value: i(9) },
+    ],
+  }, name);
+
+  it.each(['copilot-chat', 'github-copilot'])('stores %s and deduplicates a vscode replay under the declared product', async (name) => {
+    db.descriptor = { tier: 'presence', products: ['vscode'] };
+    const path = '/telemetry/otlp/v1/traces';
+    const res = await post(path, 'application/x-protobuf', encodeOtlpJsonAsProtobuf('traces', chat(name)));
+    expect(res.status).toBe(200);
+    expect(partialSuccess(res.bytes)).toEqual({ rejected: 0, message: '' });
+    expect(db.inserts[0].payload).toMatchObject({
+      kind: 'model_call', source: { product: 'vscode', adapter: 'otlp.genai' },
+      model: { requested: 'sample-model' }, usage: { input_tokens: 42, output_tokens: 9 },
+    });
+    db.rateLimits.clear();
+    const replay = await post(path, 'application/json', JSON.stringify(chat('vscode')));
+    expect(JSON.parse(replay.bytes.toString())).toEqual({});
+    expect(db.inserts).toHaveLength(2);
+    expect(db.keys.size).toBe(1);
+  });
+
+  it.each([
+    ['copilot-chat-preview', 'vscode'],
+    ['github-copilot', 'github-copilot'],
+    ['copilot-chat', 'codex'],
+  ])('refuses %s when it does not resolve to the declared product %s', async (name, declared) => {
+    db.descriptor = { tier: 'presence', products: [declared] };
+    const res = await post('/telemetry/otlp/v1/traces', 'application/json', JSON.stringify(chat(name)));
+    expect(JSON.parse(res.bytes.toString()).partialSuccess).toEqual({
+      rejectedSpans: '1', errorMessage: '1 OTLP_PRODUCT_NOT_DECLARED',
+    });
+    expect(db.inserts).toHaveLength(0);
+  });
+
+  it.each(['application/json', 'application/x-protobuf'])('stores only DELTA token points and explains refusals in %s', async (type) => {
+    db.descriptor = { tier: 'presence', products: ['vscode'] };
+    const metric = (sum: number, aggregationTemporality?: number) => ({
+      name: 'gen_ai.client.token.usage',
+      histogram: {
+        aggregationTemporality,
+        dataPoints: [{
+          timeUnixNano: '1792414286321000000', count: '1', sum,
+          attributes: [{ key: 'gen_ai.token.type', value: s('input') }],
+        }],
+      },
+    });
+    const body = { resourceMetrics: [{
+      resource: { attributes: [{ key: 'service.name', value: s('github-copilot') }] },
+      scopeMetrics: [{ metrics: [metric(12, 1), metric(150, 2), metric(180)] }],
+    }] };
+    const json = type === 'application/json';
+    const res = await post('/telemetry/otlp/v1/metrics', type, json ? JSON.stringify(body) : encodeOtlpJsonAsProtobuf('metrics', body));
+    expect(res.status).toBe(200);
+    const message = '2 OTLP_TEMPORALITY_NOT_TRANSLATED (send gen_ai.client.token.usage as DELTA)';
+    if (json) expect(JSON.parse(res.bytes.toString()).partialSuccess).toEqual({ rejectedDataPoints: '2', errorMessage: message });
+    else expect(partialSuccess(res.bytes)).toEqual({ rejected: 2, message });
+    expect(db.inserts).toHaveLength(1);
+    expect(db.inserts[0].payload).toMatchObject({ source: { product: 'vscode' }, usage: { input_tokens: 12 } });
   });
 });
 

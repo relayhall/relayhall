@@ -32,7 +32,7 @@ function render(input: FixtureCase): string {
 }
 
 describe('pairing setup prompt: one fixture for three renderers (backend side)', () => {
-  it('has a case for Windows, macOS and Linux, and one with a confirmed trust root', () => {
+  it('has a case for Windows, macOS and Linux', () => {
     expect(CASES.map(([name]) => name).sort()).toEqual(['darwin-arm64', 'linux-x64', 'windows-x64', 'windows-x64-instance-trust']);
   });
 

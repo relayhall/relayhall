@@ -105,7 +105,7 @@ the board can use it at once:
 | --- | --- | --- |
 | Claude Code | `full` | `claude-code` |
 | Codex | `full` | `openai-codex` |
-| VS Code | `full` | `vscode` (GitHub Copilot's own `github-copilot` and `copilot-chat` OTLP service names count as `vscode`) |
+| VS Code | `presence` | `vscode` |
 | Antigravity | `presence` | `antigravity` |
 
 The product matters because quota reports are accepted only for a product the
@@ -860,18 +860,8 @@ rotates the path secret. `off` removes exactly the keys `on` wrote (a key
 changed since is left and named) and disables the relay; `uninstall` does the
 same. `status` reads local state only. For a Codex connector all three answer
 "not yet supported" (exit 3, nothing changed): its export block waits for a
-recorded interactive Codex session's `service.name`. Antigravity has no switch.
-
-**VS Code.** For a VS Code connector, `telemetry on` sets two per-user
-environment variables (`HKCU\Environment`, Windows only): `COPILOT_OTEL_ENABLED=true`
-and `COPILOT_OTEL_ENDPOINT=http://127.0.0.1:<port>/<path secret>`. GitHub Copilot
-appends `/v1/traces`, `/v1/metrics` and `/v1/logs` itself, so this relay serves
-all three and forwards each to the board's matching OTLP route. Content capture
-is never turned on. A variable it did not write is named and nothing is
-changed; `off` and `uninstall` remove only what `on` wrote. Copilot reads the
-variables when VS Code starts: quit every VS Code window and start it again.
-Install turns this on when reporting is on (the VS Code template declares
-tier `full`, so reporting is on by default).
+recorded interactive Codex session's `service.name`. VS Code and Antigravity
+have no switch.
 
 **The relay.** While it is enabled, `relayhall connector run` is long-running
 (with or without the ring) and serves a relay on `127.0.0.1:<port>` only. A

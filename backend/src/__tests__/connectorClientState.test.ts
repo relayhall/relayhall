@@ -149,7 +149,8 @@ describe('LC-L5 connector setup & client-state full app mount', () => {
       headers: { Authorization: 'Bearer rh_dev_conn00000001.0000000000000000000000' },
     });
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as { telemetrySetup?: unknown };
+    expect(body.telemetrySetup).toBeUndefined();
     expect(body).toMatchObject({
       success: true,
       schemaVersion: 'rh.connector-setup/1',
@@ -167,6 +168,37 @@ describe('LC-L5 connector setup & client-state full app mount', () => {
     });
     expect(resHuman.status).toBe(403);
     expect(((await resHuman.json()) as any).code).toBe('CONNECTOR_PRINCIPAL_REQUIRED');
+  });
+
+  it.each([
+    ['presence', 'off_by_default', true, false],
+    ['none', 'disabled_by_policy', false, false],
+    ['full', 'on_by_default', true, true],
+  ] as const)('keeps %s reporting mode and policy flags consistent', async (tier, mode, allowed, defaultOn) => {
+    mockActor({ id: CONNECTOR_ID, kind: 'service', role: 'user', scopes: ['services:read'] });
+    mockQuery.mockResolvedValueOnce({
+      rowCount: 1,
+      rows: [{
+        id: 'svc-1',
+        status: 'published',
+        telemetry_tier: 'full',
+        decision_wake_enabled: false,
+        descriptor: { telemetry: { tier, products: ['vscode'] } },
+      }],
+    });
+    const res = await fetch(`${baseUrl}/connectors/setup`, {
+      headers: { Authorization: 'Bearer rh_dev_conn00000001.0000000000000000000000' },
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { telemetrySetup?: unknown };
+    expect(body.telemetrySetup).toEqual(allowed ? {
+      transport: 'loopback', signal: 'metrics', temporality: 'delta',
+      requiresConsent: true, command: 'relayhall connector telemetry on',
+    } : undefined);
+    expect(body).toMatchObject({
+      telemetryTier: tier,
+      reporting: { mode, allowed, defaultOn, products: ['vscode'] },
+    });
   });
 
   it('stores validated client-state report and rejects secret tokens or unknown components', async () => {

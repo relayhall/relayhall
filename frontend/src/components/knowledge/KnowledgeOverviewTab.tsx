@@ -430,16 +430,14 @@ function AllSourcesOverviewSection({
   const c = data.combined;
   const cov = c.boardSearchCoverage;
   const externalUnavailable = c.externalNotes === null;
-  const mirrored = c.externalMirrored ?? 0;
-  const mirroredDetail = mirrored > 0 ? ` · ${formatCount(mirrored)} board items` : '';
   const externalValue = externalUnavailable
     ? 'Unavailable'
-    : formatCount((c.externalNotes ?? 0) + (c.externalDocuments ?? 0) + mirrored);
+    : formatCount((c.externalNotes ?? 0) + (c.externalDocuments ?? 0));
   const externalDetail = externalUnavailable
     ? `${formatCount(c.externalSourcesUnavailable)} external source${c.externalSourcesUnavailable === 1 ? '' : 's'} unreachable`
     : c.externalSourcesUnavailable > 0
-      ? `${formatCount(c.externalNotes)} notes${mirroredDetail} · ${formatCount(c.externalSourcesUnavailable)} unavailable`
-      : `${formatCount(c.externalNotes)} notes · ${formatCount(c.externalDocuments ?? 0)} docs${mirroredDetail}`;
+      ? `${formatCount(c.externalNotes)} notes · ${formatCount(c.externalSourcesUnavailable)} unavailable`
+      : `${formatCount(c.externalNotes)} notes · ${formatCount(c.externalDocuments ?? 0)} docs`;
 
   const allKpis: KpiTileItem[] = [
     {
@@ -1325,7 +1323,7 @@ export function KnowledgeOverviewTab({
                     </section>
                   </div>
                   {data.processing ? (
-                    <KnowledgeProcessingSection sourceId={data.sourceId} initial={data.processing} />
+                    <KnowledgeProcessingSection key={data.sourceId} sourceId={data.sourceId} initial={data.processing} />
                   ) : null}
                 </>
               );

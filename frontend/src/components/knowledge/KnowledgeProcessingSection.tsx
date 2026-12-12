@@ -5,7 +5,7 @@
  * has work, every 60 s when idle) so the rest of the Overview does not reload. Between refreshes
  * the ETA counts down once a second.
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, CheckCircle, Clock, ListChecks, Loader } from 'lucide-react';
 import { formatDateTime } from '../../utils/dateFormat';
@@ -17,7 +17,6 @@ import {
   categoryLabel,
   formatDuration,
   itemSearchState,
-  loadBoardTitles,
   progressRatio,
   type ProcessingItem,
   type ProcessingStatus,
@@ -182,26 +181,15 @@ function itemLink(item: ProcessingItem): string | null {
 }
 
 function ProcessedItemsCard({ processing }: { processing: AvailableProcessing }) {
-  const [titles, setTitles] = useState<Map<string, string>>(new Map());
-  const [kind, setKind] = useState<'all' | ProcessingItem['kind']>('all');
+  const [kind, setKind] = useState<'all' | 'report' | 'task'>('all');
   const [query, setQuery] = useState('');
-  const hasBoardItems = processing.items.some((i) => i.kind === 'report' || i.kind === 'task');
-  const boardIds = processing.items.filter((i) => i.kind === 'report' || i.kind === 'task').map((i) => i.id).join(',');
-
-  useEffect(() => {
-    if (!hasBoardItems) return undefined;
-    let live = true;
-    void loadBoardTitles().then((loaded) => { if (live) setTitles(loaded); });
-    return () => { live = false; };
-  }, [hasBoardItems, boardIds]);
-
   const rows = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return processing.items
-      .filter((i) => kind === 'all' || i.kind === kind)
-      .map((i) => ({ item: i, title: titles.get(i.id) ?? null }))
-      .filter(({ item, title }) => !needle || (title ?? '').toLowerCase().includes(needle) || item.id.startsWith(needle));
-  }, [processing.items, kind, query, titles]);
+      .filter((item) => item.kind === 'report' || item.kind === 'task')
+      .filter((item) => typeof item.title === 'string' && (kind === 'all' || item.kind === kind))
+      .filter((item) => !needle || item.title?.toLowerCase().includes(needle) || item.id.startsWith(needle));
+  }, [processing.items, kind, query]);
 
   return (
     <section className="knowledge-overview-card knowledge-processing-items" aria-labelledby="ko-processed-items">
@@ -214,9 +202,8 @@ function ProcessedItemsCard({ processing }: { processing: AvailableProcessing })
           <span>Type</span>
           <select value={kind} onChange={(e) => setKind(e.target.value as typeof kind)}>
             <option value="all">All types</option>
-            {(Object.keys(KIND_LABELS) as Array<ProcessingItem['kind']>).map((k) => (
-              <option key={k} value={k}>{KIND_LABELS[k]}</option>
-            ))}
+            <option value="report">Report</option>
+            <option value="task">Task</option>
           </select>
         </label>
         <label className="knowledge-processing-filter knowledge-processing-filter--grow">
@@ -245,14 +232,14 @@ function ProcessedItemsCard({ processing }: { processing: AvailableProcessing })
               </tr>
             </thead>
             <tbody>
-              {rows.map(({ item, title }) => {
+              {rows.map((item) => {
                 const link = itemLink(item);
                 const state = itemSearchState(item);
-                const label = title ?? `${KIND_LABELS[item.kind]} ${item.id.slice(0, 8)}`;
+                const label = item.title;
                 return (
                   <tr key={`${item.kind}:${item.id}`}>
                     <th scope="row">
-                      {link && title ? <Link to={link}>{label}</Link> : <span className="knowledge-processing-untitled">{label}</span>}
+                      {link && <Link to={link}>{label}</Link>}
                     </th>
                     <td>{KIND_LABELS[item.kind]}</td>
                     <td>
@@ -270,11 +257,6 @@ function ProcessedItemsCard({ processing }: { processing: AvailableProcessing })
           </table>
         </ScrollTable>
       )}
-      <p className="knowledge-overview-card-note">
-        {processing.itemsTruncated ? `The newest ${formatCount(processing.items.length)} of ${formatCount(processing.inventory.items)} items. ` : ''}
-        Reports and Tasks show their titles when you can read them here. Notes and documents are listed by id; open them
-        from Notes or Search.
-      </p>
     </section>
   );
 }
@@ -283,30 +265,37 @@ export function KnowledgeProcessingSection({ sourceId, initial }: { sourceId: st
   const [processing, setProcessing] = useState<ProcessingStatus>(initial);
   const [receivedAt, setReceivedAt] = useState(() => Date.now());
   const working = processing.available && processing.state === 'working';
-  const liveRef = useRef(true);
-
   useEffect(() => {
     setProcessing(initial);
     setReceivedAt(Date.now());
   }, [initial]);
 
   useEffect(() => {
-    liveRef.current = true;
-    const timer = window.setTimeout(() => {
-      void loadContentStatistics(sourceId).then((res) => {
-        if (!liveRef.current || !res.ok) return;
-        const data = res.data as { processing?: ProcessingStatus };
-        if (data.processing) {
-          setProcessing(data.processing);
+    let active = true;
+    let timer: number;
+    const schedule = (hasWork: boolean) => {
+      timer = window.setTimeout(async () => {
+        const result = await loadContentStatistics(sourceId);
+        if (!active) return;
+        if (result.ok) {
+          const data = result.data;
+          const next = data.audience === 'estate' && 'processing' in data ? data.processing : undefined;
+          setProcessing(next ?? { available: false, reason: 'unavailable' });
           setReceivedAt(Date.now());
+        } else if (result.reason === 'refused' || result.reason === 'not-found') {
+          setProcessing({ available: false, reason: 'unavailable' });
+        } else {
+          setProcessing((current) => current.available ? { ...current, stale: true, items: [] } : current);
         }
-      });
-    }, working ? WORKING_REFRESH_MS : IDLE_REFRESH_MS);
+        schedule(hasWork);
+      }, hasWork ? WORKING_REFRESH_MS : IDLE_REFRESH_MS);
+    };
+    schedule(working);
     return () => {
-      liveRef.current = false;
+      active = false;
       window.clearTimeout(timer);
     };
-  }, [sourceId, working, receivedAt]);
+  }, [sourceId, working, initial]);
 
   if (!processing.available) {
     return (
@@ -326,7 +315,7 @@ export function KnowledgeProcessingSection({ sourceId, initial }: { sourceId: st
   return (
     <div className="knowledge-processing-grid">
       <ProcessingCard processing={processing} receivedAt={receivedAt} />
-      <ProcessedItemsCard processing={processing} />
+      {processing.items.some((item) => typeof item.title === 'string' && (item.kind === 'report' || item.kind === 'task')) ? <ProcessedItemsCard processing={processing} /> : null}
     </div>
   );
 }

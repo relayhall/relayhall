@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render, waitFor } from '@testing-library/react';
+import { act, render, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({ authenticated: false }));
@@ -38,4 +38,17 @@ describe('RelayHallConfigProvider', () => {
     await waitFor(() => expect(applyAppearanceRuntime).toHaveBeenCalledWith(runtime, expect.objectContaining({ authenticated: true })));
     expect(loadAppearanceRuntime).toHaveBeenCalledTimes(1);
   });
+  it('discards a runtime that resolves after the session has ended', async () => {
+    let finish!: (value: typeof runtime) => void;
+    loadAppearanceRuntime.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    state.authenticated = true;
+    const { rerender } = render(<RelayHallConfigProvider authenticated><div /></RelayHallConfigProvider>);
+    await waitFor(() => expect(loadAppearanceRuntime).toHaveBeenCalled());
+    state.authenticated = false;
+    rerender(<RelayHallConfigProvider authenticated={false}><div /></RelayHallConfigProvider>);
+    await act(async () => finish(runtime));
+    expect(applyAppearanceRuntime).not.toHaveBeenCalledWith(runtime, expect.anything());
+    expect(applyAppearanceRuntime).toHaveBeenLastCalledWith(null, expect.objectContaining({ authenticated: false }));
+  });
+
 });

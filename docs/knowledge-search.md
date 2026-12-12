@@ -186,12 +186,13 @@ request through the same audience check it applies everywhere:
   category with chunk and vector counts) and **Processed items** (the newest
   items by kind and id, with their search state). The cards refresh themselves
   every 10 seconds while there is work and every minute when idle. The source
-  sends no titles: Reports and Tasks are named from the viewer's own Reports and
-  Tasks lists, and notes and documents are listed by id. A source without the
-  block answers 400 to it and the core asks again without it. On *All sources*,
-  the board Reports and Tasks a store mirrors (its `relayhall:*` categories)
-  count towards that source's card, *External knowledge* and *Searchable
-  objects*, since search returns them from that source too.
+  sends no titles. Report and Task rows appear only when the current viewer
+  may read the original Board object. External note and document identities
+  are omitted because the estate statistics request carries no caller-level
+  object permissions. A compatible older source may omit the block or answer
+  400, in which case the core asks again without it. On *All sources*, mirrored
+  Board counts describe the external source's index. Combined totals count
+  the original Board objects once.
 - **`own` (every other caller holding `knowledge-contents:read`):** shows only
   the caller's own readable note, map-of-content, document, wikilink, and orphan
   counts by tier or note type, the caller's own document digestion counters, and

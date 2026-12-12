@@ -213,7 +213,7 @@ def test_step_0_checks_connector_status_before_install_and_the_code_stays_on_std
     lines = prompt.split("\n")
     status = next(i for i, line in enumerate(lines) if line.startswith("2. Before installing, run: "))
     assert lines[status - 1].startswith("1. Download the RelayHall client")
-    assert "connector install" in lines[status + 1]
+    assert "connector install" in lines[status + (2 if case.get("trustRoot") else 1)]
     assert "connector status" in lines[status]
     assert f"harness {case['harness']} and board {case['origin'].rstrip('/')}" in lines[status]
     assert "stop here, change nothing, and ask me what to do" in lines[status]

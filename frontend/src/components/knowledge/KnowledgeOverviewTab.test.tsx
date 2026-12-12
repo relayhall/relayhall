@@ -760,13 +760,9 @@ describe('KnowledgeOverviewTab — E1549 Slice 2 All sources & RelayHall Board',
   });
 
   test('keeps the growth readout in place before any hover and counts mirrored board items on RelayBrain', async () => {
-    const payload = structuredClone(ALL_SOURCES_PAYLOAD) as typeof ALL_SOURCES_PAYLOAD & {
-      combined: { externalMirrored?: number };
-    };
+    const payload = structuredClone(ALL_SOURCES_PAYLOAD);
     (payload.sources[1] as Record<string, unknown>).mirroredCount = 15;
     payload.sources[1].summaryCount = 10544;
-    payload.combined.externalMirrored = 15;
-    payload.combined.searchableObjects = 10715;
     vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
       if (String(input).includes('/knowledge-source-content-statistics/all')) return ok(payload);
       throw new Error('Unexpected fetch ' + String(input));
@@ -781,9 +777,9 @@ describe('KnowledgeOverviewTab — E1549 Slice 2 All sources & RelayHall Board',
     expect(readout).toHaveTextContent('RelayBrain Primary 10,529 (+50)');
 
     const kpiRegion = screen.getByRole('region', { name: 'All sources summary metrics' });
-    expect(kpiRegion).toHaveTextContent('10,715');
-    expect(kpiRegion).toHaveTextContent('10,544');
-    expect(kpiRegion).toHaveTextContent('10,300 notes · 15 board items · 1 unavailable');
+    expect(kpiRegion).toHaveTextContent('10,700');
+    expect(kpiRegion).toHaveTextContent('10,529');
+    expect(kpiRegion).toHaveTextContent('10,300 notes · 1 unavailable');
     expect(screen.getByText(/10,300 notes · 229 docs · 15 board items · \+140 in 90d/)).toBeInTheDocument();
   });
 

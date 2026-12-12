@@ -86,6 +86,18 @@ describe('appearance asset upload', () => {
     expect(putAsset).toHaveBeenCalledWith('logo', PNG, 'p1');
   });
 
+  it('accepts the exact upload limit and refuses one byte more without storing it', async () => {
+    const limit = 512 * 1024;
+    const atLimit = Buffer.alloc(limit, 1);
+    expect((await upload(multipart(part('asset', atLimit, 'logo.png')))).status).toBe(201);
+    expect(putAsset).toHaveBeenCalledWith('logo', atLimit, 'p1');
+    putAsset.mockClear();
+    const res = await upload(multipart(part('asset', Buffer.alloc(limit + 1, 1), 'logo.png')));
+    expect(res.status).toBe(413);
+    expect(res.json.code).toBe('FILE_TOO_LARGE');
+    expect(putAsset).not.toHaveBeenCalled();
+  });
+
   it('refuses a second file part', async () => {
     const res = await upload(multipart(part('asset', PNG, 'a.png'), part('asset', PNG, 'b.png')));
     expect(res.status).toBe(400);

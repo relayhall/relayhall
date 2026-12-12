@@ -18,6 +18,27 @@ interface AppearanceAdvancedTabProps {
   onStatus: (msg: string) => void;
 }
 
+function useAdvancedAssetText(url: string | null) {
+  const [draft, setDraft] = useState<{ url: string | null; text: string | null } | null>(null);
+  useEffect(() => {
+    if (!url) return;
+    let current = true;
+    void loadAdvancedAssetText(url).then(
+      (text) => { if (current) setDraft({ url, text }); },
+      () => { if (current) setDraft({ url, text: null }); },
+    );
+    return () => { current = false; };
+  }, [url]);
+
+  const matching = draft?.url === url ? draft : null;
+  return {
+    text: matching?.text ?? '',
+    loading: url !== null && matching === null,
+    failed: url !== null && matching?.text === null,
+    update: (text: string) => setDraft({ url, text }),
+  };
+}
+
 export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
   appearance,
   safeAppearanceActive,
@@ -25,8 +46,6 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
   onError,
   onStatus,
 }) => {
-  const [cssText, setCssText] = useState('');
-  const [jsText, setJsText] = useState('');
   const [includeLogin, setIncludeLogin] = useState(Boolean(appearance.effective.customJsOnLogin));
   const [pendingStepUp, setPendingStepUp] = useState<'css' | 'js' | null>(null);
   const [busy, setBusy] = useState(false);
@@ -34,41 +53,23 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
   const customCssAsset = appearance.assets['custom-css'];
   const customJsAsset = appearance.assets['custom-js'];
   const customJsHostEnabled = appearance.customJsHostEnabled === true;
-  const customCssUrl = customCssAsset?.url ?? null;
-  const customJsUrl = customJsAsset?.url ?? null;
-
-  // Saving replaces the whole asset, so each editor opens on the active text (and on the
-  // sanitized result after a save) rather than empty, where one new rule would drop the rest.
-  useEffect(() => {
-    let cancelled = false;
-    if (!customCssUrl) { setCssText(''); return; }
-    loadAdvancedAssetText(customCssUrl)
-      .then((text) => { if (!cancelled && text !== null) setCssText(text); })
-      .catch(() => undefined);
-    return () => { cancelled = true; };
-  }, [customCssUrl]);
-
-  useEffect(() => {
-    let cancelled = false;
-    if (!customJsUrl) { setJsText(''); return; }
-    loadAdvancedAssetText(customJsUrl)
-      .then((text) => { if (!cancelled && text !== null) setJsText(text); })
-      .catch(() => undefined);
-    return () => { cancelled = true; };
-  }, [customJsUrl]);
+  const css = useAdvancedAssetText(customCssAsset?.url ?? null);
+  const js = useAdvancedAssetText(customJsHostEnabled ? customJsAsset?.url ?? null : null);
+  const cssDisabled = busy || css.loading || css.failed;
+  const jsDisabled = busy || js.loading || js.failed;
 
   const submitWithStepUp = async (token: string) => {
     const kind = pendingStepUp;
     setPendingStepUp(null);
-    if (!kind) return;
+    if (!kind || (kind === 'css' ? cssDisabled : jsDisabled)) return;
     setBusy(true);
     onError(null);
     try {
       if (kind === 'css') {
-        await saveCustomCss({ cssText, stepUpToken: token });
+        await saveCustomCss({ cssText: css.text, stepUpToken: token });
         onStatus('Saved sanitized Custom CSS as a new version.');
       } else {
-        await saveCustomJs({ jsText, includeLogin, stepUpToken: token });
+        await saveCustomJs({ jsText: js.text, includeLogin, stepUpToken: token });
         onStatus('Saved Custom JS as a new version.');
       }
       await onUpdated();
@@ -100,9 +101,18 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
 
   const handleFileLoad = async (target: 'css' | 'js', file?: File) => {
     if (!file) return;
-    const text = await file.text();
-    if (target === 'css') setCssText(text);
-    else setJsText(text);
+    if (file.size > 64 * 1024) {
+      onError('Custom appearance files must be 64 KB or smaller.');
+      return;
+    }
+    try {
+      const text = await file.text();
+      if (target === 'css') css.update(text);
+      else js.update(text);
+      onError(null);
+    } catch {
+      onError('Could not read the selected appearance file.');
+    }
   };
 
   return (
@@ -134,15 +144,18 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
           <textarea
             className="appearance-code-editor"
             rows={8}
-            value={cssText}
+            value={css.text}
+            disabled={cssDisabled}
             placeholder=":root { --space-4: 1rem; }"
-            onChange={(e) => setCssText(e.target.value)}
+            onChange={(e) => css.update(e.target.value)}
           />
         </label>
+        {css.loading && <p role="status">Loading active Custom CSS…</p>}
+        {css.failed && <p role="alert">Could not load the active Custom CSS. Reopen this tab to retry.</p>}
         <div className="appearance-advanced-actions">
           <label className="appearance-upload">
             Load .css file
-            <input type="file" accept=".css,text/css" onChange={(e) => { void handleFileLoad('css', e.target.files?.[0]); e.currentTarget.value = ''; }} />
+            <input type="file" disabled={cssDisabled} accept=".css,text/css" onChange={(e) => { void handleFileLoad('css', e.target.files?.[0]); e.currentTarget.value = ''; }} />
           </label>
           {customCssAsset && (
             <button type="button" className="appearance-button appearance-button--secondary" disabled={busy} onClick={() => { void handleClear('css'); }}>
@@ -152,7 +165,7 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
           <button
             type="button"
             className="appearance-button appearance-button--primary"
-            disabled={busy || !cssText.trim()}
+            disabled={cssDisabled || !css.text.trim()}
             onClick={() => setPendingStepUp('css')}
           >
             Save Custom CSS (Step-Up Required)
@@ -192,9 +205,10 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
               <textarea
                 className="appearance-code-editor"
                 rows={8}
-                value={jsText}
+                value={js.text}
+                disabled={jsDisabled}
                 placeholder="// Optional deferred snippet"
-                onChange={(e) => setJsText(e.target.value)}
+                onChange={(e) => js.update(e.target.value)}
               />
             </label>
             <label className="appearance-checkbox-row">
@@ -205,10 +219,12 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
               />
               <span>Keep runtime preference for login-eligible views (disabled by default; /api/appearance/runtime requires authentication so pre-auth /login and /cli-handoff stay script-free)</span>
             </label>
+            {js.loading && <p role="status">Loading active Custom JS…</p>}
+            {js.failed && <p role="alert">Could not load the active Custom JS. Reopen this tab to retry.</p>}
             <div className="appearance-advanced-actions">
               <label className="appearance-upload">
                 <ShieldAlert size={16} aria-hidden="true" /> Load .js file
-                <input type="file" accept=".js,application/javascript" onChange={(e) => { void handleFileLoad('js', e.target.files?.[0]); e.currentTarget.value = ''; }} />
+                <input type="file" disabled={jsDisabled} accept=".js,application/javascript" onChange={(e) => { void handleFileLoad('js', e.target.files?.[0]); e.currentTarget.value = ''; }} />
               </label>
               {customJsAsset && (
                 <button type="button" className="appearance-button appearance-button--secondary" disabled={busy} onClick={() => { void handleClear('js'); }}>
@@ -218,7 +234,7 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
               <button
                 type="button"
                 className="appearance-button appearance-button--primary"
-                disabled={busy || !jsText.trim()}
+                disabled={jsDisabled || !js.text.trim()}
                 onClick={() => setPendingStepUp('js')}
               >
                 Save Custom JS (Step-Up Required)

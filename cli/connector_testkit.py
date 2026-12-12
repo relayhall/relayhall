@@ -21,7 +21,6 @@ from pathlib import Path
 
 import relayhall_connector as connector
 from relayhall_connector_custody import MemoryCustodyForTests
-from relayhall_connector_relay import MemoryUserEnvironmentForTests
 from relayhall_connector_mcp import McpProxy, mcp_url_for
 
 TOKEN = "rh_live_ab12cd34ef56.S3cretValueThatMustNeverLeak0000"
@@ -271,7 +270,6 @@ def make_runtime(tmp_path, board=None, platform="win32", token_reader=None, sche
     rt.windows_user = lambda: "WORKGROUP\\person"
     if platform == "win32":
         rt._custody = MemoryCustodyForTests()
-        rt._user_environment = MemoryUserEnvironmentForTests()
     rt.state_root = str(home / "AppData" / "Local" / "RelayHall" / "connector")
     rt.prompts = []
 

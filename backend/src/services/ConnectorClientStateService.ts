@@ -88,6 +88,12 @@ export interface StoredClientComponent {
   reportedAt: string;
 }
 
+const REPORTING_DEFAULTS = {
+  none: { mode: 'disabled_by_policy', allowed: false, defaultOn: false },
+  presence: { mode: 'off_by_default', allowed: true, defaultOn: false },
+  full: { mode: 'on_by_default', allowed: true, defaultOn: true },
+} as const;
+
 export interface ConnectorSetupResponse {
   schemaVersion: typeof CONNECTOR_SETUP_SCHEMA;
   connectorPrincipalId: string;
@@ -95,12 +101,15 @@ export interface ConnectorSetupResponse {
   status: string | null;
   telemetryTier: 'none' | 'presence' | 'full';
   decisionWakeEnabled: boolean;
-  reporting: {
-    mode: 'on_by_default' | 'disabled_by_policy';
-    allowed: boolean;
-    defaultOn: boolean;
-    products: string[];
+  /** Setup advice only. Never include a bearer or a local relay endpoint. */
+  telemetrySetup?: {
+    transport: 'loopback';
+    signal: 'metrics';
+    temporality: 'delta';
+    requiresConsent: true;
+    command: 'relayhall connector telemetry on';
   };
+  reporting: (typeof REPORTING_DEFAULTS)[keyof typeof REPORTING_DEFAULTS] & { products: string[] };
   wake: {
     supported: boolean;
     defaultAction: 'notify';
@@ -560,8 +569,8 @@ export class ConnectorClientStateService {
     const rawProducts = Array.isArray(descriptorTelemetry?.products)
       ? descriptorTelemetry.products.filter((p): p is string => typeof p === 'string' && p.length > 0 && p.length <= 64)
       : [];
-    const allowed = telemetryTier !== 'none';
 
+    const reportingDefaults = REPORTING_DEFAULTS[telemetryTier];
     return {
       schemaVersion: CONNECTOR_SETUP_SCHEMA,
       connectorPrincipalId: principal.id,
@@ -569,10 +578,14 @@ export class ConnectorClientStateService {
       status: svc?.status ?? null,
       telemetryTier,
       decisionWakeEnabled: Boolean(svc?.decision_wake_enabled),
+      ...(svc?.status === 'published' && reportingDefaults.allowed && rawProducts.includes('vscode') && (rawTier === 'presence' || rawTier === 'full')
+        ? { telemetrySetup: {
+          transport: 'loopback', signal: 'metrics', temporality: 'delta',
+          requiresConsent: true, command: 'relayhall connector telemetry on',
+        } as const }
+        : {}),
       reporting: {
-        mode: allowed ? 'on_by_default' : 'disabled_by_policy',
-        allowed,
-        defaultOn: telemetryTier === 'full',
+        ...reportingDefaults,
         products: rawProducts,
       },
       wake: {

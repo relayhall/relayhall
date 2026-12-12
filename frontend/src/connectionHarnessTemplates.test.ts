@@ -134,7 +134,7 @@ describe('the template table', () => {
     expect(declared).toEqual({
       'claude-code': { key: 'claude-code', telemetryTier: 'full', telemetryProduct: 'claude-code' },
       codex: { key: 'codex', telemetryTier: 'full', telemetryProduct: 'openai-codex' },
-      vscode: { key: 'vscode', telemetryTier: 'full', telemetryProduct: 'vscode' },
+      vscode: { key: 'vscode', telemetryTier: 'presence', telemetryProduct: 'vscode' },
       antigravity: { key: 'antigravity', telemetryTier: 'presence', telemetryProduct: 'antigravity' },
     });
     // The board's product grammar (backend/src/utils/serviceDescriptor.ts).

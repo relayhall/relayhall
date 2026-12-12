@@ -33,6 +33,9 @@
  */
 import { pool } from '../db/connection';
 import type { AuthRequest } from '../middleware/auth';
+import { readableTaskIds } from '../middleware/taskAnswer';
+import { filterVisibleReports, type ReportVisibilityRow } from './ReportVisibility';
+import { scopesSatisfy } from '../utils/scopeMap';
 import { dialKnowledgeSource } from './KnowledgeDialClient';
 import { dialTrustFor, type EndpointTrustRow } from './KnowledgeEndpointTrust';
 import { evaluateKnowledgeArms, isBoardSource, type KnowledgeSourceArmRow } from './KnowledgeArmEvaluator';
@@ -116,6 +119,8 @@ export interface ProcessingItem {
   updatedAt: string | null;
   chunks: number;
   vectors: number;
+  /** Resolved from RelayHall after enforcing the viewer's object grants. */
+  title?: string;
 }
 
 /**
@@ -368,8 +373,6 @@ export interface AllSourcesContentStatisticsEnvelope {
     boardSkills: number;
     externalNotes: number | null;
     externalDocuments: number | null;
-    /** Board Reports and Tasks mirrored in external stores (RelayBrain processing snapshot); absent when none. */
-    externalMirrored?: number;
     boardSearchCoverage: {
       engine: 'pg_trgm';
       extensionInstalled: boolean;
@@ -503,12 +506,15 @@ function reqStr(value: unknown, maxLen = 80): string | typeof INVALID {
 const PROCESSING_PIPELINES = ['board', 'notes', 'documents'] as const;
 const PROCESSING_KINDS = new Set(['report', 'task', 'note', 'document']);
 const PROCESSING_ID_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$/;
-const PROCESSING_CATEGORY_RE = /^relay(?:hall|brain):[a-z-]{1,40}$/;
+const PROCESSING_CATEGORIES = new Set([
+  'relayhall:report', 'relayhall:task', 'relaybrain:note', 'relaybrain:document',
+  'relaybrain:document-text', 'relaybrain:document-transcript',
+]);
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 function optIso(value: unknown): string | null | typeof INVALID {
   if (value === undefined || value === null) return null;
-  return typeof value === 'string' && ISO_RE.test(value) ? value : INVALID;
+  return typeof value === 'string' && ISO_RE.test(value) && Number.isFinite(Date.parse(value)) ? value : INVALID;
 }
 
 /**
@@ -521,7 +527,8 @@ export function validateProcessing(raw: unknown): ProcessingStatus | typeof INVA
   if (!raw.available) {
     if (!onlyAllowedKeys(raw, ['available', 'reason'])) return INVALID;
     const reason = reqStr(raw.reason, 32);
-    return reason === INVALID ? INVALID : { available: false, reason };
+    if (reason === INVALID || isUnsafeText(reason)) return INVALID;
+    return { available: false, reason: reason === 'missing' ? 'missing' : 'unavailable' };
   }
   if (!onlyAllowedKeys(raw, ['available', 'updatedAt', 'stale', 'state', 'pending', 'etaSeconds', 'pipelines',
     'inventory', 'items', 'itemsTruncated'])) return INVALID;
@@ -554,9 +561,11 @@ export function validateProcessing(raw: unknown): ProcessingStatus | typeof INVA
   const invCounts = [inv.items, inv.chunks, inv.vectors].map((v) => reqNonNegInt(v));
   if (invCounts.some((c) => c === INVALID) || !Array.isArray(inv.byCategory) || inv.byCategory.length > 64) return INVALID;
   const byCategory: Array<{ category: string; items: number; chunks: number; vectors: number }> = [];
+  const categories = new Set<string>();
   for (const c of inv.byCategory) {
     if (!isPlainObject(c) || !onlyAllowedKeys(c, ['category', 'items', 'chunks', 'vectors'])) return INVALID;
-    if (typeof c.category !== 'string' || !PROCESSING_CATEGORY_RE.test(c.category)) return INVALID;
+    if (typeof c.category !== 'string' || !PROCESSING_CATEGORIES.has(c.category) || categories.has(c.category)) return INVALID;
+    categories.add(c.category);
     const n = [c.items, c.chunks, c.vectors].map((v) => reqNonNegInt(v));
     if (n.some((x) => x === INVALID)) return INVALID;
     byCategory.push({ category: c.category, items: n[0] as number, chunks: n[1] as number, vectors: n[2] as number });
@@ -579,6 +588,47 @@ export function validateProcessing(raw: unknown): ProcessingStatus | typeof INVA
     available: true, updatedAt, stale: raw.stale, state: raw.state, pending, etaSeconds, pipelines,
     inventory: { items: invCounts[0] as number, chunks: invCounts[1] as number, vectors: invCounts[2] as number, byCategory },
     items, itemsTruncated: raw.itemsTruncated,
+  };
+}
+
+/** A source's estate response cannot authorize disclosure of individual objects. */
+async function narrowProcessingItems(
+  req: AuthRequest,
+  processing: Extract<ProcessingStatus, { available: true }>,
+): Promise<ProcessingStatus> {
+  const ids = (kind: 'task' | 'report') => processing.items
+    .filter((item) => item.kind === kind && item.id.length === 36)
+    .map((item) => item.id);
+  const taskIds = scopesSatisfy(req.scopes, 'tasks:read') ? ids('task') : [];
+  const reportIds = scopesSatisfy(req.scopes, 'reports:read') ? ids('report') : [];
+  const readTasks = async () => {
+    const readable = await readableTaskIds(req, taskIds);
+    if (readable.size === 0) return new Map<string, string>();
+    const { rows } = await pool.query<{ id: string; title: string }>(
+      'SELECT id::text, title FROM tasks WHERE id = ANY($1::uuid[])',
+      [[...readable]],
+    );
+    return new Map(rows.map((task) => [task.id, task.title]));
+  };
+  const readReports = async () => {
+    if (reportIds.length === 0) return new Map<string, string>();
+    const { rows } = await pool.query<ReportVisibilityRow & { title: string }>(
+      'SELECT id::text, title, auto_promoted, source_task_id, source_outpost_visibility_tier FROM reports WHERE deleted_at IS NULL AND id = ANY($1::uuid[])',
+      [reportIds],
+    );
+    return new Map((await filterVisibleReports(req, rows)).map((report) => [report.id, report.title]));
+  };
+  const [tasks, reports] = await Promise.all([
+    readTasks().catch(() => new Map<string, string>()),
+    readReports().catch(() => new Map<string, string>()),
+  ]);
+  return {
+    ...processing,
+    items: processing.items.flatMap((item) => {
+      const title = item.kind === 'task' ? tasks.get(item.id) : item.kind === 'report' ? reports.get(item.id) : undefined;
+      return typeof title === 'string' ? [{ ...item, title }] : [];
+    }),
+    itemsTruncated: false,
   };
 }
 
@@ -1040,14 +1090,15 @@ export function validateEstateStatsResponse(
   if (raw.stats_version !== undefined && raw.stats_version !== 2 && raw.stats_version !== 3) return null;
   if (isNativeStoreV3Answer(raw)) {
     if (!onlyAllowedKeys(raw, ['protocol_version', 'stats_version', 'audience', 'nativeStore', 'digestion', 'processing'])) return null;
-    if (hasUnsafeStatsText(raw)) return null;
+    const { processing: upstreamProcessing, ...estateStats } = raw;
+    if (hasUnsafeStatsText(estateStats)) return null;
     const digestionV3 = raw.digestion === undefined ? { available: false } : validateDigestion(raw.digestion);
     if (digestionV3 === INVALID) return null;
     const nativeV3 = adaptNativeStoreV3(raw.nativeStore);
     if (!nativeV3) return null;
     let processing: ProcessingStatus | undefined;
-    if (raw.processing !== undefined) {
-      const parsedProcessing = validateProcessing(raw.processing);
+    if (upstreamProcessing !== undefined) {
+      const parsedProcessing = validateProcessing(upstreamProcessing);
       processing = parsedProcessing === INVALID ? { available: false, reason: 'invalid' } : parsedProcessing;
     }
     return {
@@ -1385,7 +1436,7 @@ async function enrichGrowthAuthorNames(growth: KnowledgeGrowthSeries | null | un
 
 export async function readKnowledgeContentStatistics(
   req: AuthRequest,
-  input: { sourceId: string; audience: ContentStatisticsAudienceKind; growth?: KnowledgeGrowthFilterQuery },
+  input: { sourceId: string; audience: ContentStatisticsAudienceKind; growth?: KnowledgeGrowthFilterQuery; includeProcessingItems?: boolean },
   options: { issuer: string; callerGroupIds?: readonly string[]; trustAnchors?: string | string[] },
 ): Promise<ContentStatisticsResult> {
   const result = await pool.query(
@@ -1503,6 +1554,9 @@ export async function readKnowledgeContentStatistics(
       audience: 'estate',
       growth: growthReq,
       processing: true,
+      ...(input.includeProcessingItems &&
+        (scopesSatisfy(req.scopes, 'tasks:read') || scopesSatisfy(req.scopes, 'reports:read'))
+        ? { processing_board_items: true } : {}),
     };
   }
 
@@ -1540,6 +1594,11 @@ export async function readKnowledgeContentStatistics(
   });
 
   let dialed = await dialOnce(requestBody);
+  if (dialed.ok && dialed.status === 400 && requestBody.processing_board_items === true) {
+    const { processing_board_items: _droppedBoardItems, ...aggregateProcessing } = requestBody;
+    requestBody = aggregateProcessing;
+    dialed = await dialOnce(requestBody);
+  }
   // A source that predates the processing block refuses the unknown key with 400: ask again without it first.
   if (dialed.ok && dialed.status === 400 && requestBody.processing === true) {
     const { processing: _droppedProcessing, ...withoutProcessing } = requestBody;
@@ -1636,7 +1695,8 @@ export async function readKnowledgeContentStatistics(
     // Ask once more with the legacy v1 body so the kf-broker estate statistics stay intact;
     // keep the v2 answer if the legacy dial does not yield a valid broker answer.
     if (validated.native?.available === false && (isNativeStoreV3Answer(parsed) || isNativeStoreV2Answer(parsed)) && 'stats_version' in requestBody) {
-      const { stats_version: _droppedV2, growth: _droppedGrowth, processing: _droppedProcessing, ...legacyBody } = requestBody;
+      const { stats_version: _droppedV2, growth: _droppedGrowth, processing: _droppedProcessing,
+        processing_board_items: _droppedBoardItems, ...legacyBody } = requestBody;
       const legacy = await dialOnce(legacyBody);
       if (legacy.ok && legacy.status >= 200 && legacy.status < 300) {
         let legacyParsed: unknown = null;
@@ -1646,6 +1706,11 @@ export async function readKnowledgeContentStatistics(
           : validateEstateStatsResponse(legacyParsed);
         if (legacyValidated) validated = legacyValidated;
       }
+    }
+    if (validated.processing?.available) {
+      validated.processing = input.includeProcessingItems
+        ? await narrowProcessingItems(req, validated.processing)
+        : { ...validated.processing, items: [], itemsTruncated: false };
     }
     await enrichGrowthAuthorNames(validated.native?.growth);
     return {
@@ -1836,7 +1901,6 @@ export async function readAllSourcesContentStatistics(
 
   let externalNotesSum = 0;
   let externalDocumentsSum = 0;
-  let externalMirroredSum = 0;
   let externalSourcesTotal = 0;
   let externalSourcesOnline = 0;
   let externalSourcesUnavailable = 0;
@@ -2028,7 +2092,6 @@ export async function readAllSourcesContentStatistics(
       const summaryCount = notesCount + documentsCount + mirroredCount;
       externalNotesSum += notesCount;
       externalDocumentsSum += documentsCount;
-      externalMirroredSum += mirroredCount;
 
       const indexedShare = hasNative && typeof env.native?.vectors?.coverageRatio === 'number'
         ? env.native.vectors.coverageRatio
@@ -2144,7 +2207,7 @@ export async function readAllSourcesContentStatistics(
       externalSourcesTotal,
       externalSourcesOnline,
       externalSourcesUnavailable,
-      searchableObjects: boardSearchableTotal + externalNotesSum + externalDocumentsSum + externalMirroredSum,
+      searchableObjects: boardSearchableTotal + externalNotesSum + externalDocumentsSum,
       boardReports,
       boardReportsPinned,
       ...(typeof boardReportsArchived === 'number' ? { boardReportsArchived } : {}),
@@ -2156,7 +2219,6 @@ export async function readAllSourcesContentStatistics(
       boardSkills,
       externalNotes: hasReadableExternal ? externalNotesSum : null,
       externalDocuments: hasReadableExternal ? externalDocumentsSum : null,
-      ...(externalMirroredSum > 0 ? { externalMirrored: externalMirroredSum } : {}),
       boardSearchCoverage,
     },
     growth: {

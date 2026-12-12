@@ -198,7 +198,7 @@ knowledgeContentStatisticsRouter.get('/:id', async (req: AuthRequest, res: Respo
     const groups = audienceKind === 'own' ? await callerGroupIds(req) : [];
     const outcome = await readKnowledgeContentStatistics(
       req,
-      { sourceId: source.id, audience: audienceKind, growth: parsedGrowth.growth },
+      { sourceId: source.id, audience: audienceKind, growth: parsedGrowth.growth, includeProcessingItems: true },
       { issuer: knowledgeAssertionIssuer(req), callerGroupIds: groups },
     );
 

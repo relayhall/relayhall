@@ -92,11 +92,15 @@ export const OTLP_TRANSLATION_SUPPORT: Readonly<Record<OtlpTranslationId, 'exper
  * desktop app injects into the Claude Code it bundles, and `cowork` the one it
  * injects for its virtual-machine sessions. Both are the same Claude Code, so
  * they read as `claude-code` and get its product profile (card 8da753a7).
+ * VS Code Copilot exports as `copilot-chat` or `github-copilot` (card 141ef6f4).
+ * Both require the descriptor to declare `vscode` and use generic translations.
  */
 export const OTLP_PRODUCT_ALIASES: ReadonlyMap<string, string> = new Map([
   ['codex_exec', 'codex'],
   ['claude-code-desktop', 'claude-code'],
   ['cowork', 'claude-code'],
+  ['copilot-chat', 'vscode'],
+  ['github-copilot', 'vscode'],
 ]);
 
 /** Version of the translation rules; carried as nothing, reported on adapter health. */
@@ -332,7 +336,7 @@ function spanStatus(item: OtlpSpanItem): TelemetryOutcomeStatus | null {
 }
 
 /** Span facts shared by both span translations: ids, timing, status, exception type. */
-function spanFacts(builder: EnvelopeBuilder, item: OtlpSpanItem, attrs: Attrs): void {
+function spanFacts(builder: EnvelopeBuilder, item: OtlpSpanItem, attrs: Attrs, running = false): void {
   if (item.traceId) builder.fixed(['correlation', 'trace_id'], item.traceId);
   if (item.spanId) builder.fixed(['correlation', 'span_id'], item.spanId);
   if (item.parentSpanId) builder.fixed(['correlation', 'parent_span_id'], item.parentSpanId);
@@ -342,10 +346,7 @@ function spanFacts(builder: EnvelopeBuilder, item: OtlpSpanItem, attrs: Attrs): 
   if (duration !== null) builder.fixed(['timing', 'duration_ms'], duration);
   const status = spanStatus(item);
   if (status) builder.fixed(['outcome', 'status'], status);
-  // A span is exported when it ends, so `completed` would say the whole session ended after every model or tool
-  // call. A step inside a parent span (a chat or tool call inside an agent invocation) leaves the run `running`;
-  // only a root span completes it.
-  builder.fixed(['phase'], status === 'error' ? 'failed' : item.parentSpanId ? 'running' : 'completed');
+  builder.fixed(['phase'], running ? 'running' : status === 'error' ? 'failed' : 'completed');
   // The exception TYPE (a class name) is Tier-0 metadata; its message never is.
   const errorType = attrs.get('error.type');
   if (stringOf(errorType?.value) && EXCEPTION_TYPE_RE.test(stringOf(errorType?.value) as string)) {
@@ -574,7 +575,10 @@ function translateGenAiSpan(item: OtlpSpanItem, product: string): OtlpTranslatio
   const builder = new EnvelopeBuilder(product, GENAI, mapping.kind);
   sourceFacts(builder, item, product);
   builder.map(attrs.get('gen_ai.operation.name'), ['kind'], mapping.kind);
-  spanFacts(builder, item, attrs);
+  // Copilot can export child or standalone model and tool spans throughout a session.
+  // The root agent invocation supplies its completion or failure signal.
+  const running = product === 'vscode' && (Boolean(item.parentSpanId) || operationName !== 'invoke_agent');
+  spanFacts(builder, item, attrs, running);
   if (mapping.operation) builder.fixed(['model', 'operation'], mapping.operation);
   genAiModelFacts(builder, attrs);
   genAiEffort(builder, attrs);

@@ -110,7 +110,10 @@ export function ThemeProvider({
   // Apply. The boot snippet has already done this for the first paint; doing
   // it again is idempotent and covers every later change.
   useEffect(() => { applyTheme(resolvedTheme); }, [resolvedTheme]);
-  useEffect(() => { setDeploymentFaviconOverride(deploymentFavicon || null); }, [deploymentFavicon]);
+  useEffect(() => {
+    setDeploymentFaviconOverride(deploymentFavicon || null);
+    return () => setDeploymentFaviconOverride(null);
+  }, [deploymentFavicon]);
   useEffect(() => { applyReducedMotion(preferences.reducedMotion); }, [preferences.reducedMotion]);
 
   // Keep the boot cache current, so the next load resolves without a fetch.

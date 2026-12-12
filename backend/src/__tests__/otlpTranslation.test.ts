@@ -15,7 +15,7 @@ import {
   type OtlpTranslationResult,
 } from '../services/otlp/otlpTranslation';
 import { applyTelemetryPolicy, type TelemetryTier0Record } from '../services/TelemetryPolicyEngine';
-import { resolveDeclaredProduct } from '../services/TelemetryDescriptorPolicy';
+import { productIsDeclared } from '../services/TelemetryDescriptorPolicy';
 import { validateTelemetryEnvelope } from '../utils/telemetryEnvelopeValidator';
 import { loadOtlpFixtures, type OtlpFixture } from './support/otlpFixtures';
 import { isTelemetryPseudonym } from '../utils/telemetryPepper';
@@ -267,7 +267,7 @@ describe('GitHub Copilot (VS Code) GenAI chat spans', () => {
   });
 
   it('keeps the session running for a step inside an agent invocation, and completes it on a root span', () => {
-    const withParent = (parent: string | undefined) => decodeOtlpJson('traces', {
+    const withParent = (parent: string | undefined, operation = 'chat') => decodeOtlpJson('traces', {
       resourceSpans: [{
         resource: { attributes: [{ key: 'service.name', value: { stringValue: 'github-copilot' } }] },
         scopeSpans: [{ scope: { name: 'github.copilot' }, spans: [{
@@ -275,15 +275,17 @@ describe('GitHub Copilot (VS Code) GenAI chat spans', () => {
           ...(parent ? { parentSpanId: parent } : {}),
           startTimeUnixNano: '1796937820000000000', endTimeUnixNano: '1796937821000000000',
           attributes: [
-            { key: 'gen_ai.operation.name', value: { stringValue: 'chat' } },
+            { key: 'gen_ai.operation.name', value: { stringValue: operation } },
             { key: 'gen_ai.request.model', value: { stringValue: 'example-model' } },
           ],
         }] }],
       }],
     }).items[0] as OtlpItem;
     const child = store(withParent('a1b2c3d4e5f60718'));
-    const root = store(withParent(undefined));
+    const modelRoot = store(withParent(undefined));
+    const root = store(withParent(undefined, 'invoke_agent'));
     expect(child.ok && child.record.phase).toBe('running');
+    expect(modelRoot.ok && modelRoot.record.phase).toBe('running');
     expect(root.ok && root.record.phase).toBe('completed');
   });
 
@@ -291,12 +293,11 @@ describe('GitHub Copilot (VS Code) GenAI chat spans', () => {
     const policy = (products: string[] | null) => ({
       declared: true, descriptorTier: 'full' as const, policyTier: 0 as const, products, descriptorVersion: 1,
     });
-    expect(resolveDeclaredProduct(policy(['vscode']), 'github-copilot')).toBe('vscode');
-    expect(resolveDeclaredProduct(policy(['vscode']), 'copilot-chat')).toBe('vscode');
-    expect(resolveDeclaredProduct(policy(['vscode']), 'vscode')).toBe('vscode');
-    expect(resolveDeclaredProduct(policy(['claude-code']), 'github-copilot')).toBeNull();
-    expect(resolveDeclaredProduct(policy(null), 'github-copilot')).toBeNull();
-    expect(resolveDeclaredProduct(policy(['vscode']), null)).toBeNull();
+    const product = otlpProductOf(copilotChat());
+    expect(product).toBe('vscode');
+    expect(productIsDeclared(policy(['vscode']), product!)).toBe(true);
+    expect(productIsDeclared(policy(['claude-code']), product!)).toBe(false);
+    expect(productIsDeclared(policy(null), product!)).toBe(false);
   });
 });
 
