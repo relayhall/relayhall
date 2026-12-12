@@ -342,7 +342,10 @@ function spanFacts(builder: EnvelopeBuilder, item: OtlpSpanItem, attrs: Attrs): 
   if (duration !== null) builder.fixed(['timing', 'duration_ms'], duration);
   const status = spanStatus(item);
   if (status) builder.fixed(['outcome', 'status'], status);
-  builder.fixed(['phase'], status === 'error' ? 'failed' : 'completed');
+  // A span is exported when it ends, so `completed` would say the whole session ended after every model or tool
+  // call. A step inside a parent span (a chat or tool call inside an agent invocation) leaves the run `running`;
+  // only a root span completes it.
+  builder.fixed(['phase'], status === 'error' ? 'failed' : item.parentSpanId ? 'running' : 'completed');
   // The exception TYPE (a class name) is Tier-0 metadata; its message never is.
   const errorType = attrs.get('error.type');
   if (stringOf(errorType?.value) && EXCEPTION_TYPE_RE.test(stringOf(errorType?.value) as string)) {
@@ -549,6 +552,19 @@ function genAiModelFacts(builder: EnvelopeBuilder, attrs: Attrs): void {
     .string(attrs.get('gen_ai.response.model'), ['model', 'resolved'], MODEL_RE);
 }
 
+/**
+ * Reasoning effort as GitHub Copilot states it on a GenAI span
+ * (`gen_ai.request.reasoning.level`). Mapped only when it is in the closed 1.1
+ * list, as for Codex; anything else is dropped and counted.
+ */
+function genAiEffort(builder: EnvelopeBuilder, attrs: Attrs): void {
+  const stated = attrs.get('gen_ai.request.reasoning.level');
+  if (stated === undefined) return;
+  const value = stringOf(stated.value);
+  if (value === null || !(TELEMETRY_REASONING_EFFORTS as readonly string[]).includes(value)) return;
+  builder.map(stated, ['model', 'reasoning_effort'], value);
+}
+
 function translateGenAiSpan(item: OtlpSpanItem, product: string): OtlpTranslationResult {
   const attrs = new Attrs([item.attributes, item.scope.attributes, item.resource.attributes]);
   const operationName = attrs.str('gen_ai.operation.name');
@@ -561,11 +577,16 @@ function translateGenAiSpan(item: OtlpSpanItem, product: string): OtlpTranslatio
   spanFacts(builder, item, attrs);
   if (mapping.operation) builder.fixed(['model', 'operation'], mapping.operation);
   genAiModelFacts(builder, attrs);
+  genAiEffort(builder, attrs);
+  // GitHub Copilot names cache writes `cache_write`; the semantic conventions say `cache_creation`.
+  const cacheWriteKey = attrs.get('gen_ai.usage.cache_creation.input_tokens') !== undefined
+    ? 'gen_ai.usage.cache_creation.input_tokens' : 'gen_ai.usage.cache_write.input_tokens';
   builder
     .measurement(attrs.get('gen_ai.usage.input_tokens'), ['usage', 'input_tokens'], 'gen_ai.usage.input_tokens')
     .measurement(attrs.get('gen_ai.usage.output_tokens'), ['usage', 'output_tokens'], 'gen_ai.usage.output_tokens')
     .measurement(attrs.get('gen_ai.usage.cache_read.input_tokens'), ['usage', 'cached_read_tokens'], 'gen_ai.usage.cache_read.input_tokens')
-    .measurement(attrs.get('gen_ai.usage.cache_creation.input_tokens'), ['usage', 'cached_write_tokens'], 'gen_ai.usage.cache_creation.input_tokens')
+    .measurement(attrs.get(cacheWriteKey), ['usage', 'cached_write_tokens'], cacheWriteKey)
+    .measurement(attrs.get('gen_ai.usage.reasoning.output_tokens'), ['usage', 'reasoning_tokens'], 'gen_ai.usage.reasoning.output_tokens')
     .map(attrs.get('gen_ai.response.finish_reasons'), ['outcome', 'finish_reasons'], finishReasons(attrs.get('gen_ai.response.finish_reasons')))
     .string(attrs.get('gen_ai.response.id'), ['correlation', 'request_id'], CORRELATION_RE)
     .string(attrs.get('gen_ai.conversation.id'), ['correlation', 'conversation_id'], CORRELATION_RE)

@@ -24,8 +24,8 @@ const fixture = JSON.parse(readFileSync(join(FIXTURE_DIR, 'inputs.json'), 'utf-8
 const CASES = Object.entries(fixture.cases);
 
 describe('pairing setup prompt: frontend mirror equals the fixture', () => {
-  it('reads three cases', () => {
-    expect(CASES.length).toBe(3);
+  it('reads four cases', () => {
+    expect(CASES.length).toBe(4);
   });
 
   it.each(CASES)('%s renders the committed text byte for byte', (name, input) => {

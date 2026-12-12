@@ -73,12 +73,13 @@ MCP_SERVER_ALIAS = "relayhall"
 
 
 def compose_pairing_bootstrap_prompt(origin, harness, harness_label, platform, archive_filename, archive_sha256,
-                                     instance_key_fingerprint, pairing_code, connector_name=None):
+                                     instance_key_fingerprint, pairing_code, connector_name=None, trust_root=None):
     origin = checked_board(origin)
     download_url = f"{origin}/connectors/client/{platform}/{archive_filename}"
     name_flag = f' --name "{connector_name}"' if connector_name else ""
+    trust_flags = f" --trust-root {trust_root} --yes" if trust_root else ""
     install_args = (f"connector install --harness {harness} --board {origin} --pair-stdin "
-                    f"--instance-key {instance_key_fingerprint}{name_flag}")
+                    f"--instance-key {instance_key_fingerprint}{trust_flags}{name_flag}")
     is_windows = platform.startswith("windows")
     is_mac = platform.startswith("darwin")
     if is_windows:

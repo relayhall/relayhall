@@ -198,6 +198,11 @@ export interface ComposePairingBootstrapPromptInput {
   instanceKeyFingerprint: string;
   pairingCode: string;
   connectorName?: string;
+  /**
+   * The signer of the client the board serves for this platform. The installer asks to confirm its trust root on
+   * stdin, which carries the pairing code, so the prompt names it and confirms it (--trust-root, --yes).
+   */
+  trustRoot?: 'publisher' | 'instance';
 }
 
 export interface BrowserDownloadGuideSection {
@@ -286,7 +291,7 @@ export function composePairingBootstrapPrompt(input: ComposePairingBootstrapProm
   const origin = assertValidBoardOrigin(input.origin);
   const downloadUrl = `${origin}/connectors/client/${input.platform}/${input.archiveFilename}`;
   const nameFlag = input.connectorName ? ` --name "${input.connectorName}"` : '';
-  const installArgs = `connector install --harness ${input.harness} --board ${origin} --pair-stdin --instance-key ${input.instanceKeyFingerprint}${nameFlag}`;
+  const installArgs = `connector install --harness ${input.harness} --board ${origin} --pair-stdin --instance-key ${input.instanceKeyFingerprint}${input.trustRoot ? ` --trust-root ${input.trustRoot} --yes` : ''}${nameFlag}`;
   const isWindows = input.platform.startsWith('windows');
   const isMac = input.platform.startsWith('darwin');
 

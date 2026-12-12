@@ -29,9 +29,11 @@ export function useRelayHallConfig() {
 
 interface RelayHallConfigProviderProps {
   children: ReactNode;
+  /** The Appearance runtime is only served to a session, so it is fetched again when one starts. */
+  authenticated?: boolean;
 }
 
-export function RelayHallConfigProvider({ children }: RelayHallConfigProviderProps) {
+export function RelayHallConfigProvider({ children, authenticated }: RelayHallConfigProviderProps) {
   const [config, setConfig] = useState<RelayHallPublicConfig>(DEFAULT_CONFIG);
   const [runtime, setRuntime] = useState<AppearanceRuntimeView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -76,7 +78,7 @@ export function RelayHallConfigProvider({ children }: RelayHallConfigProviderPro
 
   useEffect(() => {
     void refreshConfig();
-  }, [refreshConfig]);
+  }, [refreshConfig, authenticated]);
 
   return (
     <RelayHallConfigContext.Provider value={{ config, runtime, safeAppearanceActive, loading, error, refreshConfig }}>

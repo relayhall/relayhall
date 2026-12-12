@@ -24,6 +24,7 @@ import {
   knowledgeStatsUrl,
   validateEstateStatsResponse,
   validateOwnStatsResponse,
+  validateProcessing,
 } from '../services/KnowledgeContentStatistics';
 import { resetKnowledgeAssertionKeysetCache } from '../services/KnowledgeAssertionSigner';
 import { dialKnowledgeSource } from '../services/KnowledgeDialClient';
@@ -395,7 +396,7 @@ describe('GET /knowledge-source-content-statistics/:id — audience & concealmen
       const sent = dial.mock.calls[0][0] as { url: string; body: string; headers: Record<string, string> };
       expect(sent.url).toBe('https://rb.example.org/gateway/knowledge/stats');
       expect(sent.headers.authorization).toBe('Bearer channel-secret');
-      expect(JSON.parse(sent.body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 } });
+      expect(JSON.parse(sent.body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 }, processing: true });
     }
   });
 
@@ -590,15 +591,18 @@ describe('GET /knowledge-source-content-statistics/:id — degradation & fail-cl
   it('supports native RelayBrain stats_version 2 estate response and falls back cleanly on 400 from legacy sources', async () => {
     auth = ADMIN_SESSION;
 
-    // 1) Legacy source rejects stats_version: 2 with 400 -> Core retries without stats_version and returns byte-identical estate answer.
+    // 1) Legacy source rejects stats_version: 3 (with and without the processing block) with 400 -> Core retries
+    //    without the block, then stats_version: 2, and returns byte-identical estate answer.
     dial
+      .mockResolvedValueOnce({ ok: true, status: 400, headers: {}, body: JSON.stringify({ error: 'invalid_request' }), peerAddress: '93.184.216.34' })
       .mockResolvedValueOnce({ ok: true, status: 400, headers: {}, body: JSON.stringify({ error: 'invalid_request' }), peerAddress: '93.184.216.34' })
       .mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify(ESTATE_ANSWER), peerAddress: '93.184.216.34' });
     const fallbackRes = await request(`/knowledge-source-content-statistics/${RB_ID}`);
     expect(fallbackRes.status).toBe(200);
-    expect(dial).toHaveBeenCalledTimes(2);
-    expect(JSON.parse(dial.mock.calls[0][0].body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 } });
-    expect(JSON.parse(dial.mock.calls[1][0].body)).toEqual({ protocol_version: 2, stats_version: 2, audience: 'estate' });
+    expect(dial).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(dial.mock.calls[0][0].body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 }, processing: true });
+    expect(JSON.parse(dial.mock.calls[1][0].body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 } });
+    expect(JSON.parse(dial.mock.calls[2][0].body)).toEqual({ protocol_version: 2, stats_version: 2, audience: 'estate' });
     expect(fallbackRes.body.broker).toEqual(ESTATE_ANSWER.broker);
     expect(fallbackRes.body.native).toBeUndefined();
 
@@ -671,7 +675,7 @@ describe('E1126 — RelayBrain e5c454f3 exact stats_version: 2 answers (stats_do
     const res = await request(`/knowledge-source-content-statistics/${RB_ID}`);
     expect(res.status).toBe(200);
     expect(dial).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(dial.mock.calls[0][0].body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 } });
+    expect(JSON.parse(dial.mock.calls[0][0].body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 }, processing: true });
     expect(res.body).toEqual({
       success: true,
       schemaVersion: CONTENT_STATISTICS_SCHEMA,
@@ -739,7 +743,7 @@ describe('E1126 — RelayBrain e5c454f3 exact stats_version: 2 answers (stats_do
     const res = await request(`/knowledge-source-content-statistics/${RB_ID}`);
     expect(res.status).toBe(200);
     expect(dial).toHaveBeenCalledTimes(2);
-    expect(JSON.parse(dial.mock.calls[0][0].body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 } });
+    expect(JSON.parse(dial.mock.calls[0][0].body)).toEqual({ protocol_version: 2, stats_version: 3, audience: 'estate', growth: { granularity: 'day', windowDays: 90 }, processing: true });
     expect(JSON.parse(dial.mock.calls[1][0].body)).toEqual({ protocol_version: 2, audience: 'estate' });
     expect(res.body.broker).toEqual(ESTATE_ANSWER.broker);
     expect(res.body.native).toBeUndefined();
@@ -860,6 +864,47 @@ describe('GET /knowledge-source-content-statistics/all — All sources aggregato
     expect(res.body.sources[0].inProcess).toBe(true);
   });
 
+  it('counts the board items a RelayBrain store mirrors (processing inventory) towards it and towards searchable objects', async () => {
+    auth = ADMIN_SESSION;
+    const pipelines = ['board', 'notes', 'documents'].map((name) => ({
+      name, queued: 0, running: 0, retrying: 0, failed: 0, done: 0, completedLastHour: 0, secondsPerItem: 2, etaSeconds: 0, oldestPendingAt: null,
+    }));
+    dial.mockResolvedValue({
+      ok: true, status: 200, headers: {}, peerAddress: '93.184.216.34',
+      body: JSON.stringify({
+        protocol_version: 2, stats_version: 3, audience: 'estate',
+        nativeStore: { available: true, asOf: '2026-12-11T12:00:00Z', notes: 3, mocs: 0, documents: 1, wikilinkEdges: 0, orphans: 0, compartments: 2, byTier: {}, byNoteType: {}, storage: { casObjects: 1, casBytes: 1 }, vectors: { activeGeneration: null, dimensions: null, metric: null, indexedItems: 0, chunks: 0, projectionsCount: 0, coverageRatio: 0 } },
+        digestion: { available: true, digested: 1, working: 0, reviewPaused: 0, failed: 0 },
+        processing: {
+          available: true, updatedAt: '2026-12-11T12:00:00Z', stale: false, state: 'idle', pending: 0, etaSeconds: 0, pipelines,
+          inventory: { items: 19, chunks: 60, vectors: 60, byCategory: [
+            { category: 'relaybrain:document', items: 1, chunks: 8, vectors: 8 },
+            { category: 'relaybrain:note', items: 3, chunks: 6, vectors: 6 },
+            { category: 'relayhall:report', items: 5, chunks: 23, vectors: 23 },
+            { category: 'relayhall:task', items: 10, chunks: 23, vectors: 23 },
+          ] },
+          items: [], itemsTruncated: false,
+        },
+      }),
+    });
+    const res = await request('/knowledge-source-content-statistics/all');
+    expect(res.status).toBe(200);
+    const external = res.body.sources.filter((s: any) => !s.inProcess && s.status === 'ok');
+    expect(external.length).toBeGreaterThan(0);
+    for (const s of external) {
+      expect(s).toMatchObject({ notesCount: 3, documentsCount: 1, mirroredCount: 15, summaryCount: 19 });
+    }
+    expect(res.body.combined.externalMirrored).toBe(15 * external.length);
+
+    // The same answer without the processing block: searchable objects drop by exactly the mirrored items.
+    const withoutProcessing = JSON.parse((await dial.mock.results[0].value).body);
+    delete withoutProcessing.processing;
+    dial.mockResolvedValue({ ok: true, status: 200, headers: {}, peerAddress: '93.184.216.34', body: JSON.stringify(withoutProcessing) });
+    const plain = await request('/knowledge-source-content-statistics/all');
+    expect(plain.body.combined.externalMirrored).toBeUndefined();
+    expect(res.body.combined.searchableObjects - plain.body.combined.searchableObjects).toBe(15 * external.length);
+  });
+
   it('degrades unavailable external sources honestly (null external totals, status: unavailable) while keeping board live', async () => {
     auth = READER_SESSION;
     dial.mockResolvedValue({ ok: false, error: 'connect ECONNREFUSED' });
@@ -956,6 +1001,7 @@ describe('67d069c5 (Overview v2) — stats_version: 3 estate, own Q8 isolation, 
         noteType: 'moc',
         author: 'u-1',
       },
+      processing: true,
     });
     expect(res.body.native).toMatchObject({
       available: true,
@@ -978,6 +1024,51 @@ describe('67d069c5 (Overview v2) — stats_version: 3 estate, own Q8 isolation, 
     });
   });
 
+  it('relays the processing block and drops only an invalid one', async () => {
+    auth = ADMIN_SESSION;
+    const processing = {
+      available: true,
+      updatedAt: '2026-12-11T11:55:07Z',
+      stale: false,
+      state: 'working',
+      pending: 3,
+      etaSeconds: 42,
+      pipelines: [
+        { name: 'board', queued: 2, running: 1, retrying: 0, failed: 0, done: 45, completedLastHour: 15, secondsPerItem: 0.47, etaSeconds: 42, oldestPendingAt: '2026-12-11T11:54:00Z' },
+        { name: 'notes', queued: 0, running: 0, retrying: 0, failed: 0, done: 3, completedLastHour: 0, secondsPerItem: 2, etaSeconds: 0, oldestPendingAt: null },
+        { name: 'documents', queued: 0, running: 0, retrying: 0, failed: 0, done: 0, completedLastHour: 0, secondsPerItem: 60, etaSeconds: 0, oldestPendingAt: null },
+      ],
+      inventory: { items: 18, chunks: 52, vectors: 52, byCategory: [{ category: 'relayhall:report', items: 5, chunks: 23, vectors: 23 }] },
+      items: [{ kind: 'report', id: 'c18d9e38-d9e9-4c26-bc7b-8388b0770637', version: 1, updatedAt: '2026-12-11T11:24:27Z', chunks: 2, vectors: 2 }],
+      itemsTruncated: false,
+    };
+    const estate = {
+      protocol_version: 2,
+      stats_version: 3,
+      audience: 'estate',
+      nativeStore: { available: true, asOf: '2026-12-08T22:00:00Z', notes: 3, mocs: 0, documents: 0, wikilinkEdges: 0, orphans: 0, compartments: 1, byTier: {}, byNoteType: {}, storage: { casObjects: 1, casBytes: 1 }, vectors: { activeGeneration: null, dimensions: null, metric: null, indexedItems: 0, chunks: 0, projectionsCount: 0, coverageRatio: 0 } },
+      digestion: { available: true, digested: 0, working: 0, reviewPaused: 0, failed: 0 },
+      processing,
+    };
+    dial.mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify(estate), peerAddress: '93.184.216.34' });
+    const res = await request(`/knowledge-source-content-statistics/${RB_ID}`);
+    expect(res.status).toBe(200);
+    expect(res.body.processing).toEqual(processing);
+
+    const tampered = (change: (p: any) => void) => {
+      const copy = structuredClone(estate) as any;
+      change(copy.processing);
+      return validateEstateStatsResponse(copy);
+    };
+    expect(tampered((p) => { p.items[0].title = 'Secret plan'; })?.processing).toEqual({ available: false, reason: 'invalid' });
+    expect(tampered((p) => { p.items[0].id = 'not-an-id'; })?.processing).toEqual({ available: false, reason: 'invalid' });
+    expect(tampered((p) => { p.pipelines.reverse(); })?.processing).toEqual({ available: false, reason: 'invalid' });
+    expect(tampered((p) => { p.pending = -1; })?.processing).toEqual({ available: false, reason: 'invalid' });
+    expect(tampered((p) => { p.items[0].id = '../../etc'; })).toBeNull();          // a path anywhere still fails the whole answer
+    expect(validateProcessing({ available: false, reason: 'missing' })).toEqual({ available: false, reason: 'missing' });
+    expect(tampered((p) => { p.inventory.byCategory[0].items = 1.5; })?.native).toBeDefined();
+  });
+
   it('rejects invalid growth query params with 400 INVALID_QUERY_VALUE before dialing', async () => {
     auth = ADMIN_SESSION;
     expect((await request(`/knowledge-source-content-statistics/${RB_ID}?granularity=hour`)).status).toBe(400);
@@ -987,18 +1078,21 @@ describe('67d069c5 (Overview v2) — stats_version: 3 estate, own Q8 isolation, 
     expect(dial).not.toHaveBeenCalled();
   });
 
-  it('falls back through v3 -> 400 -> v2 -> 400 -> v1 legacy estate cleanly', async () => {
+  it('falls back through v3 -> 400 -> v3 without processing -> 400 -> v2 -> 400 -> v1 legacy estate cleanly', async () => {
     auth = ADMIN_SESSION;
     dial
+      .mockResolvedValueOnce({ ok: true, status: 400, headers: {}, body: '{}', peerAddress: '93.184.216.34' })
       .mockResolvedValueOnce({ ok: true, status: 400, headers: {}, body: '{}', peerAddress: '93.184.216.34' })
       .mockResolvedValueOnce({ ok: true, status: 400, headers: {}, body: '{}', peerAddress: '93.184.216.34' })
       .mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify(ESTATE_ANSWER), peerAddress: '93.184.216.34' });
     const res = await request(`/knowledge-source-content-statistics/${RB_ID}`);
     expect(res.status).toBe(200);
-    expect(dial).toHaveBeenCalledTimes(3);
-    expect(JSON.parse(dial.mock.calls[0][0].body).stats_version).toBe(3);
-    expect(JSON.parse(dial.mock.calls[1][0].body).stats_version).toBe(2);
-    expect(JSON.parse(dial.mock.calls[2][0].body).stats_version).toBeUndefined();
+    expect(dial).toHaveBeenCalledTimes(4);
+    expect(JSON.parse(dial.mock.calls[0][0].body)).toMatchObject({ stats_version: 3, processing: true });
+    expect(JSON.parse(dial.mock.calls[1][0].body).stats_version).toBe(3);
+    expect(JSON.parse(dial.mock.calls[1][0].body).processing).toBeUndefined();
+    expect(JSON.parse(dial.mock.calls[2][0].body).stats_version).toBe(2);
+    expect(JSON.parse(dial.mock.calls[3][0].body).stats_version).toBeUndefined();
     expect(res.body.broker).toEqual(ESTATE_ANSWER.broker);
   });
 

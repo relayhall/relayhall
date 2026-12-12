@@ -386,7 +386,7 @@ describe('a harness template makes the one-token harness connector (E462 S1)', (
   it.each([
     ['Claude Code', 'full', 'claude-code'],
     ['Codex', 'full', 'openai-codex'],
-    ['VS Code', 'presence', 'vscode'],
+    ['VS Code', 'full', 'vscode'],
     ['Antigravity', 'presence', 'antigravity'],
   ])('%s: one any-pinned token with exactly the harness set, and the descriptor in the same call', async (label, tier, product) => {
     session({ role: 'admin', scopes: ['root'], delegableScopes: FULL_DELEGABLE });

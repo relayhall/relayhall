@@ -261,8 +261,40 @@ function applyThemeColorMeta(): void {
   meta.setAttribute('content', computed);
 }
 
+/** An uploaded deployment favicon (Appearance → Assets) replaces every icon
+ *  link, not only the first: browsers choose among all of them by type and
+ *  size, so the PNG and apple-touch links would keep the default mark, and an
+ *  uploaded PNG behind a link typed image/svg+xml is skipped. The defaults are
+ *  kept on each link so clearing the override restores them. */
+let deploymentFaviconOverride: string | null = null;
+const ICON_LINKS = 'link[rel="icon"], link[rel="apple-touch-icon"]';
+
+export function setDeploymentFaviconOverride(href: string | null): void {
+  deploymentFaviconOverride = href;
+  if (typeof document === 'undefined') return;
+  const theme = document.documentElement.getAttribute('data-theme');
+  applyFavicon(isBuiltInTheme(theme) ? theme : 'relay-dark', assetBase());
+}
+
 function applyFavicon(theme: BuiltInTheme, base: string): void {
   if (typeof document === 'undefined') return;
+  for (const icon of document.querySelectorAll<HTMLLinkElement>(ICON_LINKS)) {
+    if (deploymentFaviconOverride) {
+      if (!icon.hasAttribute('data-default-href')) {
+        icon.setAttribute('data-default-href', icon.getAttribute('href') ?? '');
+        icon.setAttribute('data-default-type', icon.getAttribute('type') ?? '');
+      }
+      icon.removeAttribute('type');
+      icon.setAttribute('href', deploymentFaviconOverride);
+    } else if (icon.hasAttribute('data-default-href')) {
+      icon.setAttribute('href', icon.getAttribute('data-default-href') ?? '');
+      const type = icon.getAttribute('data-default-type');
+      if (type) icon.setAttribute('type', type);
+      icon.removeAttribute('data-default-href');
+      icon.removeAttribute('data-default-type');
+    }
+  }
+  if (deploymentFaviconOverride) return;
   const link = document.querySelector<HTMLLinkElement>('link[rel="icon"][data-theme-variant]');
   if (!link) return;
   link.href = `${base}${THEME_FAVICONS[theme]}`;

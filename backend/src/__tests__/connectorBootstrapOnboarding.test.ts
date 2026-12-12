@@ -347,6 +347,19 @@ describe('E1324 §3.4 pairing bootstrap prompt and E1317 browser guide (LC-L4)',
     expect(details.instanceKeyFingerprint).toBe(FP);
   });
 
+  it('names and confirms the served client\'s trust root, because stdin carries the pairing code', () => {
+    const base = {
+      origin: 'https://board.example', harness: 'vscode' as const, harnessLabel: 'VS Code', platform: 'windows-x64' as const,
+      archiveFilename: 'relayhall-connector-1.9.0-windows-x64.zip', archiveSha256: SHA, sourceDigest: SHA,
+      instanceKeyFingerprint: FP, pairingCode: 'RH-AB12-CD34-EF56', connectorName: 'vs-code',
+    };
+    expect(composePairingBootstrapPrompt({ ...base, trustRoot: 'instance' })).toContain(
+      `--pair-stdin --instance-key ${FP} --trust-root instance --yes --name "vs-code"`);
+    expect(composePairingBootstrapPrompt({ ...base, trustRoot: 'publisher' })).toContain('--trust-root publisher --yes');
+    expect(composePairingBootstrapPrompt(base)).not.toContain('--trust-root');
+    expect(composePairingBootstrapPrompt(base)).not.toContain('--yes');
+  });
+
   it('frontend prompt/guide builders stay in lockstep with backend outputs (anti-drift pin)', () => {
     const feConnectionsPath = path.join(REPO_ROOT, 'frontend', 'src', 'types', 'connections.ts');
     const feSource = fs.readFileSync(feConnectionsPath, 'utf8');
@@ -354,7 +367,7 @@ describe('E1324 §3.4 pairing bootstrap prompt and E1317 browser guide (LC-L4)',
     expect(feSource).toContain(`export const CONNECTOR_READ_BOUNDARY =\n  "${CONNECTOR_READ_BOUNDARY}";`);
     expect(feSource).toContain('export function composePairingBootstrapPrompt(');
     expect(feSource).toContain('export function composeBrowserDownloadGuide(');
-    expect(feSource).toContain('--pair-stdin --instance-key ${input.instanceKeyFingerprint}');
+    expect(feSource).toContain('--pair-stdin --instance-key ${input.instanceKeyFingerprint}${input.trustRoot ? ` --trust-root ${input.trustRoot} --yes` : \'\'}${nameFlag}');
     expect(feSource).toContain('relayhall_brief_compile with {"session": true}');
   });
 });

@@ -59,6 +59,19 @@ from relayhall_connector_mcp import TRANSPORT_ERRORS, board_opener
 RELAY_HOST = "127.0.0.1"
 SIGNAL_PATH = "v1/logs"
 BOARD_LOGS_PATH = "/api/telemetry/otlp/v1/logs"
+TRACES_PATH = "v1/traces"
+METRICS_PATH = "v1/metrics"
+# Per OTLP/HTTP signal: the JSON root, scope and item keys (items None: never joined), the board route, and the
+# partial-success counter the board answers with.
+SIGNALS = {
+    SIGNAL_PATH: {"root": "resourceLogs", "scope": "scopeLogs", "items": "logRecords",
+                  "board": BOARD_LOGS_PATH, "rejected": "rejectedLogRecords"},
+    TRACES_PATH: {"root": "resourceSpans", "scope": "scopeSpans", "items": "spans",
+                  "board": "/api/telemetry/otlp/v1/traces", "rejected": "rejectedSpans"},
+    METRICS_PATH: {"root": "resourceMetrics", "scope": "scopeMetrics", "items": None,
+                   "board": "/api/telemetry/otlp/v1/metrics", "rejected": "rejectedDataPoints"},
+}
+DEFAULT_SIGNALS = (SIGNAL_PATH,)
 PROTOBUF = "application/x-protobuf"
 JSON_TYPE = "application/json"
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
@@ -99,6 +112,19 @@ RESTART_NOTE = ("The relay runs inside `relayhall connector run`: the connector'
                 "a daemon already running stops on its own and the task starts it again in the new shape.")
 NOT_YET = {"codex": "Codex's export block waits for a recorded interactive Codex session's exact service.name "
                     "(slice S-C2, after the R-C2 recordings)"}
+
+# The VS Code installer: GitHub Copilot (extension and agent host) exports OTLP/HTTP traces, metrics and logs to
+# COPILOT_OTEL_ENDPOINT, appending /v1/<signal> to it, when COPILOT_OTEL_ENABLED is true. Both are read from the
+# environment VS Code starts with, so they are per-user environment variables. Content capture is never enabled.
+VSCODE_HARNESS = "vscode"
+VSCODE_SWITCH = "COPILOT_OTEL_ENABLED"
+VSCODE_ENDPOINT_KEY = "COPILOT_OTEL_ENDPOINT"
+VSCODE_FIXED = {VSCODE_SWITCH: "true"}
+VSCODE_KEYS = sorted([VSCODE_SWITCH, VSCODE_ENDPOINT_KEY])
+VSCODE_SIGNALS = [SIGNAL_PATH, TRACES_PATH, METRICS_PATH]
+VSCODE_STORE = "windows-user-environment"
+VSCODE_RESTART_NOTE = ("Quit every VS Code window and start VS Code again (a window reload is not enough): Copilot "
+                       "reads its export setting when VS Code starts.")
 
 
 class RelayError(Exception):
@@ -153,7 +179,12 @@ def relay_settings(manifest):
     if not isinstance(relay, dict) or relay.get("enabled") is not True or not valid_port(relay.get("port")) \
             or not DIGEST_SHAPE.fullmatch(str(relay.get("pathSecretSha256") or "")):
         raise RelayError("RELAY_CONFIG_INVALID")
-    return {"port": relay["port"], "digest": relay["pathSecretSha256"]}
+    if "signals" not in relay:
+        return {"port": relay["port"], "digest": relay["pathSecretSha256"]}
+    signals = relay["signals"]
+    if not isinstance(signals, list) or not signals or any(signal not in SIGNALS for signal in signals):
+        raise RelayError("RELAY_CONFIG_INVALID")
+    return {"port": relay["port"], "digest": relay["pathSecretSha256"], "signals": tuple(signals)}
 
 
 def secret_matches(candidate, digest):
@@ -161,20 +192,35 @@ def secret_matches(candidate, digest):
         and hmac.compare_digest(digest_of(candidate), digest)
 
 
-def count_records(document):
-    """The log records in one OTLP/JSON export, or None when it is not the plain shape the relay may join."""
-    if not isinstance(document, dict) or set(document) != {"resourceLogs"} \
-            or not isinstance(document["resourceLogs"], list):
+def signal_of_json(body):
+    """The OTLP signal an OTLP/JSON export carries, from its one root key; None when it is not one."""
+    try:
+        document = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(document, dict) or len(document) != 1:
+        return None
+    root = next(iter(document))
+    return next((signal for signal, shape in SIGNALS.items() if shape["root"] == root), None)
+
+
+def count_records(document, signal=SIGNAL_PATH):
+    """The records in one OTLP/JSON export, or None when it is not the plain shape the relay may join (metrics are
+    never joined: the board counts their data points, not their metrics)."""
+    shape = SIGNALS[signal]
+    root, scope_key, items_key = shape["root"], shape["scope"], shape["items"]
+    if items_key is None or not isinstance(document, dict) or set(document) != {root} \
+            or not isinstance(document[root], list):
         return None
     total = 0
-    for resource in document["resourceLogs"]:
-        scopes = resource.get("scopeLogs") if isinstance(resource, dict) else None
+    for resource in document[root]:
+        scopes = resource.get(scope_key) if isinstance(resource, dict) else None
         if scopes is None:
             continue
         if not isinstance(scopes, list):
             return None
         for scope in scopes:
-            records = scope.get("logRecords") if isinstance(scope, dict) else None
+            records = scope.get(items_key) if isinstance(scope, dict) else None
             if records is None:
                 continue
             if not isinstance(records, list):
@@ -186,16 +232,16 @@ def count_records(document):
 # ── the relay ─────────────────────────────────────────────────────────────
 
 class _Export:
-    __slots__ = ("encoding", "body", "document", "records")
+    __slots__ = ("encoding", "body", "document", "records", "signal")
 
-    def __init__(self, encoding, body):
-        self.encoding, self.body, self.document, self.records = encoding, body, None, None
+    def __init__(self, encoding, body, signal=SIGNAL_PATH):
+        self.encoding, self.body, self.document, self.records, self.signal = encoding, body, None, None, signal
         if encoding == JSON_TYPE:
             try:
                 document = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
                 document = None
-            records = count_records(document)
+            records = count_records(document, signal)
             if records is not None:
                 self.document, self.records = document, records
 
@@ -216,8 +262,9 @@ class Relay:
     so `telemetry on` again or `off` takes effect without a restart), or None: then every request is a 404."""
 
     def __init__(self, port, digest_source, board, token_source, state_path=None, opener=None,
-                 interval=FORWARD_INTERVAL_SECONDS, clock=time.monotonic, wall=time.time):
+                 interval=FORWARD_INTERVAL_SECONDS, clock=time.monotonic, wall=time.time, signals=DEFAULT_SIGNALS):
         self.port, self.digest_source, self.board = port, digest_source, board
+        self.signals = tuple(signals)
         self.token_source, self.state_path = token_source, state_path
         self.opener = opener if opener is not None else board_opener(board)
         self.interval, self.clock, self.wall = interval, clock, wall
@@ -269,13 +316,13 @@ class Relay:
         self._write_state()
 
     # ── taking an export ──────────────────────────────────────────────
-    def accept(self, encoding, body):
+    def accept(self, encoding, body, signal=SIGNAL_PATH):
         """Queue one export. False when the bounded queue is full (the harness is told to retry)."""
         with self.lock:
             if self.queued_bytes + len(body) > QUEUE_MAX_BYTES:
                 self._refused("QUEUE_FULL")
                 return False
-            self.queue.append(_Export(encoding, body))
+            self.queue.append(_Export(encoding, body, signal))
             self.queued_bytes += len(body)
             self.counts["received"] += 1
             return True
@@ -286,7 +333,8 @@ class Relay:
     # ── forwarding ────────────────────────────────────────────────────
     def _take(self):
         """The next batch: one protobuf export, one export that is not plain OTLP/JSON, or consecutive plain JSON
-        exports joined while the batch stays within 1 MiB and 1000 log records."""
+        exports of the same signal joined while the batch stays within 1 MiB and 1000 records. Returns
+        (encoding, body, exports, records, signal)."""
         with self.lock:
             if not self.queue:
                 return None
@@ -294,7 +342,7 @@ class Relay:
             batch = [first]
             if first.document is not None:
                 size, records = len(first.body), first.records
-                while self.queue and self.queue[0].document is not None \
+                while self.queue and self.queue[0].document is not None and self.queue[0].signal == first.signal \
                         and size + len(self.queue[0].body) <= MAX_FORWARD_BYTES \
                         and records + self.queue[0].records <= MAX_FORWARD_RECORDS:
                     item = self.queue.pop(0)
@@ -302,14 +350,15 @@ class Relay:
                     size, records = size + len(item.body), records + item.records
             self.queued_bytes -= sum(len(item.body) for item in batch)
         if len(batch) == 1:
-            return first.encoding, first.body, 1, first.records
-        joined = {"resourceLogs": [resource for item in batch for resource in item.document["resourceLogs"]]}
+            return first.encoding, first.body, 1, first.records, first.signal
+        root = SIGNALS[first.signal]["root"]
+        joined = {root: [resource for item in batch for resource in item.document[root]]}
         return (JSON_TYPE, json.dumps(joined, separators=(",", ":")).encode("utf-8"), len(batch),
-                sum(item.records for item in batch))
+                sum(item.records for item in batch), first.signal)
 
-    def _post(self, encoding, body):
+    def _post(self, encoding, body, signal=SIGNAL_PATH):
         """(status, answer, Retry-After seconds) for one board call; status None when the board was not reached."""
-        request = urllib.request.Request(self.board + BOARD_LOGS_PATH, data=body, method="POST")
+        request = urllib.request.Request(self.board + SIGNALS[signal]["board"], data=body, method="POST")
         request.add_header("Content-Type", encoding)
         request.add_header("Accept", encoding)
         request.add_header("Authorization", f"Bearer {self._bearer}")
@@ -340,7 +389,7 @@ class Relay:
         elif success_body:
             # A protobuf success is an ExportLogsServiceResponse: its partial_success is read into the JSON shape,
             # so a protobuf export's refusals are counted exactly as a JSON export's are (card 8da753a7).
-            answer = protobuf_partial_success(data) or _UNPARSEABLE
+            answer = protobuf_partial_success(data, SIGNALS[signal]["rejected"]) or _UNPARSEABLE
         return status, answer, retry_after
 
     def _wait(self, seconds):
@@ -353,15 +402,15 @@ class Relay:
         batch = self._take()
         if batch is None:
             return False
-        encoding, body, exports, records = batch
+        encoding, body, exports, records, signal = batch
         tries = waits = 0
         while True:
-            status, answer, retry_after = self._post(encoding, body)
+            status, answer, retry_after = self._post(encoding, body, signal)
             if status is not None and 200 <= status < 300:
                 self.counts["forwarded"] += exports
                 self.counts["joined"] += exports - 1
                 self.counts["batches"] += 1
-                self._count_rejections(answer, exports if records is None else records)
+                self._count_rejections(answer, exports if records is None else records, signal)
                 self.last_forward_at = self.wall()
                 self.last_code = None
                 break
@@ -382,7 +431,7 @@ class Relay:
         self._write_state()
         return True
 
-    def _count_rejections(self, answer, records):
+    def _count_rejections(self, answer, records, signal=SIGNAL_PATH):
         """The board took the request but may have kept only part of it: count the records it refused, by its codes.
         A refusal message that names no code is counted as UNNAMED, so the per-code counts always add up. A success
         body that cannot be read confirms nothing: all `records` of the batch (one per export when the relay never
@@ -395,7 +444,7 @@ class Relay:
         partial = answer.get("partialSuccess") if isinstance(answer, dict) else None
         if not isinstance(partial, dict):
             return
-        rejected = partial.get("rejectedLogRecords")
+        rejected = partial.get(SIGNALS[signal]["rejected"])
         if not (isinstance(rejected, (int, str)) and str(rejected).isdigit() and int(rejected) > 0):
             return
         rejected = int(rejected)
@@ -496,12 +545,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         relay = self.owner
         parts = self.path.split("/")
         digest = relay.digest_source()
-        if len(parts) != 4 or parts[0] != "" or "/".join(parts[2:]) != SIGNAL_PATH \
+        signal = "/".join(parts[2:])
+        # GitHub Copilot's agent runtime posts to COPILOT_OTEL_ENDPOINT itself (`/<secret>`), not `/<secret>/v1/<signal>`;
+        # only a relay that serves several signals accepts that, and reads the signal from the OTLP/JSON body.
+        bare = len(parts) in (2, 3) and parts[2:] in ([], [""]) and len(relay.signals) > 1
+        if parts[0] != "" or len(parts) < 2 or not (bare or (len(parts) == 4 and signal in relay.signals)) \
                 or not secret_matches(parts[1], digest):
             relay._refused("NOT_FOUND")
             return self._not_found()
         encoding = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        if encoding not in (PROTOBUF, JSON_TYPE):
+        if encoding not in (PROTOBUF, JSON_TYPE) or (bare and encoding != JSON_TYPE):
             relay._refused("UNSUPPORTED_MEDIA_TYPE")
             self.close_connection = True
             return self._empty(415)
@@ -514,7 +567,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             relay._refused("REQUEST_TOO_LARGE")
             self.close_connection = True
             return self._empty(413)
-        if not relay.accept(encoding, body):
+        if bare:
+            signal = signal_of_json(body)
+            if signal not in relay.signals:
+                relay._refused("UNKNOWN_SIGNAL")
+                self.close_connection = True
+                return self._empty(400)
+        if not relay.accept(encoding, body, signal):
             return self._empty(503, {"Retry-After": QUEUE_FULL_RETRY_AFTER})
         # The empty OTLP success: `{}` in JSON, the empty message in protobuf.
         data = b"{}" if encoding == JSON_TYPE else b""
@@ -590,9 +649,10 @@ def _fields(data):
     return out
 
 
-def protobuf_partial_success(data):
-    """An ExportLogsServiceResponse in the OTLP/JSON shape: {"partialSuccess": {"rejectedLogRecords", "errorMessage"}}
-    (field 1 partial_success; inside it field 1 rejected_log_records, field 2 error_message). None when it is not one."""
+def protobuf_partial_success(data, rejected_key="rejectedLogRecords"):
+    """An OTLP Export*ServiceResponse in the OTLP/JSON shape: {"partialSuccess": {<rejected_key>, "errorMessage"}}
+    (field 1 partial_success; inside it field 1 the rejected count, field 2 error_message: the same numbers for logs,
+    spans and data points). None when it is not one."""
     try:
         partial = next((value for number, wire, value in _fields(bytes(data)) if number == 1 and wire == 2), None)
         if partial is None:
@@ -605,7 +665,7 @@ def protobuf_partial_success(data):
                 message = value[:1024].decode("utf-8", "replace")
     except ValueError:
         return None
-    return {"partialSuccess": {"rejectedLogRecords": str(rejected), "errorMessage": message}}
+    return {"partialSuccess": {rejected_key: str(rejected), "errorMessage": message}}
 
 
 def read_state(folder):
@@ -639,12 +699,12 @@ def telemetry_harness(manifest):
     """The harness `telemetry on|off` may change, or a refusal. Fail closed: only a harness with a recorded,
     reviewed export route is changed; Codex waits for its recordings; anything else is not a telemetry harness."""
     harness = manifest.get("harness")
-    if harness == CLAUDE_HARNESS:
+    if harness in (CLAUDE_HARNESS, VSCODE_HARNESS):
         return harness
     if harness in NOT_YET:
         raise TelemetryUnsupported(f"telemetry export is not yet supported for {harness}: {NOT_YET[harness]}. "
                                    "Ring runs still report their usage. Nothing was changed.")
-    if harness in ("vscode", "antigravity"):
+    if harness == "antigravity":
         raise TelemetryUnsupported(f"telemetry export has no switch for {harness} in this version (a harness the "
                                    "connector has no recorded export route for). Nothing was changed.")
     raise TelemetryRefusal(f"the connector's local record names an unknown harness ({str(harness)[:32]!r}); "
@@ -720,15 +780,17 @@ def _write_settings(path, data, bom):
 
 def _ours(record, key, value):
     """Does `value` under `key` still hold exactly what `telemetry on` wrote?"""
-    if key == ENDPOINT_KEY:
+    if key == record.get("endpointKey", ENDPOINT_KEY):
         return isinstance(value, str) and hmac.compare_digest(digest_of(value), str(record.get("endpointSha256")))
     return value == (record.get("values") or {}).get(key)
 
 
 def telemetry_on(manifest, environ, home, save_manifest, port=None, pick_port=free_port, make_secret=new_path_secret,
-                 now=None, statusline_command=None):
-    """Turn Claude Code's export to the relay on (or rotate the path secret when it is on). Returns the lines to print."""
-    telemetry_harness(manifest)
+                 now=None, statusline_command=None, user_env=None):
+    """Turn the harness's export to the relay on (or rotate the path secret when it is on). Returns the lines to
+    print. `user_env` (VS Code only) returns the per-user environment store; it is never called for Claude Code."""
+    if telemetry_harness(manifest) == VSCODE_HARNESS:
+        return _vscode_on(manifest, save_manifest, port, pick_port, make_secret, now, user_env)
     record = manifest.get("telemetry") if isinstance(manifest.get("telemetry"), dict) else None
     path = Path(record["settingsPath"]) if record and record.get("settingsPath") else settings_path(environ, home)
     data, bom, existed = _load_settings(path)
@@ -797,26 +859,30 @@ def telemetry_on(manifest, environ, home, save_manifest, port=None, pick_port=fr
     return out
 
 
-def telemetry_off(manifest, environ, home, save_manifest):
+def telemetry_off(manifest, environ, home, save_manifest, user_env=None):
     """Remove exactly what `telemetry on` wrote and disable the relay. Returns the lines to print."""
-    telemetry_harness(manifest)
+    harness = telemetry_harness(manifest)
     record = manifest.get("telemetry") if isinstance(manifest.get("telemetry"), dict) else None
     relay = manifest.get("relay") if isinstance(manifest.get("relay"), dict) else None
     if record is None and not (relay and relay.get("enabled")):
         return ["Telemetry export is already off. Nothing was changed."]
-    lines, kept = remove_settings(record) if record else ([], [])
+    lines, kept = remove_settings(record, user_env) if record else ([], [])
     manifest.pop("telemetry", None)
     if relay is not None:
         manifest["relay"] = {"enabled": False, **({"port": relay["port"]} if valid_port(relay.get("port")) else {})}
     save_manifest(manifest)
-    return ["Telemetry export off for Claude Code."] + lines + (
+    label = "VS Code" if harness == VSCODE_HARNESS else "Claude Code"
+    return [f"Telemetry export off for {label}."] + lines + (
         ["  relay      disabled (it stops answering at once)",
          "  daemon     a daemon already running stops on its own and the task starts it again in the new shape, "
          "within five minutes"])
 
 
-def remove_settings(record):
-    """(lines, keys left in place) after removing the managed keys from the settings file `record` names."""
+def remove_settings(record, user_env=None):
+    """(lines, keys left in place) after removing the managed keys from the settings file `record` names (or, for
+    VS Code, from the per-user environment)."""
+    if record.get("harness") == VSCODE_HARNESS:
+        return _vscode_remove(record, _user_env_store(user_env))
     path = Path(record.get("settingsPath") or "")
     data, bom, existed = _load_settings(path)
     if not existed:
@@ -852,13 +918,15 @@ def remove_settings(record):
     return lines, kept
 
 
-def telemetry_status(manifest, environ, home, folder):
+def telemetry_status(manifest, environ, home, folder, user_env=None):
     """Local state only. Returns the lines to print."""
     harness = manifest.get("harness")
     try:
         telemetry_harness(manifest)
     except TelemetryUnsupported as refusal:
         return [f"telemetry  not available: {refusal}".replace(" Nothing was changed.", "")]
+    if harness == VSCODE_HARNESS:
+        return _vscode_status(manifest, folder, user_env)
     record = manifest.get("telemetry") if isinstance(manifest.get("telemetry"), dict) else None
     relay = manifest.get("relay") if isinstance(manifest.get("relay"), dict) else {}
     lines = [f"telemetry  {'on' if record else 'off'} ({harness})"]
@@ -892,4 +960,190 @@ def telemetry_status(manifest, environ, home, folder):
     else:
         lines.append(f"  relay      disabled{'; last ' + state_line(folder) if read_state(folder) else ''}")
     lines.append("  ring runs  telemetry export off (E903: each run reports its own usage once)")
+    return lines
+
+
+# ── the VS Code (GitHub Copilot) telemetry switch ─────────────────────────
+
+def vscode_endpoint_for(port, path_secret):
+    """The base endpoint Copilot is given; it appends /v1/traces, /v1/metrics and /v1/logs itself."""
+    return f"http://{RELAY_HOST}:{port}/{path_secret}"
+
+
+def shown_vscode_endpoint(port):
+    return f"http://{RELAY_HOST}:{port}/<path secret>"
+
+
+class WindowsUserEnvironment:
+    """HKCU\\Environment: the per-user variables every process this person starts afterwards inherits."""
+
+    label = "Windows user environment (HKCU\\Environment)"
+
+    @staticmethod
+    def _key(write=False):
+        import winreg  # Windows only
+        access = winreg.KEY_READ | (winreg.KEY_WRITE if write else 0)
+        return winreg, winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, access)
+
+    def get(self, name):
+        winreg, key = self._key()
+        with key:
+            try:
+                value, _kind = winreg.QueryValueEx(key, name)
+            except FileNotFoundError:
+                return None
+        return str(value)
+
+    def set(self, name, value):
+        winreg, key = self._key(write=True)
+        with key:
+            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+        self._broadcast()
+
+    def delete(self, name):
+        winreg, key = self._key(write=True)
+        with key:
+            try:
+                winreg.DeleteValue(key, name)
+            except FileNotFoundError:
+                return
+        self._broadcast()
+
+    @staticmethod
+    def _broadcast():
+        """Tell Explorer the environment changed, so programs started from now on see it."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            result = wintypes.DWORD()
+            ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000,
+                                                     ctypes.byref(result))
+        except (AttributeError, OSError):
+            pass
+
+
+class MemoryUserEnvironmentForTests:
+    label = "test user environment"
+
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+
+    def get(self, name):
+        return self.values.get(name)
+
+    def set(self, name, value):
+        self.values[name] = value
+
+    def delete(self, name):
+        self.values.pop(name, None)
+
+
+def user_environment_for(platform):
+    if str(platform).lower().startswith("win"):
+        return WindowsUserEnvironment()
+    raise TelemetryUnsupported("telemetry export for vscode is set through Windows user environment variables and "
+                               "supports Windows only in this version. Nothing was changed.")
+
+
+def _user_env_store(user_env):
+    store = user_env() if callable(user_env) else user_env
+    return store if store is not None else user_environment_for(os.sys.platform)
+
+
+def _vscode_on(manifest, save_manifest, port, pick_port, make_secret, now, user_env):
+    store = _user_env_store(user_env)
+    record = manifest.get("telemetry") if isinstance(manifest.get("telemetry"), dict) else None
+    if record is not None and record.get("harness") != VSCODE_HARNESS:
+        record = None
+    try:
+        current = {key: store.get(key) for key in VSCODE_KEYS}
+    except OSError as error:
+        raise TelemetryRefusal(f"could not read the {store.label} ({type(error).__name__}). "
+                               "Nothing was changed.") from None
+    theirs = sorted(key for key, value in current.items()
+                    if value is not None and not (record and _ours(record, key, value)))
+    if theirs:
+        # Names only: a value can point at another collector the person runs.
+        raise TelemetryRefusal(
+            f"the {store.label} already sets {', '.join(theirs)}, which the connector did not write; it will not "
+            "change another exporter's setting. Remove those variables and run `telemetry on` again, or set them by "
+            f"hand:\n  {VSCODE_SWITCH}=true\n  {VSCODE_ENDPOINT_KEY}=<the relay endpoint>\nNothing was changed.")
+    previous = manifest.get("relay") if isinstance(manifest.get("relay"), dict) else {}
+    if port is not None and not valid_port(port):
+        raise TelemetryRefusal(f"--port must be a whole number from {PORT_MIN} to {PORT_MAX}. Nothing was changed.")
+    chosen = port if port is not None else previous.get("port") if valid_port(previous.get("port")) else pick_port()
+    path_secret = make_secret()
+    endpoint = vscode_endpoint_for(chosen, path_secret)
+    stamp = now() if now else _iso(time.time())
+    new_record = {"harness": VSCODE_HARNESS, "store": VSCODE_STORE, "keys": VSCODE_KEYS,
+                  "values": dict(VSCODE_FIXED), "endpointKey": VSCODE_ENDPOINT_KEY,
+                  "endpointSha256": digest_of(endpoint),
+                  "enabledAt": record.get("enabledAt", stamp) if record else stamp, "updatedAt": stamp}
+    before = {key: manifest.get(key) for key in ("telemetry", "relay")}
+    manifest["telemetry"] = new_record
+    manifest["relay"] = {"enabled": True, "port": chosen, "pathSecretSha256": digest_of(path_secret),
+                         "signals": list(VSCODE_SIGNALS)}
+    save_manifest(manifest)
+    try:
+        store.set(VSCODE_SWITCH, VSCODE_FIXED[VSCODE_SWITCH])
+        store.set(VSCODE_ENDPOINT_KEY, endpoint)
+    except OSError as error:
+        for key, value in current.items():
+            try:
+                store.delete(key) if value is None else store.set(key, value)
+            except OSError:
+                pass
+        for key, value in before.items():
+            if value is None:
+                manifest.pop(key, None)
+            else:
+                manifest[key] = value
+        save_manifest(manifest)
+        raise TelemetryRefusal(f"could not write the {store.label} ({type(error).__name__}). "
+                               "Nothing was changed.") from None
+    return [f"Telemetry export {'rotated' if record else 'on'} for VS Code (GitHub Copilot).",
+            f"  settings   {store.label}: {', '.join(VSCODE_KEYS)} (never content capture)",
+            f"  relay      {shown_vscode_endpoint(chosen)} (traces, metrics, logs)"
+            + (" (a new path secret; the old one no longer works)" if record else ""),
+            VSCODE_RESTART_NOTE + " " + RESTART_NOTE]
+
+
+def _vscode_remove(record, store):
+    removed, kept = [], []
+    for key in record.get("keys") or []:
+        value = store.get(key)
+        if value is None:
+            continue
+        if _ours(record, key, value):
+            store.delete(key)
+            removed.append(key)
+        else:
+            kept.append(key)
+    lines = [f"  settings   {store.label}: removed {', '.join(removed) if removed else 'nothing (no managed key was left)'}"]
+    if kept:
+        lines.append(f"  settings   left {', '.join(kept)} in place: changed since `telemetry on` wrote them")
+    return lines, kept
+
+
+def _vscode_status(manifest, folder, user_env):
+    record = manifest.get("telemetry") if isinstance(manifest.get("telemetry"), dict) else None
+    relay = manifest.get("relay") if isinstance(manifest.get("relay"), dict) else {}
+    lines = [f"telemetry  {'on' if record else 'off'} ({VSCODE_HARNESS})"]
+    try:
+        store = _user_env_store(user_env)
+        current = {key: store.get(key) for key in VSCODE_KEYS}
+        if record:
+            states = [f"{key} {'present' if value is not None and _ours(record, key, value) else 'changed' if value is not None else 'missing'}"
+                      for key, value in current.items()]
+            lines.append(f"  settings   {store.label}: " + ", ".join(states))
+        else:
+            theirs = sorted(key for key, value in current.items() if value is not None)
+            lines.append(f"  settings   {store.label}" + (f": sets {', '.join(theirs)} (not the connector's)"
+                                                           if theirs else ": no export variable"))
+    except (TelemetryRefusal, OSError) as refusal:
+        lines.append(f"  settings   unreadable: {refusal}".replace(" Nothing was changed.", ""))
+    if relay.get("enabled"):
+        lines.append(f"  relay      enabled, {shown_vscode_endpoint(relay.get('port'))}; {state_line(folder)}")
+    else:
+        lines.append(f"  relay      disabled{'; last ' + state_line(folder) if read_state(folder) else ''}")
     return lines

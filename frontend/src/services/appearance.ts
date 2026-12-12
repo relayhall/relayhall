@@ -222,6 +222,13 @@ export async function clearCustomCss(): Promise<{ appearance: AppearanceView }> 
   return bodyOrError(await authenticatedFetch(`${API_BASE}/appearance/custom-css`, { method: 'DELETE' }));
 }
 
+/** The stored text of the active Custom CSS or JS, so the Advanced editors open on what is live. */
+export async function loadAdvancedAssetText(url: string): Promise<string | null> {
+  if (!url.startsWith('/api/appearance/assets/')) return null;
+  const response = await authenticatedFetch(url, { cache: 'no-store' });
+  return response.ok ? response.text() : null;
+}
+
 export async function saveCustomJs(input: { jsText: string; includeLogin: boolean; stepUpToken: string }): Promise<{ appearance: AppearanceView }> {
   return bodyOrError(await authenticatedFetch(`${API_BASE}/appearance/custom-js`, {
     method: 'PUT',

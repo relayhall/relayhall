@@ -233,7 +233,8 @@ def apply_reporting_setup(rt, manifest, moment, *, folder, board_setup, requeste
     if not policy_allowed:
         if manifest.get("telemetry") or (manifest.get("relay") or {}).get("enabled"):
             try:
-                notes.extend(relay_module.telemetry_off(manifest, rt.environ, home, save_manifest_fn))
+                notes.extend(relay_module.telemetry_off(manifest, rt.environ, home, save_manifest_fn,
+                                                          user_env=rt.user_environment))
             except relay_module.TelemetryUnsupported:
                 pass
         manifest["reporting"] = {
@@ -249,7 +250,8 @@ def apply_reporting_setup(rt, manifest, moment, *, folder, board_setup, requeste
     if requested_reporting == "off" or (requested_reporting is None and not policy_default_on):
         if manifest.get("telemetry") or (manifest.get("relay") or {}).get("enabled"):
             try:
-                notes.extend(relay_module.telemetry_off(manifest, rt.environ, home, save_manifest_fn))
+                notes.extend(relay_module.telemetry_off(manifest, rt.environ, home, save_manifest_fn,
+                                                          user_env=rt.user_environment))
             except relay_module.TelemetryUnsupported:
                 pass
         if collector_generated and collector_path.is_file():
@@ -267,10 +269,11 @@ def apply_reporting_setup(rt, manifest, moment, *, folder, board_setup, requeste
         return notes
 
     # Reporting ON
-    if harness == "claude-code" and not manifest.get("telemetry"):
+    if harness in ("claude-code", "vscode") and not manifest.get("telemetry"):
         try:
             notes.extend(relay_module.telemetry_on(
                 manifest, rt.environ, home, save_manifest_fn, now=lambda: iso_fn(moment),
+                user_env=rt.user_environment,
             ))
         except relay_module.TelemetryRefusal as error:
             notes.append(f"telemetry relay skipped: {error}")

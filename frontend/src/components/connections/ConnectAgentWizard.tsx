@@ -377,6 +377,8 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
           archiveSha256: pairingPlatform?.archiveSha256 ?? null,
           sourceDigest: pairingPlatform?.sourceDigest ?? null,
           instanceKeyFingerprint: clientStatus?.instanceKeyFingerprint ?? null,
+          trustRoot: pairingPlatform?.signerKind === 'publisher' || pairingPlatform?.signerKind === 'instance'
+            ? pairingPlatform.signerKind : null,
           os: computerOs,
           unavailableReason,
           reservationId: String(pairData.reservation.id),

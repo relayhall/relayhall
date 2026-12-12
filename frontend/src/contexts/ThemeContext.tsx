@@ -33,6 +33,7 @@ import {
   isBuiltInTheme,
   readCachedPreferences,
   resolveTheme,
+  setDeploymentFaviconOverride,
   systemPrefersLight,
   writeCachedPreferences,
 } from '../utils/theme';
@@ -109,11 +110,7 @@ export function ThemeProvider({
   // Apply. The boot snippet has already done this for the first paint; doing
   // it again is idempotent and covers every later change.
   useEffect(() => { applyTheme(resolvedTheme); }, [resolvedTheme]);
-  useEffect(() => {
-    if (!deploymentFavicon || typeof document === 'undefined') return;
-    const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
-    if (link) link.href = deploymentFavicon;
-  }, [resolvedTheme, deploymentFavicon]);
+  useEffect(() => { setDeploymentFaviconOverride(deploymentFavicon || null); }, [deploymentFavicon]);
   useEffect(() => { applyReducedMotion(preferences.reducedMotion); }, [preferences.reducedMotion]);
 
   // Keep the boot cache current, so the next load resolves without a fetch.

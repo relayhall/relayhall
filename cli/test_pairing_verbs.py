@@ -190,7 +190,7 @@ def test_the_cli_prompt_renderer_equals_the_committed_fixture(name):
         origin=case["origin"], harness=case["harness"], harness_label=case["harnessLabel"],
         platform=case["platform"], archive_filename=case["archiveFilename"], archive_sha256=case["archiveSha256"],
         instance_key_fingerprint=case["instanceKeyFingerprint"], pairing_code=case["pairingCode"],
-        connector_name=case.get("connectorName"),
+        connector_name=case.get("connectorName"), trust_root=case.get("trustRoot"),
     )
     assert rendered == expected
 

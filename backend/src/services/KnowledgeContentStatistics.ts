@@ -94,6 +94,54 @@ export interface DigestionStatusCounts {
   failed?: number;
 }
 
+/** One processing pipeline of a native RelayBrain store (board ingest, note index, document digestion). */
+export interface ProcessingPipeline {
+  name: 'board' | 'notes' | 'documents';
+  queued: number;
+  running: number;
+  retrying: number;
+  failed: number;
+  done: number;
+  completedLastHour: number;
+  secondsPerItem: number;
+  etaSeconds: number;
+  oldestPendingAt: string | null;
+}
+
+/** One processed item: its kind and id (a RelayHall id, or a store id), never a title or path. */
+export interface ProcessingItem {
+  kind: 'report' | 'task' | 'note' | 'document';
+  id: string;
+  version: number;
+  updatedAt: string | null;
+  chunks: number;
+  vectors: number;
+}
+
+/**
+ * RelayBrain's processing snapshot (estate only, opt-in `processing: true`): the queue per
+ * pipeline, an ETA, the inventory by category and the newest processed items.
+ */
+export type ProcessingStatus =
+  | { available: false; reason: string }
+  | {
+    available: true;
+    updatedAt: string;
+    stale: boolean;
+    state: 'idle' | 'working';
+    pending: number;
+    etaSeconds: number;
+    pipelines: ProcessingPipeline[];
+    inventory: {
+      items: number;
+      chunks: number;
+      vectors: number;
+      byCategory: Array<{ category: string; items: number; chunks: number; vectors: number }>;
+    };
+    items: ProcessingItem[];
+    itemsTruncated: boolean;
+  };
+
 export interface VectorTierCounts {
   notes: number | null;
   chunks: number | null;
@@ -272,6 +320,8 @@ export interface AllSourcesOverviewSourceItem {
   summaryCount: number | null;
   notesCount?: number | null;
   documentsCount?: number | null;
+  /** Board Reports and Tasks this external store mirrors and serves in search; absent when none. */
+  mirroredCount?: number;
   indexedShare?: number | null;
   searchEngine?: string;
   latestTotal?: number | null;
@@ -318,6 +368,8 @@ export interface AllSourcesContentStatisticsEnvelope {
     boardSkills: number;
     externalNotes: number | null;
     externalDocuments: number | null;
+    /** Board Reports and Tasks mirrored in external stores (RelayBrain processing snapshot); absent when none. */
+    externalMirrored?: number;
     boardSearchCoverage: {
       engine: 'pg_trgm';
       extensionInstalled: boolean;
@@ -360,6 +412,7 @@ export type KnowledgeContentStatisticsEnvelope =
     broker: EstateBrokerStats;
     native?: NativeEstateStats;
     digestion: DigestionStatusCounts;
+    processing?: ProcessingStatus;
   }
   | {
     schemaVersion: typeof CONTENT_STATISTICS_SCHEMA;
@@ -445,6 +498,88 @@ function optNullableStr(value: unknown, maxLen = 64): string | null | typeof INV
 function reqStr(value: unknown, maxLen = 80): string | typeof INVALID {
   if (typeof value !== 'string' || value.length === 0 || value.length > maxLen || isUnsafeText(value)) return INVALID;
   return value;
+}
+
+const PROCESSING_PIPELINES = ['board', 'notes', 'documents'] as const;
+const PROCESSING_KINDS = new Set(['report', 'task', 'note', 'document']);
+const PROCESSING_ID_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$/;
+const PROCESSING_CATEGORY_RE = /^relay(?:hall|brain):[a-z-]{1,40}$/;
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function optIso(value: unknown): string | null | typeof INVALID {
+  if (value === undefined || value === null) return null;
+  return typeof value === 'string' && ISO_RE.test(value) ? value : INVALID;
+}
+
+/**
+ * Validate RelayBrain's processing block field by field (counts, timings, categories and item
+ * ids only). Any deviation answers INVALID; the caller then drops the block and keeps the rest
+ * of the estate answer, so an older or newer snapshot never blanks the whole Overview.
+ */
+export function validateProcessing(raw: unknown): ProcessingStatus | typeof INVALID {
+  if (!isPlainObject(raw) || typeof raw.available !== 'boolean') return INVALID;
+  if (!raw.available) {
+    if (!onlyAllowedKeys(raw, ['available', 'reason'])) return INVALID;
+    const reason = reqStr(raw.reason, 32);
+    return reason === INVALID ? INVALID : { available: false, reason };
+  }
+  if (!onlyAllowedKeys(raw, ['available', 'updatedAt', 'stale', 'state', 'pending', 'etaSeconds', 'pipelines',
+    'inventory', 'items', 'itemsTruncated'])) return INVALID;
+  const updatedAt = optIso(raw.updatedAt);
+  if (updatedAt === INVALID || updatedAt === null) return INVALID;
+  if (typeof raw.stale !== 'boolean' || typeof raw.itemsTruncated !== 'boolean') return INVALID;
+  if (raw.state !== 'idle' && raw.state !== 'working') return INVALID;
+  const pending = reqNonNegInt(raw.pending);
+  const etaSeconds = reqNonNegInt(raw.etaSeconds);
+  if (pending === INVALID || etaSeconds === INVALID) return INVALID;
+  if (!Array.isArray(raw.pipelines) || raw.pipelines.length !== PROCESSING_PIPELINES.length) return INVALID;
+  const pipelines: ProcessingPipeline[] = [];
+  for (const [index, p] of raw.pipelines.entries()) {
+    if (!isPlainObject(p) || p.name !== PROCESSING_PIPELINES[index]) return INVALID;
+    if (!onlyAllowedKeys(p, ['name', 'queued', 'running', 'retrying', 'failed', 'done', 'completedLastHour',
+      'secondsPerItem', 'etaSeconds', 'oldestPendingAt'])) return INVALID;
+    const counts = ['queued', 'running', 'retrying', 'failed', 'done', 'completedLastHour', 'etaSeconds']
+      .map((key) => reqNonNegInt(p[key]));
+    const spi = optNullableNonNegNum(p.secondsPerItem, 86_400);
+    const oldest = optIso(p.oldestPendingAt);
+    if (counts.some((c) => c === INVALID) || spi === INVALID || spi === null || oldest === INVALID) return INVALID;
+    const [queued, running, retrying, failed, done, completedLastHour, eta] = counts as number[];
+    pipelines.push({
+      name: PROCESSING_PIPELINES[index], queued, running, retrying, failed, done, completedLastHour,
+      secondsPerItem: spi, etaSeconds: eta, oldestPendingAt: oldest,
+    });
+  }
+  const inv = raw.inventory;
+  if (!isPlainObject(inv) || !onlyAllowedKeys(inv, ['items', 'chunks', 'vectors', 'byCategory'])) return INVALID;
+  const invCounts = [inv.items, inv.chunks, inv.vectors].map((v) => reqNonNegInt(v));
+  if (invCounts.some((c) => c === INVALID) || !Array.isArray(inv.byCategory) || inv.byCategory.length > 64) return INVALID;
+  const byCategory: Array<{ category: string; items: number; chunks: number; vectors: number }> = [];
+  for (const c of inv.byCategory) {
+    if (!isPlainObject(c) || !onlyAllowedKeys(c, ['category', 'items', 'chunks', 'vectors'])) return INVALID;
+    if (typeof c.category !== 'string' || !PROCESSING_CATEGORY_RE.test(c.category)) return INVALID;
+    const n = [c.items, c.chunks, c.vectors].map((v) => reqNonNegInt(v));
+    if (n.some((x) => x === INVALID)) return INVALID;
+    byCategory.push({ category: c.category, items: n[0] as number, chunks: n[1] as number, vectors: n[2] as number });
+  }
+  if (!Array.isArray(raw.items) || raw.items.length > 200) return INVALID;
+  const items: ProcessingItem[] = [];
+  for (const it of raw.items) {
+    if (!isPlainObject(it) || !onlyAllowedKeys(it, ['kind', 'id', 'version', 'updatedAt', 'chunks', 'vectors'])) return INVALID;
+    if (typeof it.kind !== 'string' || !PROCESSING_KINDS.has(it.kind)) return INVALID;
+    if (typeof it.id !== 'string' || !PROCESSING_ID_RE.test(it.id)) return INVALID;
+    const n = [it.version, it.chunks, it.vectors].map((v) => reqNonNegInt(v));
+    const updated = optIso(it.updatedAt);
+    if (n.some((x) => x === INVALID) || updated === INVALID) return INVALID;
+    items.push({
+      kind: it.kind as ProcessingItem['kind'], id: it.id, version: n[0] as number, updatedAt: updated,
+      chunks: n[1] as number, vectors: n[2] as number,
+    });
+  }
+  return {
+    available: true, updatedAt, stale: raw.stale, state: raw.state, pending, etaSeconds, pipelines,
+    inventory: { items: invCounts[0] as number, chunks: invCounts[1] as number, vectors: invCounts[2] as number, byCategory },
+    items, itemsTruncated: raw.itemsTruncated,
+  };
 }
 
 function validateDigestion(raw: unknown): DigestionStatusCounts | typeof INVALID {
@@ -899,22 +1034,28 @@ export function isNativeStoreV2Answer(raw: unknown): boolean {
 
 export function validateEstateStatsResponse(
   raw: unknown,
-): { audience: 'estate'; broker: EstateBrokerStats; native?: NativeEstateStats; digestion: DigestionStatusCounts } | null {
+): { audience: 'estate'; broker: EstateBrokerStats; native?: NativeEstateStats; digestion: DigestionStatusCounts; processing?: ProcessingStatus } | null {
   if (!isPlainObject(raw)) return null;
   if (raw.protocol_version !== 2 || raw.audience !== 'estate') return null;
   if (raw.stats_version !== undefined && raw.stats_version !== 2 && raw.stats_version !== 3) return null;
   if (isNativeStoreV3Answer(raw)) {
-    if (!onlyAllowedKeys(raw, ['protocol_version', 'stats_version', 'audience', 'nativeStore', 'digestion'])) return null;
+    if (!onlyAllowedKeys(raw, ['protocol_version', 'stats_version', 'audience', 'nativeStore', 'digestion', 'processing'])) return null;
     if (hasUnsafeStatsText(raw)) return null;
     const digestionV3 = raw.digestion === undefined ? { available: false } : validateDigestion(raw.digestion);
     if (digestionV3 === INVALID) return null;
     const nativeV3 = adaptNativeStoreV3(raw.nativeStore);
     if (!nativeV3) return null;
+    let processing: ProcessingStatus | undefined;
+    if (raw.processing !== undefined) {
+      const parsedProcessing = validateProcessing(raw.processing);
+      processing = parsedProcessing === INVALID ? { available: false, reason: 'invalid' } : parsedProcessing;
+    }
     return {
       audience: 'estate',
       broker: { reachable: false, asOf: null },
       native: nativeV3,
       digestion: digestionV3,
+      ...(processing !== undefined ? { processing } : {}),
     };
   }
   if (raw.stats_version === 3) return null;
@@ -1361,6 +1502,7 @@ export async function readKnowledgeContentStatistics(
       stats_version: 3,
       audience: 'estate',
       growth: growthReq,
+      processing: true,
     };
   }
 
@@ -1398,6 +1540,12 @@ export async function readKnowledgeContentStatistics(
   });
 
   let dialed = await dialOnce(requestBody);
+  // A source that predates the processing block refuses the unknown key with 400: ask again without it first.
+  if (dialed.ok && dialed.status === 400 && requestBody.processing === true) {
+    const { processing: _droppedProcessing, ...withoutProcessing } = requestBody;
+    requestBody = withoutProcessing;
+    dialed = await dialOnce(requestBody);
+  }
   // Fall back cleanly from stats_version: 3 -> stats_version: 2 -> legacy v1 when a source rejects newer protocol fields with 400.
   if (dialed.ok && dialed.status === 400 && requestBody.stats_version === 3) {
     const { growth: _droppedGrowth, ...v2Base } = requestBody;
@@ -1488,7 +1636,7 @@ export async function readKnowledgeContentStatistics(
     // Ask once more with the legacy v1 body so the kf-broker estate statistics stay intact;
     // keep the v2 answer if the legacy dial does not yield a valid broker answer.
     if (validated.native?.available === false && (isNativeStoreV3Answer(parsed) || isNativeStoreV2Answer(parsed)) && 'stats_version' in requestBody) {
-      const { stats_version: _droppedV2, growth: _droppedGrowth, ...legacyBody } = requestBody;
+      const { stats_version: _droppedV2, growth: _droppedGrowth, processing: _droppedProcessing, ...legacyBody } = requestBody;
       const legacy = await dialOnce(legacyBody);
       if (legacy.ok && legacy.status >= 200 && legacy.status < 300) {
         let legacyParsed: unknown = null;
@@ -1688,6 +1836,7 @@ export async function readAllSourcesContentStatistics(
 
   let externalNotesSum = 0;
   let externalDocumentsSum = 0;
+  let externalMirroredSum = 0;
   let externalSourcesTotal = 0;
   let externalSourcesOnline = 0;
   let externalSourcesUnavailable = 0;
@@ -1868,9 +2017,18 @@ export async function readAllSourcesContentStatistics(
         ? (env.native?.notes?.total ?? 0)
         : (reachableBroker ? (reachableBroker.vaultNotes?.total ?? 0) : 0);
       const documentsCount = hasNative ? (env.native?.notes?.documents ?? 0) : 0;
-      const summaryCount = notesCount + documentsCount;
+      // Board Reports and Tasks the store mirrors (categories `relayhall:*`), from its processing snapshot:
+      // searchable through this source too, so they count towards it.
+      const processing = 'processing' in env ? env.processing : undefined;
+      const mirroredCount = hasNative && processing?.available
+        ? processing.inventory.byCategory
+          .filter((c) => c.category.startsWith('relayhall:'))
+          .reduce((sum, c) => sum + c.items, 0)
+        : 0;
+      const summaryCount = notesCount + documentsCount + mirroredCount;
       externalNotesSum += notesCount;
       externalDocumentsSum += documentsCount;
+      externalMirroredSum += mirroredCount;
 
       const indexedShare = hasNative && typeof env.native?.vectors?.coverageRatio === 'number'
         ? env.native.vectors.coverageRatio
@@ -1891,6 +2049,7 @@ export async function readAllSourcesContentStatistics(
         summaryCount,
         notesCount,
         documentsCount,
+        ...(mirroredCount > 0 ? { mirroredCount } : {}),
         indexedShare,
         latestTotal: aligned.available ? aligned.latestTotal : summaryCount,
         windowAddedTotal: aligned.available ? aligned.windowAddedTotal : null,
@@ -1985,7 +2144,7 @@ export async function readAllSourcesContentStatistics(
       externalSourcesTotal,
       externalSourcesOnline,
       externalSourcesUnavailable,
-      searchableObjects: boardSearchableTotal + externalNotesSum + externalDocumentsSum,
+      searchableObjects: boardSearchableTotal + externalNotesSum + externalDocumentsSum + externalMirroredSum,
       boardReports,
       boardReportsPinned,
       ...(typeof boardReportsArchived === 'number' ? { boardReportsArchived } : {}),
@@ -1997,6 +2156,7 @@ export async function readAllSourcesContentStatistics(
       boardSkills,
       externalNotes: hasReadableExternal ? externalNotesSum : null,
       externalDocuments: hasReadableExternal ? externalDocumentsSum : null,
+      ...(externalMirroredSum > 0 ? { externalMirrored: externalMirroredSum } : {}),
       boardSearchCoverage,
     },
     growth: {

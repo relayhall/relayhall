@@ -200,6 +200,12 @@ class Runtime:
             self._custody = custody_module.custody_for_platform(self.platform, self.environ)
         return self._custody
 
+    def user_environment(self):
+        """The per-user environment store the VS Code telemetry switch writes (Windows only). Tests replace it."""
+        if getattr(self, "_user_environment", None) is None:
+            self._user_environment = relay_module.user_environment_for(self.platform)
+        return self._user_environment
+
     def root(self):
         if self.state_root is not None:
             return Path(self.state_root)
@@ -326,7 +332,8 @@ class Runtime:
         return relay_module.Relay(settings["port"], current_digest, manifest["board"],
                                   lambda: load_custody_token(self, name, manifest),
                                   state_path=state_dir(self, name) / relay_module.STATE_FILE,
-                                  opener=self.opener_for(manifest["board"]))
+                                  opener=self.opener_for(manifest["board"]),
+                                  signals=settings.get("signals", relay_module.DEFAULT_SIGNALS))
 
     def relay_daemon(self, name, manifest, relay):
         """`connector run` with the relay on and the ring off. Tests replace it."""
@@ -1532,7 +1539,7 @@ def remove_task(rt, record, name, notes):
 def remove_telemetry(rt, manifest, notes):
     """Uninstall's part of `telemetry off`: the managed settings keys go, exactly as `off` removes them."""
     try:
-        lines, _kept = relay_module.remove_settings(manifest["telemetry"])
+        lines, _kept = relay_module.remove_settings(manifest["telemetry"], rt.user_environment)
     except (relay_module.TelemetryRefusal, OSError) as error:
         notes.append(f"telemetry: {error if isinstance(error, relay_module.TelemetryRefusal) else type(error).__name__}")
         return False
@@ -2588,14 +2595,15 @@ def cmd_telemetry(args, rt):
         raise ConnectorError(f"connector {name!r} is not installed.")
     folder = state_dir(rt, name)
     if args.telemetry_command == "status":
-        lines = relay_module.telemetry_status(manifest, rt.environ, _home(rt), folder)
+        lines = relay_module.telemetry_status(manifest, rt.environ, _home(rt), folder, user_env=rt.user_environment)
     elif args.telemetry_command == "on":
         lines = relay_module.telemetry_on(
             manifest, rt.environ, _home(rt), lambda m: save_manifest(rt, m),
-            port=args.port, statusline_command=statusline_command_for(rt, name),
+            port=args.port, statusline_command=statusline_command_for(rt, name), user_env=rt.user_environment,
         )
     else:
-        lines = relay_module.telemetry_off(manifest, rt.environ, _home(rt), lambda m: save_manifest(rt, m))
+        lines = relay_module.telemetry_off(manifest, rt.environ, _home(rt), lambda m: save_manifest(rt, m),
+                                           user_env=rt.user_environment)
     say(rt, f"connector  {name}")
     for text in lines:
         say(rt, text)

@@ -7,6 +7,7 @@
  */
 import { authenticatedFetch } from '../../utils/auth';
 import type { KnowledgeSource } from './knowledgeModel';
+import type { ProcessingStatus } from './knowledgeProcessing';
 
 const API = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -190,6 +191,8 @@ export interface AllSourcesOverviewSourceItem {
   summaryCount: number | null;
   notesCount?: number | null;
   documentsCount?: number | null;
+  /** Board Reports and Tasks this external store mirrors and serves in search. */
+  mirroredCount?: number;
   indexedShare?: number | null;
   searchEngine?: string;
   latestTotal?: number | null;
@@ -236,6 +239,7 @@ export interface AllSourcesContentStatisticsData {
     boardSkills: number;
     externalNotes: number | null;
     externalDocuments: number | null;
+    externalMirrored?: number;
     boardSearchCoverage: {
       engine: 'pg_trgm';
       extensionInstalled: boolean;
@@ -322,6 +326,7 @@ export type ContentStatisticsData =
     broker: EstateBrokerStats;
     native?: NativeEstateStats;
     digestion: DigestionStatusCounts;
+    processing?: ProcessingStatus;
   }
   | {
     sourceId: string;
@@ -500,6 +505,9 @@ export async function loadContentStatistics(
     const native = rawNative && rawNative.growth
       ? { ...rawNative, growth: normalizeGrowthSeries(rawNative.growth) }
       : rawNative;
+    const processing = body.processing && typeof body.processing === 'object'
+      ? (body.processing as ProcessingStatus)
+      : undefined;
     return {
       ok: true,
       data: {
@@ -510,6 +518,7 @@ export async function loadContentStatistics(
         broker,
         ...(native ? { native } : {}),
         digestion,
+        ...(processing ? { processing } : {}),
       },
     };
   }

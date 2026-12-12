@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { pickOnFillInk } from './theme';
+import { pickOnFillInk, setDeploymentFaviconOverride } from './theme';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
@@ -169,6 +169,30 @@ describe('the favicon variant mechanism', () => {
     // collapse back to one file, this is the test that says so.
     const files = Object.values(THEME_FAVICONS);
     expect(new Set(files).size).toBe(files.length);
+  });
+
+  test('a deployment favicon replaces every icon link and survives a Theme switch', () => {
+    document.head.innerHTML =
+      '<base href="/dashboard/">' +
+      '<link rel="icon" type="image/svg+xml" data-theme-variant href="/dashboard/favicon.svg">' +
+      '<link rel="icon" type="image/png" sizes="32x32" href="/dashboard/favicon-32.png">' +
+      '<link rel="apple-touch-icon" href="/dashboard/apple-touch-icon.png">';
+    const uploaded = '/api/appearance/assets/favicon/abc';
+    try {
+      setDeploymentFaviconOverride(uploaded);
+      applyTheme('relay-light');
+      for (const link of document.querySelectorAll<HTMLLinkElement>('link[rel="icon"], link[rel="apple-touch-icon"]')) {
+        expect(link.getAttribute('href')).toBe(uploaded);
+        expect(link.hasAttribute('type')).toBe(false);
+      }
+    } finally {
+      setDeploymentFaviconOverride(null);
+    }
+    const [svg, png, touch] = document.querySelectorAll<HTMLLinkElement>('link');
+    expect(svg.getAttribute('href')).toBe(`/dashboard/${THEME_FAVICONS['relay-light']}`);
+    expect(svg.getAttribute('type')).toBe('image/svg+xml');
+    expect(png.getAttribute('href')).toBe('/dashboard/favicon-32.png');
+    expect(touch.getAttribute('href')).toBe('/dashboard/apple-touch-icon.png');
   });
 
   test('every variant resolves under the dashboard base, not the origin root', () => {

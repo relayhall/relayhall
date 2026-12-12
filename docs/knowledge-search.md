@@ -177,7 +177,21 @@ request through the same audience check it applies everywhere:
   vector index counts and active embedding generation details, ingestion and
   document digestion pipelines, vault health counters, and time-series vault
   growth (`day` or `week` granularity over `30`, `90`, or `365` days, with
-  compartment, note-type, and author scope filters).
+  compartment, note-type, and author scope filters). For a native RelayBrain
+  store the core also asks for the optional `processing` block (the source's
+  ingest snapshot) and shows it as two cards on that source's Overview, never
+  on *All sources*: **Processing** (a progress bar, queued, running, retrying
+  and failed work per pipeline for board Reports and Tasks, notes and uploaded
+  documents, an ETA that counts down between refreshes, and the contents by
+  category with chunk and vector counts) and **Processed items** (the newest
+  items by kind and id, with their search state). The cards refresh themselves
+  every 10 seconds while there is work and every minute when idle. The source
+  sends no titles: Reports and Tasks are named from the viewer's own Reports and
+  Tasks lists, and notes and documents are listed by id. A source without the
+  block answers 400 to it and the core asks again without it. On *All sources*,
+  the board Reports and Tasks a store mirrors (its `relayhall:*` categories)
+  count towards that source's card, *External knowledge* and *Searchable
+  objects*, since search returns them from that source too.
 - **`own` (every other caller holding `knowledge-contents:read`):** shows only
   the caller's own readable note, map-of-content, document, wikilink, and orphan
   counts by tier or note type, the caller's own document digestion counters, and

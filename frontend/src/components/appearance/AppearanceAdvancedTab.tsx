@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertTriangle, ShieldAlert } from 'lucide-react';
 import {
   clearCustomCss,
   clearCustomJs,
+  loadAdvancedAssetText,
   saveCustomCss,
   saveCustomJs,
   type AppearanceView,
@@ -33,6 +34,28 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
   const customCssAsset = appearance.assets['custom-css'];
   const customJsAsset = appearance.assets['custom-js'];
   const customJsHostEnabled = appearance.customJsHostEnabled === true;
+  const customCssUrl = customCssAsset?.url ?? null;
+  const customJsUrl = customJsAsset?.url ?? null;
+
+  // Saving replaces the whole asset, so each editor opens on the active text (and on the
+  // sanitized result after a save) rather than empty, where one new rule would drop the rest.
+  useEffect(() => {
+    let cancelled = false;
+    if (!customCssUrl) { setCssText(''); return; }
+    loadAdvancedAssetText(customCssUrl)
+      .then((text) => { if (!cancelled && text !== null) setCssText(text); })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [customCssUrl]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!customJsUrl) { setJsText(''); return; }
+    loadAdvancedAssetText(customJsUrl)
+      .then((text) => { if (!cancelled && text !== null) setJsText(text); })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [customJsUrl]);
 
   const submitWithStepUp = async (token: string) => {
     const kind = pendingStepUp;

@@ -15,8 +15,11 @@ What these pin:
    its value; nothing changed), keeps the path secret out of connector.json and every output, and rotates it when
    run again; `off` removes exactly what `on` wrote (a key changed since stays and is named) and restores the file;
    both are idempotent; `status` writes nothing;
- - Codex is refused as not yet supported (exit 3, nothing changed), VS Code and Antigravity too, and an unknown
+ - Codex is refused as not yet supported (exit 3, nothing changed), Antigravity too, and an unknown
    harness fails closed;
+ - for VS Code, `telemetry on` sets exactly COPILOT_OTEL_ENABLED and COPILOT_OTEL_ENDPOINT in the per-user
+   environment (never content capture), points them at a relay that also serves /v1/traces and /v1/metrics, refuses
+   a variable it did not write, and `off` / uninstall remove only what it wrote;
  - `connector run` serves the relay with or without the ring; uninstall removes the keys.
 """
 import hashlib
@@ -46,8 +49,8 @@ def board():
         stub.otlp_answers = []
 
         def routes(method, path, headers, body):
-            if method == "POST" and path == "/api/telemetry/otlp/v1/logs":
-                stub.otlp.append({"headers": headers, "body": body})
+            if method == "POST" and path.startswith("/api/telemetry/otlp/v1/"):
+                stub.otlp.append({"headers": headers, "body": body, "path": path})
                 if stub.otlp_answers:
                     return stub.otlp_answers.pop(0)
                 encoding = headers.get("Content-Type")
@@ -552,7 +555,7 @@ def test_status_writes_nothing_and_never_shows_the_path_secret(tmp_path, board):
     assert run_verb(rt, ["status"]) == 0 and path_secret not in output(rt)
 
 
-@pytest.mark.parametrize("harness", ["codex", "vscode", "antigravity"])
+@pytest.mark.parametrize("harness", ["codex", "antigravity"])
 def test_on_and_off_refuse_a_harness_without_a_recorded_export_route(tmp_path, board, harness):
     rt = installed(tmp_path, board, harness=harness)
     before, record = snapshot(tmp_path), manifest_text(rt)
@@ -911,3 +914,132 @@ def test_on_says_how_a_running_daemon_picks_the_change_up(tmp_path, board):
     assert "a daemon already running stops on its own and the task starts it again" in text
     assert run_verb(rt, ["telemetry", "off"]) == 0
     assert "a daemon already running stops on its own and the task starts it again" in output(rt)
+
+
+# ── VS Code (GitHub Copilot) ───────────────────────────────────────────────────
+
+VSCODE_KEYS = {"COPILOT_OTEL_ENABLED", "COPILOT_OTEL_ENDPOINT"}
+
+
+def user_env(rt):
+    return rt._user_environment.values
+
+
+def test_vscode_on_sets_the_two_copilot_variables_and_a_relay_for_traces_metrics_and_logs(tmp_path, board):
+    rt = installed(tmp_path, board, harness="vscode")
+    assert run_verb(rt, ["telemetry", "on"]) == 0, output(rt)
+    env = user_env(rt)
+    assert set(env) == VSCODE_KEYS and env["COPILOT_OTEL_ENABLED"] == "true"
+    found = re.fullmatch(r"http://127\.0\.0\.1:(\d+)/([A-Za-z0-9_-]{43})", env["COPILOT_OTEL_ENDPOINT"])
+    assert found
+    port, path_secret = int(found.group(1)), found.group(2)
+    assert manifest(rt)["relay"] == {"enabled": True, "port": port,
+                                     "pathSecretSha256": hashlib.sha256(path_secret.encode()).hexdigest(),
+                                     "signals": ["v1/logs", "v1/traces", "v1/metrics"]}
+    assert path_secret not in manifest_text(rt) and path_secret not in output(rt)
+    assert run_verb(rt, ["telemetry", "status"]) == 0
+    assert "COPILOT_OTEL_ENDPOINT present" in output(rt) and path_secret not in output(rt)
+
+
+def test_vscode_on_refuses_a_variable_it_did_not_write_and_changes_nothing(tmp_path, board):
+    rt = installed(tmp_path, board, harness="vscode")
+    user_env(rt)["COPILOT_OTEL_ENDPOINT"] = CANARY
+    before, record = snapshot(tmp_path), manifest_text(rt)
+    assert run_verb(rt, ["telemetry", "on"]) == 1
+    text = output(rt)
+    assert "COPILOT_OTEL_ENDPOINT" in text and "Nothing was changed" in text and CANARY not in text
+    assert user_env(rt) == {"COPILOT_OTEL_ENDPOINT": CANARY}
+    assert snapshot(tmp_path) == before and manifest_text(rt) == record
+
+
+def test_vscode_off_and_uninstall_remove_only_what_on_wrote(tmp_path, board):
+    rt = installed(tmp_path, board, harness="vscode")
+    user_env(rt)["OTHER"] = "kept"
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    user_env(rt)["COPILOT_OTEL_ENABLED"] = "false"  # changed by the person since
+    assert run_verb(rt, ["telemetry", "off"]) == 0
+    assert user_env(rt) == {"OTHER": "kept", "COPILOT_OTEL_ENABLED": "false"}
+    assert "left COPILOT_OTEL_ENABLED in place" in output(rt)
+    assert manifest(rt)["relay"]["enabled"] is False and "telemetry" not in manifest(rt)
+    del user_env(rt)["COPILOT_OTEL_ENABLED"]
+    assert run_verb(rt, ["telemetry", "on"]) == 0 and set(user_env(rt)) == VSCODE_KEYS | {"OTHER"}
+    assert run_verb(rt, ["uninstall", "--name", HANDLE]) == 0, output(rt)
+    assert user_env(rt) == {"OTHER": "kept"}
+
+
+def test_vscode_install_with_reporting_on_turns_the_export_on(tmp_path, board):
+    rt = make_runtime(tmp_path, board)
+    rt.opener = None
+    assert run_verb(rt, ["install", "--harness", "vscode", "--board", board.origin, "--name", HANDLE,
+                         "--reporting", "on"]) == 0, output(rt)
+    assert set(user_env(rt)) == VSCODE_KEYS
+    assert manifest(rt)["relay"]["signals"] == ["v1/logs", "v1/traces", "v1/metrics"]
+
+
+def test_end_to_end_a_copilot_trace_export_reaches_the_board_traces_route(tmp_path, board):
+    rt = installed(tmp_path, board, harness="vscode")
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    endpoint = user_env(rt)["COPILOT_OTEL_ENDPOINT"]
+    real = rt.relay(HANDLE, manifest(rt), relay_module.relay_settings(manifest(rt)))
+    real.start()
+    try:
+        port, secret = endpoint.split("127.0.0.1:")[1].split("/", 1)
+        spans = {"resourceSpans": [{"resource": {"attributes": []}, "scopeSpans": [{"spans": [{"name": "chat"}]}]}]}
+        logs = export()
+        assert post(int(port), f"/{secret}/v1/traces", json.dumps(spans).encode())[0] == 200
+        assert post(int(port), f"/{secret}/v1/logs", json.dumps(logs).encode())[0] == 200
+        real.forward_once()
+        real.forward_once()
+        assert [entry["path"] for entry in board.otlp] == ["/api/telemetry/otlp/v1/traces",
+                                                          "/api/telemetry/otlp/v1/logs"]
+        assert json.loads(board.otlp[0]["body"]) == spans and json.loads(board.otlp[1]["body"]) == logs
+        assert board.otlp[0]["headers"]["Authorization"] == f"Bearer {TOKEN}"
+    finally:
+        real.stop()
+
+
+def test_a_logs_only_relay_still_refuses_traces_and_metrics(relay):
+    for signal in ("v1/traces", "v1/metrics"):
+        assert post(relay.port, f"/{SECRET}/{signal}")[:2] == (404, b"")
+
+
+def test_a_traces_partial_success_is_counted_under_its_own_key(board, tmp_path):
+    relay = make_relay(board, tmp_path, signals=("v1/traces",))
+    board.otlp_answers.append((200, json.dumps({"partialSuccess": {"rejectedSpans": "2",
+                                                "errorMessage": "2 OTLP_NO_TRANSLATION"}}).encode(),
+                               "application/json"))
+    spans = {"resourceSpans": [{"scopeSpans": [{"spans": [{}, {}, {}]}]}]}
+    assert relay.accept("application/json", json.dumps(spans).encode(), "v1/traces")
+    relay.forward_once()
+    assert relay.counts["rejectedRecords"] == 2 and relay.counts["rejectedBy"] == {"OTLP_NO_TRANSLATION": 2}
+
+def test_the_client_state_report_counts_the_vscode_relay_as_supported():
+    import relayhall_connector_identity as identity_module
+    report = identity_module.build_client_state_report({"name": HANDLE, "harness": "vscode"}, otlp_relay_on=True)
+    assert report["components"]["otlpRelay"]["status"] == "on"
+    report = identity_module.build_client_state_report({"name": HANDLE, "harness": "antigravity"}, otlp_relay_on=True)
+    assert report["components"]["otlpRelay"]["status"] == "not_supported"
+
+def test_a_vscode_relay_takes_copilot_runtime_exports_posted_to_the_bare_endpoint(board, tmp_path):
+    """GitHub Copilot's agent runtime posts to COPILOT_OTEL_ENDPOINT itself, without /v1/<signal>: the relay reads
+    the signal from the OTLP/JSON root and forwards to the matching board route."""
+    relay = make_relay(board, tmp_path, signals=tuple(relay_module.VSCODE_SIGNALS)).start()
+    try:
+        spans = {"resourceSpans": [{"resource": {"attributes": []}, "scopeSpans": [{"spans": [{"name": "chat"}]}]}]}
+        for path in (f"/{SECRET}", f"/{SECRET}/"):
+            assert post(relay.port, path, json.dumps(spans).encode())[:2] == (200, b"{}")
+        assert post(relay.port, f"/{SECRET}", json.dumps(export()).encode())[0] == 200
+        assert post(relay.port, f"/{SECRET}", b"\x0a\x00", content_type="application/x-protobuf")[0] == 415
+        assert post(relay.port, f"/{SECRET}", b'{"something":[]}')[0] == 400
+        assert post(relay.port, "/" + "B" * 43, json.dumps(spans).encode())[:2] == (404, b"")
+        while relay.forward_once():
+            pass
+        assert [entry["path"] for entry in board.otlp] == ["/api/telemetry/otlp/v1/traces",
+                                                          "/api/telemetry/otlp/v1/logs"]
+        assert len(json.loads(board.otlp[0]["body"])["resourceSpans"]) == 2  # the two trace exports, joined
+    finally:
+        relay.stop()
+
+
+def test_a_logs_only_relay_still_refuses_the_bare_endpoint(relay):
+    assert post(relay.port, f"/{SECRET}", json.dumps(export()).encode())[:2] == (404, b"")

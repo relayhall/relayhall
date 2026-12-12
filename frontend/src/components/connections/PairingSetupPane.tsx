@@ -60,6 +60,8 @@ export interface PairingSetupData {
   archiveSha256?: string | null;
   sourceDigest?: string | null;
   instanceKeyFingerprint?: string | null;
+  /** The served client's signer: the install command names and confirms it as the trust root. */
+  trustRoot?: 'publisher' | 'instance' | null;
   os?: PairingComputerOs;
   unavailableReason?: ManualReason | null;
   reservationId: string;
@@ -180,6 +182,7 @@ export const PairingSetupPane: React.FC<PairingSetupPaneProps> = ({
         instanceKeyFingerprint: data.instanceKeyFingerprint as string,
         pairingCode,
         connectorName: data.slug,
+        trustRoot: data.trustRoot ?? undefined,
       })
       : composeAgentExchangeBootstrapPrompt({
         origin: cleanOrigin,
@@ -205,8 +208,8 @@ export const PairingSetupPane: React.FC<PairingSetupPaneProps> = ({
 
   const installCommand = cleanOrigin && hasSignedBundle
     ? (String(data.platform).startsWith('windows')
-      ? `'${pairingCode}' | & '<folder>\\relayhall.cmd' connector install --harness ${data.harness} --board ${cleanOrigin} --pair-stdin --instance-key ${data.instanceKeyFingerprint}${data.slug ? ` --name "${data.slug}"` : ''}`
-      : `printf '%s\\n' '${pairingCode}' | <folder>/relayhall connector install --harness ${data.harness} --board ${cleanOrigin} --pair-stdin --instance-key ${data.instanceKeyFingerprint}${data.slug ? ` --name "${data.slug}"` : ''}`)
+      ? `'${pairingCode}' | & '<folder>\\relayhall.cmd' connector install --harness ${data.harness} --board ${cleanOrigin} --pair-stdin --instance-key ${data.instanceKeyFingerprint}${data.trustRoot ? ` --trust-root ${data.trustRoot} --yes` : ''}${data.slug ? ` --name "${data.slug}"` : ''}`
+      : `printf '%s\\n' '${pairingCode}' | <folder>/relayhall connector install --harness ${data.harness} --board ${cleanOrigin} --pair-stdin --instance-key ${data.instanceKeyFingerprint}${data.trustRoot ? ` --trust-root ${data.trustRoot} --yes` : ''}${data.slug ? ` --name "${data.slug}"` : ''}`)
     : null;
 
   const technicalDetails = {

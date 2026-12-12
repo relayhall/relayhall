@@ -19,6 +19,7 @@ const saveCustomCss = vi.fn();
 const clearCustomCss = vi.fn();
 const saveCustomJs = vi.fn();
 const clearCustomJs = vi.fn();
+const loadAdvancedAssetText = vi.fn();
 const useMyPrincipal = vi.fn();
 
 vi.mock('../services/appearance', () => ({
@@ -34,6 +35,7 @@ vi.mock('../services/appearance', () => ({
   clearCustomCss: (...args: unknown[]) => clearCustomCss(...args),
   saveCustomJs: (...args: unknown[]) => saveCustomJs(...args),
   clearCustomJs: (...args: unknown[]) => clearCustomJs(...args),
+  loadAdvancedAssetText: (...args: unknown[]) => loadAdvancedAssetText(...args),
 }));
 
 vi.mock('../hooks/usePrincipals', () => ({
@@ -142,6 +144,23 @@ describe('AppearancePage Enterprise v2 (56a1a803 / E1534)', () => {
     await waitFor(() => {
       expect(saveCustomJs).toHaveBeenCalledWith({ jsText: 'console.info("hi");', includeLogin: false, stepUpToken: 'su_appearance_tok' });
     });
+  });
+
+  test('Advanced tab opens the Custom CSS editor on the active stylesheet', async () => {
+    const sha = 'a'.repeat(64);
+    const url = `/api/appearance/assets/custom-css/${sha}`;
+    loadAppearance.mockResolvedValue({
+      ...BASE_VIEW,
+      assets: { 'custom-css': { kind: 'custom-css', mime: 'text/css', byteSize: 24, sha256: sha, url } },
+    });
+    loadAdvancedAssetText.mockResolvedValue('.live { color: red; }');
+    render(<AppearancePage />);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Advanced (Custom CSS & JS)' }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Custom CSS rules/i)).toHaveValue('.live { color: red; }');
+    });
+    expect(loadAdvancedAssetText).toHaveBeenCalledWith(url);
   });
 
   test('appearanceRuntime bypasses Custom CSS/JS on /cli-handoff and ?safeAppearance=1', () => {

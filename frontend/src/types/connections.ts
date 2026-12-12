@@ -214,7 +214,7 @@ export const CONNECTION_TEMPLATES: ConnectionTemplate[] = [
   },
   {
     key: 'vscode',
-    harness: { key: 'vscode', telemetryTier: 'presence', telemetryProduct: 'vscode' },
+    harness: { key: 'vscode', telemetryTier: 'full', telemetryProduct: 'vscode' },
     label: 'VS Code',
     blurb: 'An editor session that reaches the board over MCP.',
     registrationText: 'VS Code, connected from the Connect your agent flow.',
@@ -1035,11 +1035,12 @@ export function composePairingBootstrapPrompt(input: {
   instanceKeyFingerprint: string;
   pairingCode: string;
   connectorName?: string;
+  trustRoot?: 'publisher' | 'instance';
 }): string {
   const origin = assertValidBoardOrigin(input.origin);
   const downloadUrl = `${origin}/connectors/client/${input.platform}/${input.archiveFilename}`;
   const nameFlag = input.connectorName ? ` --name "${input.connectorName}"` : '';
-  const installArgs = `connector install --harness ${input.harness} --board ${origin} --pair-stdin --instance-key ${input.instanceKeyFingerprint}${nameFlag}`;
+  const installArgs = `connector install --harness ${input.harness} --board ${origin} --pair-stdin --instance-key ${input.instanceKeyFingerprint}${input.trustRoot ? ` --trust-root ${input.trustRoot} --yes` : ''}${nameFlag}`;
   const isWindows = input.platform.startsWith('windows');
   const isMac = input.platform.startsWith('darwin');
 

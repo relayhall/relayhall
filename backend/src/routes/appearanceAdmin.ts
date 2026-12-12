@@ -188,7 +188,10 @@ router.post('/assets/:kind', (req: AuthRequest, res: Response) => {
 
   let parser: Busboy.Busboy;
   try {
-    parser = Busboy({ headers: req.headers, limits: { files: 1, fields: 0, parts: 1, fileSize: maxBytes } });
+    // busboy emits 'partsLimit' when the part count reaches the limit, so parts: 1 refused the one
+    // legitimate file. parts: 2 lets that part through; a second part still trips filesLimit,
+    // fieldsLimit or partsLimit.
+    parser = Busboy({ headers: req.headers, limits: { files: 1, fields: 0, parts: 2, fileSize: maxBytes } });
   } catch {
     res.status(400).json({ error: 'Bad Request', code: 'MALFORMED_MULTIPART', message: 'Malformed multipart upload' });
     return;

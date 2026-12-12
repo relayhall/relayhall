@@ -759,6 +759,34 @@ describe('KnowledgeOverviewTab — E1549 Slice 2 All sources & RelayHall Board',
     expect(axeResults.violations).toEqual([]);
   });
 
+  test('keeps the growth readout in place before any hover and counts mirrored board items on RelayBrain', async () => {
+    const payload = structuredClone(ALL_SOURCES_PAYLOAD) as typeof ALL_SOURCES_PAYLOAD & {
+      combined: { externalMirrored?: number };
+    };
+    (payload.sources[1] as Record<string, unknown>).mirroredCount = 15;
+    payload.sources[1].summaryCount = 10544;
+    payload.combined.externalMirrored = 15;
+    payload.combined.searchableObjects = 10715;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      if (String(input).includes('/knowledge-source-content-statistics/all')) return ok(payload);
+      throw new Error('Unexpected fetch ' + String(input));
+    });
+    renderWithRouter(<KnowledgeOverviewTab sources={[RELAYBRAIN, BOARD, OTHER]} sourcesLoaded={true} />);
+    await screen.findByRole('heading', { name: 'Knowledge overview — All sources' });
+
+    // The readout line exists before the pointer touches the chart, showing the latest bucket.
+    const readout = document.querySelector('.knowledge-overview-growth-readout');
+    expect(readout).not.toBeNull();
+    expect(readout).toHaveTextContent(/^Latest \(/);
+    expect(readout).toHaveTextContent('RelayBrain Primary 10,529 (+50)');
+
+    const kpiRegion = screen.getByRole('region', { name: 'All sources summary metrics' });
+    expect(kpiRegion).toHaveTextContent('10,715');
+    expect(kpiRegion).toHaveTextContent('10,544');
+    expect(kpiRegion).toHaveTextContent('10,300 notes · 15 board items · 1 unavailable');
+    expect(screen.getByText(/10,300 notes · 229 docs · 15 board items · \+140 in 90d/)).toBeInTheDocument();
+  });
+
   test('omits pg_index details and estate totals for own Board view (Q8)', async () => {
     const ownBoardPayload = {
       ...BOARD_PAYLOAD_ESTATE,
