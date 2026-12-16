@@ -18,12 +18,13 @@ import subprocess
 import tempfile
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--output-dir', required=True, type=Path)
+parser.add_argument('--output-dir', type=Path)
+parser.add_argument('--describe', action='store_true')
 args = parser.parse_args()
+if not args.describe and not args.output_dir:
+    parser.error('--output-dir is required unless --describe is set')
 root = Path(__file__).resolve().parents[1]
 backend = root / 'backend'
-out = args.output_dir.resolve()
-out.mkdir(parents=True, exist_ok=True)
 test = 'src/__tests__/trustProxyAddress.test.ts'
 source = 'src/middleware/trustProxy.ts'
 addresses = 'src/middleware/loginRateLimit.ts'
@@ -85,6 +86,13 @@ controls = [
         2,
     ),
 ]
+for name, file, old, _new, _expected, _count in controls:
+    assert (backend / file).read_text().count(old) == 1, name + ': anchor is not unique'
+if args.describe:
+    print(json.dumps([{'name': name, 'file': 'backend/' + file, 'expected': expected} for name, file, _, _, expected, _ in controls], indent=2))
+    raise SystemExit(0)
+out = args.output_dir.resolve()
+out.mkdir(parents=True, exist_ok=True)
 
 receipt = []
 with tempfile.TemporaryDirectory(prefix='rh-trust-proxy-') as temporary:

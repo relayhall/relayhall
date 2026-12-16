@@ -165,7 +165,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:list-parity
+        run: python3 ../scripts/ci-run-all.py 'npm run test:list-parity'
       # SETGOV 6cd12685 / E1158 (Q10): labelled fast backstop check and pure
       # projection oracle controls, run on every ci-full run right ahead of the
       # live PG16 executed-projection suite.
@@ -192,7 +192,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:setgov-seed-projection
+        run: python3 ../scripts/ci-run-all.py 'npm run test:setgov-seed-projection'
       # RH-AZ.PROJ-b (card 95572530). Which ROWS a project-bounded selector
       # reaches is a property of SQL over real rows: two principals through the
       # production router, expected sets read back from GET /tasks/:id, a Task
@@ -210,7 +210,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:project-bounded
+        run: python3 ../scripts/ci-run-all.py 'npm run test:project-bounded'
       # Card 9c177e6a. POST /tasks carried a caller-named `project` into the
       # INSERT with no authorization anywhere, so an outsider to a PRIVATE
       # Project could file a Task inside it, and PATCH /tasks/:id and
@@ -230,7 +230,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:project-target
+        run: python3 ../scripts/ci-run-all.py 'npm run test:project-target'
       # 8e254c6a / approved 0e6f09a0: live exact Project Grant inheritance.
       # No skip or conditional: scope/revocation/list parity requires real SQL.
       - id: gate_project_to_task_grant_inheritance
@@ -243,7 +243,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:project-task-inheritance
+        run: python3 ../scripts/ci-run-all.py 'npm run test:project-task-inheritance'
       # Explicit Project owner changes are a current-authority and SQL
       # transaction contract. The same real DB gate covers Project/Phase
       # visibility, delegated revocation, revision races and audit rollback.
@@ -257,7 +257,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:project-ownership
+        run: python3 ../scripts/ci-run-all.py 'npm run test:project-ownership'
       # Card f9b7febe. For a Task the caller may not read, GET /tasks/{id}
       # answered 404 while PATCH /tasks/{id} answered 403, so an id could be
       # confirmed by writing to it: concealment was a property of the VERB
@@ -277,7 +277,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:point-refusal
+        run: python3 ../scripts/ci-run-all.py 'npm run test:point-refusal'
       # C9 measures canonical transactions and authority through real routes.
       # Both suites fail closed without this exact disposable database URL.
       - id: gate_blueprint_atomic_creation_transport_and
@@ -285,13 +285,13 @@ jobs:
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
         env:
           RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
-        run: npm run test:blueprints
+        run: python3 ../scripts/ci-run-all.py 'npm run test:blueprints'
       - id: gate_blueprint_gates_and_role_authority_contract
         name: Blueprint gates and role authority contract (7e202fca)
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
         env:
           RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
-        run: npm run test:blueprints:authority
+        run: python3 ../scripts/ci-run-all.py 'npm run test:blueprints:authority'
       # Card 8491557e. An unthrottled per-request write to one auth_sessions row
       # convoyed on a tuple lock and spent the connection pool, so unrelated
       # requests answered 503 on the AUTHORIZATION path. What broke is a tuple
@@ -309,7 +309,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:touch-burst
+        run: python3 ../scripts/ci-run-all.py 'npm run test:touch-burst'
       # Card 45e7110a. The session mint enforced the Account's own effective
       # authority for scopes and for object rules and for nothing about the
       # TARGET, so an Account could mint an Agent bound to - and receive the
@@ -327,7 +327,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:mint-target
+        run: python3 ../scripts/ci-run-all.py 'npm run test:mint-target'
       # Card 785e1eed P1-B and P1-B-2 (AZ-A9, ratified 2026-10-10 (E43)). An
       # Agent or Connector files a grant request, and a Connector a credential
       # request, on the bearer-only /delegation/access-requests routes and over
@@ -348,7 +348,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:access-requests
+        run: python3 ../scripts/ci-run-all.py 'npm run test:access-requests'
       # Card 7c77fcf3. The internal execution keys (executionServiceId,
       # executionDescriptorVersion) are never request fields: POST /tasks and
       # PATCH /tasks/:id refuse them by name, the MCP task tools refuse or relay
@@ -369,7 +369,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:raw-execution-keys
+        run: python3 ../scripts/ci-run-all.py 'npm run test:raw-execution-keys'
       # Card c3880767. Every column of `tasks` is classified as a public
       # request field or server-written, and the live column list is read from
       # information_schema, so a column a later migration adds fails here
@@ -392,8 +392,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: |
-          npm run test:task-server-written-columns
+        run: python3 ../scripts/ci-run-all.py 'npm run test:task-server-written-columns'
       # Card b1e3b16d (the approvals hub view). GET /approvals?view=hub groups
       # every pending kind by whose it is, conceals titles the session cannot
       # read, lists skill versions only where the publish route would admit the
@@ -414,7 +413,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:approvals-hub
+        run: python3 ../scripts/ci-run-all.py 'npm run test:approvals-hub'
       # Card aa3f2a58 (My requests, design v0.2 sections 2, 3.1 and 3.3; Verifier
       # V-192 C6). The chain read GET /approvals?view=mine lists only what the
       # session's own chain filed (also for an administrator and root), its
@@ -434,7 +433,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:my-requests
+        run: python3 ../scripts/ci-run-all.py 'npm run test:my-requests'
       # Card 785e1eed P2-B slice 1 (AZ-A10 clause 6, E43 Q4, E62). The assigning
       # act dates the grant rows its execution assignment writes: the default is
       # three months after the assignment, any earlier or later future date and
@@ -454,8 +453,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:role-grant-expiry
-
+        run: python3 ../scripts/ci-run-all.py 'npm run test:role-grant-expiry'
       # P2-D current predicate/source visibility. Explicit disposable database;
       # self/owner router + MCP, context/caps/liveness/concealment and audit.
       - id: gate_current_authority_preview_against_the_live
@@ -468,8 +466,7 @@ jobs:
           RELAYHALL_TEST_DB_URL: postgresql://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
         run: |
           npm run build
-          npm run test:authority-preview
-
+          python3 ../scripts/ci-run-all.py 'npm run test:authority-preview'
       # Cards aad1894b and 91af25a6. The own-Report arm of the Task/Report link
       # compared the UNTAGGED provenance string to a principal UUID, and got
       # both answers wrong: the author of a REST-filed Report could not link its
@@ -488,7 +485,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:report-link
+        run: python3 ../scripts/ci-run-all.py 'npm run test:report-link'
       # Card 50e74c1d (RH-TW1c). The telemetry projection is a READ surface over
       # rows two different Accounts wrote, and the narrowing that keeps them
       # apart is a SQL conjunct. The gate pushes envelopes from two Connectors
@@ -508,7 +505,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:telemetry-projection
+        run: python3 ../scripts/ci-run-all.py 'npm run test:telemetry-projection'
       # Card dac2ca71 (RH-TW1b slice 1). The OTLP/HTTP receivers: every committed
       # capture (Claude Code over protobuf and JSON, and a second producer, the
       # OpenTelemetry Python SDK) is replayed by a real Connector credential
@@ -528,7 +525,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:telemetry-otlp
+        run: python3 ../scripts/ci-run-all.py 'npm run test:telemetry-otlp'
       # Card dac2ca71. Migration 163 replaces the receiver-limit CHECK only when it
       # matches migration 112's text EXACTLY and raises otherwise; the drill builds
       # the renamed, independent-check, differing and duplicated estates in
@@ -578,7 +575,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:mcp-derived-sessions
+        run: python3 ../scripts/ci-run-all.py 'npm run test:mcp-derived-sessions'
       # Cards 6e25ae48 and 3f145fa3. "Connect your agent" is the headline card on
       # the dashboard of a fresh install and could not succeed for the person who
       # created it. Both halves of the repair are properties of stored rows — the
@@ -596,7 +593,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:day-one-connection
+        run: python3 ../scripts/ci-run-all.py 'npm run test:day-one-connection'
       # Card bc5cd9f0. On a default install with SSO off, no shipped interface
       # could give a second human Account its first password. The acceptance is
       # that a person can SIGN IN afterwards, and the authority around it is the
@@ -633,7 +630,7 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
           CI: 'true'
-        run: npm run test:step-up-sso
+        run: python3 ../scripts/ci-run-all.py 'npm run test:step-up-sso'
       # CLI step-up (E560) slice CS-1. Migration 174: replay-safe, the audit
       # CHECK widened by one value only, and every hand-off lifecycle shape
       # measured as a constraint on stored rows. No `if:`.
@@ -648,7 +645,7 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
           CI: 'true'
-        run: npm run test:cli-handoffs-schema
+        run: python3 ../scripts/ci-run-all.py 'npm run test:cli-handoffs-schema'
       # CLI step-up (E560) slice CS-2. The hand-off routes, the act session,
       # the requester flag and the sweeper over real rows through the
       # production /auth router, REST ingress and MCP endpoint. No `if:`.
@@ -663,7 +660,7 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
           CI: 'true'
-        run: npm run test:cli-handoffs
+        run: python3 ../scripts/ci-run-all.py 'npm run test:cli-handoffs'
       - id: gate_connector_pairing_live
         name: Connector pairing reservation and single-use exchange, live (E1324 LC-L3)
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -675,7 +672,7 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
           CI: 'true'
-        run: npm run test:connector-pairing
+        run: python3 ../scripts/ci-run-all.py 'npm run test:connector-pairing'
       # W95 (card 0ea090b2, owner ruling E988). The step-up grace window and
       # batch approval over real rows through the production /auth router and
       # the production approval routes: the 120 s window from the sign-in
@@ -693,7 +690,7 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
           CI: 'true'
-        run: npm run test:step-up-grace
+        run: python3 ../scripts/ci-run-all.py 'npm run test:step-up-grace'
       # E1425 (cards aa3f2a58, 86bdd138; design v0.2 slice S5). Three
       # warrant.create and two credential requests approved with one sign-in,
       # each decision naming its batch (migration 233); an added id, a replayed
@@ -711,7 +708,7 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
           CI: 'true'
-        run: npm run test:step-up-batch-credential-warrant
+        run: python3 ../scripts/ci-run-all.py 'npm run test:step-up-batch-credential-warrant'
       # Card 0b4b779b (RH-KW1 candidate C). The knowledge fan-out set is a
       # SELECTOR property and the board adapter is an in-query predicate;
       # both need real rows, and the suite fails rather than skips without a
@@ -726,7 +723,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:knowledge-board
+        run: python3 ../scripts/ci-run-all.py 'npm run test:knowledge-board'
       # RH-LENSES-a (card 74e02a05). Derived membership is a FUNCTION of directory
       # carriage, held by a three-level advisory lock order across two producers
       # and a binding act. What that claim is about is rows, locks and
@@ -745,7 +742,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:carriage
+        run: python3 ../scripts/ci-run-all.py 'npm run test:carriage'
       # Cards 9c3a1aa4 and 7d38a6e0. `notes` in a POST /tasks body was accepted
       # with 201 and never persisted, because the route forwarded a field the
       # INSERT did not name. What is measured here is the property the repair is
@@ -766,7 +763,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:task-write-fields -- --silent
+        run: python3 ../scripts/ci-run-all.py 'npm run test:task-write-fields -- --silent'
       # Card 4287af8a (RH-LENSES-b). The creation default is decided by SERVER
       # STATE re-read inside the project's own transaction, under a FOR SHARE on
       # the Group row. Whether that lock BLOCKS, whether each re-derived clause
@@ -786,7 +783,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:lenses-home-group
+        run: python3 ../scripts/ci-run-all.py 'npm run test:lenses-home-group'
       # Card f87776ad (owner ruling D37(d)). A Skill Version's provenance attests
       # the kind of the Principal that created it, and migration 083's insert
       # trigger is the guard. The dashboard once carried a loaded Version's
@@ -805,7 +802,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:skill-provenance
+        run: python3 ../scripts/ci-run-all.py 'npm run test:skill-provenance'
       # Card d67e6990 (D24 part 1; AZ-A12 build 4, M-c). A Skill has an owner,
       # and the registry shows a Skill's drafts to its owner. Two Accounts over
       # the production router: after the owner act, the first Account's list and
@@ -823,7 +820,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:skill-ownership
+        run: python3 ../scripts/ci-run-all.py 'npm run test:skill-ownership'
       # Card 1118fefa. The session brief is the bootstrap, and its ceiling was
       # principals:read, so an ordinary tasks/reports Agent could never bootstrap
       # and every work-plane tool refused it. Minted through the real approval
@@ -842,7 +839,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:session-bootstrap
+        run: python3 ../scripts/ci-run-all.py 'npm run test:session-bootstrap'
       # Card c334177b. An Agent minted with NO object rule stored an empty own()
       # list, and an empty list refused every Task act - so the approved,
       # bootstrapped Agent was refused 403 at the claim of its own bound Task.
@@ -862,7 +859,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:bound-agent-claim
+        run: python3 ../scripts/ci-run-all.py 'npm run test:bound-agent-claim'
       # Card b13e5ac9 (owner ruling D34(b), Charter v5 §6.1). A Project names
       # one inbox phase; a Task created without an explicit phase lands there
       # with status Ideas, and an explicit phaseId or status wins. Proven for
@@ -881,7 +878,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:inbox-defaults
+        run: python3 ../scripts/ci-run-all.py 'npm run test:inbox-defaults'
       # Card 785e1eed P1-C. The Agent mint ceiling (T2) compared a request with
       # grant rows, matching verbs exactly, and did not run at filing. It is now
       # the live predicate: an Account owning the Task's Project, holding only a
@@ -901,7 +898,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:mint-ceiling
+        run: python3 ../scripts/ci-run-all.py 'npm run test:mint-ceiling'
       # Card 20f40e40 (AZ-A12 build 1). A Group is also a principal of kind
       # 'group' with the same id. Migration 146 re-applies cleanly and its
       # backfill, self-checks and post-check are drilled in rolled-back
@@ -921,7 +918,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:group-principal
+        run: python3 ../scripts/ci-run-all.py 'npm run test:group-principal'
       # Card 46cfbd1d (LENSES-c c1-A). Group roles: migration 152 re-applies
       # and is pinned by name; the holder and no-update triggers refuse by
       # rule; a root login session appoints and removes while a root bearer,
@@ -941,7 +938,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:lenses-stewards
+        run: python3 ../scripts/ci-run-all.py 'npm run test:lenses-stewards'
       # Card ee81ee0f (AZ-A12 build 2). The owner arm resolves a Group owner by
       # tier: members read and use, live owners and managers get the write
       # subset, nobody gets admin, shepherd or verify through Group ownership;
@@ -962,7 +959,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:group-owner-arm
+        run: python3 ../scripts/ci-run-all.py 'npm run test:group-owner-arm'
       # Card 41e24358 (default Verifier, design ba22fd01, ratified E298). The
       # inheritance order at creation (explicit, the landing Phase after the
       # inbox decision, the Project, none) with verifier_source and the role
@@ -984,7 +981,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:default-verifier
+        run: python3 ../scripts/ci-run-all.py 'npm run test:default-verifier'
       # Card 19dd180c. A finish dry run answers what the real finish answers:
       # every refusal (no Task role, the assigned Verifier, not In Progress, an
       # open Subtask, an unlinkable or foreign Task Report, a native
@@ -1004,7 +1001,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:finish-dryrun-parity
+        run: python3 ../scripts/ci-run-all.py 'npm run test:finish-dryrun-parity'
       # Owner ruling E462 (universal harness connector design, section 6.8,
       # slice S4b): verification modes. Who may set `none` and when, the
       # displaced default and the audit rows, a `none` finish that completes
@@ -1022,7 +1019,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:verification-modes
+        run: python3 ../scripts/ci-run-all.py 'npm run test:verification-modes'
       # Card 9b761f09: the Task authorization predicate's planner cost on a
       # board seeded at production size and then doubled, with JIT on at the
       # server's default thresholds. Every point decision plans under
@@ -1039,7 +1036,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:authorization-planner-cost
+        run: python3 ../scripts/ci-run-all.py 'npm run test:authorization-planner-cost'
       # Owner ruling E492 (Budgets, slice H1): migration 171, the 423 USAGE_HOLD
       # gate over REST and MCP for a held Connector and its Agent (Agent mints
       # refused, the allow-list, agents-only, expiry on the database clock,
@@ -1058,7 +1055,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:connector-holds
+        run: python3 ../scripts/ci-run-all.py 'npm run test:connector-holds'
       # F7-QUOTA S2 (card 5908f92c): migration 232, the three request-quota doors
       # (lower, refuse, raise under step-up, clear), the one-act exclusion, who
       # reads and writes a limit, the principal.quota request, the MCP read equal
@@ -1074,7 +1071,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:quota-overrides
+        run: python3 ../scripts/ci-run-all.py 'npm run test:quota-overrides'
       # Runner identity S1 (cards 94da35d1, 7ad3f3f0): migration 234 and its guard, every A-1 path
       # writing the invoker and the armed snapshot, and the connector.invoker_disclosure request
       # decided by an administrator who is not its requester.
@@ -1089,7 +1086,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:invoker-identity
+        run: python3 ../scripts/ci-run-all.py 'npm run test:invoker-identity'
       # Card 94840bad (LC-L5, E1324): one-install setup + client-state report over live PG16.
       - id: gate_connector_client_state_live_e1324_l5
         name: Connector client state, live (E1324 L5)
@@ -1102,7 +1099,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:connector-client-state
+        run: python3 ../scripts/ci-run-all.py 'npm run test:connector-client-state'
       # Card 311229fd (AZ-A12 build 3). Moving a Project or a Task into, out
       # of or between Groups: a bearer credential, an appointed Main and the
       # MCP tool are refused GROUP_OWNER_SESSION_ONLY, a non-administrator
@@ -1124,7 +1121,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:group-ownership-transfer
+        run: python3 ../scripts/ci-run-all.py 'npm run test:group-ownership-transfer'
       # Card a9b1e69c (AZ-A12 build 5, clauses 12-13, D-16). The owner column
       # decides the hub's group class first and a live Group grant is the
       # fallback, in the hub and in the AZ-A9 decider view; the Project record
@@ -1145,7 +1142,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:group-owner-hub
+        run: python3 ../scripts/ci-run-all.py 'npm run test:group-owner-hub'
       # Card 1e56dbef (AZ-A12 build 6, clause 12 and E45 (3)). The Access
       # Explorer read model agrees with the enforcing evaluator on a generated
       # matrix of principal kinds, object kinds and every action (Group
@@ -1164,7 +1161,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:access-explorer
+        run: python3 ../scripts/ci-run-all.py 'npm run test:access-explorer'
       # Card E1084 (Permission Map v1.4). Live PG16 integration proof:
       # non-mocked Express + authMiddleware + AccessExplorerService +
       # AuthorizationService across E1084 Conditions 1-6, E1056 compartments/SSO,
@@ -1180,7 +1177,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:access-map
+        run: python3 ../scripts/ci-run-all.py 'npm run test:access-map'
       # Card 4e159741 (RH-LENSES-d). The lens contract over real requests: the
       # same Account is refused the admin lens on a bearer holding root and
       # receives it on a login session and on the dashboard token; no caller
@@ -1199,7 +1196,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:lenses-contract
+        run: python3 ../scripts/ci-run-all.py 'npm run test:lenses-contract'
       # Card b5c83682 (LENSES-c c1-B). The owner-only gates over real requests:
       # a live Group owner (an editor) appoints a manager from the Group's
       # active members, approves a Group-owned Project's Charter and moves a
@@ -1219,7 +1216,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:lenses-gates
+        run: python3 ../scripts/ci-run-all.py 'npm run test:lenses-gates'
       # F2 subtask 2085756 (LENSES-c c2; AUTHZ amendment AZ-A8, ruling E483).
       # The steward grant arm over real requests: a live owner or manager shares
       # a project, skill or service it holds with its own Group, with one
@@ -1241,7 +1238,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:steward-grants
+        run: python3 ../scripts/ci-run-all.py 'npm run test:steward-grants'
       # Card 5854f0d6 (Notifications and Timeline, E394, design section 7).
       # Two Accounts: A never sees B's Task, Report (promoted, outpost,
       # deleted), Phase, Project, Skill draft or approval rows; a tasks:read
@@ -1259,7 +1256,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:notifications-timeline
+        run: python3 ../scripts/ci-run-all.py 'npm run test:notifications-timeline'
       - id: verdict
         name: Name every red or skipped step
         if: ${{ !cancelled() }}
@@ -1360,7 +1357,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:action-items-owner
+        run: python3 ../scripts/ci-run-all.py 'npm run test:action-items-owner'
       # Card b796067e (RB-11 Governor v0, the core door, D-8). The three
       # knowledge note verbs relay through the production router and the MCP
       # ingress to a STUB write source that verifies every write assertion
@@ -1380,7 +1377,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:knowledge-write
+        run: python3 ../scripts/ci-run-all.py 'npm run test:knowledge-write'
       # Card 40e0e542 (owner ruling E127 (5), selector amendment v1.2). The
       # default search scope through the production router and the MCP ingress
       # against a STUB v2 source: a default search asks each source for its
@@ -1400,7 +1397,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:knowledge-default-scope
+        run: python3 ../scripts/ci-run-all.py 'npm run test:knowledge-default-scope'
       # Card 549cc51f (owner rulings E298, E299, E310). The shared-area writer
       # list through the production router and the MCP ingress: the root or
       # administrator login-session gate with a step-up on every change, every
@@ -1421,8 +1418,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: |
-          npm run test:shared-writers
+        run: python3 ../scripts/ci-run-all.py 'npm run test:shared-writers'
       # Card 1fd5de08, line 1 (owner ruling E428). The Knowledge search console's
       # door through the production router with two Accounts signed in to the
       # dashboard: each lists only the sources its selector covers; a caller
@@ -1442,7 +1438,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:knowledge-console
+        run: python3 ../scripts/ci-run-all.py 'npm run test:knowledge-console'
       # F14 Knowledge pages, slice F14-3a (E497). The Sources tab's two core reads
       # through the production routers over stored source, grant and audit rows
       # with an administrator and two ordinary Accounts: every bearer refused; an
@@ -1463,7 +1459,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:knowledge-source-pages
+        run: python3 ../scripts/ci-run-all.py 'npm run test:knowledge-source-pages'
       - id: gate_knowledge_digestion_settings_live_att_b5
         name: Deployment digestion settings, live (ATT-B5)
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_build.outcome == 'success' }}
@@ -1476,7 +1472,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:knowledge-digestion
+        run: python3 ../scripts/ci-run-all.py 'npm run test:knowledge-digestion'
       # F14 Knowledge pages, slice F14-3b (E497, choice C4). The Access tab read
       # through the production routers over stored ownership, Group steward,
       # grant, consent and writer rows: the API key refused; an rh_ bearer reads at
@@ -1503,7 +1499,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:knowledge-source-access
+        run: python3 ../scripts/ci-run-all.py 'npm run test:knowledge-source-access'
       # F14 Knowledge pages, slice F14-3c (E497 sections 3.1 and 3.4). The status
       # panel's recorded figures through the production routers over stored audit
       # rows of several Accounts and Connectors: the services:read ceiling,
@@ -1524,7 +1520,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:knowledge-statistics
+        run: python3 ../scripts/ci-run-all.py 'npm run test:knowledge-statistics'
       # Card ab8f78e9 (owner rulings E91 and E89 (c), migration 161). The
       # per-session MCP action log through the production MCP server and
       # router: one row per admitted tools/call under the caller's session,
@@ -1545,7 +1541,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:mcp-action-log
+        run: python3 ../scripts/ci-run-all.py 'npm run test:mcp-action-log'
       # Card e220be94 (owner ruling E353). The plugin bridge's board metrics:
       # queue (the caller Account's armed todo Tasks) and throughput (its
       # handbacks in the rolling hour), counted over stored task and stream
@@ -1563,7 +1559,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:board-metrics
+        run: python3 ../scripts/ci-run-all.py 'npm run test:board-metrics'
       # Card 76369965. relayhall_lease_claim sent only leaseSeconds to the
       # orchestration claim route, which requires snapshotUpdatedAt, harness
       # and resourceKey, so no call through it could take a Lease. The gate
@@ -1582,7 +1578,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:mcp-lease-claim
+        run: python3 ../scripts/ci-run-all.py 'npm run test:mcp-lease-claim'
       # Card 2bc7b303 (owner ruling E374). The Subtask structure verbs:
       # relayhall_subtask_create, _reorder and _update_text over their REST
       # routes. The gate drives them through the production MCP route and the
@@ -1601,7 +1597,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:subtask-structure
+        run: python3 ../scripts/ci-run-all.py 'npm run test:subtask-structure'
       # Card c3853d59 (owner ruling E832). The atomic Phase reorder of one
       # Project: POST /projects/:id/phases/reorder, relayhall_phase_reorder and
       # relayhall phase reorder, driven through the production router, the MCP
@@ -1620,7 +1616,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:phase-reorder
+        run: python3 ../scripts/ci-run-all.py 'npm run test:phase-reorder'
       # Card 2bc7b303 subtask 2085113 (E960 item 3). The keyed bulk archive:
       # an injected mid-batch failure, then a same-key retry that archives only
       # the missing Task over REST, MCP and the CLI as a process; a retry never
@@ -1639,7 +1635,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:bulk-archive-retry
+        run: python3 ../scripts/ci-run-all.py 'npm run test:bulk-archive-retry'
       # E1546 M2 (migration 242): keyed PATCH /tasks/batch retry, partial
       # resumption preserving batchId and carried readBack, live on PG16.
       - id: gate_keyed_tasks_batch_retry_live
@@ -1653,7 +1649,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:tasks-batch-retry
+        run: python3 ../scripts/ci-run-all.py 'npm run test:tasks-batch-retry'
       # Card 742fae98. The Map's Reports display mode: the per-task Report
       # count the dashboard draws is computed from GET /tasks/graph, which
       # narrows Reports Report by Report; two Accounts reading the same Task
@@ -1672,7 +1668,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:map-reports
+        run: python3 ../scripts/ci-run-all.py 'npm run test:map-reports'
       # Card bedf50cc (owner ruling E380, stage 1). Plugin availability and
       # host-stored plugin settings through the production routers, the host
       # proxy and the backend effective read over stored rows: every state x
@@ -1697,8 +1693,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: |
-          npm run test:plugin-availability
+        run: python3 ../scripts/ci-run-all.py 'npm run test:plugin-availability'
       # Card bedf50cc slice 4. The reference example plugin (docs/example-plugin)
       # proves the plugin host contract as written: the shipped plugin.json and
       # server.js through the production routers, the host proxy and the
@@ -1724,8 +1719,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: |
-          npm run test:plugin-example
+        run: python3 ../scripts/ci-run-all.py 'npm run test:plugin-example'
       # Card 08792425 (member N6, the core half of two-way registration; the
       # default-store design's choice C7). Knowledge source registration
       # through the production routers and the MCP ingress over stored rows:
@@ -1751,8 +1745,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: |
-          npm run test:knowledge-registration
+        run: python3 ../scripts/ci-run-all.py 'npm run test:knowledge-registration'
       # Repository map, slice RM-1 (owner ruling E538). The core half over stored
       # rows through the production routers: the forge declarations (an
       # administrator login session with a step-up), the record and its refusals,
@@ -1773,8 +1766,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: |
-          npm run test:knowledge-repositories
+        run: python3 ../scripts/ci-run-all.py 'npm run test:knowledge-repositories'
       # Card b595b3b0. Truthful task activity: a task-attributed frame needs the
       # current claimant and assigned connector; GET /tasks/activity reads only
       # the Tasks the caller may read, in one bounded batch, and an absent,
@@ -1790,7 +1782,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:task-activity
+        run: python3 ../scripts/ci-run-all.py 'npm run test:task-activity'
       # Card 62fc7bef (owner ruling E864). Task-activity contract v2: an agent's
       # real MCP board write paints its Task, named only to a reader of that
       # telemetry; reads, dry runs, refused or failed calls, housekeeping,
@@ -1809,8 +1801,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: |
-          npm run test:task-agent-writes
+        run: python3 ../scripts/ci-run-all.py 'npm run test:task-agent-writes'
       # Cards dac2ca71 / 5854f0d6 (telemetry design v3, owner ruling E961; migration 201).
       # Session-to-Task links through the production MCP server and routers: the
       # MCP door (mcp_read, mcp_write), the 1.2 envelope door's attribution gate
@@ -1828,7 +1819,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:task-session-linkage
+        run: python3 ../scripts/ci-run-all.py 'npm run test:task-session-linkage'
       # Card 3ed090df (owner ruling E762). The automated Verifier's Report read and
       # its supersession links on a real database through the production REST door:
       # the UUID join, and recording a link is a verify act.
@@ -1843,7 +1834,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:reviewer-supersession
+        run: python3 ../scripts/ci-run-all.py 'npm run test:reviewer-supersession'
       # Card f3322b25 (owner ruling E767). The Task Report link door on a real
       # database through REST, MCP and the CLI: every actor in every state for
       # link, unlink and relink, evidence of record, the implementer's own
@@ -1860,7 +1851,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:task-report-links
+        run: python3 ../scripts/ci-run-all.py 'npm run test:task-report-links'
       # Card f3322b25. Migration 191 rewound and re-applied inside one rolled-back
       # transaction (both backfills, verdict exclusion, the CHECKs, in-flight
       # rows) and the read-only release drain preflight with its wrapper.
@@ -1875,7 +1866,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:task-report-link-migration
+        run: python3 ../scripts/ci-run-all.py 'npm run test:task-report-link-migration'
       # Card bc847bd0 (owner ruling E159, "refuse names"). A path id that is not a
       # full UUID is refused by name with 400 before anything reads it, on every
       # family the census of the class found answering 5xx, through the
@@ -1893,7 +1884,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:non-uuid-path-ids
+        run: python3 ../scripts/ci-run-all.py 'npm run test:non-uuid-path-ids'
       - id: gate_scoped_connector_websocket_notifications
         name: Scoped connector WebSocket notifications against real PostgreSQL
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_build.outcome == 'success' }}
@@ -1905,7 +1896,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:connector-notifications -- --silent
+        run: python3 ../scripts/ci-run-all.py 'npm run test:connector-notifications -- --silent'
       - id: gate_retry_contract_against_a_real_postgresql
         name: Retry contract against a real PostgreSQL (fb06c930, owner ruling 94ecf329)
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_build.outcome == 'success' }}
@@ -1916,17 +1907,17 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:idempotency
+        run: python3 ../scripts/ci-run-all.py 'npm run test:idempotency'
       - id: gate_dependency_graph_concurrency_and_brief
         name: Dependency graph concurrency and Brief authorization
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_build.outcome == 'success' }}
         env:
           RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
-        run: npm run test:dependencies
+        run: python3 ../scripts/ci-run-all.py 'npm run test:dependencies'
       - id: gate_prove_the_sso_login_drill_oracles_cba66ebb
         name: Prove the SSO login-drill oracles (cba66ebb, 533db731)
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_build.outcome == 'success' }}
-        run: node --test ../scripts/sso-login-drill-oracles.test.mjs
+        run: python3 ../scripts/ci-run-all.py 'node --test ../scripts/sso-login-drill-oracles.test.mjs'
       # SETGOV candidate A (card bbec04de). The LIVE drill needs a real
       # migrated PostgreSQL and runs against a disposable database on the VM;
       # its ORACLES are pure and run here, each handed the exact bad state the
@@ -1937,7 +1928,7 @@ jobs:
       - id: gate_prove_the_setgov_drill_oracles_bbec04de
         name: Prove the SETGOV drill oracles (bbec04de, annex 85a2218d)
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_build.outcome == 'success' }}
-        run: node --test ../scripts/setgov-drill-oracles.test.mjs
+        run: python3 ../scripts/ci-run-all.py 'node --test ../scripts/setgov-drill-oracles.test.mjs'
       # The container runs the COMPILED build, whose CommonJS output keeps the
       # source order of this file's interleaved imports and statements. tsx
       # hoists imports and hides a use-before-import; `node dist/server.js`
@@ -1954,8 +1945,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: |
-          npm run test:personality-versions
+        run: python3 ../scripts/ci-run-all.py 'npm run test:personality-versions'
       - id: gate_boot_check_on_the_compiled_build_the
         name: Boot check on the compiled build (the artefact the container runs)
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_build.outcome == 'success' }}
@@ -1983,7 +1973,7 @@ jobs:
       - id: gate_prove_the_orchestration_configuration_drill
         name: Prove the orchestration-configuration drill oracles (590c638a)
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_build.outcome == 'success' }}
-        run: node --test ../scripts/orchestration-config-drill-oracles.test.mjs
+        run: python3 ../scripts/ci-run-all.py 'node --test ../scripts/orchestration-config-drill-oracles.test.mjs'
       - id: gate_orchestration_configuration_reaches_the
         name: Orchestration configuration reaches the compiled process (590c638a)
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_build.outcome == 'success' }}
@@ -2019,7 +2009,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:mcp-task-history
+        run: python3 ../scripts/ci-run-all.py 'npm run test:mcp-task-history'
       # Card fce79f19 (E950 SQ1-SQ6 Option A): unified sharing and delegated
       # object roles over stored rows through the production router and MCP
       # ingress, plus Knowledge compartment auto-export parity.
@@ -2035,7 +2025,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:object-role-sharing
+        run: python3 ../scripts/ci-run-all.py 'npm run test:object-role-sharing'
       - id: gate_project_derived_knowledge_source_coverage
         name: Project-derived knowledge source coverage, live (PAK M K2)
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_build.outcome == 'success' }}
@@ -2048,7 +2038,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:knowledge-project-source-coverage
+        run: python3 ../scripts/ci-run-all.py 'npm run test:knowledge-project-source-coverage'
       - id: gate_messaging_gateway_core_plugin_border_and
         name: Messaging gateway core/plugin border and attribution, live (F8)
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' && steps.setup_build.outcome == 'success' }}
@@ -2074,6 +2064,10 @@ jobs:
             'npm run test:verifier-profile-connector' \
             'npm run test:role-scope-route-act' \
             'npm run test:review-lifecycle-defects' \
+            'npm run test:review-controls' \
+            'npm run test:action-reconciliation' \
+            'npm run test:verify-dispatch' \
+            'npm run test:shepherd-refs' \
             'npm run test:archived-project-cascade' \
             'npm run test:f8-hardening' \
             'npm run test:connector-selectability-migration' \
@@ -2097,7 +2091,13 @@ jobs:
             'npm run test:execution-units-x4' \
             'npm run test:execution-options-x5' \
             'npm run test:role-permission-warrant' \
-            'npm run test:knowledge-board-overview'
+            'npm run test:knowledge-board-overview' \
+            'npm run test:connector-alerts' \
+            'npm run test:auto-role-warrants' \
+            'npm run test:wave8-unified-roles' \
+            'npm run test:connector-device-inventory' \
+            'npm run test:report-link-recompute' \
+            'npm run test:cs5-drill'
       # E1190 S5 (card 754c6f9f, Verifier V-57 C3): its own step, so a red names
       # the cross-role guard and is not hidden inside the F8 gateway step.
       - id: gate_task_role_profile_cross_role_guard_live
@@ -2112,7 +2112,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:task-role-profile-cross-role
+        run: python3 ../scripts/ci-run-all.py 'npm run test:task-role-profile-cross-role'
       # Last: this destructive acceptance owns synthetic rows in the disposable service DB.
       - id: gate_standalone_report_atomic_creation_and
         name: Standalone Report atomic creation and sponsor authority (a79978ee)
@@ -2231,7 +2231,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:change-requests
+        run: python3 ../scripts/ci-run-all.py 'npm run test:change-requests'
       - id: gate_bulk_change_requests_e1083_live_pg16_slice_1
         name: 'Bulk change requests: E1083 live PG16 slice 1'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2243,7 +2243,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:bulk-change-requests
+        run: python3 ../scripts/ci-run-all.py 'npm run test:bulk-change-requests'
       # Card 9ce0b0b0 (the universal change request, owner ruling E325; train
       # T2 slice S4). The identity targets are filed on both doors, refused by
       # name, decided with ONE step-up and applied by the executors of the
@@ -2269,7 +2269,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:change-request-targets
+        run: python3 ../scripts/ci-run-all.py 'npm run test:change-request-targets'
       # RF-3: the live suites of the Main derivation train, each a named step that FAILS
       # when its database is missing or unusable (RELAYHALL_LIVE_REQUIRED), never skips.
       - id: gate_f2_main_s0_standard_refusal_and_audit_rows
@@ -2284,7 +2284,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:s0-refusal-audit
+        run: python3 ../scripts/ci-run-all.py 'npm run test:s0-refusal-audit'
       - id: gate_f2_main_s1_tranche_one_targets_and_guards
         name: 'F2-MAIN S1: tranche one targets and guards, live (RF-3)'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2297,7 +2297,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:s1-tranche1
+        run: python3 ../scripts/ci-run-all.py 'npm run test:s1-tranche1'
       - id: gate_f2_main_s2_main_resolver_and_readers_live_rf
         name: 'F2-MAIN S2: Main resolver and readers, live (RF-3)'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2310,7 +2310,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:s2-main-resolver
+        run: python3 ../scripts/ci-run-all.py 'npm run test:s2-main-resolver'
       - id: gate_f2_main_s3_main_narrowing_revert_and
         name: 'F2-MAIN S3: Main narrowing, revert and rotation, live (RF-3)'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2323,7 +2323,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:s3-main-narrowing
+        run: python3 ../scripts/ci-run-all.py 'npm run test:s3-main-narrowing'
       - id: gate_f2_main_s4_main_role_live_rf_3
         name: 'F2-MAIN S4: Main role, live (RF-3)'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2336,7 +2336,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:s4-main-role
+        run: python3 ../scripts/ci-run-all.py 'npm run test:s4-main-role'
       - id: gate_f2_main_s5_oauth_main_transition_live_rf_3
         name: 'F2-MAIN S5: OAuth Main transition, live (RF-3)'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2349,7 +2349,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:s5-oauth-transition
+        run: python3 ../scripts/ci-run-all.py 'npm run test:s5-oauth-transition'
       - id: gate_f2_main_s6_main_disclosure_live_rf_3
         name: 'F2-MAIN S6: Main disclosure, live (RF-3)'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2362,7 +2362,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:s6-main-disclosure
+        run: python3 ../scripts/ci-run-all.py 'npm run test:s6-main-disclosure'
       # RF-4 slice B: every appointment door seeds the Main keys (E717); the live suite FAILS without its database.
       - id: gate_rf_4_main_key_seeding_live_93b9683b
         name: 'RF-4 Main key seeding, live (93b9683b)'
@@ -2376,7 +2376,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:main-key-seeding
+        run: python3 ../scripts/ci-run-all.py 'npm run test:main-key-seeding'
       - id: gate_f2_main_t2a_task_targets_live_rf_3
         name: 'F2-MAIN T2a: Task targets, live (RF-3)'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2389,7 +2389,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:t2a-task-targets
+        run: python3 ../scripts/ci-run-all.py 'npm run test:t2a-task-targets'
       - id: gate_f2_main_t2b_registry_targets_live_rf_3
         name: 'F2-MAIN T2b: registry targets, live (RF-3)'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2402,7 +2402,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:t2b-registry-targets
+        run: python3 ../scripts/ci-run-all.py 'npm run test:t2b-registry-targets'
       - id: gate_f2_main_t3a_identity_targets_live_rf_3
         name: 'F2-MAIN T3a: identity targets, live (RF-3)'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2415,7 +2415,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:t3a-identity-targets
+        run: python3 ../scripts/ci-run-all.py 'npm run test:t3a-identity-targets'
       - id: gate_f2_main_t3b_configuration_targets_live_rf_3
         name: 'F2-MAIN T3b: configuration targets, live (RF-3)'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2428,7 +2428,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:t3b-config-targets
+        run: python3 ../scripts/ci-run-all.py 'npm run test:t3b-config-targets'
       - id: gate_f2_main_t3c_rest_targets_live_rf_3
         name: 'F2-MAIN T3c: REST targets, live (RF-3)'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2441,7 +2441,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:t3c-rest-targets
+        run: python3 ../scripts/ci-run-all.py 'npm run test:t3c-rest-targets'
       - id: gate_f2_main_t3d_e716_targets_live_rf_3
         name: 'F2-MAIN T3d: E716 targets, live (RF-3)'
         if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_backend_deps.outcome == 'success' && steps.setup_postgres.outcome == 'success' && steps.setup_schema.outcome == 'success' }}
@@ -2454,7 +2454,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:t3d-e716-targets
+        run: python3 ../scripts/ci-run-all.py 'npm run test:t3d-e716-targets'
       # Note erase design v1.4 (owner ruling E794; card c1694c88): the knowledge.note_erase
       # target's live suite (filing arms, the owner-only decider, the signed order, the
       # receipt back, the owner told) and its mutation drill, one named control per guard.
@@ -2470,7 +2470,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:note-erase-target
+        run: python3 ../scripts/ci-run-all.py 'npm run test:note-erase-target'
       # Document door section 10 (DD-7, card 7caff884): the knowledge.document_erase target's
       # live suite (filing on document commits only, the owner-only decider with
       # knowledge-documents:write, the order, the receipt, the bytes line for root and
@@ -2487,7 +2487,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:document-erase-target
+        run: python3 ../scripts/ci-run-all.py 'npm run test:document-erase-target'
       # Card 33329326 Slice A1 (owner ruling E744): Connector object authority via Account chain,
       # attachWarrant R3 chain coverage, sponsor-only creator grants, and manual grant refusal.
       - id: gate_d1_option_a1_connector_object_authority_via
@@ -2502,7 +2502,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npx jest --runInBand --forceExit --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/d1ConnectorAuthorityA1Live.test.ts
+        run: python3 ../scripts/ci-run-all.py 'npx jest --runInBand --forceExit --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/d1ConnectorAuthorityA1Live.test.ts'
       # Card eeb383da (Track B1, Q3 Option A, S7, R2-N4): two-pod PG16 LISTEN/NOTIFY
       # /ws fan-out, sibling isolation, null-principal refusal, and migration advisory lock.
       - id: gate_k8s_multi_replica_pg_listen_notify_ws_fan
@@ -2517,7 +2517,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npx jest --runInBand --forceExit --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/k8sRealtimeListenNotifyLive.test.ts
+        run: python3 ../scripts/ci-run-all.py 'npx jest --runInBand --forceExit --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/k8sRealtimeListenNotifyLive.test.ts'
       # Card eeb383da: 2-process PG16 multi-replica LISTEN/NOTIFY and evaluateAlarms advisory-lock live smoke.
       - id: gate_k8s_multi_replica_pg16_live_smoke
         name: 'K8s two-process PG16 multi-replica smoke, live (eeb383da)'
@@ -2531,7 +2531,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:k8s-multireplica-smoke
+        run: python3 ../scripts/ci-run-all.py 'npm run test:k8s-multireplica-smoke'
       # Card 33329326 Option A2 + OAuth-A (owner ruling E945): Connector per-object own_expression.objects cap,
       # connector.object_cap change request, atomic Main restoration, OAuth fail-closed default & re-consent preservation,
       # and rider ab85d103 SQL coordinate check in AccessVehicleService.resolveChainForTask.
@@ -2547,7 +2547,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npx jest --runInBand --forceExit --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/connectorObjectCapLive.test.ts src/__tests__/ownConnectorCredentialMintLive.test.ts
+        run: python3 ../scripts/ci-run-all.py 'npx jest --runInBand --forceExit --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/connectorObjectCapLive.test.ts src/__tests__/ownConnectorCredentialMintLive.test.ts'
       - id: verdict
         name: Name every red or skipped step
         if: ${{ !cancelled() }}
@@ -2822,7 +2822,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:authority-edit
+        run: python3 ../scripts/ci-run-all.py 'npm run test:authority-edit'
       # Card ff410dc4 (owner ruling E407 item 1): the Access page's grants list
       # read one keyset page at a time against a REAL PostgreSQL through the
       # production router: no duplicate and no gap across pages while rows are
@@ -2841,7 +2841,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:grants-list
+        run: python3 ../scripts/ci-run-all.py 'npm run test:grants-list'
       # Owner rulings E407 item 2, E413 and E418(b) against a REAL PostgreSQL
       # through the production router and MCP ingress: the creation writer
       # writes a grant only when the authorization engine says it changes
@@ -2861,7 +2861,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:grants-bulk-revoke
+        run: python3 ../scripts/ci-run-all.py 'npm run test:grants-bulk-revoke'
       - id: verdict
         name: Name every red or skipped step
         if: ${{ !cancelled() }}
@@ -3142,7 +3142,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:scale-load
+        run: python3 ../scripts/ci-run-all.py 'npm run test:scale-load'
       # Row 2086755. A Report search matches its text once, in the candidate
       # read, rather than again in the COUNT and the page: ids, order and
       # totals against an SQL oracle, and the wall time under 1.8 single text
@@ -3158,7 +3158,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:report-search-cost
+        run: python3 ../scripts/ci-run-all.py 'npm run test:report-search-cost'
       # Row 2086773. The Report narrowing of a list, a search and the
       # dashboard count runs in a read-only transaction with JIT off: the plan
       # of each captured statement has no JIT block through that executor, on a
@@ -3174,7 +3174,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:report-read-jit
+        run: python3 ../scripts/ci-run-all.py 'npm run test:report-read-jit'
       - id: verdict
         name: Name every red or skipped step
         if: ${{ !cancelled() }}

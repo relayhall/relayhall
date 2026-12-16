@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from drill_copy import disposable_checkout
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / 'backend'
 SUITE = 'src/__tests__/taskParentIntegrityLive.test.ts'
@@ -70,49 +71,51 @@ def main() -> int:
         print('ERROR: RELAYHALL_TEST_DB_URL is required', file=sys.stderr)
         return 2
 
-    for name, rel, anchor, replacement in CONTROLS:
-        path = ROOT / rel
-        original = path.read_bytes()
-        text = original.decode('utf-8')
-        report = BACKEND / f'.mut-{name}.json'
-        try:
-            path.write_bytes(text.replace(anchor, replacement, 1).encode('utf-8'))
-            proc = subprocess.run(
-                [
-                    'node', 'node_modules/jest/bin/jest.js', '--runInBand',
-                    '--testPathIgnorePatterns=/node_modules/',
-                    '--runTestsByPath', SUITE,
-                    '--json', f'--outputFile={report}',
-                ],
-                cwd=BACKEND,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            data = json.loads(report.read_text(encoding='utf-8')) if report.exists() else {}
-            failed = data.get('numFailedTests', 0)
-            failures = [
-                a.get('failureMessages', [])
-                for s in data.get('testResults', [])
-                for a in s.get('assertionResults', [])
-                if a.get('status') == 'failed'
-            ]
-            killed = proc.returncode != 0 and failed >= 1 and any(failures)
-            print(json.dumps({
-                'control': name,
-                'exit': proc.returncode,
-                'failed': failed,
-                'killed': killed,
-                'sourceSha256': hashlib.sha256(original).hexdigest(),
-            }))
-            if not killed:
-                print(proc.stdout[-800:], proc.stderr[-800:], file=sys.stderr)
-                return 1
-        finally:
-            path.write_bytes(original)
-            if report.exists():
-                report.unlink()
-    return 0
+    with disposable_checkout(ROOT) as work:
+        work_backend = work / 'backend'
+        for name, rel, anchor, replacement in CONTROLS:
+            path = work / rel
+            original = path.read_bytes()
+            text = original.decode('utf-8')
+            report = work_backend / f'.mut-{name}.json'
+            try:
+                path.write_bytes(text.replace(anchor, replacement, 1).encode('utf-8'))
+                proc = subprocess.run(
+                    [
+                        'node', 'node_modules/jest/bin/jest.js', '--runInBand',
+                        '--testPathIgnorePatterns=/node_modules/',
+                        '--runTestsByPath', SUITE,
+                        '--json', f'--outputFile={report}',
+                    ],
+                    cwd=work_backend,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                data = json.loads(report.read_text(encoding='utf-8')) if report.exists() else {}
+                failed = data.get('numFailedTests', 0)
+                failures = [
+                    a.get('failureMessages', [])
+                    for s in data.get('testResults', [])
+                    for a in s.get('assertionResults', [])
+                    if a.get('status') == 'failed'
+                ]
+                killed = proc.returncode != 0 and failed >= 1 and any(failures)
+                print(json.dumps({
+                    'control': name,
+                    'exit': proc.returncode,
+                    'failed': failed,
+                    'killed': killed,
+                    'sourceSha256': hashlib.sha256(original).hexdigest(),
+                }))
+                if not killed:
+                    print(proc.stdout[-800:], proc.stderr[-800:], file=sys.stderr)
+                    return 1
+            finally:
+                path.write_bytes(original)
+                if report.exists():
+                    report.unlink()
+        return 0
 
 
 if __name__ == '__main__':

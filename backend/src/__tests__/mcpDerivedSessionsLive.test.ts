@@ -127,7 +127,8 @@ const at = (date: Date): void => { NOW = date; observerClock(() => NOW); };
 // Card ab8f78e9 added the session's ACTION LOG: every admitted call inside a
 // live session also writes one `mcp_action_log` row, a telemetry table of the
 // same observation (never read by a tool, never authority).
-const TELEMETRY_TABLES = ['session_events', 'telemetry_raw_blobs', 'telemetry_frames', 'telemetry_rate_limits', 'mcp_action_log', 'telemetry_session_account_hourly_buckets', 'telemetry_usage_rollups_hourly', 'telemetry_usage_rollups_daily', 'telemetry_model_session_hourly'];
+// Usage-cost analytics & model-pricing migrations also record per-event attribution and price estimates alongside ingested session_events.
+const TELEMETRY_TABLES = ['session_events', 'telemetry_raw_blobs', 'telemetry_frames', 'telemetry_rate_limits', 'mcp_action_log', 'telemetry_session_account_hourly_buckets', 'telemetry_usage_rollups_hourly', 'telemetry_usage_rollups_daily', 'telemetry_model_session_hourly', 'telemetry_usage_attributions', 'telemetry_event_price_estimates'];
 
 // ──────────────────────────────── the app ────────────────────────────────────
 

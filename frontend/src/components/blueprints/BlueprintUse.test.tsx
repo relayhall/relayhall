@@ -257,7 +257,7 @@ describe('BlueprintUse map, badges, focus highlight, overlays and read-only insp
     expect(within(preInspector).getByDisplayValue('Investigate {{incident_code}}')).toBeDisabled();
     expect((within(preInspector).getByLabelText('Shepherd') as HTMLSelectElement)).toBeDisabled();
     expect((within(preInspector).getByLabelText('Shepherd') as HTMLSelectElement).value).toBe('alice');
-    expect((within(preInspector).getByLabelText('Assignee Connector') as HTMLSelectElement).value).toBe('deploy-bot');
+    expect((within(preInspector).getByLabelText('Worker Connector') as HTMLSelectElement).value).toBe('deploy-bot');
     expect(fetcher).not.toHaveBeenCalled();
 
     // Fill answers and preview

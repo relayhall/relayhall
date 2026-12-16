@@ -652,6 +652,64 @@ describe('writes keep the page', () => {
     expect(put).toEqual({ method: 'PUT', url: `/skills/${SKILL_ID}` });
   });
 
+  test('RELAYHAL-50 failed Save draft with invalid companion filename shows inline field + summary error without toast or navigation, then succeeds when fixed', async () => {
+    session = 'editor';
+    const origImpl = vi.mocked(authenticatedFetch).getMockImplementation();
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input).replace(/^.*?\/api(?=\/)/, '');
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'POST' && url === `/skills/${SKILL_ID}/blobs`) {
+        calls.push({ method, url });
+        return reply({ success: true, blob: { sha256: 'd'.repeat(64), byteSize: 21, mime: 'text/markdown' } }, 201);
+      }
+      if (method === 'PUT' && url === `/skills/${SKILL_ID}`) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { files?: Array<{ path: string }> };
+        if (Array.isArray(body.files) && body.files.some(f => /\s/.test(f.path))) {
+          calls.push({ method, url });
+          return reply({
+            success: false,
+            code: 'INVALID_SKILL_FILE_PATH',
+            error: 'Each path segment must match [A-Za-z0-9._-]+ and cannot be . or ..',
+            message: 'Each path segment must match [A-Za-z0-9._-]+ and cannot be . or ..',
+            details: { field: 'path' },
+          }, 422);
+        }
+      }
+      return origImpl!(input, init);
+    });
+
+    const user = userEvent.setup();
+    renderAt(`/skills/${SKILL_ID}/draft`);
+    await screen.findByLabelText('Complete SKILL.md *');
+
+    const fileInput = screen.getByLabelText('Choose files to attach') as HTMLInputElement;
+    await user.upload(fileInput, new File(['# Notes\n'], 'release notes.md', { type: 'text/markdown' }));
+    const pathInput = await screen.findByLabelText('Companion file path 1') as HTMLInputElement;
+    expect(pathInput.value).toBe('release notes.md');
+    expect(pathInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByTestId('skill-file-path-error')).toHaveTextContent(/cannot contain spaces/i);
+
+    await user.click(screen.getByRole('button', { name: 'Save immutable draft' }));
+
+    const alertEl = await screen.findByTestId('skill-draft-error');
+    expect(alertEl).toHaveTextContent('Each path segment must match [A-Za-z0-9._-]+ and cannot be . or ..');
+    expect(screen.getByTestId('skill-draft-save-status')).toHaveTextContent(/Draft not saved/);
+    expect(screen.getByTestId('skill-file-path-error')).toHaveTextContent(/cannot contain spaces/i);
+    // Still on draft route, no success navigation, no Version 5 heading, no success status text
+    expect(location).toBe(`/skills/${SKILL_ID}/draft`);
+    expect(screen.queryByRole('heading', { level: 2, name: 'Version 5' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/saved successfully|draft saved/i)).not.toBeInTheDocument();
+
+    // Fix filename and save -> valid save navigates to new Version 5 as before.
+    await user.clear(pathInput);
+    await user.type(pathInput, 'release-notes.md');
+    expect(screen.queryByTestId('skill-file-path-error')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Save immutable draft' }));
+    expect(await screen.findByRole('heading', { level: 2, name: 'Version 5' })).toBeInTheDocument();
+    expect(location).toBe(skillVersionPath(SKILL_ID, 5));
+  });
+
   test('after a lifecycle act the page stays and re-reads the Skill', async () => {
     session = 'editor';
     const user = userEvent.setup();

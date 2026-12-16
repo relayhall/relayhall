@@ -69,7 +69,7 @@ export function AccessVehiclePickerView({
       <h3 className="access-vehicle-title"><ScrollText size={16} aria-hidden="true" /> Assignment access</h3>
       <p className="access-vehicle-hint">
         Assigning a Connector always carries the access it needs to see the Task. Choose a Warrant to
-        carry it — its ceiling profile is assigned along the assignee&rsquo;s ownership chain and follows
+        carry it — its ceiling profile is assigned along the worker&rsquo;s ownership chain and follows
         the published version — or leave it unset and the server grants read access to this Task and the
         objects it references, reaped when the Task finishes or is unassigned.
       </p>

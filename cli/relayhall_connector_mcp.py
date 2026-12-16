@@ -35,7 +35,10 @@ writes are serialised so replies never interleave.
 """
 import http.client
 import json
+import os
+from pathlib import Path
 import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -129,9 +132,14 @@ def _tool_calls(message):
     return names
 
 
+def _request_ids_for_methods(message, methods):
+    items = [message] if isinstance(message, dict) else (message if isinstance(message, list) else [])
+    return {m.get("id") for m in items if isinstance(m, dict) and m.get("method") in methods and m.get("id") is not None}
+
+
 class McpProxy:
     def __init__(self, token, mcp_url, stdout=None, stderr=None, opener=None,
-                 timeout=REQUEST_TIMEOUT_SECONDS, allowed_tools=None):
+                 timeout=REQUEST_TIMEOUT_SECONDS, allowed_tools=None, ready_file=None):
         # TRM Shepherd execution delta v2 section 3.5: a run's proxy may expose only a named set of tools (a Shepherd
         # run's). None forwards everything, as before. Local defence in depth: the board's act cap is the authority.
         self.allowed_tools = frozenset(allowed_tools) if allowed_tools is not None else None
@@ -141,11 +149,43 @@ class McpProxy:
         self.stderr = sys.stderr if stderr is None else stderr
         self.opener = board_opener(mcp_url) if opener is None else opener
         self.timeout = timeout
+        self._ready_file = Path(ready_file) if ready_file else None
+        self._ready_written = False
+        self._tool_calls = 0
         self.protocol_version = None
         self.session_id = None
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._ready_lock = threading.Lock()
         self._threads = []
+
+    def _mark_ready(self, *, tool_calls_delta=0):
+        with self._ready_lock:
+            if self._ready_file is None:
+                return
+            self._tool_calls += tool_calls_delta
+            if self._ready_written and tool_calls_delta == 0:
+                return
+            self._ready_written = True
+            target = self._ready_file
+            payload = {"schemaVersion": 1, "ready": True, "toolCalls": self._tool_calls}
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=str(target.parent), prefix=".mcp-ready-", suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    tmp_path = handle.name
+                    handle.write(json.dumps(payload) + "\n")
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, target)
+                os.chmod(target, 0o600)
+            except OSError:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
     # ── output ────────────────────────────────────────────────────────────
     def _emit(self, message):
@@ -255,6 +295,39 @@ class McpProxy:
         if replies:
             for reply in replies:
                 self._emit(reply)
+            tools_list_ids = _request_ids_for_methods(message, ("tools/list",))
+            tools_call_ids = _request_ids_for_methods(message, ("tools/call",))
+            has_non_empty_tools = any(
+                isinstance(reply, dict)
+                and "error" not in reply
+                and isinstance(reply.get("result"), dict)
+                and reply.get("id") in tools_list_ids
+                and isinstance(reply["result"].get("tools"), list)
+                and len(reply["result"]["tools"]) > 0
+                for reply in replies
+            )
+            tool_calls_ok = sum(
+                1
+                for reply in replies
+                if isinstance(reply, dict)
+                and "error" not in reply
+                and isinstance(reply.get("result"), dict)
+                and reply.get("id") in tools_call_ids
+                and not reply["result"].get("isError")
+            )
+            has_empty_tools = any(
+                isinstance(reply, dict)
+                and "error" not in reply
+                and isinstance(reply.get("result"), dict)
+                and reply.get("id") in tools_list_ids
+                and isinstance(reply["result"].get("tools"), list)
+                and len(reply["result"]["tools"]) == 0
+                for reply in replies
+            )
+            if has_empty_tools and not has_non_empty_tools:
+                self._note("tools/list returned 0 tools; relayhall MCP not marked ready")
+            if has_non_empty_tools or tool_calls_ok > 0:
+                self._mark_ready(tool_calls_delta=tool_calls_ok)
             return
         if status is not None and 200 <= status < 300 and not ids:
             return  # a notification, accepted (202) with no body
@@ -273,6 +346,8 @@ class McpProxy:
         except (ValueError, UnicodeDecodeError):
             self._emit({"jsonrpc": "2.0", "id": None,
                         "error": {"code": PARSE_ERROR, "message": "Parse error: a line on stdin was not JSON."}})
+            return
+        if not (isinstance(message, dict) or (isinstance(message, list) and any(isinstance(m, dict) for m in message))):
             return
         worker = threading.Thread(target=self.forward, args=(stripped, message), daemon=True)
         self._threads.append(worker)

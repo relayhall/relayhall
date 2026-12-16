@@ -4,7 +4,7 @@
  * design v1 §3.7; review E899 A2; stable note id design v2 §§6, 9, 11 N8 E918).
  */
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import axe from 'axe-core';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,6 +29,7 @@ import { KnowledgePage } from './KnowledgePage';
 import KnowledgeReadPage from './KnowledgeReadPage';
 
 vi.setConfig({ testTimeout: 45_000 });
+configure({ asyncUtilTimeout: 5_000 });
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 
 const SRC = '00000000-0000-4000-8000-00000000b501';
@@ -1296,9 +1297,10 @@ describe('E1240 note Canvas: titles only for seed, selection and the active note
     );
     await screen.findByText(`${COUNT + 1} notes · ${COUNT} links shown`);
     const svg = view.container.querySelector('svg.knowledge-graph-svg')!;
-    // Let the worker layout (a microtask in this test worker) land.
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 30));
+    // Wait on the real layout outcome rather than a fixed 30 ms sleep.
+    await waitFor(() => {
+      expect(svg.querySelectorAll('text.knowledge-graph-node-label').length).toBeGreaterThan(0);
+      expect(svg.querySelector('g.knowledge-graph-node')?.getAttribute('transform')).toBeTruthy();
     });
     return { ...view, svg };
   }

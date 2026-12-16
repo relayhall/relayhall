@@ -31,7 +31,7 @@
  *   skill     the hub's skill-review rule, unchanged (human, skills:admin,
  *             write on the Skill, not the version's creator);
  *   adjust    Connector option lifecycle (card e8abb985, design v0.2 §5,
- *             slice OL-3; seen marks need migration 230): one item per
+ *             slice OL-3; seen marks need migrations 230 and 244): one item per
  *             Connector the caller can read, counting the holders whose
  *             drift HOLDS automatic runs and that the caller may change
  *             (`ConnectorDriftQueueService.adjustSummaries`); it links to the
@@ -77,12 +77,14 @@ import {
   type HubViewer,
 } from './ApprovalHubService';
 import { stuckActivityAtSql, stuckEpisodeAnnouncedSql } from './TelemetryService';
+import { taskVerifyDispatchService, type VerifyDispatchView } from './TaskVerifyDispatchService';
 import { usableVerifierPrincipalIds, verifierUnusableSql } from './VerifierUsability';
 import { draftVisibilitySql, type SkillViewer } from './SkillManager';
 import { connectorDriftQueueService } from './ConnectorDriftQueueService';
-import { canReadConnectorService } from './ConnectorSelectabilityService';
+import { readableConnectorServiceIds } from './ConnectorSelectabilityService';
+import { connectorAlertsService, isExpiryStaleAlertsEnabled } from './ConnectorAlertsService';
 
-export const ACTION_KINDS = ['decision', 'verify', 'stuck', 'skill', 'adjust'] as const;
+export const ACTION_KINDS = ['decision', 'verify', 'stuck', 'skill', 'adjust', 'credential_expiry', 'connector_stale'] as const;
 export type ActionKind = (typeof ACTION_KINDS)[number];
 /** Each kind lists at most this many items (design section 3.3). */
 export const ACTIONS_KIND_CAP = 200;
@@ -130,7 +132,7 @@ export interface ActionsAnswer {
 }
 
 /** An action item key as GET /notifications/actions writes it (and migration 169's CHECK, widened by 230 for `adjust`, admits). */
-export const ACTION_KEY = /^(decision|verify|stuck|skill|adjust):[0-9A-Za-z._-]{1,128}$/;
+export const ACTION_KEY = /^(decision|verify|stuck|skill|adjust|credential_expiry|connector_stale):[0-9A-Za-z._-]{1,128}$/;
 /** The most keys one POST /notifications/actions/seen names (every kind at its cap). */
 export const ACTION_SEEN_MAX_KEYS = ACTIONS_KIND_CAP * ACTION_KINDS.length;
 
@@ -223,14 +225,103 @@ function nativeReviewsFor(hubItems: HubItem[], subtree: Set<string>): HubItem[] 
     && subtree.has(String((item as { verification?: { verifierPrincipalId?: string } }).verification?.verifierPrincipalId ?? '')));
 }
 
+/**
+ * Each member is one full SHA-256 digest. Both inputs were sorted when built.
+ * A new member makes the item unseen even at equal count. Removals alone do
+ * not. Scan the whole saved value so an invalid tail cannot validate a mark.
+ */
+function adjustmentCovered(saved: unknown, current: Buffer | undefined): boolean {
+  const width = 32;
+  if (!Buffer.isBuffer(saved) || !current?.length || current.length % width !== 0 ||
+      saved.length < current.length || saved.length % width !== 0) return false;
+  let next = 0;
+  let previous: Buffer | undefined;
+  for (let offset = 0; offset < saved.length; offset += width) {
+    const member = saved.subarray(offset, offset + width);
+    if (previous && previous.compare(member) >= 0) return false;
+    previous = member;
+    if (next === current.length) continue;
+    const order = member.compare(current.subarray(next, next + width));
+    if (order > 0) return false;
+    if (order === 0) next += width;
+  }
+  return next === current.length;
+}
+
 export class NotificationActionsService {
   constructor(private readonly pool: Pool = defaultPool) {}
 
   async list(viewer: ActionsViewer): Promise<ActionsAnswer> {
-    const { answer } = await this.compile(viewer);
+    return (await this.ownList(viewer)).answer;
+  }
+
+  /**
+   * Task 89b72105: Owner triage buckets separating agent-pending, agent-working,
+   * and genuinely human-required items without hiding unhandled work or letting
+   * a `seen` flag hide open work.
+   */
+  async verifyBuckets(viewer: ActionsViewer): Promise<{
+    agentPending: VerifyDispatchView[];
+    agentWorking: VerifyDispatchView[];
+    humanRequired: Array<{ source: 'verify_dispatch' | 'action_center'; key: string; title: string | null; reason: string; href: string; seen: boolean; since: string; dispatch?: VerifyDispatchView }>;
+    counts: { agentPending: number; agentWorking: number; humanRequired: number; totalUnhandled: number };
+  }> {
+    const [answer, dispatchBuckets] = await Promise.all([
+      this.list(viewer),
+      taskVerifyDispatchService.listOwnerBuckets(viewer.taskScope),
+    ]);
+    const dispatchTaskIds = new Set([
+      ...dispatchBuckets.agentPending.map((d) => d.taskId),
+      ...dispatchBuckets.agentWorking.map((d) => d.taskId),
+      ...dispatchBuckets.humanRequired.map((d) => d.taskId),
+    ]);
+    const humanRequired: Array<{ source: 'verify_dispatch' | 'action_center'; key: string; title: string | null; reason: string; href: string; seen: boolean; since: string; dispatch?: VerifyDispatchView }> = [
+      ...dispatchBuckets.humanRequired.map((d) => ({
+        source: 'verify_dispatch' as const,
+        key: `verify-dispatch:${d.id}`,
+        title: `Task ${d.taskId.slice(0, 8)} (${d.scopeKey})`,
+        reason: d.humanRequiredReason ?? d.reconciliationReason ?? `Dispatch ${d.state}`,
+        href: `/tasks/${d.taskId}`,
+        seen: false,
+        since: d.updatedAt,
+        dispatch: d,
+      })),
+    ];
+    for (const item of answer.items) {
+      if (item.kind === 'verify' && dispatchTaskIds.has(item.object.id) && !item.reasons.includes('no-verifier')) {
+        continue;
+      }
+      if (item.kind === 'decision' || item.kind === 'stuck' || item.kind === 'skill' || item.kind === 'adjust'
+        || (item.kind === 'verify' && item.reasons.includes('no-verifier'))) {
+        humanRequired.push({
+          source: 'action_center',
+          key: item.key,
+          title: item.object.title ?? item.object.id,
+          reason: item.reasons.join(', '),
+          href: item.href,
+          seen: item.seen,
+          since: item.since,
+        });
+      }
+    }
+    return {
+      agentPending: dispatchBuckets.agentPending,
+      agentWorking: dispatchBuckets.agentWorking,
+      humanRequired,
+      counts: {
+        agentPending: dispatchBuckets.agentPending.length,
+        agentWorking: dispatchBuckets.agentWorking.length,
+        humanRequired: humanRequired.length,
+        totalUnhandled: dispatchBuckets.agentPending.length + dispatchBuckets.agentWorking.length + humanRequired.length,
+      },
+    };
+  }
+
+  private async ownList(viewer: ActionsViewer) {
+    const compiled = await this.compile(viewer);
     // The link step (`reviewLink`): a list has no merge, so every item here is the caller's own, as it leaves.
-    for (const item of answer.items) item.href = reviewLink(item);
-    return answer;
+    for (const item of compiled.answer.items) item.href = reviewLink(item);
+    return compiled;
   }
 
   /**
@@ -242,7 +333,10 @@ export class NotificationActionsService {
   private async compile(
     viewer: ActionsViewer,
     opts?: { forOwnerBearer?: boolean },
-  ): Promise<{ answer: ActionsAnswer; targets: Map<string, ReadTargets>; order: Map<string, OrderKey> }> {
+  ): Promise<{
+    answer: ActionsAnswer; targets: Map<string, ReadTargets>; order: Map<string, OrderKey>;
+    adjustMembers: Map<string, Buffer>;
+  }> {
     // The hub, read once: a login session's whole pending list, a bearer only
     // its active native reviews (the Verify arm the hub serves to any reader).
     const hubItems: HubItem[] = await approvalHubService.list(
@@ -264,7 +358,18 @@ export class NotificationActionsService {
 
     const verify = await this.verify(viewer, nativeReviews, null);
     const stuck = await this.stuck(viewer, null);
-    const adjust = await connectorDriftQueueService.adjustSummaries(this.pool, viewer.hub.actor);
+    // Keep membership beside the compiled list, never in an item or response.
+    const adjustMembers = new Map<string, Buffer>();
+    const adjust = await connectorDriftQueueService.adjustSummaries(this.pool, viewer.hub.actor,
+      (id, members) => adjustMembers.set(`adjust:${id}`, members));
+    const alertsEnabled = viewer.isSession && !opts?.forOwnerBearer && isExpiryStaleAlertsEnabled();
+    const includeEstateAlerts = Boolean(viewer.hub.isRoot || viewer.hub.administratorOk);
+    const [credAlertsRaw, staleAlertsRaw] = alertsEnabled
+      ? await Promise.all([
+          connectorAlertsService.listCredentialExpiryAlerts({ principalId: viewer.principalId, includeEstate: includeEstateAlerts }, new Date(), this.pool),
+          connectorAlertsService.listConnectorStaleAlerts({ principalId: viewer.principalId, includeEstate: includeEstateAlerts }, new Date(), this.pool),
+        ])
+      : [[], []];
     const projectNames = await this.projectNames(viewer, [...verify.rows, ...stuck.rows].map((row) => row.project_id));
     const projectOf = (id: unknown) => (id ? { id: String(id), name: projectNames.get(String(id)) ?? null } : null);
 
@@ -317,17 +422,28 @@ export class NotificationActionsService {
       href: `/tasks/${row.id}`,
       detail: {},
     }));
-    const stuckItems = stuck.rows.slice(0, ACTIONS_KIND_CAP).map((row): ActionItem => ({
-      key: `stuck:${row.id}`,
-      kind: 'stuck',
-      seen: false,
-      reasons: [row.status === 'stuck' ? 'status' : 'episode'],
-      since: iso(row.since),
-      object: { type: 'task', id: String(row.id), title: row.title ?? null },
-      project: projectOf(row.project_id),
-      href: `/tasks/${row.id}`,
-      detail: row.reason ? { reason: row.reason } : {},
-    }));
+    const stuckItems = stuck.rows.slice(0, ACTIONS_KIND_CAP).map((row): ActionItem => {
+      const detail: Record<string, unknown> = {};
+      if (row.reason) detail.reason = row.reason;
+      if (row.escalation_origin) detail.origin = row.escalation_origin;
+      if (row.blocker_category) detail.blockerCategory = row.blocker_category;
+      if (row.escalation_question) detail.question = row.escalation_question;
+      if (row.shepherd_attempts_used !== null && row.shepherd_attempts_used !== undefined) {
+        detail.shepherdAttemptsUsed = Number(row.shepherd_attempts_used);
+        detail.shepherdAttemptsMax = 3;
+      }
+      return {
+        key: `stuck:${row.id}`,
+        kind: 'stuck',
+        seen: false,
+        reasons: [row.status === 'stuck' ? 'status' : 'episode'],
+        since: iso(row.since),
+        object: { type: 'task', id: String(row.id), title: row.title ?? null },
+        project: projectOf(row.project_id),
+        href: `/tasks/${row.id}`,
+        detail,
+      };
+    });
     const skillItems = skills
       .sort((a, b) => compareOrder(hubOrder('skill', a), hubOrder('skill', b)))
       .slice(0, ACTIONS_KIND_CAP)
@@ -358,23 +474,77 @@ export class NotificationActionsService {
       detail: { counts: row.counts },
     }));
 
+    const credentialExpiryItems = credAlertsRaw.slice(0, ACTIONS_KIND_CAP).map((row): ActionItem => ({
+      key: row.itemKey,
+      kind: 'credential_expiry',
+      seen: false,
+      reasons: [row.state],
+      since: row.since,
+      object: { type: 'service', id: row.serviceId ?? row.principalId, title: row.subjectTitle },
+      project: null,
+      href: `/settings/connections?connector=${encodeURIComponent(row.principalId)}`,
+      detail: {
+        itemKey: row.itemKey,
+        kind: row.kind,
+        principalId: row.principalId,
+        principalHandle: row.principalHandle,
+        credentialId: row.credentialId,
+        transport: row.transport,
+        expiresAt: row.expiresAt,
+        state: row.state,
+      },
+    }));
+
+    const connectorStaleItems = staleAlertsRaw.slice(0, ACTIONS_KIND_CAP).map((row): ActionItem => ({
+      key: row.itemKey,
+      kind: 'connector_stale',
+      seen: false,
+      reasons: [row.state],
+      since: row.since,
+      object: { type: 'service', id: row.serviceId ?? row.principalId, title: row.subjectTitle },
+      project: null,
+      href: `/settings/connections?connector=${encodeURIComponent(row.principalId)}`,
+      detail: {
+        itemKey: row.itemKey,
+        kind: row.kind,
+        principalId: row.principalId,
+        principalHandle: row.principalHandle,
+        lastSuccessAt: row.lastSuccessAt,
+        state: row.state,
+      },
+    }));
+
     const order = new Map<string, OrderKey>();
     for (const item of adjust) order.set(`adjust:${item.serviceId}`, { at: micros(null, item.since), key: `adjust:${item.serviceId}` });
     for (const item of decisions) order.set(`decision:${item.id}`, hubOrder('decision', item));
     for (const item of skills) order.set(`skill:${item.id}`, hubOrder('skill', item));
     for (const row of verify.rows) order.set(`verify:${row.id}`, { at: micros(row.since_us, row.since), key: `verify:${row.id}` });
     for (const row of stuck.rows) order.set(`stuck:${row.id}`, { at: micros(row.since_us, row.since), key: `stuck:${row.id}` });
+    for (const row of credAlertsRaw) order.set(row.itemKey, { at: micros(row.sinceUs, row.since), key: row.itemKey });
+    for (const row of staleAlertsRaw) order.set(row.itemKey, { at: micros(row.sinceUs, row.since), key: row.itemKey });
     const byOrder = (a: ActionItem, b: ActionItem): number => compareOrder(order.get(a.key)!, order.get(b.key)!);
     verifyItems.sort(byOrder);
     stuckItems.sort(byOrder);
     adjustItems.sort(byOrder);
-    const items = [...decisionItems, ...verifyItems, ...stuckItems, ...skillItems, ...adjustItems];
+    credentialExpiryItems.sort(byOrder);
+    connectorStaleItems.sort(byOrder);
+    const items = [
+      ...decisionItems,
+      ...verifyItems,
+      ...stuckItems,
+      ...skillItems,
+      ...adjustItems,
+      ...credentialExpiryItems,
+      ...connectorStaleItems,
+    ];
     // E455: an item is seen while the caller's own mark names THIS occurrence.
-    const marks = await this.seenMarks(viewer.principalId, items.map((item) => item.key));
+    const marks = await this.seenMarks(viewer.principalId, items.map((item) => item.key), adjustMembers);
     for (const item of items) item.seen = marks.get(item.key) === Date.parse(item.since);
     const counts = {
       decision: decisionItems.length, verify: verifyItems.length, stuck: stuckItems.length, skill: skillItems.length,
       adjust: adjustItems.length,
+      credential_expiry: credentialExpiryItems.length,
+      connector_stale: connectorStaleItems.length,
       total: items.length,
       unseen: items.filter((item) => !item.seen).length,
     };
@@ -389,6 +559,9 @@ export class NotificationActionsService {
     }
     for (const item of skillItems) targets.set(item.key, { task: null, project: null, skill: item.object.id || null });
     for (const item of adjustItems) targets.set(item.key, { task: null, project: null, skill: null, service: item.object.id });
+    for (const item of [...credentialExpiryItems, ...connectorStaleItems]) {
+      targets.set(item.key, { task: null, project: null, skill: null, service: item.object.id });
+    }
     return {
       answer: {
         items,
@@ -399,10 +572,13 @@ export class NotificationActionsService {
           stuck: stuck.rows.length > ACTIONS_KIND_CAP,
           skill: skills.length > ACTIONS_KIND_CAP,
           adjust: adjust.length > ACTIONS_KIND_CAP,
+          credential_expiry: credAlertsRaw.length > ACTIONS_KIND_CAP,
+          connector_stale: staleAlertsRaw.length > ACTIONS_KIND_CAP,
         },
       },
       targets,
       order,
+      adjustMembers,
     };
   }
 
@@ -449,14 +625,16 @@ export class NotificationActionsService {
       const theirs = await this.compile(account, { forOwnerBearer: true });
       accountCapped = theirs.answer.capped;
       for (const [key, place] of theirs.order) order.set(key, place);
-      const wanted = { task: [] as string[], project: [] as string[], skill: [] as string[] };
+      const wanted = { task: [] as string[], project: [] as string[], skill: [] as string[], service: [] as string[] };
       for (const target of theirs.targets.values()) {
         if (target.task) wanted.task.push(target.task);
         if (target.project) wanted.project.push(target.project);
         if (target.skill) wanted.skill.push(target.skill);
+        if (target.service) wanted.service.push(target.service);
       }
       const readableTasks = await this.readableIds(caller.taskScope, wanted.task);
       const readableSkills = await this.readableSkillIds(caller, wanted.skill);
+      const readableServices = await readableConnectorServiceIds(this.pool, caller.hub.actor, wanted.service);
       const projectNames = await this.projectNames(caller, wanted.project);
       const openApprovals = this.openableApprovalKeys(caller, own.answer.items);
       for (const item of theirs.answer.items) {
@@ -470,7 +648,7 @@ export class NotificationActionsService {
         // Account's own (holders the caller may not read), so the caller gets the Connector and the link only;
         // the caller's own counts join below where its own list holds the same Connector.
         if (item.kind === 'adjust') {
-          if (!target?.service || !(await canReadConnectorService(this.pool, caller.hub.actor, target.service))) continue;
+          if (!target?.service || !readableServices.has(target.service)) continue;
           merged.set(item.key, { ...item, detail: {}, readable: true, waitingOn: 'account', waitedSeconds: wait(item.since) });
           continue;
         }
@@ -517,7 +695,10 @@ export class NotificationActionsService {
     }
 
     const items: OwnerActionItem[] = [];
-    const capped = { decision: false, verify: false, stuck: false, skill: false, adjust: false } as Record<ActionKind, boolean>;
+    const capped = {
+      decision: false, verify: false, stuck: false, skill: false, adjust: false,
+      credential_expiry: false, connector_stale: false,
+    } as Record<ActionKind, boolean>;
     for (const kind of ACTION_KINDS) {
       const ofKind = [...merged.values()].filter((item) => item.kind === kind)
         .sort((a, b) => compareOrder(order.get(a.key)!, order.get(b.key)!));
@@ -532,6 +713,8 @@ export class NotificationActionsService {
       stuck: items.filter((item) => item.kind === 'stuck').length,
       skill: items.filter((item) => item.kind === 'skill').length,
       adjust: items.filter((item) => item.kind === 'adjust').length,
+      credential_expiry: items.filter((item) => item.kind === 'credential_expiry').length,
+      connector_stale: items.filter((item) => item.kind === 'connector_stale').length,
       total: items.length,
       unseen: items.reduce((count, item) => count + (item.seen ? 0 : 1), 0),
     };
@@ -604,18 +787,19 @@ export class NotificationActionsService {
    * marked.
    */
   async markSeen(viewer: ActionsViewer, request: ActionsSeenRequest): Promise<ActionsAnswer & { marked: number }> {
-    const answer = await this.list(viewer);
+    const { answer, adjustMembers } = await this.ownList(viewer);
     const chosen: Array<{ key: string; since: string }> = request.all === true
       ? answer.items
       : answer.items.filter((item) => request.keys.includes(item.key));
     if (chosen.length > 0) {
       await this.pool.query(
-        `INSERT INTO notification_action_seen (principal_id, item_key, since, seen_at)
-         SELECT $1::uuid, marked.item_key, marked.since, now()
-           FROM unnest($2::text[], $3::timestamptz[]) AS marked(item_key, since)
+        `INSERT INTO notification_action_seen (principal_id, item_key, since, seen_at, adjust_holder_digests)
+         SELECT $1::uuid, marked.item_key, marked.since, now(), marked.members
+           FROM unnest($2::text[], $3::timestamptz[], $4::bytea[]) AS marked(item_key, since, members)
          ON CONFLICT (principal_id, item_key) DO UPDATE
-           SET since = EXCLUDED.since, seen_at = now()`,
-        [viewer.principalId, chosen.map((item) => item.key), chosen.map((item) => item.since)],
+           SET since = EXCLUDED.since, seen_at = now(), adjust_holder_digests = EXCLUDED.adjust_holder_digests`,
+        [viewer.principalId, chosen.map((item) => item.key), chosen.map((item) => item.since),
+          chosen.map((item) => adjustMembers.get(item.key) ?? null)],
       );
     }
     if (!ACTION_KINDS.some((kind) => answer.capped[kind])) {
@@ -658,15 +842,19 @@ export class NotificationActionsService {
   }
 
   /** The caller's own seen marks for these keys: key -> the `since` it was marked at (ms). */
-  private async seenMarks(principalId: string, keys: string[]): Promise<Map<string, number>> {
+  private async seenMarks(principalId: string, keys: string[], adjustMembers: Map<string, Buffer>): Promise<Map<string, number>> {
     const marks = new Map<string, number>();
     if (keys.length === 0) return marks;
     const result = await this.pool.query(
-      `SELECT item_key, since FROM notification_action_seen
+      `SELECT item_key, since${adjustMembers.size ? ', adjust_holder_digests' : ''} FROM notification_action_seen
         WHERE principal_id = $1::uuid AND item_key = ANY($2::text[])`,
       [principalId, keys],
     );
-    for (const row of result.rows) marks.set(String(row.item_key), new Date(row.since).getTime());
+    for (const row of result.rows) {
+      const key = String(row.item_key);
+      if (key.startsWith('adjust:') && !adjustmentCovered(row.adjust_holder_digests, adjustMembers.get(key))) continue;
+      marks.set(key, new Date(row.since).getTime());
+    }
     return marks;
   }
 
@@ -705,13 +893,27 @@ export class NotificationActionsService {
        ),
        open AS (
          SELECT vt.id, vt.title, vt.project_id,
-                (vt.status = 'review' AND vt.verifier_principal_id IN (SELECT id FROM my_subtree)) AS as_verifier,
+                (
+                  (vt.status = 'review' AND vt.verifier_principal_id IN (SELECT id FROM my_subtree))
+                  OR EXISTS (
+                    SELECT 1 FROM task_verify_dispatch_requests vdr
+                     WHERE vdr.task_id = vt.id
+                       AND vdr.state IN ('queued', 'acknowledged', 'running')
+                       AND vdr.dispatch_channel IN ('connector', 'codex_cli')
+                       AND vdr.verifier_principal_id IN (SELECT id FROM my_subtree)
+                  )
+                ) AS as_verifier,
                 (vt.id = ANY(${nativeParam}::uuid[])) AS as_native,
                 (vt.status = 'review' AND ${verifierUnusableSql('vt', usableParam)}
                   AND COALESCE(vt.account_owner_principal_id, vp.owner_principal_id) IN (SELECT id FROM my_subtree)) AS as_owner,
-                COALESCE((SELECT max(fe.occurred_at) FROM feed_events fe
-                           WHERE fe.object_type = 'task' AND fe.object_id = vt.id
-                             AND fe.payload->>'status' = 'review'), vt.updated_at) AS since
+                COALESCE(
+                  (SELECT max(fe.occurred_at) FROM feed_events fe
+                    WHERE fe.object_type = 'task' AND fe.object_id = vt.id
+                      AND (fe.payload->>'status' = 'review' OR fe.name IN ('task.review_requested', 'subtask.review_requested'))),
+                  (SELECT max(vdr.created_at) FROM task_verify_dispatch_requests vdr
+                    WHERE vdr.task_id = vt.id AND vdr.state IN ('queued', 'acknowledged', 'running')),
+                  vt.updated_at
+                ) AS since
            FROM tasks vt
            LEFT JOIN projects vp ON vp.id = vt.project_id
           WHERE EXISTS (SELECT 1 FROM ${viewer.taskScope.from} WHERE ${viewer.taskScope.id} = vt.id AND ${scope.sql})
@@ -748,7 +950,11 @@ export class NotificationActionsService {
               stuck_at.since, (EXTRACT(EPOCH FROM stuck_at.since) * 1000000)::bigint::text AS since_us,
               (SELECT fe.payload->>'reason' FROM feed_events fe
                 WHERE fe.name = 'task.stuck' AND fe.object_type = 'task' AND fe.object_id = st.id
-                ORDER BY fe.cursor DESC LIMIT 1) AS reason
+                ORDER BY fe.cursor DESC LIMIT 1) AS reason,
+              open_esc.origin AS escalation_origin,
+              open_esc.blocker_category AS blocker_category,
+              open_esc.question AS escalation_question,
+              rec_ep.attempts_used AS shepherd_attempts_used
          FROM tasks st
          CROSS JOIN LATERAL (SELECT CASE WHEN st.status = 'stuck'
                 THEN COALESCE((SELECT max(fe.occurred_at) FROM feed_events fe
@@ -758,8 +964,20 @@ export class NotificationActionsService {
                        WHERE fe.name = 'task.stuck' AND fe.object_type = 'task' AND fe.object_id = st.id)
               END AS since) AS stuck_at
         LEFT JOIN projects st_proj ON st_proj.id = st.project_id
+        LEFT JOIN LATERAL (
+          SELECT tse.origin, tse.blocker_category, tse.question
+            FROM task_stuck_escalations tse
+           WHERE tse.task_id = st.id AND tse.resolved_at IS NULL
+           ORDER BY tse.raised_at DESC, tse.id DESC LIMIT 1
+        ) open_esc ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT ep.attempts_used
+            FROM task_shepherd_recovery_episodes ep
+           WHERE ep.task_id = st.id AND ep.status IN ('open', 'escalated')
+           ORDER BY ep.episode_no DESC LIMIT 1
+        ) rec_ep ON TRUE
         WHERE COALESCE(
-                st.shepherd_principal_id,
+                CASE WHEN open_esc.origin IS NOT NULL THEN NULL ELSE st.shepherd_principal_id END,
                 (SELECT eff_p.id FROM principals eff_p
                   WHERE eff_p.id = COALESCE(st.account_owner_principal_id, st_proj.owner_principal_id)
                     AND eff_p.status = 'active' LIMIT 1),

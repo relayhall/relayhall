@@ -209,8 +209,8 @@ describe('"All I can see"', () => {
     await screen.findByText(/^Every Account's agents: /);
     const keys = client.getQueryCache().getAll().map((query) => query.queryKey);
     expect(keys).toEqual(expect.arrayContaining([
-      ['telemetry-presence', 'mine'], ['telemetry-presence', 'all'],
-      ['telemetry-sessions', 'mine', '', '', false, 'page1'], ['telemetry-sessions', 'all', '', '', false, 'page1'],
+      ['telemetry-presence', 'mine', 'reportedUsage'], ['telemetry-presence', 'all', 'reportedUsage'],
+      ['telemetry-sessions', 'mine', '', '', false, 'page1', 'reportedUsage'], ['telemetry-sessions', 'all', '', '', false, 'page1', 'reportedUsage'],
     ]));
   });
 

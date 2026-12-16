@@ -1,7 +1,7 @@
 # Task activity contract v2: agent writes
 
 When an agent last wrote to a Task. v2 is a new route beside v1
-(`task-activity-v1.md`), which stays unchanged: v1 reports the Assignee's
+(`task-activity-v1.md`), which stays unchanged: v1 reports the Worker's
 attributed telemetry frames and promises that no principal is returned; v2
 reports board writes an agent made over MCP and may name who made them.
 

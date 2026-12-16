@@ -324,7 +324,19 @@ beforeEach(async () => {
     if (sql.includes('COUNT(*)::int AS total_count') && sql.includes('FROM skills')) {
       return { rows: [{ total_count: 5 }] };
     }
-    if (sql.includes('WITH readable_board AS')) {
+    if (sql.includes('readable_board AS')) {
+      if (sql.includes('AS result_kind')) {
+        return {
+          rows: [
+            { result_kind: 'baseline', prior_baseline: 20, new_count: 0 },
+            { result_kind: 'kind', kind_key: 'task', total_count: 14, window_count: 5 },
+            { result_kind: 'kind', kind_key: 'report', total_count: 8, window_count: 3 },
+            { result_kind: 'kind', kind_key: 'project', total_count: 4, window_count: 1 },
+            { result_kind: 'author', author_key: ACCOUNT_ADMIN, author_id: ACCOUNT_ADMIN, author_label: 'Admin', total_count: 26, window_count: 9 },
+            { result_kind: 'project', project_key: '__unassigned__', project_label: 'Unassigned', total_count: 26, window_count: 9 },
+          ],
+        };
+      }
       if (sql.includes('AS prior_baseline')) {
         return { rows: [{ prior_baseline: 20, bucket_date: null, new_count: 0 }] };
       }
@@ -1263,5 +1275,80 @@ describe('67d069c5 (Overview v2) — stats_version: 3 estate, own Q8 isolation, 
       shared: 3034, public: 0, groups: 0, projects: 7699, personal: 922, sources: 0, repositories: 18, other: 42,
     });
     expect(ownRes.body.readable.growth.facets.compartments.map((c: any) => c.kind)).toEqual(['base', 'group', 'repository']);
+  });
+});
+
+describe('Task 72ed3810: admin ?audience=own scope pairing and Board publication Off status', () => {
+  it('allows admin to request ?audience=own with full §5.2 reader assertion while locking non-admin to own', async () => {
+    auth = ADMIN_SESSION;
+    dial.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: {},
+      body: JSON.stringify({
+        protocol_version: 2,
+        stats_version: 3,
+        audience: 'own',
+        indexComplete: true,
+        indexUpdatedAt: '2026-12-12T23:14:51Z',
+        readable: {
+          notes: 42,
+          mocs: 2,
+          documents: 1,
+          wikilinkEdges: 30,
+          orphans: 3,
+          compartments: 2,
+          byTier: null,
+          byNoteType: { note: 41, document: 1 },
+          graphPredicateVersion: 'rb_v3',
+          connectivityFilterSupported: true,
+        },
+        digestion: { available: true, digested: 1, working: 0, reviewPaused: 0, failed: 0 },
+      }),
+      peerAddress: '93.184.216.34',
+    });
+
+    const adminOwnRes = await request(`/knowledge-source-content-statistics/${RB_ID}?audience=own`);
+    expect(adminOwnRes.status).toBe(200);
+    expect(adminOwnRes.body.audience).toBe('own');
+    expect(adminOwnRes.body.readable.orphans).toBe(3);
+    expect(adminOwnRes.body.readable.connectivityFilterSupported).toBe(true);
+    const sentBody = JSON.parse(dial.mock.calls[0][0].body);
+    expect(sentBody.audience).toBe('own');
+    expect(typeof sentBody.assertion).toBe('string');
+
+    // Non-admin asking for ?audience=estate still stays strictly on own
+    auth = READER_SESSION;
+    dial.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: {},
+      body: JSON.stringify({
+        protocol_version: 2,
+        audience: 'own',
+        indexComplete: true,
+        indexUpdatedAt: '2026-12-12T23:14:51Z',
+        readable: { notes: 5, mocs: 1, documents: 0, wikilinkEdges: 2, orphans: 1, byTier: { shared: 5, public: 0, groups: 0, projects: 0, personal: 0, sources: 0 } },
+        digestion: { available: true, digested: 0, working: 0, reviewPaused: 0, failed: 0 },
+      }),
+      peerAddress: '93.184.216.34',
+    });
+    const readerAttempt = await request(`/knowledge-source-content-statistics/${RB_ID}?audience=estate`);
+    expect(readerAttempt.status).toBe(200);
+    expect(readerAttempt.body.audience).toBe('own');
+  });
+
+  it('includes explicit boardPublication off status on Board overview', async () => {
+    auth = ADMIN_SESSION;
+    const boardRes = await request(`/knowledge-source-content-statistics/${BOARD_ID}`);
+    expect(boardRes.status).toBe(200);
+    expect(boardRes.body.board.boardPublication).toMatchObject({
+      enabled: false,
+      state: 'off',
+      contractTaskId: '778bb8e5-31af-48f7-a036-081325fed4af',
+      designReportId: '21e3ecbe-cf28-4eeb-b437-44ce3db5ce49',
+      lastSuccessfulSyncAt: null,
+      pendingChanges: null,
+    });
   });
 });

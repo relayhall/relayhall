@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from drill_copy import disposable_checkout
+
 ROOT = Path(__file__).resolve().parents[1]
 SETUP_MOD = ROOT / "cli" / "relayhall_connector_setup.py"
 SVC_MOD = ROOT / "backend" / "src" / "services" / "ConnectorClientStateService.ts"
@@ -74,21 +76,23 @@ def describe():
 
 def run_all():
     describe()
-    for c in CONTROLS:
-        orig = c["file"].read_text(encoding="utf-8")
-        orig_hash = hashlib.sha256(orig.encode("utf-8")).hexdigest()
-        try:
-            mutated = orig.replace(c["find"], c["replace"], 1)
-            c["file"].write_text(mutated, encoding="utf-8")
-            res = subprocess.run(c["test"], cwd=c["cwd"], capture_output=True, text=True)
-            if res.returncode == 0:
-                print(f"SURVIVED: {c['name']}", file=sys.stderr)
-                return 1
-            print(f"KILLED: {c['name']} (exit {res.returncode})")
-        finally:
-            c["file"].write_text(orig, encoding="utf-8")
-            restored_hash = hashlib.sha256(c["file"].read_text(encoding="utf-8").encode("utf-8")).hexdigest()
-            assert restored_hash == orig_hash, f"Hash mismatch after restore for {c['file']}"
+    with disposable_checkout(ROOT, include_cli=True) as work:
+        for c in CONTROLS:
+            target = work / c["file"].relative_to(ROOT)
+            orig = target.read_text(encoding="utf-8")
+            orig_hash = hashlib.sha256(orig.encode("utf-8")).hexdigest()
+            try:
+                mutated = orig.replace(c["find"], c["replace"], 1)
+                target.write_text(mutated, encoding="utf-8")
+                res = subprocess.run(c["test"], cwd=work / c["cwd"].relative_to(ROOT), capture_output=True, text=True)
+                if res.returncode == 0:
+                    print(f"SURVIVED: {c['name']}", file=sys.stderr)
+                    return 1
+                print(f"KILLED: {c['name']} (exit {res.returncode})")
+            finally:
+                target.write_text(orig, encoding="utf-8")
+                restored_hash = hashlib.sha256(target.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+                assert restored_hash == orig_hash, f"Hash mismatch after restore for {target}"
     print(f"{len(CONTROLS)}/{len(CONTROLS)} mutants killed; source hashes verified clean")
     return 0
 

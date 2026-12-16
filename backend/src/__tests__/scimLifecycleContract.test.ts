@@ -114,7 +114,7 @@ function armPool(): void {
       principalStatus[NEW_ACCOUNT_ID] = 'active';
       return { rows: [{ ...principalRow(NEW_ACCOUNT_ID, 'active', String(params[2])), handle: params[1], role: params[3] }] };
     }
-    if (sql.startsWith('SELECT * FROM principals WHERE id = $1')) {
+    if (sql.startsWith('SELECT *') && sql.includes('FROM principals WHERE id = $1')) {
       const id = String(params[0]);
       return { rows: principalStatus[id] ? [principalRow(id, principalStatus[id])] : [] };
     }
@@ -164,6 +164,7 @@ function armPool(): void {
       return { rows: [{ total: rowsFor(sql, params).length }] };
     }
     if (sql.startsWith('SELECT DISTINCT task_id, role FROM access_vehicle_links')) return { rows: [] };
+    if (sql.includes('FROM warrants') && sql.includes('auto_managed = TRUE')) return { rows: [], rowCount: 0 };
     if (sql.startsWith('UPDATE principal_credentials pc') && sql.includes('FROM gateway_obo_credentials goc')) return { rows: [], rowCount: 0 };
     if (sql.startsWith('UPDATE connector_pairing_reservations')) return { rows: [], rowCount: 0 };
     if (sql.includes('FROM directory_provisioned_accounts d JOIN principals p')) {
@@ -347,7 +348,7 @@ describe('auto-disable on active=false — AZ-A4 clause 2 as amended 2026-09-01'
     // Warm the real cache with the ACTIVE row, as a login-JWT request would.
     const warm = await principalService.getPrincipalById(NEW_ACCOUNT_ID);
     expect(warm?.status).toBe('active');
-    const selectsBefore = statements.filter((s) => s.sql.startsWith('SELECT * FROM principals WHERE id')).length;
+    const selectsBefore = statements.filter((s) => s.sql.startsWith('SELECT *') && s.sql.includes('FROM principals WHERE id')).length;
 
     const spy = jest.spyOn(principalService, 'updatePrincipal');
     const response = await call('PUT', `/scim/v2/Users/${NEW_ACCOUNT_ID}`, { userName: 'ada', active: false });
@@ -361,7 +362,7 @@ describe('auto-disable on active=false — AZ-A4 clause 2 as amended 2026-09-01'
     // cached active row in place for up to CACHE_TTL_MS.
     const next = await principalService.getPrincipalById(NEW_ACCOUNT_ID);
     expect(next?.status).toBe('disabled');
-    const selectsAfter = statements.filter((s) => s.sql.startsWith('SELECT * FROM principals WHERE id')).length;
+    const selectsAfter = statements.filter((s) => s.sql.startsWith('SELECT *') && s.sql.includes('FROM principals WHERE id')).length;
     expect(selectsAfter).toBe(selectsBefore + 1);
     // ...and exactly one status statement was issued, in the helper's shape.
     expect(statusWrites().length).toBe(1);

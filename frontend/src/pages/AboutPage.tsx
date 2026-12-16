@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ExternalLink, Github } from 'lucide-react';
 import { Wordmark } from '../components/Wordmark';
 import { loadAppearanceInfo, type AppearanceInfo, type AppearanceLink } from '../services/appearance';
-import { BLUEPRINT_GUIDE_URL, DOCS_URL, LICENSE_URL, PROBLEM_URL, PRODUCT_URL, SOURCE_LABEL, SOURCE_URL } from '../utils/build';
+import { DOCS_URL, LICENSE_URL, PROBLEM_URL, PRODUCT_URL, SOURCE_LABEL, SOURCE_URL, TRAINING_VIDEOS_URL } from '../utils/build';
 import {
   builtAtInstant,
   isUnreleasedVersion,
@@ -189,7 +189,7 @@ export function AboutPage() {
               <ProductLink href={LICENSE_URL}>MIT licence</ProductLink>
               <ProductLink href={SOURCE_URL}>{SOURCE_LABEL}</ProductLink>
               <ProductLink href={DOCS_URL}>Documentation</ProductLink>
-              <ProductLink href={BLUEPRINT_GUIDE_URL}>Blueprint authoring and use guide</ProductLink>
+              <ProductLink href={TRAINING_VIDEOS_URL}>Training videos</ProductLink>
               <ProductLink href={PROBLEM_URL}>Report a problem</ProductLink>
             </nav>
           </section>

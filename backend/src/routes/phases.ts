@@ -26,7 +26,13 @@ import { phaseService, PhaseError, PHASE_STATUSES } from '../services/PhaseServi
 import { charterService } from '../services/CharterService';
 import { lifecyclePolicyDenialEnvelope } from '../services/LifecyclePolicyService';
 import { setDefaultVerifier } from './defaultVerifierRoute';
-import { setDefaultShepherd, getDefaultRoleProfiles, setDefaultRoleProfile } from './defaultRoleDefaultsRoute';
+import {
+  setDefaultShepherd,
+  setDefaultWorker,
+  listDefaultWorkerCandidates,
+  getDefaultRoleProfiles,
+  setDefaultRoleProfile,
+} from './defaultRoleDefaultsRoute';
 import { objectRoleService } from '../services/ObjectRoleService';
 import type { FeedActorRef } from '../services/FeedEventService';
 
@@ -251,6 +257,16 @@ router.put('/:id/default-verifier', async (req: Request, res: Response): Promise
 router.put('/:id/default-shepherd', async (req: Request, res: Response): Promise<void> => {
   if (!checkQueryKeys(req, res, [])) return;
   await setDefaultShepherd(req, res, 'phase');
+});
+
+router.put('/:id/default-worker', async (req: Request, res: Response): Promise<void> => {
+  if (!checkQueryKeys(req, res, [])) return;
+  await setDefaultWorker(req, res, 'phase');
+});
+
+router.get('/:id/default-worker/candidates', async (req: Request, res: Response): Promise<void> => {
+  if (!checkQueryKeys(req, res, [])) return;
+  await listDefaultWorkerCandidates(req, res, 'phase');
 });
 
 router.get('/:id/default-role-profiles', async (req: Request, res: Response): Promise<void> => {

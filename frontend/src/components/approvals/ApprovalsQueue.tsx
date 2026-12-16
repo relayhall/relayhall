@@ -643,7 +643,14 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
       setApprovals(filter === 'decided' ? listed.filter((approval) => approval.status !== 'pending') : listed);
       const standing = data.viewer;
       setViewer(standing && typeof standing.isRoot === 'boolean' && typeof standing.isAdministrator === 'boolean'
-        ? { isRoot: standing.isRoot, isAdministrator: standing.isAdministrator } : null);
+        ? {
+            isRoot: standing.isRoot,
+            isAdministrator: standing.isAdministrator,
+            ...(Array.isArray(standing.authorityEditDecidableIds)
+              ? { authorityEditDecidableIds: standing.authorityEditDecidableIds.map(String) }
+              : {}),
+          }
+        : null);
       setLoadFailed(false);
     } catch (caught) {
       setLoadFailed(true);

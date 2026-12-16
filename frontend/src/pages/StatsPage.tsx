@@ -59,16 +59,20 @@ import { StatsSeriesPanels } from '../components/charts/StatsSeriesPanels';
 import { StatsSubjectBar } from '../components/charts/StatsSubjectBar';
 import { StatsWorkTab } from '../components/charts/StatsWorkTab';
 import { StatsCompareTab } from '../components/charts/StatsCompareTab';
+import { StatsUsageCostTab } from '../components/charts/StatsUsageCostTab';
+import { StatsPricingTab } from '../components/charts/StatsPricingTab';
 import { ComparisonBar } from '../components/charts/ComparisonBar';
 import type { SplineChartMode } from '../components/charts/SplineAreaChart';
 
-export type StatsTab = 'overview' | 'trends' | 'work' | 'breakdowns' | 'compare';
+export type StatsTab = 'overview' | 'trends' | 'work' | 'usage-cost' | 'breakdowns' | 'pricing' | 'compare';
 
 const STATS_TABS_OWN: ReadonlyArray<{ id: StatsTab; label: string }> = [
   { id: 'overview', label: 'Overview' },
   { id: 'trends', label: 'Trends' },
   { id: 'work', label: 'Work' },
+  { id: 'usage-cost', label: 'Usage & Cost' },
   { id: 'breakdowns', label: 'Breakdowns & Health' },
+  { id: 'pricing', label: 'Pricing' },
 ];
 
 const STATS_TABS_ESTATE: ReadonlyArray<{ id: StatsTab; label: string }> = [
@@ -77,7 +81,9 @@ const STATS_TABS_ESTATE: ReadonlyArray<{ id: StatsTab; label: string }> = [
 ];
 
 function parseTabParam(raw: string | null, isEstate: boolean): StatsTab {
-  if (raw === 'trends' || raw === 'work' || raw === 'breakdowns') return raw;
+  if (raw === 'trends' || raw === 'work' || raw === 'usage-cost' || raw === 'breakdowns' || raw === 'pricing') {
+    return raw;
+  }
   if (isEstate && raw === 'compare') return 'compare';
   return 'overview';
 }
@@ -777,7 +783,7 @@ export const StatsPage: React.FC = () => {
         {!statsQuery.isPending && !error && hasData && <Instant value={stats!.windowStart} />}
       </p>
 
-      {(hasData || hasWorkData || isEstate || activeTab === 'work' || seriesData || seriesNotReady || seriesOtherError || isLoadingSkeleton) && !error && (
+      {(hasData || hasWorkData || isEstate || activeTab === 'work' || activeTab === 'usage-cost' || activeTab === 'pricing' || seriesData || seriesNotReady || seriesOtherError || isLoadingSkeleton) && !error && (
         <div className="stats-tabs-bar" role="tablist" aria-label="Stats sections">
           {visibleTabs.map((tab, idx) => {
             const selected = activeTab === tab.id;
@@ -826,7 +832,7 @@ export const StatsPage: React.FC = () => {
           role="tabpanel"
           id={`stats-tabpanel-${activeTab}`}
           aria-labelledby={
-            hasData || hasWorkData || isEstate || activeTab === 'work' || seriesData || seriesNotReady || seriesOtherError
+            hasData || hasWorkData || isEstate || activeTab === 'work' || activeTab === 'usage-cost' || activeTab === 'pricing' || seriesData || seriesNotReady || seriesOtherError
               ? `stats-tab-${activeTab}`
               : undefined
           }
@@ -940,6 +946,21 @@ export const StatsPage: React.FC = () => {
             />
           )}
 
+          {activeTab === 'usage-cost' && (
+            <StatsUsageCostTab
+              range={range}
+              selectedAccounts={selectedAccounts}
+              selectedGroups={selectedGroups}
+              connectorFilter={connectorFilter}
+              modelFilter={modelFilter}
+              projectFilter={projectFilter}
+            />
+          )}
+
+          {activeTab === 'pricing' && (
+            <StatsPricingTab />
+          )}
+
           {activeTab === 'compare' && isEstate && subjectsQuery.data && (
             <StatsCompareTab
               subjects={subjectsQuery.data}
@@ -953,7 +974,7 @@ export const StatsPage: React.FC = () => {
         </div>
       )}
 
-      {!statsQuery.isPending && !error && !hasData && !hasWorkData && !isEstate && activeTab !== 'work' && !seriesData && !seriesNotReady && !seriesOtherError && EMPTY_STATE}
+      {!statsQuery.isPending && !error && !hasData && !hasWorkData && !isEstate && activeTab !== 'work' && activeTab !== 'usage-cost' && activeTab !== 'pricing' && !seriesData && !seriesNotReady && !seriesOtherError && EMPTY_STATE}
     </div>
   );
 };

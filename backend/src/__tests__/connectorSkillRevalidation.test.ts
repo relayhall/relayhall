@@ -101,6 +101,8 @@ describe('the local pointer written by relayhall connection-skill install (item 
     const values = Array.from(golden.block.matchAll(RENDERED_VALUE), (match) => match[1]);
     expect(values).toEqual([`"${SHA}"`]);
     expect(golden.block).toContain(`sha256 \`${SHA}\``);
+    expect(golden.block).toContain('## When MCP is unavailable or blocked (HTTPS CLI fallback)');
+    expect(golden.block).toContain('no MCP and no SSH required');
   });
 
   it('that value gets "not modified" from relayhall_skill_get, through the real content route', async () => {

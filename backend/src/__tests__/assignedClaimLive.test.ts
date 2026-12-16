@@ -75,7 +75,17 @@ test('assigned Connector admission is claim-only, epoch-bound and retry has zero
   expect((await pool.query(`SELECT COUNT(*)::int AS n FROM feed_events WHERE object_id=$1 AND name='task.updated'`,[f.taskId])).rows[0].n).toBe(events);
   expect((await pool.query('SELECT id FROM task_native_executions WHERE task_id=$1',[f.taskId])).rows).toEqual([]);
 });
-test.each(['unarmed','review','completed','inactive-verifier','self-verifier','service-retired','descriptor-retired','profile-mismatch','credential-revoked','scope-read','own-none','own-read','own-other','own-except','parent-inactive','uncompleted-dependency'])('%s refuses with no owner',async mode=>{
+test('explicitly assigned Connector can claim unarmed (auto_start=false) Task directly; /tasks/next ignores it',async()=>{
+  const f=await assigned();
+  await pool.query('UPDATE tasks SET auto_start=false WHERE id=$1',[f.taskId]);
+  const view=await call(f.caller,'GET',`/tasks/${f.taskId}`);
+  expect(view.status).toBe(200);
+  expect(view.body.task.lifecycleAccess.claim).toEqual({allowed:true,reason:null,expectedAssignmentEpoch:f.epoch});
+  expect((await call(f.caller,'GET','/tasks/next')).body.task).toBeNull();
+  expect((await claim(f)).status).toBe(200);
+  expect((await pool.query('SELECT owner_principal_id FROM tasks WHERE id=$1',[f.taskId])).rows[0].owner_principal_id).toBe(f.caller.id);
+});
+test.each(['review','completed','inactive-verifier','self-verifier','service-retired','descriptor-retired','profile-mismatch','credential-revoked','scope-read','own-none','own-read','own-other','own-except','parent-inactive','uncompleted-dependency'])('%s refuses with no owner',async mode=>{
   const f=await assigned();
   if(mode==='unarmed') await pool.query('UPDATE tasks SET auto_start=false WHERE id=$1',[f.taskId]);
   if(mode==='review'||mode==='completed') await pool.query('UPDATE tasks SET status=$2 WHERE id=$1',[f.taskId,mode]);

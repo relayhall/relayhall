@@ -168,7 +168,7 @@ CONTROLS = [
        '            readable: true, waitingOn: \'account\', waitedSeconds: wait(item.since), href: reviewLink(item),')],
      {LINK_DROPPED, LINK_BOTH, LINK_EVERY}),
     ("the review link step is removed: the caller's own review keeps the list link",
-     [(ACTIONS, '    for (const item of answer.items) item.href = reviewLink(item);', '    void reviewLink;'),
+     [(ACTIONS, '    for (const item of compiled.answer.items) item.href = reviewLink(item);', '    void reviewLink;'),
       (ACTIONS, '    for (const item of items) item.href = reviewLink(item);', '    void reviewLink;')],
      {LINK_OWN, LINK_BOTH, LINK_EVERY}),
 ]

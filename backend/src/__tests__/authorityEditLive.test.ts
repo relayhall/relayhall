@@ -937,14 +937,37 @@ describe('(A) the agent files an edit of its own credential; a person decides on
   });
 
   it('R-1 (d): a non-administrator owner deciding is APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR without spending its step-up', async () => {
+    const viewerAccountId = await makeAccount('user', 'viewer-owner');
+    const provisioner = await sessionFor('viewer-owner-setup', viewerAccountId);
+    const viewerConn = await registerConnector(provisioner, BASE_SCOPES, 'any');
+    const { principalService } = require('../services/PrincipalService');
+    await principalService.updatePrincipal(viewerAccountId, { role: 'viewer' });
+    const viewerOwner = await sessionFor('viewer-owner', viewerAccountId);
+    const exceeding = await fileEdit(viewerConn, { addScopes: ['knowledge-contents:write'] });
+    const viewerHub = await call(viewerOwner, 'GET', '/approvals?view=hub&kind=authority-edit');
+    expect(viewerHub.json.approvals.find((a: any) => a.id === exceeding.json.approval.id)?.decidable).toBe(false);
+    const token = await stepUp(viewerOwner, 'approval.decide', exceeding.json.approval.id);
+    const refused = await call(viewerOwner, 'POST', `/approvals/${exceeding.json.approval.id}/approve`, { stepUpToken: token, lifetime: KEEP });
+    expect([refused.status, refused.json?.code]).toEqual([403, 'APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR']);
+    const spent = (await pool.query('SELECT consumed_at FROM step_up_tokens WHERE principal_id = $1 ORDER BY created_at DESC LIMIT 1', [viewerOwner.principalId])).rows[0];
+    expect(spent.consumed_at).toBeNull();
+    expect((await approvalRow(exceeding.json.approval.id)).status).toBe('pending');
+  });
+
+  it('bf5e865d: an Account Owner decides and self-approves authority-edit within its own authority (hub decidable, plain list viewer.authorityEditDecidableIds, GET detail context, step-up)', async () => {
     const connector = await registerConnector(OWNER, BASE_SCOPES, 'any');
     const filed = await fileEdit(connector, { addScopes: ['phases:read'] });
-    const token = await stepUp(OWNER, 'approval.decide', filed.json.approval.id);
-    const refused = await call(OWNER, 'POST', `/approvals/${filed.json.approval.id}/approve`, { stepUpToken: token, lifetime: KEEP });
-    expect([refused.status, refused.json?.code]).toEqual([403, 'APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR']);
-    const spent = (await pool.query('SELECT consumed_at FROM step_up_tokens WHERE principal_id = $1 ORDER BY created_at DESC LIMIT 1', [OWNER.principalId])).rows[0];
-    expect(spent.consumed_at).toBeNull();
-    expect((await approvalRow(filed.json.approval.id)).status).toBe('pending');
+    const plainList = await call(OWNER, 'GET', '/approvals?status=pending');
+    expect(plainList.status).toBe(200);
+    expect(plainList.json.viewer.authorityEditDecidableIds).toContain(filed.json.approval.id);
+    expect(plainList.json.approvals.find((a: any) => a.id === filed.json.approval.id)).not.toHaveProperty('decidable');
+    const hubBefore = await call(OWNER, 'GET', '/approvals?view=hub&kind=authority-edit');
+    expect(hubBefore.json.approvals.find((a: any) => a.id === filed.json.approval.id)?.decidable).toBe(true);
+    const detail = await call(OWNER, 'GET', `/approvals/${filed.json.approval.id}`);
+    expect(detail.json.decision?.authorityEdit).toMatchObject({ added: ['phases:read'], stale: false });
+    const approved = await decide(OWNER, filed.json.approval.id, 'approve', { lifetime: KEEP });
+    expect([approved.status, approved.json?.approval?.status]).toEqual([200, 'approved']);
+    expect(sorted(await scopesOf(connector.credentialId))).toEqual(sorted([...BASE_SCOPES, 'phases:read']));
   });
 
   it('drill 1 (agent door): the owner approves by deep link with step-up and keep; the same Connector\'s next call creates a phase; one approved row, edit_approved recorded', async () => {

@@ -746,6 +746,11 @@ export class AuthorityEditExecutor {
       return null;
     }
     if (object.type === 'warrant') {
+      if (Boolean(object.row.auto_managed)) {
+        return refuse(409, 'AUTO_WARRANT_IMMUTABLE',
+          'an auto-managed task warrant is governed by its task role assignment and is not edited in place; change the task role or create a manual warrant',
+          'target', '10d', 'auto-managed task warrants refuse every edit');
+      }
       if (['revoked', 'expired'].includes(String(object.row.status))) {
         return refuse(409, 'WARRANT_NOT_EDITABLE', `a ${object.row.status} warrant is one-way (§6.2) and is not edited`,
           'target', '10d', 'revoked and expired warrants refuse every edit');
@@ -935,7 +940,9 @@ export class AuthorityEditExecutor {
         // its own delegable set and its own role set — or is REFUSED, never
         // routed as a request.
         const own: string[] = delegableScopes(decider.sessionScopes);
-        const roleSet: string[] = scopesForRole(decider.role ?? null);
+        const roleSet: string[] = scopesForRole(
+          decider.role ?? (decider.principalId === account.principalId ? account.role : null) ?? null,
+        );
         const beyond = added.filter((scope) => !own.includes(scope)
           || (!roleSet.includes('root') && !roleSet.includes(scope)));
         if (beyond.length > 0) {
@@ -1679,7 +1686,8 @@ export class AuthorityEditExecutor {
    */
   async approveFiled(client: PoolClient, row: any, input: {
     deciderPrincipalId: string;
-    deciderStanding: 'root' | 'administrator';
+    deciderStanding: EditorStanding;
+    deciderRole?: string | null;
     deciderScopes: string[];
     stepUp: { tokenId: string; method: string };
     editedScopes?: unknown;
@@ -1756,7 +1764,8 @@ export class AuthorityEditExecutor {
     }
     await this.assertRevertible(object, after as unknown as Record<string, unknown>, lifetime);
     await this.assertCaps(client, object, after as unknown as Record<string, unknown>, classification, {
-      principalId: input.deciderPrincipalId, standing: input.deciderStanding, sessionScopes: input.deciderScopes,
+      principalId: input.deciderPrincipalId, standing: input.deciderStanding,
+      sessionScopes: input.deciderScopes, role: input.deciderRole ?? null,
     }, actor);
     const result = await this.apply(client, object, {
       after: after as unknown as Record<string, unknown>, classification, path: 'approval-decided', approvalId,

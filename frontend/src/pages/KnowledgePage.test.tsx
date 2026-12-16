@@ -51,6 +51,21 @@ test('native page submits v2 categories and shows partial coverage before result
  await screen.findByText('Notes: partial (deadline)');
  expect(queryBody()).toMatchObject({protocol_version:2,q:'needle',categories:['relaybrain:note']});
  expect(screen.getByLabelText('Search coverage')).toBeTruthy();
+ expect(screen.getByText('No results returned from this incomplete source.')).toBeInTheDocument();
+ expect(screen.queryByText('No matching authorized results.')).toBeNull();
+ fireEvent.click(screen.getByRole('radio',{name:'By source'}));
+ expect(screen.getByText('No results returned from this incomplete source.')).toBeInTheDocument();
+
+ // A manual retry must send the submitted query and filters, even when the
+ // reader has edited the field and has not submitted the edit.
+ fireEvent.change(screen.getByLabelText('Search knowledge'),{target:{value:'unsent edit'}});
+ serve({});
+ fireEvent.click(screen.getByRole('button',{name:'Retry search'}));
+ await screen.findByText('Complete: every source searched answered in full.');
+ const requests=vi.mocked(authenticatedFetch).mock.calls.filter(([url])=>String(url).includes('/knowledge-queries'));
+ expect(requests.map(([,init])=>JSON.parse(init!.body as string))).toEqual([queryBody(),queryBody()]);
+ expect(screen.getByText('No matching authorized results.')).toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:'Retry search'})).toBeNull();
 });
 
 test('search refusal shows the opaque audit reference for operator follow-up',async()=>{
@@ -426,4 +441,136 @@ test('unwraps untrusted sentinels in human search titles and quoted snippets saf
   expect(container.querySelector('img')).toBeNull();
   expect(container.textContent).not.toContain('BEGIN_UNTRUSTED_');
   expect(container.textContent).not.toContain('END_UNTR');
+});
+
+test('mixed coverage keeps fast Board hits visible during scoped retry of incomplete source and aborts stale search on supersede', async () => {
+  const boardId = 'b1111111-1111-4111-8111-111111111111';
+  const rbId = source.id;
+  const boardSrc = { id: boardId, name: 'RelayHall Board', slug: 'board', inProcess: true, categories: [] };
+  const rbSrc = { ...source, name: 'RelayBrain' };
+  const boardHit = {
+    handle: 'kh.board.1', title: 'Fast Board Note', snippet: 'Immediate fast hit', contentKind: 'docs',
+    compartment: 'reports', score: 0.9,
+  };
+  const rbHit = {
+    handle: 'kh.rb.1', title: 'Warm RelayBrain Note', snippet: 'Recovered on scoped retry', contentKind: 'docs',
+    category: 'relaybrain:note', compartment: 'shared', score: 0.88,
+  };
+
+  let mode: 'initial' | 'hold-retry' | 'abort-check' = 'initial';
+  let releaseRetry!: (res: Response) => void;
+  const querySignals: AbortSignal[] = [];
+
+  vi.mocked(authenticatedFetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/principals/me')) {
+      return { ok: true, status: 200, json: async () => ({ principal: { id: PRINCIPAL, kind: 'human', handle: 'holder', status: 'active' } }) } as Response;
+    }
+    if (url.includes('/knowledge-sources')) {
+      return { ok: true, status: 200, json: async () => ({ sources: [boardSrc, rbSrc] }) } as Response;
+    }
+    if (url.includes('/knowledge-queries')) {
+      if (init?.signal) querySignals.push(init.signal);
+      if (mode === 'hold-retry') {
+        return new Promise<Response>((resolve) => { releaseRetry = resolve; });
+      }
+      if (mode === 'abort-check') {
+        return new Promise<Response>(() => { /* intentionally unsettled until aborted */ });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          coverage: {
+            consulted: [boardId, rbId],
+            answered: [boardId, rbId],
+            timedOut: [],
+            unavailable: [],
+            refusedBySource: [],
+            refusedByPolicy: [],
+            skipped: [],
+            partialSources: [{ id: rbId, reasons: ['deadline'], deadlineFired: 'source_deadline' }],
+            truncatedResults: [],
+            invalidResults: [],
+            searchedCategories: [{ id: boardId, categories: 'all' }, { id: rbId, categories: ['relaybrain:note'] }],
+            archive: { included: false, declaredBy: [rbId] },
+          },
+          groups: [
+            { sourceId: boardId, sourceSlug: 'board', results: [boardHit] },
+            { sourceId: rbId, sourceSlug: 'relaybrain', results: [] },
+          ],
+          auditRef: 'ka_' + '1'.repeat(32),
+        }),
+      } as Response;
+    }
+    throw new Error('unexpected read ' + url);
+  });
+
+  render(<KnowledgePage />);
+  await ready();
+  await searchFor('cold semantic check');
+
+  // Fast Board result renders alongside source_deadline diagnostic and both retry buttons
+  expect(await screen.findByRole('button', { name: 'Fast Board Note' })).toBeVisible();
+  expect(screen.getByText('RelayBrain: partial (deadline; source cold/internal budget reached)')).toBeInTheDocument();
+  const scopedBtn = screen.getByRole('button', { name: 'Retry incomplete sources' });
+  expect(scopedBtn).toBeEnabled();
+
+  mode = 'hold-retry';
+  fireEvent.click(scopedBtn);
+
+  // While scoped retry is in flight, fast Board result MUST remain visible and request MUST scope to [rbId] only
+  expect(screen.getByRole('button', { name: 'Fast Board Note' })).toBeVisible();
+  const retryReq = vi.mocked(authenticatedFetch).mock.calls.filter(([u]) => String(u).includes('/knowledge-queries')).at(-1)!;
+  expect(JSON.parse(retryReq[1]!.body as string)).toMatchObject({ q: 'cold semantic check', sources: [rbId] });
+
+  releaseRetry({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      coverage: {
+        consulted: [rbId],
+        answered: [rbId],
+        timedOut: [],
+        unavailable: [],
+        refusedBySource: [],
+        refusedByPolicy: [],
+        skipped: [],
+        truncatedResults: [],
+        invalidResults: [],
+        searchedCategories: [{ id: rbId, categories: ['relaybrain:note'] }],
+        archive: { included: false, declaredBy: [rbId] },
+      },
+      groups: [{ sourceId: rbId, sourceSlug: 'relaybrain', results: [rbHit] }],
+      auditRef: 'ka_' + '2'.repeat(32),
+    }),
+  } as Response);
+
+  expect(await screen.findByText('Complete: every source searched answered in full.')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Fast Board Note' })).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Warm RelayBrain Note' })).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Retry incomplete sources' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry search' })).toBeNull();
+
+  // Leaving the Search tab or submitting a superseding query cancels an earlier in-flight request via AbortSignal
+  mode = 'abort-check';
+  fireEvent.change(screen.getByLabelText('Search knowledge'), { target: { value: 'first unsettled' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+  await waitFor(() => expect(querySignals.length).toBeGreaterThanOrEqual(3));
+  const pendingTabSignal = querySignals.at(-1)!;
+  expect(pendingTabSignal.aborted).toBe(false);
+  fireEvent.click(screen.getByRole('tab', { name: 'Sources' }));
+  expect(pendingTabSignal.aborted).toBe(true);
+  fireEvent.click(screen.getByRole('tab', { name: 'Search' }));
+
+  fireEvent.change(screen.getByLabelText('Search knowledge'), { target: { value: 'second unsettled' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+  await waitFor(() => expect(querySignals.length).toBeGreaterThanOrEqual(4));
+  const pendingSubmitSignal = querySignals.at(-1)!;
+  expect(pendingSubmitSignal.aborted).toBe(false);
+  mode = 'initial';
+  fireEvent.change(screen.getByLabelText('Search knowledge'), { target: { value: 'third supersedes' } });
+  fireEvent.submit(screen.getByRole('form', { name: 'Knowledge search' }));
+  await screen.findByLabelText('Search coverage');
+  expect(pendingSubmitSignal.aborted).toBe(true);
 });

@@ -1,7 +1,7 @@
 import { authenticatedFetch } from '../../utils/auth';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
-import type { MapEdge, MapPhase, MapReport, MapTaskNode, MapTaskProgress } from './mapGraphModel';
+import type { MapArchivedFinishedBucket, MapEdge, MapPhase, MapReport, MapTaskNode, MapTaskProgress } from './mapGraphModel';
 
 /** The filter scope the Map shares with the board (design 986be411 §3). */
 export interface MapGraphQuery {
@@ -24,6 +24,12 @@ export interface MapGraphResponse {
   phases: MapPhase[];
   /** Reports linked to tasks in scope (§3 report pills). */
   reports: MapReport[];
+  /**
+   * Archived finished counts (`archive_disposition IS DISTINCT FROM 'abandoned'`)
+   * grouped by (project, phaseId) when archived tiles stay hidden
+   * (`includeArchived=false`), so aggregate cards include archived work in `done`.
+   */
+  archivedFinished?: MapArchivedFinishedBucket[];
   generatedAt: string;
   fullCount: number;
   /**
@@ -89,6 +95,7 @@ export async function fetchMapGraph(
     reports: Array.isArray(data.reports) ? data.reports : [],
     generatedAt: String(data.generatedAt ?? ''),
     fullCount: Number(data.fullCount ?? 0),
+    ...(Array.isArray(data.archivedFinished) ? { archivedFinished: data.archivedFinished } : {}),
     ...(Array.isArray(data.taxonomy) ? { taxonomy: data.taxonomy } : {}),
   };
 }

@@ -55,16 +55,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # PATH FOCUS. This job answers one question - which areas did this push
-  # touch - and the frontend and CLI jobs wait on the answer. It is the only
-  # job anything waits on, and it takes about fifteen seconds.
-  #
-  # It fails OPEN, towards running more: `main`, any tag, any pull request, an
-  # unresolvable merge base, and any change to a path outside `backend/`,
-  # `frontend/`, `cli/` and the documentation set all set every area to true.
-  # The two shared trees - `scripts/` and the workflows themselves - are in
-  # that "outside" set on purpose, because a change there can alter what any
-  # job measures.
   changes:
     # Same-repository PR heads already receive push CI; fork PRs still run.
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !github.event.pull_request.head.ref || startsWith(github.event.pull_request.head.ref, 'ci-full/') }}
@@ -147,9 +137,8 @@ jobs:
     timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Keep GitHub and Gitea CI definitions identical
-        run: cmp .github/workflows/ci.yml .gitea/workflows/ci.yml
+      - id: setup_checkout
+        uses: actions/checkout@v4
       # The shape gate parses with a loader that REFUSES duplicate keys, which
       # needs PyYAML - and the runner image (gitea/runner-images:ubuntu-latest)
       # does not ship it. Without this step the gate dies on `import yaml` and
@@ -157,179 +146,321 @@ jobs:
       # and 908 did: the gate written to end CI silence could not run in CI at
       # all, and the steps after it were never reached. Guarded, so an image
       # that does ship PyYAML costs nothing.
-      - name: Install the workflow-shape gate's YAML parser
+      - id: setup_yaml_parser
+        name: Install the workflow-shape gate's YAML parser
         run: python3 -c 'import yaml' 2>/dev/null || pip install --quiet --break-system-packages pyyaml
+      - id: gate_keep_github_and_gitea_ci_definitions_id
+        name: Keep GitHub and Gitea CI definitions identical
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
+        run: cmp .github/workflows/ci.yml .gitea/workflows/ci.yml
       # Identical is not the same as VALID. A workflow the runner cannot parse
       # schedules no run at all, which reads as "CI has not started yet" rather
       # than as a failure - card 50e74c1d lost two commits' worth of CI to
       # exactly that silence after a rebase welded two steps together.
-      - name: Enforce workflow shape (a malformed workflow runs NOTHING)
+      - id: gate_enforce_workflow_shape_a_malformed_work
+        name: Enforce workflow shape (a malformed workflow runs NOTHING)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-workflow-shape.py
-      - name: Prove the workflow-shape gate itself
+      - id: gate_prove_the_workflow_shape_gate_itself
+        name: Prove the workflow-shape gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-workflow-shape-gate.py
       # E473: the Frontend unit tests run as parallel shards. This is the part of
       # that contract that needs no node: every way a shard plan can lose a test
       # is made red here. The part that needs vitest (the real file list and the
       # real filter selection) is the `check` step of the `frontend` job.
-      - name: Prove the frontend shard assignment gate itself
+      - id: gate_prove_the_frontend_shard_assignment_gat
+        name: Prove the frontend shard assignment gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-frontend-test-shard-gate.py
-      - name: Validate shell scripts
+      - id: gate_validate_shell_scripts
+        name: Validate shell scripts
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: bash -n setup.sh install-stack.sh backend/entrypoint.sh database/backup.sh database/restore.sh scripts/test-deployment-safety.sh scripts/publish-to-github.sh scripts/test-publish-gate.sh scripts/configure-github-repository.sh scripts/test-github-config.sh
       # A drill script that does not parse runs nothing: scripts/mobile-overflow-census.mjs
       # carried raw newlines inside a string literal and was only found by hand.
       # `node --check` parses every scripts/*.mjs without running it, and the
       # step fails closed when the glob matches nothing.
-      - name: Validate node scripts
+      - id: gate_validate_node_scripts
+        name: Validate node scripts
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: |
           set -- scripts/*.mjs
           test -f "$1" || { echo 'no scripts/*.mjs found'; exit 1; }
           for f in "$@"; do node --check "$f" || exit 1; done
           echo "node --check passed for $# scripts"
-      - name: Validate secret-scan preprocessor
+      - id: gate_validate_secret_scan_preprocessor
+        name: Validate secret-scan preprocessor
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/prepare-secret-scan-inputs.py --help >/dev/null
       # Same comparison the publication gate makes, but in under a second and
       # naming the exact paths. The gate below still enforces it; this only
       # moves the most common failure ahead of ~71s of clone-and-scan work.
-      - name: Check publication allowlist matches the tree
+      - id: gate_check_publication_allowlist_matches_the
+        name: Check publication allowlist matches the tree
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-public-allowlist.py
-      - name: Test setup and backup failure boundaries
+      - id: gate_test_setup_and_backup_failure_boundarie
+        name: Test setup and backup failure boundaries
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: scripts/test-deployment-safety.sh
       # E490: setup.sh generates the backend's four key sets once, never
       # changes one, keeps a value supplied another way, and Compose passes
       # them on without changing a deployment that has none. Needs only the
       # docker CLI (`compose config` is client-side), no daemon.
-      - name: Prove a fresh install provisions its key sets
+      - id: gate_prove_a_fresh_install_provisions_its_ke
+        name: Prove a fresh install provisions its key sets
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-first-install.py
-      - name: Prove the fresh-install test itself
+      - id: gate_prove_the_fresh_install_test_itself
+        name: Prove the fresh-install test itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-first-install.py --self-proof
-      - name: Prove install-stack and setup E1124/E1126 contracts
+      - id: gate_prove_install_stack_and_setup_e1124_e11
+        name: Prove install-stack and setup E1124/E1126 contracts
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-install-stack.py
       # A Windows clone (core.autocrlf=true) checked the shell scripts and
       # entrypoints out as CRLF and the stack failed on first start.
       # .gitattributes pins LF; this clones the committed tree the way that
       # user does and reads the bytes, with a negative control and mutants.
-      - name: Keep every file LF in a core.autocrlf=true clone
+      - id: gate_keep_every_file_lf_in_a_core_autocrlf_t
+        name: Keep every file LF in a core.autocrlf=true clone
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-line-endings.py
-      - name: Prove the line-endings gate itself
+      - id: gate_prove_the_line_endings_gate_itself
+        name: Prove the line-endings gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-line-endings.py --self-proof
-      - name: Test publication failure boundaries
+      - id: gate_test_publication_failure_boundaries
+        name: Test publication failure boundaries
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: scripts/test-publish-gate.sh
-      - name: Test GitHub configuration contract
+      - id: gate_test_github_configuration_contract
+        name: Test GitHub configuration contract
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: scripts/test-github-config.sh
-      - name: Enforce public terminology
+      - id: gate_enforce_public_terminology
+        name: Enforce public terminology
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-doc-terminology.py
-      - name: Prove the terminology gate itself (A15.2)
+      - id: gate_prove_the_terminology_gate_itself_a15_2
+        name: Prove the terminology gate itself (A15.2)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-terminology-gate.py
-      - name: Keep semantic and API version truth centralized
+      - id: gate_keep_semantic_and_api_version_truth_cen
+        name: Keep semantic and API version truth centralized
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-version-truth.py
-      - name: Prove the version-truth gate itself
+      - id: gate_prove_the_version_truth_gate_itself
+        name: Prove the version-truth gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-version-truth-gate.py
-      - name: Enforce design tokens (existence + literal-colour ratchet)
+      - id: gate_enforce_design_tokens_existence_literal
+        name: Enforce design tokens (existence + literal-colour ratchet)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-design-tokens.py
-      - name: Prove the design-token gate itself
+      - id: gate_prove_the_design_token_gate_itself
+        name: Prove the design-token gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-design-token-gate.py
-      - name: Enforce the contrast pairing matrix (relay-dark)
+      - id: gate_enforce_the_contrast_pairing_matrix_rel
+        name: Enforce the contrast pairing matrix (relay-dark)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-design-contrast.py --theme relay-dark
-      - name: Enforce the contrast pairing matrix (relay-light)
+      - id: gate_enforce_the_contrast_pairing_matrix_rel_2
+        name: Enforce the contrast pairing matrix (relay-light)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-design-contrast.py --theme relay-light
-      - name: Enforce the contrast pairing matrix (high-contrast)
+      - id: gate_enforce_the_contrast_pairing_matrix_hig
+        name: Enforce the contrast pairing matrix (high-contrast)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-design-contrast.py --theme high-contrast
-      - name: Prove the design-contrast gate itself
+      - id: gate_prove_the_design_contrast_gate_itself
+        name: Prove the design-contrast gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-design-contrast-gate.py
-      - name: Keep one Theme value space across CSS, engine, plugins and schema
+      - id: gate_keep_one_theme_value_space_across_css_e
+        name: Keep one Theme value space across CSS, engine, plugins and schema
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-theme-parity.py
-      - name: Prove the theme-parity gate itself
+      - id: gate_prove_the_theme_parity_gate_itself
+        name: Prove the theme-parity gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-theme-parity-gate.py
-      - name: Pin the theme boot snippet to its recorded CSP hash
+      - id: gate_pin_the_theme_boot_snippet_to_its_recor
+        name: Pin the theme boot snippet to its recorded CSP hash
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-theme-boot-hash.py
-      - name: Prove the theme boot-hash gate itself
+      - id: gate_prove_the_theme_boot_hash_gate_itself
+        name: Prove the theme boot-hash gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-theme-boot-hash-gate.py
-      - name: Keep exceptions out of logs (ratchet)
+      - id: gate_keep_exceptions_out_of_logs_ratchet
+        name: Keep exceptions out of logs (ratchet)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-error-log-hygiene.py
-      - name: Prove the error-log hygiene gate itself
+      - id: gate_prove_the_error_log_hygiene_gate_itself
+        name: Prove the error-log hygiene gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-error-log-hygiene-gate.py
-      - name: Prove the colour-sweep mapping semantics
+      - id: gate_prove_the_colour_sweep_mapping_semantic
+        name: Prove the colour-sweep mapping semantics
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-colour-sweep-map.py
-      - name: Reject cross-stylesheet class collisions
+      - id: gate_reject_cross_stylesheet_class_collision
+        name: Reject cross-stylesheet class collisions
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/audit-css-collisions.py --check
-      - name: Every rendered class must be owned by a stylesheet
+      - id: gate_every_rendered_class_must_be_owned_by_a
+        name: Every rendered class must be owned by a stylesheet
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-rendered-classes.py
-      - name: Prove the rendered-class gate itself
+      - id: gate_prove_the_rendered_class_gate_itself
+        name: Prove the rendered-class gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-rendered-class-gate.py
       # The same question, backwards (card 3da6b116). The gate above keeps a
       # rendered class from losing its rule; this one keeps a stylesheet from
       # carrying rules nothing renders — which is not merely weight, because
       # every measurement taken over that file (spacing counts, contrast
       # counts) then reports on text nobody reads.
-      - name: Every class a guarded stylesheet OWNS must have a renderer
+      - id: gate_every_class_a_guarded_stylesheet_owns_m
+        name: Every class a guarded stylesheet OWNS must have a renderer
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/audit-dead-css.py --check
-      - name: Prove the dead-selector census itself
+      - id: gate_prove_the_dead_selector_census_itself
+        name: Prove the dead-selector census itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-dead-css-audit.py
-      - name: Prove the sweep scripts themselves
+      - id: gate_prove_the_sweep_scripts_themselves
+        name: Prove the sweep scripts themselves
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-sweep-scripts.py
-      - name: Enforce semantic/brand token separation
+      - id: gate_enforce_semantic_brand_token_separation
+        name: Enforce semantic/brand token separation
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-semantic-tokens.py
-      - name: Prove the semantic-token gate itself
+      - id: gate_prove_the_semantic_token_gate_itself
+        name: Prove the semantic-token gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-semantic-token-gate.py
-      - name: Reject emoji in chrome
+      - id: gate_reject_emoji_in_chrome
+        name: Reject emoji in chrome
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-emoji-chrome.py
-      - name: Prove the emoji-chrome gate itself
+      - id: gate_prove_the_emoji_chrome_gate_itself
+        name: Prove the emoji-chrome gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-emoji-chrome-gate.py
       # Card c3cdcf88: the gate scripts and the workflows carry no invisible
       # characters (format and control characters a reviewer cannot see).
-      - name: Reject invisible characters in the gate machinery
+      - id: gate_reject_invisible_characters_in_the_gate
+        name: Reject invisible characters in the gate machinery
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-invisible-characters.py
-      - name: Prove the invisible-character gate itself
+      - id: gate_prove_the_invisible_character_gate_itse
+        name: Prove the invisible-character gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-invisible-characters-gate.py
-      - name: Enforce the type scale and control metrics
+      - id: gate_enforce_the_type_scale_and_control_metr
+        name: Enforce the type scale and control metrics
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-type-scale.py
-      - name: Prove the type-scale gate itself
+      - id: gate_prove_the_type_scale_gate_itself
+        name: Prove the type-scale gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-type-scale-gate.py
-      - name: Check the brand asset set
+      - id: gate_check_the_brand_asset_set
+        name: Check the brand asset set
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-brand-assets.py
-      - name: Prove the brand-asset gate itself
+      - id: gate_prove_the_brand_asset_gate_itself
+        name: Prove the brand-asset gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-brand-asset-gate.py
       # CVE-2026-111497 (Node.js Brotli decoder): every Node image is an exact
       # patched release pinned by digest, never a floating tag.
-      - name: Pin every Node image to a patched release by digest
+      - id: gate_pin_every_node_image_to_a_patched_relea
+        name: Pin every Node image to a patched release by digest
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-node-base-images.py
-      - name: Prove the Node base-image gate itself
+      - id: gate_prove_the_node_base_image_gate_itself
+        name: Prove the Node base-image gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-node-base-image-gate.py
-      - name: Enforce dependency licence policy (F5 N8)
+      - id: gate_enforce_dependency_licence_policy_f5_n8
+        name: Enforce dependency licence policy (F5 N8)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-licenses.py
-      - name: Prove the dependency licence gate itself
+      - id: gate_prove_the_dependency_licence_gate_itsel
+        name: Prove the dependency licence gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-license-gate.py
-      - name: Verify CycloneDX 1.6 SBOMs and source-offer boundary
+      - id: gate_verify_cyclonedx_1_6_sboms_and_source_o
+        name: Verify CycloneDX 1.6 SBOMs and source-offer boundary
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-sbom.py
-      - name: Prove the SBOM and source-offer gate itself
+      - id: gate_prove_the_sbom_and_source_offer_gate_it
+        name: Prove the SBOM and source-offer gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-sbom-gate.py
-      - name: Enforce container npm ci, non-Node digest pins, and OCI labels
+      - id: gate_enforce_container_npm_ci_non_node_diges
+        name: Enforce container npm ci, non-Node digest pins, and OCI labels
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-container-images.py
-      - name: Prove the container packaging gate itself
+      - id: gate_prove_the_container_packaging_gate_itse
+        name: Prove the container packaging gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-container-images-gate.py
-      - name: Reject private deployment residue
+      - id: gate_reject_private_deployment_residue
+        name: Reject private deployment residue
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         env:
           RELAYHALL_RESIDUE_PATTERNS: ${{ secrets.RELAYHALL_RESIDUE_PATTERNS }}
         run: python3 scripts/check-public-residue.py
-      - name: Prove the residue gate's pattern loader
+      - id: gate_prove_the_residue_gate_s_pattern_loader
+        name: Prove the residue gate's pattern loader
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-public-residue-gate.py
-      - name: Check mutation drill anchors (--describe)
+      - id: gate_check_mutation_drill_anchors_describe
+        name: Check mutation drill anchors (--describe)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-drill-anchors.py
-      - name: Prove the drill-anchor gate itself
+      - id: gate_prove_the_drill_anchor_gate_itself
+        name: Prove the drill-anchor gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-drill-anchors-gate.py
-      - name: Check HelpTip documentation articles and anchors
+      - id: gate_check_helptip_documentation_articles_an
+        name: Check HelpTip documentation articles and anchors
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-doc-helptip-anchors.py
-      - name: Prove the HelpTip doc-anchor gate itself
+      - id: gate_prove_the_helptip_doc_anchor_gate_itsel
+        name: Prove the HelpTip doc-anchor gate itself
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-doc-helptip-anchors-gate.py
-      - name: Verify committed connector signature manifests
+      - id: gate_verify_committed_connector_signature_ma
+        name: Verify committed connector signature manifests
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/check-connector-signatures.py
-      - name: Enforce Blueprints example catalogue size budget
+      - id: gate_enforce_blueprints_example_catalogue_si
+        name: Enforce Blueprints example catalogue size budget
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: python3 scripts/test-blueprints-examples-budget.py
-      - name: Validate Compose configuration
+      - id: gate_validate_compose_configuration
+        name: Validate Compose configuration
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_yaml_parser.outcome == 'success' }}
         run: |
           cp .env.example .env
           cp relayhall.config.example.json relayhall.config.json
           docker compose config --quiet
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci.yml --job repository-contract
 
   # Type check and the mocked suite only. Every gate that needs a real
   # PostgreSQL moved to `ci-full.yml`; what is left here is the check that
@@ -351,7 +482,8 @@ jobs:
       run:
         working-directory: backend
     steps:
-      - uses: actions/checkout@v4
+      - id: setup_checkout
+        uses: actions/checkout@v4
         with:
           # The migration-ledger gate resolves a BASELINE commit and fails
           # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
@@ -360,13 +492,17 @@ jobs:
           # warning-and-skip is not a safety control, so the history it needs
           # is fetched instead of the control being softened.
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - id: setup_node
+        uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
           cache-dependency-path: backend/package-lock.json
-      - run: npm ci --no-audit --no-fund
-      - name: Type check the backend
+      - id: setup_install
+        run: npm ci --no-audit --no-fund
+      - id: gate_type_check_backend
+        name: Type check the backend
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_install.outcome == 'success' }}
         run: npx tsc --noEmit
       # `--runInBand` cost about four minutes: 225s against 43s for
       # `--maxWorkers=4` over the same 253 suites and 4,547 tests. Four
@@ -387,7 +523,9 @@ jobs:
       # would drop a whole suite and still look green, so the two passes are
       # required to name exactly the files `--listTests` names before either
       # runs.
-      - name: Mocked backend test suite
+      - id: gate_mocked_backend_test_suite
+        name: Mocked backend test suite
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_install.outcome == 'success' }}
         run: |
           set -euo pipefail
           serial='src/__tests__/kw1KnowledgeFanout.test.ts'
@@ -401,8 +539,16 @@ jobs:
             exit 1
           fi
           echo "split covers $(echo "$all" | wc -l) test files"
-          npx jest --maxWorkers=4 --silent "$parallel"
-          npx jest --runInBand --silent --runTestsByPath "$serial"
+          python3 ../scripts/ci-run-all.py \
+            "npx jest --maxWorkers=4 --silent '$parallel'" \
+            "npx jest --runInBand --silent --runTestsByPath '$serial'"
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci.yml --job backend
 
   # Skipped when nothing under frontend/ changed. A change to `scripts/` or to
   # a workflow counts as "everything changed", so the isolated-source proofs
@@ -419,18 +565,25 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - id: setup_checkout
+        uses: actions/checkout@v4
+      - id: setup_node
+        uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - run: npm ci --no-audit --no-fund
-      - run: npx tsc --noEmit
-      - run: npx vite build
+      - id: setup_install
+        run: npm ci --no-audit --no-fund
+      - id: setup_type_check
+        run: npx tsc --noEmit
+      - id: setup_vite_build
+        run: npx vite build
       # The CSP admits the boot snippet by hash, so the hash has to match what
       # the BUILD emits, not only the source: Vite minifies inline scripts.
-      - name: Pin the BUILT theme boot snippet to the same CSP hash
+      - id: gate_pin_the_built_theme_boot_snippet_to_the
+        name: Pin the BUILT theme boot snippet to the same CSP hash
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_install.outcome == 'success' && steps.setup_type_check.outcome == 'success' && steps.setup_vite_build.outcome == 'success' }}
         run: python3 ../scripts/check-theme-boot-hash.py --html dist/index.html
       # The unit tests do NOT run in this job any more: they run in the
       # `frontend-unit` shards below, in parallel with this job. This step is the
@@ -438,11 +591,17 @@ jobs:
       # run is in exactly one shard, and each shard's filters select exactly its
       # own files. Rule 10 of the shape gate holds the workflow half (the matrix
       # is the declared shard list, no serial `npm run test:unit` step is left).
-      - name: Prove the frontend unit-test shards cover the whole file set
+      - id: gate_prove_the_frontend_unit_test_shards_cov
+        name: Prove the frontend unit-test shards cover the whole file set
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_install.outcome == 'success' && steps.setup_type_check.outcome == 'success' && steps.setup_vite_build.outcome == 'success' }}
         run: python3 ../scripts/frontend-test-shard.py check
-      - name: Accessibility smoke set (axe)
+      - id: gate_accessibility_smoke_set_axe
+        name: Accessibility smoke set (axe)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_install.outcome == 'success' && steps.setup_type_check.outcome == 'success' && steps.setup_vite_build.outcome == 'success' }}
         run: npm run test:a11y
-      - name: Blueprint interview real-red controls in isolated source (7e202fca)
+      - id: gate_blueprint_interview_real_red_controls_i
+        name: Blueprint interview real-red controls in isolated source (7e202fca)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_install.outcome == 'success' && steps.setup_type_check.outcome == 'success' && steps.setup_vite_build.outcome == 'success' }}
         run: python3 ../scripts/blueprints-isolated-proof.py --kind frontend --output /tmp/blueprint-frontend-proof
       # Card 7d38a6e0, round-1 review F4. The Task deadline is an INSTANT and the
       # control that edits it edits a local WALL CLOCK; the two differ exactly
@@ -456,10 +615,21 @@ jobs:
       # where a wall clock names no instant, and a FOLD at 02:30 on 25 October,
       # where it names two. The file asserts the zone has each of them before
       # measuring either.
-      - name: The deadline control across a daylight-saving gap and fold (7d38a6e0)
+      - id: gate_the_deadline_control_across_a_daylight_
+        name: The deadline control across a daylight-saving gap and fold (7d38a6e0)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_install.outcome == 'success' && steps.setup_type_check.outcome == 'success' && steps.setup_vite_build.outcome == 'success' }}
         run: npm run test:unit:tz
-      - name: FEAT-A frontend red proofs (7d38a6e0)
+      - id: gate_feat_a_frontend_red_proofs_7d38a6e0
+        name: FEAT-A frontend red proofs (7d38a6e0)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_install.outcome == 'success' && steps.setup_type_check.outcome == 'success' && steps.setup_vite_build.outcome == 'success' }}
         run: python3 ../scripts/feata-mutation-drill.py --suite frontend
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci.yml --job frontend
 
   # THE FRONTEND UNIT TESTS, CUT INTO PARALLEL SHARDS (owner ruling E473). The
   # serial `npm run test:unit` step was 800 s of the 1250 s Frontend job and
@@ -495,15 +665,27 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - id: setup_checkout
+        uses: actions/checkout@v4
+      - id: setup_node
+        uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - run: npm ci --no-audit --no-fund
-      - name: Frontend unit tests (one shard of the file set)
+      - id: setup_install
+        run: npm ci --no-audit --no-fund
+      - id: gate_frontend_unit_shard
+        name: Frontend unit tests (one shard of the file set)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.setup_install.outcome == 'success' }}
         run: python3 ../scripts/frontend-test-shard.py run --shard ${{ matrix.shard }}/3
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci.yml --job frontend-unit
 
   # Skipped when nothing under cli/ changed, on the same terms.
   cli:
@@ -518,18 +700,34 @@ jobs:
       run:
         working-directory: cli
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - id: setup_checkout
+        uses: actions/checkout@v4
+      - id: setup_python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install pytest
-      - run: python -m pytest -q
-      - name: Reproducible Windows x64 connector bundle build (LC-L0)
+      - id: setup_pip
+        run: python -m pip install pytest
+      - id: gate_cli_pytest
+        run: python -m pytest -q
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_python.outcome == 'success' && steps.setup_pip.outcome == 'success' }}
+      - id: gate_connector_bundle
+        name: Reproducible Windows x64 connector bundle build (LC-L0)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_python.outcome == 'success' && steps.setup_pip.outcome == 'success' }}
         run: |
           python3 ../scripts/build-connector-bundle.py \
             --verify-reproducible \
             --cache-dir /tmp/connector-bundle-cache \
             --out-dir /tmp/connector-bundle-out \
             --store-dir /tmp/connector-bundle-store
-      - name: Blueprint CLI real-red controls in isolated source (7e202fca)
+      - id: gate_blueprints_cli
+        name: Blueprint CLI real-red controls in isolated source (7e202fca)
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' && steps.setup_python.outcome == 'success' && steps.setup_pip.outcome == 'success' }}
         run: python3 ../scripts/blueprints-isolated-proof.py --kind transport --output /tmp/blueprint-cli-proof D26-four-registrations CLI-retry-key CLI-confirmation-bypass CLI-pattern-bypass
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci.yml --job cli

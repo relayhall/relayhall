@@ -105,6 +105,14 @@ CONTROLS = [
      "return `(now() < '2000-01-01'::timestamptz AND (SELECT count(*) FROM principals m5a, generate_series(1, 5000) m5g) >= 0)"
      ' OR ${taskId} IN (SELECT va_x.bound_task_id FROM principals va_x',
      {LIST}, 1),
+    ('a point predicate crosses jit_above_cost even on the fresh fixture', REPOSITORY,
+     'WHERE ${resource.id} = ANY($1::uuid[])',
+     "WHERE (${resource.id} = ANY($1::uuid[]) AND (now() > '2000-01-01'::timestamptz OR (now() < '2000-01-01'::timestamptz AND (SELECT count(*) FROM principals pj_a, generate_series(1, 10000) pj_g) >= 0)))",
+     {UNDER_JIT, NO_JIT, LINEAR}, 3),
+    ('the fixture size check catches a shrunk board step', 'backend/' + SUITE,
+     'tasks: 3400',
+     'tasks: 500',
+     {SIZED}, 1),
 ]
 # Tests a control may ALSO redden, admitted only when its own receipt shows a point estimate at or over
 # jit_above_cost (every one of these then fails by its own definition): never a tolerance, an observation.

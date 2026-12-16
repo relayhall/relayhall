@@ -190,6 +190,7 @@ function aggregateOverflowStats(overflowEntries: GraphNodeEntry[]): {
   internal: InternalRollup;
 } {
   let active = 0;
+  let review = 0;
   let completed = 0;
   let archived = 0;
   let stuck = 0;
@@ -199,6 +200,7 @@ function aggregateOverflowStats(overflowEntries: GraphNodeEntry[]): {
     if (st === 'archived') archived += 1;
     else if (st === 'completed' || st === 'done') completed += 1;
     else if (st === 'blocked' || st === 'stuck' || st === 'disabled') stuck += 1;
+    else if (st === 'review' || st === 'in-review') review += 1;
     else if (st === 'todo' || st === 'up-next' || st === 'ideas') upNext += 1;
     else active += 1;
   }
@@ -211,7 +213,9 @@ function aggregateOverflowStats(overflowEntries: GraphNodeEntry[]): {
       taskCount: total,
       completed,
       archived,
-      inFlight: active,
+      inFlight: active + review,
+      inProgress: active,
+      inReview: review,
       stuck,
       upNext,
       progress: total > 0 ? (completed + archived) / total : 0,

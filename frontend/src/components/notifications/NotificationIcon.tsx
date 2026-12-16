@@ -17,6 +17,8 @@ export const ActionIcon: React.FC<{ kind: ActionGroupKind }> = ({ kind }) => {
   if (kind === 'stuck') return <AlertTriangle size={16} />;
   if (kind === 'skill') return <BookOpen size={16} />;
   if (kind === 'adjust') return <SlidersHorizontal size={16} />;
+  if (kind === 'credential_expiry') return <KeyRound size={16} />;
+  if (kind === 'connector_stale') return <AlertTriangle size={16} />;
   return <ListTodo size={16} />;
 };
 

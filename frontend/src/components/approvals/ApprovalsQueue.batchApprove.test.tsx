@@ -12,7 +12,8 @@
  *      3) Skip -> untouched.
  */
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { useCallback } from 'react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -22,6 +23,7 @@ vi.setConfig({ testTimeout: 30_000 });
 const fetchCalls: Array<{ url: string; options?: RequestInit }> = [];
 let hubItems: unknown[] = [];
 const decideReplies = new Map<string, { status: number; body: unknown }>();
+let holdSkipNotification: ((publish: () => void) => void) | undefined;
 vi.mock('../../utils/auth', () => ({
   authenticatedFetch: vi.fn(async (url: string, options?: RequestInit) => {
     fetchCalls.push({ url, options });
@@ -59,8 +61,23 @@ vi.mock('./approvals', async (original) => {
   const actual = await original<typeof import('./approvals')>();
   return { ...actual, pendingApprovals: { refresh: vi.fn() } };
 });
+vi.mock('./UnifiedApprovalReviewCard', async (original) => {
+  const actual = await original<typeof import('./UnifiedApprovalReviewCard')>();
+  return {
+    ...actual,
+    UnifiedApprovalReviewCard: ({ onBatchStateChange, ...props }: UnifiedApprovalReviewCardProps) => {
+      const notify = useCallback<NonNullable<typeof onBatchStateChange>>((approvalId, state) => {
+        const publish = () => onBatchStateChange?.(approvalId, state);
+        if (holdSkipNotification && state.action === 'skip') holdSkipNotification(publish);
+        else publish();
+      }, [onBatchStateChange]);
+      return <actual.UnifiedApprovalReviewCard {...props} onBatchStateChange={holdSkipNotification ? notify : onBatchStateChange} />;
+    },
+  };
+});
 
 import { ApprovalsQueue } from './ApprovalsQueue';
+import type { UnifiedApprovalReviewCardProps } from './UnifiedApprovalReviewCard';
 import { ApprovalsBatchReviewPage } from '../../pages/ApprovalsBatchReviewPage';
 import { manifestHash } from '../../utils/approvalBatch';
 
@@ -99,7 +116,7 @@ beforeEach(() => {
   decideReplies.clear();
   hubItems = Array.from({ length: 11 }, (_, i) => changeItem(i + 1));
 });
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); holdSkipNotification = undefined; vi.clearAllMocks(); });
 
 describe('the hub selection bar (5.5)', () => {
   test('selects all decidable items (L, B, and H up to 10), excludes verification, and routes Approve/Deny selected', async () => {
@@ -169,6 +186,37 @@ describe('the unified batch review page', () => {
     render(<ApprovalsBatchReviewPage />);
   }
 
+  function waitForFourDecisions() {
+    return waitFor(() => {
+      const confirm = screen.getByRole('button', { name: /^Confirm 4 decisions$/ });
+      expect(confirm).toBeEnabled();
+      return confirm;
+    });
+  }
+
+  test('waits for the exact decision count after the selected Skip reaches the parent', async () => {
+    let publishSkip: (() => void) | undefined;
+    holdSkipNotification = (publish) => { publishSkip = publish; };
+    hubItems = Array.from({ length: 5 }, (_, i) => changeItem(i + 1));
+    openReview(hubItems.map((_, index) => id(index + 1)));
+    const fourth = await screen.findByRole('group', { name: 'Decision for filer-4' });
+    await userEvent.click(within(fourth).getByRole('button', { name: 'Deny' }));
+    expect(await screen.findByRole('button', { name: 'Confirm 5 decisions' })).toBeEnabled();
+    const fifth = await screen.findByRole('group', { name: 'Decision for filer-5' });
+    const skip = within(fifth).getByRole('button', { name: 'Skip' });
+    await userEvent.click(skip);
+    await waitFor(() => expect(publishSkip).toBeTypeOf('function'));
+    expect(skip).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Confirm 5 decisions' })).toBeEnabled();
+    await expect(waitForFourDecisions()).rejects.toThrow(/Confirm 4 decisions/);
+
+    const settled = waitForFourDecisions();
+    await act(async () => { publishSkip?.(); });
+    expect(await settled).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'Confirm 5 decisions' })).not.toBeInTheDocument();
+    expect(fetchCalls.some(({ options }) => options?.method === 'POST')).toBe(false);
+  });
+
   test('shows unified cards with red lines, partitions batch Approve vs H-class vs Deny vs Skip cleanly', async () => {
     hubItems = [
       changeItem(1),
@@ -196,7 +244,8 @@ describe('the unified batch review page', () => {
     await userEvent.type(within(cards[3]).getByLabelText(/Denial reason/), 'out of scope');
     await userEvent.click(within(cards[4]).getByRole('button', { name: 'Skip' }));
 
-    await userEvent.click(screen.getByRole('button', { name: 'Confirm 4 decisions' }));
+    // The card publishes Skip to the page after its local state changes.
+    await userEvent.click(await waitForFourDecisions());
 
     // 1. Batch sign-in covers ONLY items 1 and 2
     await userEvent.type(await screen.findByLabelText('Password'), 'hunter2');

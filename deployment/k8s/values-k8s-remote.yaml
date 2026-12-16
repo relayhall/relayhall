@@ -45,7 +45,16 @@ affinity:
 
 relaybrainRemote:
   enabled: true
+  manageManifests: true
+  replicas: 2
   port: 8765
   podSelectorLabels:
     app.kubernetes.io/name: relaybrain-api
   egressCidrs: []
+  s3:
+    verifyRdStrict: true
+  clock:
+    provider: k8s-remote-pg
+    maxRttMs: 25
+  governorState: postgres
+  leaderLeaseMode: pg-advisory-lock

@@ -2365,9 +2365,145 @@ describe('GET /principals pages after the visibility filter, and its total count
   it.each([
     ['status=bogus', 'status'],
     ['sort=secret', 'sort'],
+    ['sortBy=secret', 'sortBy'],
+    ['sortDir=sideways', 'sortDir'],
     [`q=${'a'.repeat(201)}`, 'q'],
   ])('GET /principals?%s refuses invalid query naming %s', async (query, field) => {
     const answer = await call(SESSION_USER, 'GET', `/principals?${query}`);
     expect([answer.status, answer.json?.code, answer.json?.details?.field]).toEqual([400, 'INVALID_QUERY_VALUE', field]);
+  });
+
+  it('populates human lastSeenAt retroactively from auth_sessions and on login/activity, and cursor-pages role/harness/status/last-seen asc & desc', async () => {
+    const { loginSessionService } = require('../services/LoginSessionService') as typeof import('../services/LoginSessionService');
+    const { principalService } = require('../services/PrincipalService') as typeof import('../services/PrincipalService');
+    const { presenceWriter } = require('../db/boundedPresenceWrites') as typeof import('../db/boundedPresenceWrites');
+
+    const suffix = tag();
+    const createdIds: string[] = [];
+    const createdHandles: string[] = [];
+    try {
+      const specs = [
+        { handle: `w12_a_${suffix}`, role: 'user', harness: 'openclaw', status: 'active', seenSql: null, histHoursAgo: 5 },
+        { handle: `w12_b_${suffix}`, role: 'admin', harness: null, status: 'active', seenSql: "now() - interval '1 hour'", histHoursAgo: null },
+        { handle: `w12_c_${suffix}`, role: 'operator', harness: 'hermes', status: 'active', seenSql: null, histHoursAgo: null },
+        { handle: `w12_d_${suffix}`, role: 'admin', harness: 'hermes', status: 'disabled', seenSql: "now() - interval '3 hours'", histHoursAgo: null },
+        { handle: `w12_e_${suffix}`, role: null, harness: null, status: 'disabled', seenSql: null, histHoursAgo: 10 },
+      ];
+      for (const spec of specs) {
+        const inserted = await pool.query(
+          `INSERT INTO principals (kind, handle, display_name, status, role, harness, last_seen_at)
+           VALUES ('human', $1, $2, $3, $4, $5, ${spec.seenSql ?? 'NULL'})
+           RETURNING id`,
+          [spec.handle, spec.handle, spec.status, spec.role, spec.harness],
+        );
+        const pid = String(inserted.rows[0].id);
+        createdIds.push(pid);
+        createdHandles.push(spec.handle);
+        if (spec.histHoursAgo !== null) {
+          await pool.query(
+            `INSERT INTO auth_sessions (principal_id, token_hash, last_seen_at, expires_at, revoked_at)
+             VALUES ($1, $2, now() - ($3 || ' hours')::interval, now() + interval '1 day', now() - interval '1 hour')`,
+            [pid, crypto.createHash('sha256').update(`hist-${pid}-${suffix}`).digest('hex'), String(spec.histHoursAgo)],
+          );
+        }
+      }
+
+      const [histId, , liveId] = createdIds;
+      principalService.clearCacheForTests();
+
+      // 1. Retroactive auth_sessions.last_seen_at populates lastSeenAt even when principals.last_seen_at is NULL
+      const histPrincipal = await principalService.getPrincipalByIdStrict(histId);
+      expect(histPrincipal?.lastSeenAt).not.toBeNull();
+      const histResolved = await principalService.resolveHandle(createdHandles[0]);
+      expect(histResolved.principal?.lastSeenAt).toBe(histPrincipal?.lastSeenAt);
+
+      const qEnc = encodeURIComponent(suffix);
+      const listCheck = await call(SESSION_USER, 'GET', `/principals?kind=human&q=${qEnc}&sort=last-seen&sortDir=desc&limit=20`);
+      expect(listCheck.status).toBe(200);
+      const histApiRow = (listCheck.json.principals as any[]).find((p) => String(p.id) === histId);
+      expect(histApiRow?.lastSeenAt).toBeTruthy();
+
+      const waitForPrincipalSeen = async (pid: string): Promise<unknown> => {
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          const check = await pool.query('SELECT last_seen_at FROM principals WHERE id = $1', [pid]);
+          if (check.rows[0]?.last_seen_at) return check.rows[0].last_seen_at;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        return null;
+      };
+
+      // 2. Mint + cookie-authenticated request triggers mint & touch -> bumps principals.last_seen_at in PostgreSQL
+      presenceWriter.reset();
+      const minted = await loginSessionService.mint({ principalId: liveId });
+      expect(await waitForPrincipalSeen(liveId)).not.toBeNull();
+
+      await pool.query('UPDATE principals SET last_seen_at = NULL WHERE id = $1', [liveId]);
+      presenceWriter.reset();
+      principalService.clearCacheForTests();
+      const cookieRes = await call({ label: 'cookie-human', principalId: liveId, headers: { Cookie: `${SESSION_COOKIE_NAME}=${minted.token}` } }, 'GET', '/principals/me');
+      expect(cookieRes.status).toBe(200);
+      expect(await waitForPrincipalSeen(liveId)).not.toBeNull();
+
+      // Reset liveId last_seen_at back to NULL so null-last ordering assertions are exact
+      await pool.query('DELETE FROM auth_sessions WHERE principal_id = $1', [liveId]);
+      await pool.query('UPDATE principals SET last_seen_at = NULL WHERE id = $1', [liveId]);
+      principalService.clearCacheForTests();
+
+      // 3. Cursor-walk sort/sortBy + sortDir combinations and verify exact ordering & zero skips/dupes
+      const modes: Array<{ query: string; expectOrder: string[]; expectDir: 'asc' | 'desc' }> = [
+        {
+          query: `kind=human&q=${qEnc}&sort=handle&sortDir=desc&`,
+          expectOrder: [`w12_c_${suffix}`, `w12_b_${suffix}`, `w12_a_${suffix}`, `w12_e_${suffix}`, `w12_d_${suffix}`],
+          expectDir: 'desc',
+        },
+        {
+          query: `kind=human&q=${qEnc}&sortBy=role&sortDir=asc&`,
+          expectOrder: [`w12_b_${suffix}`, `w12_c_${suffix}`, `w12_a_${suffix}`, `w12_d_${suffix}`, `w12_e_${suffix}`],
+          expectDir: 'asc',
+        },
+        {
+          query: `kind=human&q=${qEnc}&sortBy=role&sortDir=desc&`,
+          expectOrder: [`w12_a_${suffix}`, `w12_c_${suffix}`, `w12_b_${suffix}`, `w12_d_${suffix}`, `w12_e_${suffix}`],
+          expectDir: 'desc',
+        },
+        {
+          query: `kind=human&q=${qEnc}&sortBy=harness&sortDir=asc&`,
+          expectOrder: [`w12_c_${suffix}`, `w12_a_${suffix}`, `w12_b_${suffix}`, `w12_d_${suffix}`, `w12_e_${suffix}`],
+          expectDir: 'asc',
+        },
+        {
+          query: `kind=human&q=${qEnc}&sortBy=harness&sortDir=desc&`,
+          expectOrder: [`w12_a_${suffix}`, `w12_c_${suffix}`, `w12_b_${suffix}`, `w12_d_${suffix}`, `w12_e_${suffix}`],
+          expectDir: 'desc',
+        },
+        {
+          query: `kind=human&q=${qEnc}&sortBy=status&sortDir=desc&`,
+          expectOrder: [`w12_a_${suffix}`, `w12_b_${suffix}`, `w12_c_${suffix}`, `w12_d_${suffix}`, `w12_e_${suffix}`],
+          expectDir: 'desc',
+        },
+        {
+          query: `kind=human&q=${qEnc}&sortBy=last-seen&sortDir=desc&`,
+          expectOrder: [`w12_b_${suffix}`, `w12_a_${suffix}`, `w12_c_${suffix}`, `w12_d_${suffix}`, `w12_e_${suffix}`],
+          expectDir: 'desc',
+        },
+        {
+          query: `kind=human&q=${qEnc}&sortBy=last-seen&sortDir=asc&`,
+          expectOrder: [`w12_a_${suffix}`, `w12_b_${suffix}`, `w12_c_${suffix}`, `w12_e_${suffix}`, `w12_d_${suffix}`],
+          expectDir: 'asc',
+        },
+      ];
+
+      for (const m of modes) {
+        const walked = await walk(SESSION_USER, m.query, 2, 'cursor');
+        expect(walked.pages.every((pg: any) => pg.sortDir === m.expectDir)).toBe(true);
+        const handles = walked.ids.map((id) => createdHandles[createdIds.indexOf(id)]);
+        expect({ query: m.query, handles }).toEqual({ query: m.query, handles: m.expectOrder });
+      }
+    } finally {
+      if (createdIds.length > 0) {
+        await pool.query('DELETE FROM auth_sessions WHERE principal_id = ANY($1::uuid[])', [createdIds]);
+        await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [createdIds]);
+      }
+    }
   });
 });

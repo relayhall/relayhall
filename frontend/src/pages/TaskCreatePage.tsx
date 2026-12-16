@@ -15,7 +15,6 @@ import {
   type TaskFormValue,
 } from '../components/tasks/TaskForm';
 import { useTaskFormOptions } from '../hooks/useTaskFormOptions';
-import { TaskCreateRoleProfiles } from '../components/tasks/TaskCreateRoleProfiles';
 import { createRoleProfilesPayload, type RoleProfileDrafts } from '../components/tasks/roleProfiles';
 import { createdParkedForAdjustment } from '../components/tasks/RoleNeedsAdjustmentNotice';
 import './TaskDetailPage.css';
@@ -72,6 +71,8 @@ export function TaskCreatePage() {
     } as TaskExecutionProfile;
   });
   const [executionWarrantId, setExecutionWarrantId] = useState<string | null>(null);
+  const [shepherdWarrantId, setShepherdWarrantId] = useState<string | null>(null);
+  const [verifierWarrantId, setVerifierWarrantId] = useState<string | null>(null);
   const [shepherdPrincipalId, setShepherdPrincipalId] = useState<string | null>(null);
   const [intendedAssigneePrincipalId, setIntendedAssigneePrincipalId] = useState<string | null>(null);
   const [maxRunRetries, setMaxRunRetries] = useState<number | undefined>(undefined);
@@ -92,7 +93,8 @@ export function TaskCreatePage() {
   const formSnapshot = JSON.stringify({
     title, description, definitionOfDone, constraints, statusChoice, priority,
     projectName, phaseChoice, tags, personalityId, model, thinking,
-    executionProfile, verifierPrincipalId, verificationNone, roleProfileDrafts, subtasks, links, blockedReason,
+    executionProfile, executionWarrantId, shepherdWarrantId, verifierWarrantId,
+    verifierPrincipalId, verificationNone, roleProfileDrafts, subtasks, links, blockedReason,
     dueAt,
     newSubtask, newLinkTitle, newLinkUrl,
   });
@@ -181,6 +183,9 @@ export function TaskCreatePage() {
     thinking,
     executionProfile,
     executionWarrantId,
+    shepherdWarrantId,
+    verifierWarrantId,
+    roleProfiles: roleProfileDrafts,
     shepherdPrincipalId,
     intendedAssigneePrincipalId,
     maxRunRetries,
@@ -209,6 +214,8 @@ export function TaskCreatePage() {
       setPhaseChoice(null);
       setVerifierPrincipalId(null);
       setExecutionWarrantId(null);
+      setShepherdWarrantId(null);
+      setVerifierWarrantId(null);
     } else if (next.phaseId !== phaseId) {
       setPhaseChoice(next.phaseId);
     }
@@ -222,6 +229,9 @@ export function TaskCreatePage() {
     setThinking(next.thinking);
     setExecutionProfile(next.executionProfile);
     setExecutionWarrantId(next.executionWarrantId);
+    setShepherdWarrantId(next.shepherdWarrantId ?? null);
+    setVerifierWarrantId(next.verifierWarrantId ?? null);
+    if (next.roleProfiles) setRoleProfileDrafts(next.roleProfiles);
     setShepherdPrincipalId(next.shepherdPrincipalId ?? null);
     setIntendedAssigneePrincipalId(next.intendedAssigneePrincipalId ?? null);
     setMaxRunRetries(next.maxRunRetries);
@@ -264,9 +274,11 @@ export function TaskCreatePage() {
       ...(executionProfile ? { executionProfile } : {}),
       ...(executionProfile?.serviceId && executionWarrantId ? { executionWarrantId } : {}),
       ...(shepherdPrincipalId ? { shepherdPrincipalId } : {}),
+      ...(shepherdPrincipalId && shepherdWarrantId ? { shepherdWarrantId } : {}),
       ...(intendedAssigneePrincipalId ? { intendedAssigneePrincipalId } : {}),
       ...(maxRunRetries !== undefined ? { maxRunRetries } : {}),
       ...(verifierPrincipalId ? { verifierPrincipalId } : {}),
+      ...(verifierPrincipalId && verifierWarrantId ? { verifierWarrantId } : {}),
       ...(verificationNone ? { verificationNone: true } : {}),
       ...(roleProfiles ? { roleProfiles } : {}),
       definitionOfDone: parseMultilineList(definitionOfDone),
@@ -325,28 +337,6 @@ export function TaskCreatePage() {
     navigate('/tasks');
   };
 
-  const principalLabel = (id: string | null) => {
-    if (!id) return null;
-    const found = formOptions.principals.find(p => p.id === id);
-    if (!found) return id;
-    return found.displayName ? `${found.displayName} (@${found.handle})` : `@${found.handle}`;
-  };
-  const roleWhoLabels = {
-    implementer: matchedConnector?.name ?? executionProfile?.serviceId ?? principalLabel(intendedAssigneePrincipalId) ?? 'Anyone who may take it',
-    shepherd: principalLabel(shepherdPrincipalId) ?? 'Inherited / unassigned',
-    verifier: verificationNone ? 'No verification' : (principalLabel(verifierPrincipalId) ?? 'Inherited / unassigned'),
-  };
-  const roleConnectorFlags = {
-    implementer: Boolean(executionProfile?.serviceId),
-    shepherd: Boolean(roleProfileDrafts.shepherd?.execution?.serviceId || (shepherdPrincipalId && formOptions.principals.find(p => p.id === shepherdPrincipalId)?.kind === 'service')),
-    verifier: !verificationNone && Boolean(roleProfileDrafts.verifier?.execution?.serviceId || (verifierPrincipalId && formOptions.principals.find(p => p.id === verifierPrincipalId)?.kind === 'service')),
-  };
-  const personHeldRoles = {
-    implementer: Boolean(!executionProfile?.serviceId && intendedAssigneePrincipalId),
-    shepherd: Boolean(!roleProfileDrafts.shepherd?.execution?.serviceId && shepherdPrincipalId && formOptions.principals.find(p => p.id === shepherdPrincipalId)?.kind === 'human'),
-    verifier: Boolean(!verificationNone && !roleProfileDrafts.verifier?.execution?.serviceId && verifierPrincipalId && formOptions.principals.find(p => p.id === verifierPrincipalId)?.kind === 'human'),
-  };
-
   return (
     <div className="task-detail-page task-create-page">
       <TaskForm
@@ -357,20 +347,6 @@ export function TaskCreatePage() {
         dueRefusal={dueRefusal}
         formError={error}
         titleRef={titleRef}
-        railExtras={{
-          'role-execution': (
-            <TaskCreateRoleProfiles
-              value={roleProfileDrafts}
-              onChange={setRoleProfileDrafts}
-              personalities={formOptions.personalities ?? []}
-              assigneeHasConnector={Boolean(executionProfile?.serviceId)}
-              whoLabels={roleWhoLabels}
-              roleHasConnector={roleConnectorFlags}
-              personHeldRoles={personHeldRoles}
-              disabled={saving}
-            />
-          ),
-        }}
         backLink={<Link className="task-detail-back" to="/tasks"><ChevronLeft size={16} aria-hidden="true" /> Tasks</Link>}
         headerActions={(
           <>

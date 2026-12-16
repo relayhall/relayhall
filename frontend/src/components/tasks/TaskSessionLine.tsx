@@ -19,8 +19,15 @@ export function formatTokenSpend(tokens: number): string {
  * names are the ingest grammar's slugs, rendered as text only.
  */
 export function sessionProducts(activity: TaskSessionActivity): string[] {
-  const activeWrites = activity.sessions.filter(session => session.state === 'active' && session.linkSource === 'mcp_write');
-  const live = activeWrites.length > 0 ? activeWrites : activity.sessions.filter(session => session.state === 'active');
+  const activeWrites = activity.sessions.filter(
+    session => session.state === 'active' && session.linkSource === 'mcp_write' && session.isFocusedTask !== false,
+  );
+  const focusedLive = activity.sessions.filter(session => session.state === 'active' && session.isFocusedTask !== false);
+  const live = activeWrites.length > 0
+    ? activeWrites
+    : focusedLive.length > 0
+      ? focusedLive
+      : activity.sessions.filter(session => session.state === 'active');
   const from = live.length > 0 ? live : activity.sessions;
   return [...new Set(from.map(session => session.sourceProduct))];
 }
@@ -55,6 +62,12 @@ export function sessionActivityWords(activity: TaskSessionActivity, now = Date.n
     return { tone: 'active', sentence: [`${workActive} active`, products, tokens].filter(Boolean).join(' · ') };
   }
   if (activity.activeCount > 0) {
+    const activeSessions = activity.sessions.filter(session => session.state === 'active');
+    const focusedActive = activeSessions.filter(session => session.isFocusedTask !== false);
+    if (activeSessions.length > 0 && focusedActive.length === 0) {
+      const elsewhereText = `Active elsewhere (${activeSessions.length} session${activeSessions.length === 1 ? '' : 's'} — paused on this Task)`;
+      return { tone: 'quiet', sentence: [elsewhereText, products, tokens].filter(Boolean).join(' · ') };
+    }
     const refText = `Referenced by ${activity.activeCount} session${activity.activeCount === 1 ? '' : 's'} (read/reported — no task write)`;
     return { tone: 'quiet', sentence: [refText, products, tokens].filter(Boolean).join(' · ') };
   }

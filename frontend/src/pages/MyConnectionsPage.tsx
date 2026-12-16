@@ -25,8 +25,10 @@ import { CliHandoffRequesterControl } from '../components/connections/CliHandoff
 import { AffectedAssignmentsPanel } from '../components/connections/AffectedAssignmentsPanel';
 import { DescriptorOptionsHistoryPanel } from '../components/connections/DescriptorOptionsHistoryPanel';
 import { InvokerDisclosurePanel } from '../components/connections/InvokerDisclosurePanel';
+import { ConnectorHealthNotice } from '../components/connections/ConnectorHealthNotice';
 import { PairComputerPanel } from '../components/connections/PairComputerPanel';
 import { ConnectionSetupPane } from '../components/connections/PairingSetupPane';
+import { DeviceBindingPanel } from '../components/connections/DeviceBindingPanel';
 import {
   Connection, ConnectionCredential, ConnectionObjectCap, ConnectionTransport,
   REGENERATE_ADMIN_ONLY, isOauthConnection, kindLabelForConnection, lostCredentialRecovery,
@@ -399,6 +401,45 @@ export function isFoldedConnection(connection: Connection): boolean {
   return FOLDED_ROW_STATES.has(rowStateOf(connection));
 }
 
+const CREDENTIAL_EXPIRY_WARN_MS = 168 * 3_600_000;
+const CREDENTIAL_EXPIRED_GRACE_MS = 30 * 86_400_000;
+
+export function connectionCredentialExpiryAlert(
+  connection: Connection,
+  now: number = Date.now(),
+): { state: 'expiring' | 'expired'; expiresAt: string } | null {
+  if (connection.status !== 'active' || connection.service.status === 'retired') return null;
+  const checkPrincipals: Array<{ status: string; terminatedAt?: string | null; credentials: ConnectionCredential[] }> = [
+    { status: connection.status, terminatedAt: null, credentials: connection.credentials },
+    ...connection.agents.map((a) => ({ status: a.status, terminatedAt: a.terminatedAt, credentials: a.credentials })),
+  ];
+  let earliest: { state: 'expiring' | 'expired'; expiresAt: string; atMs: number } | null = null;
+  for (const principal of checkPrincipals) {
+    if (principal.status !== 'active' || principal.terminatedAt) continue;
+    const active = principal.credentials.filter((c) => !c.revokedAt && !c.graceUntil && c.state !== 'revoked' && c.state !== 'replaced');
+    for (const cred of active) {
+      if (!cred.expiresAt) continue;
+      const expMs = Date.parse(cred.expiresAt);
+      if (Number.isNaN(expMs)) continue;
+      const inExpiringWindow = expMs > now && expMs <= now + CREDENTIAL_EXPIRY_WARN_MS;
+      const inExpiredWindow = expMs <= now && expMs >= now - CREDENTIAL_EXPIRED_GRACE_MS;
+      if (!inExpiringWindow && !inExpiredWindow) continue;
+      const hasReplacement = active.some((other) => {
+        if (other.id === cred.id || other.transport !== cred.transport) return false;
+        if (!other.expiresAt) return true;
+        const otherMs = Date.parse(other.expiresAt);
+        return !Number.isNaN(otherMs) && otherMs > now + CREDENTIAL_EXPIRY_WARN_MS;
+      });
+      if (hasReplacement) continue;
+      const state: 'expiring' | 'expired' = inExpiredWindow ? 'expired' : 'expiring';
+      if (!earliest || (state === 'expired' && earliest.state !== 'expired') || (state === earliest.state && expMs < earliest.atMs)) {
+        earliest = { state, expiresAt: cred.expiresAt, atMs: expMs };
+      }
+    }
+  }
+  return earliest ? { state: earliest.state, expiresAt: earliest.expiresAt } : null;
+}
+
 export const MyConnectionsPage: React.FC = () => {
   const { me, scopes, delegableScopes, loading: principalLoading } = useMyPrincipal();
   const { connections, instructions, mayLoosenCredentialTransport, loading, unavailable, failed, reload } = useMyConnections();
@@ -417,6 +458,10 @@ export const MyConnectionsPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const affectedParam = searchParams.get('affected');
   const affected = affectedParam && /^[0-9A-Za-z._-]{1,128}$/.test(affectedParam) ? affectedParam.toLowerCase() : null;
+  const connectorParam = searchParams.get('connector');
+  const focusedConnectorId = connectorParam && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(connectorParam)
+    ? connectorParam.toLowerCase()
+    : null;
 
   const isRoot = Array.isArray(scopes) && scopes.includes('root');
 
@@ -476,6 +521,7 @@ export const MyConnectionsPage: React.FC = () => {
           </button>
         </div>
       )}
+      <ConnectorHealthNotice variant="connections" connections={connections} onRefresh={reload} />
       {failed && (
         <div className="conn-error" role="alert">
           Could not read your connections.{' '}
@@ -521,6 +567,7 @@ export const MyConnectionsPage: React.FC = () => {
             mayLoosenCredentialTransport={mayLoosenCredentialTransport}
             accountId={me?.id ?? null}
             initialAffected={affected !== null && connection.service.id.toLowerCase() === affected}
+            initialAlertFocus={focusedConnectorId !== null && connection.principalId.toLowerCase() === focusedConnectorId}
             onChanged={reload}
             surface={(kind, message) => {
               setToastSeq((seq) => seq + 1);
@@ -629,11 +676,13 @@ const ConnectionRow: React.FC<{
   accountId: string | null;
   /** Card e8abb985 OL-3: open this row's Affected assignments on arrival (`?affected=`). */
   initialAffected?: boolean;
+  /** F6 Alerts (card 125fbef7): open this row's Advanced alert settings on arrival (`?connector=`). */
+  initialAlertFocus?: boolean;
   onChanged: () => void;
   surface: (kind: 'notice' | 'error', message: string) => void;
-}> = ({ connection, instructions, isRoot, accountScopes, delegableScopes, mayLoosenCredentialTransport, accountId, initialAffected = false, onChanged, surface }) => {
+}> = ({ connection, instructions, isRoot, accountScopes, delegableScopes, mayLoosenCredentialTransport, accountId, initialAffected = false, initialAlertFocus = false, onChanged, surface }) => {
   const [open, setOpen] = useState<'none' | 'setup' | 'advanced' | 'pair'>(() => (
-    initialAffected ? 'advanced' : 'none'
+    initialAffected || initialAlertFocus ? 'advanced' : 'none'
   ));
   const [objectCapOpen, setObjectCapOpen] = useState(false);
   const [affectedOpen, setAffectedOpen] = useState(initialAffected);
@@ -1182,6 +1231,8 @@ const ConnectionRow: React.FC<{
     }
   };
 
+  const expiryAlert = connectionCredentialExpiryAlert(connection);
+
   return (
     <li className="conn-item">
       <div className="conn-item-row">
@@ -1219,10 +1270,49 @@ const ConnectionRow: React.FC<{
                 : 'Device: OS hostname hidden'}
             </span>
           )}
+          {connection.verifiedDevice && (
+            <span className="conn-item-cap conn-status conn-status--none" data-testid={`conn-verified-pill-${connection.principalId}`}>
+              Verified: {connection.verifiedDevice.bindingState} · {connection.verifiedDevice.availability} · {connection.verifiedDevice.launchReadiness}
+            </span>
+          )}
+          {expiryAlert && (
+            <span
+              className={`conn-item-cap conn-status ${expiryAlert.state === 'expired' ? 'conn-status--revoked' : 'conn-status--graced'}`}
+              data-testid={`conn-expiry-pill-${connection.principalId}`}
+            >
+              {expiryAlert.state === 'expired' ? 'Credential expired' : 'Credential expiring soon'}
+            </span>
+          )}
+          {connection.staleTelemetry?.state === 'stale' && !connection.staleAlertMuted && (
+            <span
+              className="conn-item-cap conn-status conn-status--graced"
+              data-testid={`conn-stale-pill-${connection.principalId}`}
+            >
+              Telemetry stale
+            </span>
+          )}
+          {connection.staleAlertMuted === true && (
+            <span
+              className="conn-item-cap conn-status conn-status--none"
+              data-testid={`conn-muted-pill-${connection.principalId}`}
+            >
+              Stale alerts muted
+            </span>
+          )}
         </div>
         {connection.multipleHostnamesDetected && (
           <p className="conn-warn" role="status">
             Multiple OS hostnames reported ({(connection.reportedHostnames ?? []).join(', ')}). Credentials shared across machines can cause conflicting presence; consider creating a separate Connector per machine.
+          </p>
+        )}
+        {expiryAlert && (
+          <p className="conn-warn" role="status">
+            A credential on this connection {expiryAlert.state === 'expired' ? 'expired' : 'expires soon'} ({expiryAlert.expiresAt.slice(0, 10)}). Review, replace, or revoke it in Advanced.
+          </p>
+        )}
+        {connection.staleTelemetry?.state === 'stale' && !connection.staleAlertMuted && (
+          <p className="conn-warn" role="status">
+            No telemetry reported for over 24 hours after prior activity. Check the connector on its host, or mute stale alerts in Advanced.
           </p>
         )}
         <span className="conn-item-meta">
@@ -1442,6 +1532,7 @@ const ConnectionRow: React.FC<{
               liveKeys={liveKeys}
               objectCapOpen={objectCapOpen}
               affectedOpen={affectedOpen}
+              initialAlertFocus={initialAlertFocus}
               optionsHistoryOpen={optionsHistoryOpen}
               driftRefreshToken={driftRefreshToken}
               mayRefreshOptions={mayRefreshOptions}
@@ -1539,6 +1630,7 @@ const AdvancedTab: React.FC<{
   liveKeys: ConnectionCredential[];
   objectCapOpen: boolean;
   affectedOpen: boolean;
+  initialAlertFocus?: boolean;
   optionsHistoryOpen: boolean;
   driftRefreshToken?: number;
   mayRefreshOptions?: boolean;
@@ -1572,7 +1664,7 @@ const AdvancedTab: React.FC<{
 }> = ({
   connection, credentials, onSelectCredentialId,
   credential, selectionVanished, accountScopes, delegableScopes, mayLoosenCredentialTransport,
-  accountId, isRoot, busy, editorLocked, liveKeys, objectCapOpen, affectedOpen, optionsHistoryOpen, driftRefreshToken = 0, mayRefreshOptions = false, refreshingOptions = false, optionsRefresh = null, onRefreshOptions, disclosureOpen,
+  accountId, isRoot, busy, editorLocked, liveKeys, objectCapOpen, affectedOpen, initialAlertFocus = false, optionsHistoryOpen, driftRefreshToken = 0, mayRefreshOptions = false, refreshingOptions = false, optionsRefresh = null, onRefreshOptions, disclosureOpen,
   onToggleOwnerControl, onSelectabilityChange, onRequestSharing, onSetAutomationMark, onUnflagDecisionWake,
   onToggleObjectCap, onCloseObjectCap, onToggleAffected, onToggleOptionsHistory, onToggleDisclosure, onOpenSetup, onBusyChange,
   askForObjectCapToken, surface, onChanged, onRevoke, onRegenerate, onRetireConnector, onEditorLockedChange,
@@ -1866,7 +1958,7 @@ const AdvancedTab: React.FC<{
         connection working.
       </p>
 
-      <details className="conn-tier2-section">
+      <details className="conn-tier2-section" open={initialAlertFocus || undefined}>
         <summary className="conn-tier2-summary">
           <span className="conn-tier2-summary-head">
             <ChevronRight size={16} className="conn-tier2-chevron" aria-hidden="true" />
@@ -2160,7 +2252,7 @@ const AdvancedTab: React.FC<{
         </div>
       </details>
 
-      <details className="conn-tier2-section">
+      <details className="conn-tier2-section" open={initialAlertFocus || undefined}>
         <summary className="conn-tier2-summary">
           <span className="conn-tier2-summary-head">
             <ChevronRight size={16} className="conn-tier2-chevron" aria-hidden="true" />
@@ -2431,7 +2523,7 @@ const AdvancedTab: React.FC<{
         </div>
       </details>
 
-      <details className="conn-tier2-section">
+      <details className="conn-tier2-section" open={initialAlertFocus || undefined}>
         <summary className="conn-tier2-summary">
           <span className="conn-tier2-summary-head">
             <ChevronRight size={16} className="conn-tier2-chevron" aria-hidden="true" />
@@ -2471,6 +2563,17 @@ const AdvancedTab: React.FC<{
 
           <section className="conn-adv-section" aria-labelledby={`conn-adv-device-${pid}`}>
             <h3 id={`conn-adv-device-${pid}`}>Device &amp; hostname</h3>
+            {connection.verifiedDevice && (
+              <DeviceBindingPanel
+                connectorPrincipalId={connection.principalId}
+                serviceStatus={connection.service.status}
+                verifiedDevice={connection.verifiedDevice}
+                busy={busy}
+                onBusyChange={onBusyChange}
+                onChanged={onChanged}
+                onNotice={surface}
+              />
+            )}
             <Button
               variant="secondary"
               size="compact"
@@ -2571,6 +2674,48 @@ const AdvancedTab: React.FC<{
               </div>
             )}
           </section>
+
+          {connection.status === 'active' && connection.service.status !== 'retired' && (
+            <section className="conn-adv-section" aria-labelledby={`conn-adv-alerts-${pid}`}>
+              <h3 id={`conn-adv-alerts-${pid}`}>Stale telemetry alerts</h3>
+              <p className="conn-note">
+                {connection.staleAlertMuted
+                  ? 'Stale telemetry alerts are muted for this connection. Credential expiry alerts still surface in your Action Center.'
+                  : 'Mute stale telemetry alerts if this connection is intentionally idle between runs. Credential expiry alerts stay enabled.'}
+              </p>
+              <Button
+                variant="secondary"
+                size="compact"
+                disabled={busy}
+                onClick={() => {
+                  const nextMuted = !Boolean(connection.staleAlertMuted);
+                  void (async () => {
+                    onBusyChange(true);
+                    try {
+                      const res = await authenticatedFetch(`${API_BASE}/principals/me/connectors/${connection.principalId}/alerts`, {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ staleAlertMuted: nextMuted }),
+                      });
+                      const data = await res.json().catch(() => ({}));
+                      if (!res.ok || data.success === false) {
+                        surface('error', data.message || data.error || 'Could not update stale alert setting');
+                        return;
+                      }
+                      surface('notice', nextMuted ? 'Muted stale telemetry alerts for this connection.' : 'Unmuted stale telemetry alerts for this connection.');
+                      await onChanged();
+                    } catch {
+                      surface('error', 'Could not reach the board.');
+                    } finally {
+                      onBusyChange(false);
+                    }
+                  })();
+                }}
+              >
+                {connection.staleAlertMuted ? 'Unmute stale telemetry alerts' : 'Mute stale telemetry alerts'}
+              </Button>
+            </section>
+          )}
 
           {connection.connectorOrigin === 'registry' && connection.service.status !== 'retired' && (
             <section className="conn-adv-section" aria-labelledby={`conn-adv-retire-${pid}`}>

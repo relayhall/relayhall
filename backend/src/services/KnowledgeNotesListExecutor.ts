@@ -85,6 +85,9 @@ export type KnowledgeNotesListOrder = typeof KNOWLEDGE_NOTES_LIST_ORDERS[number]
 /** KV-G6 overview cluster groupings (`GET /knowledge-notes?group=...`). */
 export const KNOWLEDGE_NOTES_GROUPS = ['compartment', 'category', 'moc'] as const;
 export type KnowledgeNotesGroup = typeof KNOWLEDGE_NOTES_GROUPS[number];
+/** Task 72ed3810: server-side graph connectivity filter (`GET /knowledge-notes?connectivity=...`). */
+export const KNOWLEDGE_NOTES_CONNECTIVITY = ['all', 'unlinked', 'linked'] as const;
+export type KnowledgeNotesConnectivity = typeof KNOWLEDGE_NOTES_CONNECTIVITY[number];
 /** E1528 (`56688033`) Stage 1 cluster sorting orders (`POST /knowledge/notes/list`). */
 export const KNOWLEDGE_CLUSTER_ORDERS = ['count_desc', 'label_asc'] as const;
 export type KnowledgeClusterOrder = typeof KNOWLEDGE_CLUSTER_ORDERS[number];
@@ -98,13 +101,16 @@ const SOURCE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 /** CHECK-v2 Note 3: `cluster:moc:<opaque>` uses an opaque lowercase hex digest (never a vault path or stem). */
 const OPAQUE_MOC_CLUSTER_ID_PATTERN = /^[0-9a-f]{12,64}$/;
 const LAST_UPDATED_AT_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const GRAPH_PREDICATE_VERSION_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+const NOTE_CREATED_AT_PATTERN = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?$/;
+const REASON_BREAKDOWN_KEYS = ['standalone', 'unresolvedReferences', 'unavailableTargets', 'unlinkedImports'] as const;
 const CLUSTER_KEYS = ['clusterId', 'kind', 'label', 'category', 'compartment', 'noteCount', 'documentCount', 'mocCount'] as const;
 const CLUSTER_EXTRA_KEYS = ['compartmentKind', 'lastUpdatedAt'] as const;
 const CLUSTER_EDGE_KEYS = ['from', 'to', 'weight'] as const;
 
 export type KnowledgeNotesListRefusal =
   // the caller's own input
-  | 'invalid_source_id' | 'invalid_compartment' | 'invalid_category' | 'invalid_type' | 'invalid_group' | 'invalid_order' | 'invalid_cursor'
+  | 'invalid_source_id' | 'invalid_compartment' | 'invalid_category' | 'invalid_type' | 'invalid_group' | 'invalid_connectivity' | 'invalid_order' | 'invalid_cursor'
   | 'invalid_cluster_order' | 'invalid_cluster_kind' | 'invalid_cluster_query' | 'invalid_clusters_only'
   // the caller's own walk has read the page cap (slice N1): alike for every source and caller
   | 'cursor_limit'
@@ -130,6 +136,13 @@ export interface OverviewClusterEdge {
   weight: number;
 }
 
+export interface KnowledgeUnlinkedReasonBreakdown {
+  standalone?: number;
+  unresolvedReferences?: number;
+  unavailableTargets?: number;
+  unlinkedImports?: number;
+}
+
 export interface KnowledgeNotesListEntry {
   handle: string;
   /** Stable note id design v2 (slice N1): the same for one reader and one note; absent when the request has no principal. */
@@ -140,11 +153,21 @@ export interface KnowledgeNotesListEntry {
   compartment: KnowledgeCompartment;
   /** The source's own short excerpt; absent where the source sends none (a curator note's is empty for a non-full reader). */
   snippet?: string;
+  /** Task 72ed3810: explicit split between notes and documents on connectivity-filtered lists. */
+  recordKind?: 'note' | 'document';
+  noteType?: string;
+  createdAt?: string;
 }
 export interface KnowledgeNotesListPage {
   protocol_version: 2;
   status: 'list';
   sourceId: string;
+  connectivity?: Exclude<KnowledgeNotesConnectivity, 'all'>;
+  totalCount?: number;
+  notesCount?: number;
+  documentsCount?: number;
+  graphPredicateVersion?: string;
+  reasonBreakdown?: KnowledgeUnlinkedReasonBreakdown;
   clusters?: OverviewCluster[];
   truncatedClusters?: boolean;
   totalClusters?: number;
@@ -166,6 +189,7 @@ export interface KnowledgeNotesListInput {
   category?: unknown;
   type?: unknown;
   group?: unknown;
+  connectivity?: unknown;
   order?: unknown;
   after?: unknown;
   clustersOnly?: unknown;
@@ -192,11 +216,14 @@ const optionalClustersOnly = (value: unknown): boolean | undefined | null => {
  * uses a 7-tuple and continues nothing under another `group` or ungrouped list.
  */
 export function knowledgeNotesListBinding(input: {
-  caller: string; compartment?: string; category?: string; type?: string; order: KnowledgeNotesListOrder; group?: KnowledgeNotesGroup;
+  caller: string; compartment?: string; category?: string; type?: string; order: KnowledgeNotesListOrder;
+  group?: KnowledgeNotesGroup; connectivity?: Exclude<KnowledgeNotesConnectivity, 'all'>;
 }): string {
-  const tuple = input.group === undefined
-    ? [1, input.caller, input.compartment ?? null, input.category ?? null, input.type ?? null, input.order]
-    : [1, input.caller, input.compartment ?? null, input.category ?? null, input.type ?? null, input.order, input.group];
+  const tuple = input.connectivity !== undefined
+    ? [1, input.caller, input.compartment ?? null, input.category ?? null, input.type ?? null, input.order, input.group ?? null, input.connectivity]
+    : input.group === undefined
+      ? [1, input.caller, input.compartment ?? null, input.category ?? null, input.type ?? null, input.order]
+      : [1, input.caller, input.compartment ?? null, input.category ?? null, input.type ?? null, input.order, input.group];
   const canonical = JSON.stringify(tuple);
   return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
@@ -204,12 +231,14 @@ export function knowledgeNotesListBinding(input: {
 /** Distinct SHA-256 cursor binding for Stage 1 cluster-page `clusterAfter` cursors (`56688033`). */
 export function knowledgeClusterListBinding(input: {
   caller: string; compartment?: string; category?: string; type?: string; group?: KnowledgeNotesGroup;
+  connectivity?: Exclude<KnowledgeNotesConnectivity, 'all'>;
   clusterOrder?: KnowledgeClusterOrder; clusterKind?: KnowledgeClusterKind; clusterQuery?: string; clustersOnly?: boolean;
 }): string {
-  const canonical = JSON.stringify([
+  const base = [
     'clusters', 1, input.caller, input.compartment ?? null, input.category ?? null, input.type ?? null,
     input.group ?? null, input.clusterOrder ?? null, input.clusterKind ?? null, input.clusterQuery ?? null, Boolean(input.clustersOnly),
-  ]);
+  ];
+  const canonical = JSON.stringify(input.connectivity !== undefined ? [...base, input.connectivity] : base);
   return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
@@ -261,6 +290,16 @@ async function inner(
   const groupInput = optionalString(input.group);
   if (groupInput === null || (groupInput !== undefined && !(KNOWLEDGE_NOTES_GROUPS as readonly string[]).includes(groupInput))) return refuse('invalid_group');
   const group = groupInput as KnowledgeNotesGroup | undefined;
+  const connectivityInput = optionalString(input.connectivity);
+  if (
+    connectivityInput === null
+    || (connectivityInput !== undefined && !(KNOWLEDGE_NOTES_CONNECTIVITY as readonly string[]).includes(connectivityInput))
+  ) {
+    return refuse('invalid_connectivity');
+  }
+  const connectivityFilter = connectivityInput === 'unlinked' || connectivityInput === 'linked'
+    ? connectivityInput
+    : undefined;
   const orderInput = optionalString(input.order);
   if (orderInput === null || (orderInput !== undefined && !(KNOWLEDGE_NOTES_LIST_ORDERS as readonly string[]).includes(orderInput))) return refuse('invalid_order');
   const order = (orderInput ?? 'title') as KnowledgeNotesListOrder;
@@ -295,6 +334,7 @@ async function inner(
     ...(category !== undefined ? { category } : {}),
     ...(type !== undefined ? { type } : {}),
     ...(group !== undefined ? { group } : {}),
+    ...(connectivityFilter !== undefined ? { connectivity: connectivityFilter } : {}),
   });
   const clusterBinding = knowledgeClusterListBinding({
     caller,
@@ -302,6 +342,7 @@ async function inner(
     ...(category !== undefined ? { category } : {}),
     ...(type !== undefined ? { type } : {}),
     ...(group !== undefined ? { group } : {}),
+    ...(connectivityFilter !== undefined ? { connectivity: connectivityFilter } : {}),
     ...(clusterOrder !== undefined ? { clusterOrder } : {}),
     ...(clusterKind !== undefined ? { clusterKind } : {}),
     ...(clusterQuery !== undefined ? { clusterQuery } : {}),
@@ -332,6 +373,9 @@ async function inner(
     auditCompartment: compartment ?? '*',
     ...(input.auditRef ? { auditRef: input.auditRef } : {}),
     prepare: (current, descriptorVersion) => {
+      if (connectivityFilter !== undefined && current.notes?.connectivityFilter !== true) {
+        return { ok: false, refused: 'not_supported' };
+      }
       const filter = knowledgeNotesListFilter(current, category);
       if (typeof filter === 'string') return { ok: false, refused: filter };
       // A cursor of an earlier descriptor version or another filter continues nothing.
@@ -344,6 +388,7 @@ async function inner(
           ...(compartment !== undefined ? { compartment_id: compartment } : {}),
           ...(type !== undefined ? { note_type: type } : {}),
           ...(group !== undefined ? { group } : {}),
+          ...(connectivityFilter !== undefined ? { connectivity: connectivityFilter } : {}),
           order,
           ...(cursor ? { after: cursor.a } : {}),
           ...(includeClusterParams && clustersOnly !== undefined ? { clustersOnly } : {}),
@@ -363,7 +408,7 @@ async function inner(
     relayed = await dialWithBody(false);
   }
   if (!relayed.ok) return refuse(relayed.refused as KnowledgeNotesListRefusal);
-  const page = validateNotesListAnswer(relayed.answer, relayed.filter, relayed.declaredCategories, compartment, group);
+  const page = validateNotesListAnswer(relayed.answer, relayed.filter, relayed.declaredCategories, compartment, group, connectivityFilter);
   // A source that hands back the very cursor it was given would loop the caller (slice N1, Q4 D): a protocol error.
   if (
     !page
@@ -399,9 +444,20 @@ async function inner(
     } : {}),
     ...(page.orphanCount !== undefined && aggregates ? { orphanCount: page.orphanCount } : {}),
     ...(page.clusterEdges !== undefined ? { clusterEdges: aggregates ? page.clusterEdges : [] } : {}),
+    ...(connectivityFilter !== undefined ? { connectivity: connectivityFilter } : {}),
+    ...(page.totalCount !== undefined && aggregates ? { totalCount: page.totalCount } : {}),
+    ...(page.notesCount !== undefined && aggregates ? { notesCount: page.notesCount } : {}),
+    ...(page.documentsCount !== undefined && aggregates ? { documentsCount: page.documentsCount } : {}),
+    ...(page.graphPredicateVersion !== undefined ? { graphPredicateVersion: page.graphPredicateVersion } : {}),
+    ...(page.reasonBreakdown !== undefined && aggregates ? { reasonBreakdown: page.reasonBreakdown } : {}),
     notes: admittedNotes.map((note) => ({
       ...sealSourceNote(address, note, reader),
       ...(note.snippet !== undefined ? { snippet: note.snippet } : {}),
+      ...(connectivityFilter !== undefined ? {
+        recordKind: note.recordKind ?? (note.ref.startsWith('doc/') || note.category.startsWith('relaybrain:document') ? 'document' : 'note'),
+        ...(note.noteType !== undefined ? { noteType: note.noteType } : {}),
+        ...(note.createdAt !== undefined ? { createdAt: note.createdAt } : {}),
+      } : {}),
     })),
     truncated: page.truncated,
     ...(page.after ? {
@@ -413,8 +469,18 @@ async function inner(
   };
 }
 
-interface SourceListNote extends SourceNote { snippet?: string }
+interface SourceListNote extends SourceNote {
+  snippet?: string;
+  recordKind?: 'note' | 'document';
+  noteType?: string;
+  createdAt?: string;
+}
 interface SourceListPage {
+  totalCount?: number;
+  notesCount?: number;
+  documentsCount?: number;
+  graphPredicateVersion?: string;
+  reasonBreakdown?: KnowledgeUnlinkedReasonBreakdown;
   clusters?: OverviewCluster[];
   truncatedClusters?: boolean;
   totalClusters?: number;
@@ -558,15 +624,50 @@ export function validateNotesListAnswer(
   declaredCategories: readonly string[],
   compartment: string | undefined,
   group?: KnowledgeNotesGroup,
+  connectivity?: Exclude<KnowledgeNotesConnectivity, 'all'>,
 ): SourceListPage | null {
   const keys = group === undefined
     ? ['protocol_version', 'status', 'notes', 'truncated', 'retrieval', 'after']
     : ['protocol_version', 'status', 'notes', 'truncated', 'retrieval', 'after', 'clusters', 'truncatedClusters', 'orphanCount', 'clusterEdges'];
   const extraGroupedKeys = group === undefined ? [] : ['totalClusters', 'clusterAfter'];
-  if (Object.keys(answer).some((key) => !keys.includes(key) && !extraGroupedKeys.includes(key))) return null;
+  const extraConnectivityKeys = connectivity === undefined
+    ? []
+    : ['totalCount', 'notesCount', 'documentsCount', 'graphPredicateVersion', 'reasonBreakdown'];
+  if (Object.keys(answer).some((key) => !keys.includes(key) && !extraGroupedKeys.includes(key) && !extraConnectivityKeys.includes(key))) return null;
   if (answer.protocol_version !== 2 || answer.status !== 'list' || typeof answer.truncated !== 'boolean') return null;
   const retrieval = validateRetrieval(answer.retrieval);
   if (!retrieval) return null;
+
+  let totalCount: number | undefined;
+  let notesCount: number | undefined;
+  let documentsCount: number | undefined;
+  let graphPredicateVersion: string | undefined;
+  let reasonBreakdown: KnowledgeUnlinkedReasonBreakdown | undefined;
+  if (connectivity !== undefined) {
+    const vTotal = validateOptionalBoundedInt(answer.totalCount, 0, KNOWLEDGE_NOTES_COUNT_MAX);
+    const vNotes = validateOptionalBoundedInt(answer.notesCount, 0, KNOWLEDGE_NOTES_COUNT_MAX);
+    const vDocs = validateOptionalBoundedInt(answer.documentsCount, 0, KNOWLEDGE_NOTES_COUNT_MAX);
+    if (vTotal === null || vNotes === null || vDocs === null) return null;
+    totalCount = vTotal;
+    notesCount = vNotes;
+    documentsCount = vDocs;
+    if (answer.graphPredicateVersion !== undefined) {
+      if (typeof answer.graphPredicateVersion !== 'string' || !GRAPH_PREDICATE_VERSION_PATTERN.test(answer.graphPredicateVersion)) return null;
+      graphPredicateVersion = answer.graphPredicateVersion;
+    }
+    if (answer.reasonBreakdown !== undefined) {
+      const rb = answer.reasonBreakdown as Record<string, unknown>;
+      if (!rb || typeof rb !== 'object' || Array.isArray(rb)) return null;
+      if (Object.keys(rb).some((k) => !(REASON_BREAKDOWN_KEYS as readonly string[]).includes(k))) return null;
+      const parsedRb: KnowledgeUnlinkedReasonBreakdown = {};
+      for (const k of REASON_BREAKDOWN_KEYS) {
+        const val = validateOptionalBoundedInt(rb[k], 0, KNOWLEDGE_NOTES_COUNT_MAX);
+        if (val === null) return null;
+        if (val !== undefined) parsedRb[k] = val;
+      }
+      reasonBreakdown = parsedRb;
+    }
+  }
 
   let clusters: OverviewCluster[] | undefined;
   let truncatedClusters: boolean | undefined;
@@ -623,18 +724,48 @@ export function validateNotesListAnswer(
   const family = typeof first === 'string' ? first : '';
   const notes: SourceListNote[] = [];
   const seen = new Set<string>();
+  const noteExtraKeys = connectivity === undefined ? ['snippet'] : ['snippet', 'recordKind', 'noteType', 'createdAt'];
   for (const raw of answer.notes) {
-    const base = validateSourceNote(raw, ['snippet'], family, filter, declaredCategories);
+    const base = validateSourceNote(raw, noteExtraKeys, family, filter, declaredCategories);
     if (!base || seen.has(base.ref) || (compartment !== undefined && base.compartment.id !== compartment)) return null;
-    const snippet = (raw as Record<string, unknown>).snippet;
+    const rawObj = raw as Record<string, unknown>;
+    const snippet = rawObj.snippet;
     if (snippet !== undefined && (typeof snippet !== 'string' || Array.from(snippet).length > KNOWLEDGE_NOTES_SNIPPET_MAX)) return null;
+    let recordKind: 'note' | 'document' | undefined;
+    let noteType: string | undefined;
+    let createdAt: string | undefined;
+    if (connectivity !== undefined) {
+      if (rawObj.recordKind !== undefined) {
+        if (rawObj.recordKind !== 'note' && rawObj.recordKind !== 'document') return null;
+        recordKind = rawObj.recordKind;
+      }
+      if (rawObj.noteType !== undefined) {
+        if (typeof rawObj.noteType !== 'string' || !KNOWLEDGE_NOTE_TYPE_PATTERN.test(rawObj.noteType)) return null;
+        noteType = rawObj.noteType;
+      }
+      if (rawObj.createdAt !== undefined) {
+        if (typeof rawObj.createdAt !== 'string' || !NOTE_CREATED_AT_PATTERN.test(rawObj.createdAt)) return null;
+        createdAt = rawObj.createdAt;
+      }
+    }
     seen.add(base.ref);
-    notes.push({ ...base, ...(snippet !== undefined ? { snippet: snippet as string } : {}) });
+    notes.push({
+      ...base,
+      ...(snippet !== undefined ? { snippet: snippet as string } : {}),
+      ...(recordKind !== undefined ? { recordKind } : {}),
+      ...(noteType !== undefined ? { noteType } : {}),
+      ...(createdAt !== undefined ? { createdAt } : {}),
+    });
   }
   if (answer.truncated) {
     if (typeof answer.after !== 'string' || !LIST_CURSOR_PATTERN.test(answer.after)) return null;
   } else if (answer.after !== undefined) return null;
   return {
+    ...(totalCount !== undefined ? { totalCount } : {}),
+    ...(notesCount !== undefined ? { notesCount } : {}),
+    ...(documentsCount !== undefined ? { documentsCount } : {}),
+    ...(graphPredicateVersion !== undefined ? { graphPredicateVersion } : {}),
+    ...(reasonBreakdown !== undefined ? { reasonBreakdown } : {}),
     ...(clusters !== undefined ? { clusters } : {}),
     ...(truncatedClusters !== undefined ? { truncatedClusters } : {}),
     ...(totalClusters !== undefined ? { totalClusters } : {}),

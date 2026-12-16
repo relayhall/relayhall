@@ -68,6 +68,41 @@ export interface KnowledgeFanoutAuditEntry {
   archiveIncluded?: boolean;
 }
 
+/**
+ * Bounded per-leg diagnostic metrics emitted ONLY to private operator correlation logs keyed by `auditRef`
+ * (never returned in public responses, never carrying query text, titles, snippets, or concealed sources).
+ */
+export interface KnowledgeLegDiagnostic {
+  sourceId: string;
+  sourceSlug: string;
+  outcome: string;
+  elapsedMs?: number;
+  budgetMs?: number;
+  resultCount?: number;
+  partialReasons?: string[];
+  deadlineFired?: 'caller_deadline' | 'source_deadline';
+}
+
+export function logKnowledgeBoundaryDiagnostics(
+  auditRef: string,
+  diagnostics: readonly KnowledgeLegDiagnostic[],
+): void {
+  if (diagnostics.length === 0) return;
+  console.info('knowledge boundary timings', JSON.stringify({
+    auditRef,
+    legs: diagnostics.map((entry) => ({
+      sourceId: entry.sourceId,
+      sourceSlug: entry.sourceSlug,
+      outcome: entry.outcome,
+      ...(entry.elapsedMs !== undefined ? { elapsedMs: entry.elapsedMs } : {}),
+      ...(entry.budgetMs !== undefined ? { budgetMs: entry.budgetMs } : {}),
+      ...(entry.resultCount !== undefined ? { resultCount: entry.resultCount } : {}),
+      ...(entry.partialReasons?.length ? { partialReasons: entry.partialReasons } : {}),
+      ...(entry.deadlineFired ? { deadlineFired: entry.deadlineFired } : {}),
+    })),
+  }));
+}
+
 export interface KnowledgeSearchAuditInput {
   /**
    * Minted by the CALLER, so the response carries the same identifier whatever
@@ -78,6 +113,7 @@ export interface KnowledgeSearchAuditInput {
   queryText: string;
   kinds: readonly KnowledgeContentKind[];
   fanout: readonly KnowledgeFanoutAuditEntry[];
+  diagnostics?: readonly KnowledgeLegDiagnostic[];
 }
 
 /** The opaque handle a caller may quote back to an operator (§7.3 `auditRef`). */
@@ -107,6 +143,9 @@ export async function recordKnowledgeSearch(
   input: KnowledgeSearchAuditInput,
 ): Promise<string> {
   const auditRef = input.auditRef ?? newKnowledgeAuditRef();
+  if (input.diagnostics?.length) {
+    logKnowledgeBoundaryDiagnostics(auditRef, input.diagnostics);
+  }
   try {
     await pool.query(
       `INSERT INTO knowledge_search_audit

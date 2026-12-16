@@ -580,6 +580,12 @@ export class TaskElementService {
       { principalId: actor.principalId ?? null, handle: actor.handle ?? 'system', authMethod: 'system' },
       linkerAuthorization(actor),
     );
+    const { autoTaskRoleWarrantService } = require('./AutoTaskRoleWarrantService') as typeof import('./AutoTaskRoleWarrantService');
+    await autoTaskRoleWarrantService.syncTaskRoleWarrants(client, task.id, {
+      principalId: actor.principalId ?? null,
+      handle: actor.handle ?? 'system',
+      authMethod: 'system',
+    });
   }
 
   private async promotionAllowed(client: PoolClient, actor: TaskElementActor): Promise<boolean> {
@@ -1060,6 +1066,18 @@ export class TaskElementService {
       }
       if (task.status !== 'in-progress') {
         throw new TaskElementError(409, 'TASK_NOT_FINISHABLE', `Task must be in-progress before finish (current: ${task.status})`);
+      }
+      if (task.verification_none !== true) {
+        const budget = (await client.query('SELECT attempt_count, max_retries FROM tasks WHERE id = $1', [task.id])).rows[0];
+        const used = Number(budget?.attempt_count ?? 0);
+        const limit = Number(budget?.max_retries ?? 3);
+        if (used >= limit) {
+          throw new TaskElementError(
+            409,
+            'REVIEW_ATTEMPTS_EXHAUSTED',
+            `All review attempts are used (${used}/${limit}). An authorized person must add review attempts before another submission.`,
+          );
+        }
       }
       // Section 6.8 (E462 S4b): a `none` Task re-runs the chain guard between
       // the stored setter and the finishing actor, the claimer and the

@@ -88,4 +88,64 @@ describe('4.4 MyConnectionsPage device badge, multi-host warning & device settin
       expect(patchBody).toEqual({ deviceName: 'Home Desk', shareOsHostname: false });
     });
   });
+
+  it('surfaces the server refusal message when Save device is refused (e.g. non-owner or revoked ownership 404)', async () => {
+    const user = userEvent.setup();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/principals/me/connectors') && (!init?.method || init.method === 'GET')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            connectors: [
+              {
+                principalId: CONNECTOR_ID,
+                handle: 'connector-laptop',
+                displayName: 'Laptop Connector',
+                status: 'active',
+                lastSeenAt: null,
+                purpose: null,
+                connectorOrigin: 'registry',
+                deviceName: null,
+                shareOsHostname: true,
+                effectiveDevice: null,
+                deviceSource: null,
+                reportedHostnames: [],
+                multipleHostnamesDetected: false,
+                service: { id: 'svc-1', slug: 'laptop', name: 'Laptop Connector', description: '', status: 'active' },
+                credentials: [],
+                agents: [],
+              },
+            ],
+            instructions: {
+              boardEndpoint: 'https://board.example',
+              bootstrapLine: 'line',
+              mcpConfig: {},
+              cliEnv: {},
+              previewPath: '/preview',
+              credentialPlaceholder: '<paste>',
+            },
+          }),
+        };
+      }
+      if (url.includes(`/principals/me/connectors/${CONNECTOR_ID}/device`) && init?.method === 'PATCH') {
+        return {
+          ok: false,
+          status: 404,
+          json: async () => ({ success: false, code: 'CONNECTOR_NOT_FOUND', error: 'Connector was not found under this Account' }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, scopes: ['tasks:read'], delegableScopes: ['tasks:read'], principals: [], items: [], warrants: [], links: [] }) };
+    });
+
+    render(<MemoryRouter><MyConnectionsPage /></MemoryRouter>);
+    await user.click(await screen.findByRole('button', { name: 'Advanced' }));
+    await user.click(screen.getByRole('button', { name: 'Device settings' }));
+    await user.type(screen.getByLabelText(/Device name \(optional\)/i), 'Should Fail');
+    await user.click(screen.getByRole('button', { name: 'Save device' }));
+
+    expect(await screen.findByText('Connector was not found under this Account')).toBeInTheDocument();
+  });
 });

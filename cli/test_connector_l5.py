@@ -123,6 +123,7 @@ def test_one_install_sets_up_everything_with_notify_only_wake_and_q11_readiness(
         assert run_verb(rt, ["session-hook"]) == 0
         hook_json = json.loads(rt.stdout.getvalue())
         assert hook_json["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+        assert f"{board.origin}/api" in hook_json["hookSpecificOutput"]["additionalContext"]
         assert TOKEN not in rt.stdout.getvalue()
 
         # 2. Reporting auto-configured (OTLP relay + collector.json from local profile)
@@ -224,3 +225,103 @@ def test_uninstall_preserves_user_customized_ring_json_with_run(tmp_path):
 
         assert run_verb(rt, ["uninstall"]) == 0, output(rt)
         assert ring_path.is_file()
+
+
+def test_doctor_fix_harness_cli_isolated_auth_mcp_ring_and_live_descriptor_publish(tmp_path):
+    import relayhall_connector_setup as setup_mod
+
+    agy_bin = tmp_path / "bin" / "agy"
+    agy_bin.parent.mkdir(parents=True)
+    agy_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('-p --output-format --settings')\n"
+        "elif len(sys.argv) >= 2 and sys.argv[1] == 'models':\n"
+        "    print(json.dumps(['gemini-4-neon-high', 'gemini-pro-orchestrator-neon']))\n",
+        encoding="utf-8",
+    )
+    agy_bin.chmod(0o755)
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+
+    class DescriptorBoard(L5Board):
+        def __init__(self):
+            super().__init__()
+            self.revision = "rev-1"
+            self.descriptor_version = 1
+            self.descriptor = {"telemetry": {"tier": "full", "products": ["antigravity"]}, "options": []}
+            self.published_bodies = []
+            prev = self.routes
+
+            def desc_routes(method, path, headers, body):
+                if path == "/api/services/svc-1" and method == "GET":
+                    return (200, {"service": {"id": "svc-1", "revision": self.revision,
+                                               "currentDescriptorVersion": self.descriptor_version}})
+                if path == "/api/services/svc-1/descriptor" and method == "GET":
+                    return (200, {"descriptorVersion": {"version": self.descriptor_version, "descriptor": self.descriptor}})
+                if path == "/api/services/svc-1/descriptor" and method == "PUT":
+                    payload = json.loads(body or b"{}")
+                    self.published_bodies.append((headers.get("If-Match"), payload))
+                    self.descriptor = payload["descriptor"]
+                    self.descriptor_version += 1
+                    self.revision = f"rev-{self.descriptor_version}"
+                    return (201, {"descriptorVersion": {"version": self.descriptor_version, "descriptor": self.descriptor}})
+                return prev(method, path, headers, body)
+
+            self.routes = desc_routes
+
+    with DescriptorBoard() as board:
+        rt = make_runtime(tmp_path)
+        rt.environ["PATH"] = f"{agy_bin.parent}:{rt.environ.get('PATH', '')}"
+        home = Path(rt.environ["USERPROFILE"])
+        (home / ".gemini").mkdir(parents=True, exist_ok=True)
+        (home / ".gemini" / "auth.json").write_text('{"oauth":"present"}\n', encoding="utf-8")
+
+        assert run_verb(rt, ["install", "--harness", "antigravity", "--board", board.origin]) == 0, output(rt)
+        # Live models published automatically during install connect
+        assert len(board.published_bodies) == 1
+        if_match, pub_payload = board.published_bodies[0]
+        assert if_match == "rev-1"
+        desc = pub_payload["descriptor"]
+        assert desc["telemetry"] == {"tier": "full", "products": ["antigravity"]}
+        model_opt = next(o for o in desc["options"] if o["key"] == "model")
+        assert [v["value"] for v in model_opt["values"]] == ["gemini-4-neon-high", "gemini-pro-orchestrator-neon"]
+
+        # Corrupt MCP config & remove ring.json -> doctor --fix repairs both cleanly with valid ring.json
+        folder = Path(rt.state_root) / HANDLE
+        (folder / "ring.json").unlink()
+        (home / ".gemini" / "config" / "mcp_config.json").unlink()
+
+        rt.stdout.truncate(0), rt.stdout.seek(0)
+        assert run_verb(rt, [
+            "doctor", "--name", HANDLE, "--fix", "--workdir", str(workdir), "--enable-runs", "--json",
+        ]) == 0, output(rt)
+        doc = json.loads(rt.stdout.getvalue())
+        assert doc["ok"] is True
+        rep = doc["connectors"][0]
+        assert rep["antigravity"]["isolatesCliFlags"] is True
+        assert rep["antigravity"]["authExists"] is True
+        assert rep["antigravity"]["mcpConfigValid"] is True
+        assert rep["isolatedAuth"]["ok"] is True
+        assert rep["harnessCli"]["installed"] is True
+        assert rep["harnessCli"]["isolated"] is True
+        assert rep["ring"]["configured"] is True and rep["ring"]["workdirOk"] is True
+        policy = ring_module.load_policy(folder)
+        assert policy["kinds"]["implement"] == "run" and policy["workdirs"][0]["path"] == str(workdir.resolve())
+
+        # sync-descriptor is idempotent when models haven't changed
+        rt.stdout.truncate(0), rt.stdout.seek(0)
+        assert run_verb(rt, ["sync-descriptor", "--name", HANDLE, "--json"]) == 0, output(rt)
+        sync_res = json.loads(rt.stdout.getvalue())
+        assert sync_res["ok"] is True and sync_res["unchanged"] is True
+
+        # automated harness CLI install helper invokes package manager when binary missing
+        ran = []
+        res_missing = setup_mod.install_harness_cli(
+            "codex",
+            {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "nohome")},
+            runner=lambda argv, *_a: (ran.append(argv), (1, b""))[1],
+        )
+        assert res_missing["installed"] is False
+        assert "installHints" in res_missing

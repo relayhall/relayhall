@@ -675,6 +675,47 @@ export interface ConnectionObjectCap {
   projectIds: string[];
 }
 
+export interface VerifiedDeviceBindingSummary {
+  serviceId: string | null;
+  connectorPrincipalId: string;
+  slug: string;
+  providerName: string;
+  serviceStatus: string;
+  principalStatus: string;
+  held: boolean;
+  ownerAccountId: string;
+  ownerHandle: string | null;
+  organizationKey: string;
+  bindingId: string | null;
+  deviceId: string | null;
+  bindingState: 'confirmed' | 'pending_confirmation' | 'unknown' | 'stale' | 'conflicting' | 'revoked' | 'lost' | 'retired';
+  bindingGeneration: number | null;
+  displayAlias: string | null;
+  visibleDeviceLabel: string | null;
+  deviceFingerprintShort: string | null;
+  workingLocation: string | null;
+  advisoryDeviceName: string | null;
+  reportedHostnames: string[];
+  platform: string | null;
+  clientVersion: string | null;
+  installEpoch: number | null;
+  enabledCapabilities: string[];
+  adapterQualification: 'qualified' | 'manual_only' | 'notification_only' | 'unsupported';
+  availability: 'online' | 'offline' | 'unknown';
+  reportingFreshness: 'fresh' | 'stale' | 'never_contacted';
+  launchReadiness: 'ready' | 'not_ready' | 'manual_only' | 'disabled';
+  launchBlockers: string[];
+  lastContactAt: string | null;
+  lastReportAt: string | null;
+  confirmedAt: string | null;
+  conflictReason: string | null;
+  staleReason: string | null;
+  revokedReason: string | null;
+  isUnboundLiveRegistration: boolean;
+  isApiOnly?: boolean;
+  isViewerOwner: boolean;
+}
+
 export interface Connection {
   connectorOrigin?: 'registry' | 'oauth';
   objectCap?: ConnectionObjectCap;
@@ -691,6 +732,10 @@ export interface Connection {
   deviceSource?: 'manual' | 'reported' | null;
   reportedHostnames?: string[];
   multipleHostnamesDetected?: boolean;
+  verifiedDevice?: VerifiedDeviceBindingSummary;
+  staleAlertMuted?: boolean;
+  telemetryTier?: string | null;
+  staleTelemetry?: { lastSuccessAt: string; since: string; state: 'stale' } | null;
   service: {
     id: string;
     slug: string;
@@ -988,6 +1033,18 @@ export function assertValidBoardOrigin(origin: string): string {
   return validated;
 }
 
+/**
+ * Resolves the active board origin from the live browser window when present,
+ * falling back only to an explicit runtime-configured origin (never a hardcoded host).
+ */
+export function resolveActiveBoardOrigin(configuredOrigin?: string | null): string {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    const browserOrigin = validateBoardOrigin(window.location.origin);
+    if (browserOrigin) return browserOrigin;
+  }
+  return validateBoardOrigin(configuredOrigin ?? '') ?? '';
+}
+
 export function composeBrowserDownloadGuide(input: {
   origin: string;
   platform: ClientBundlePlatform;
@@ -1027,6 +1084,14 @@ export function composeBrowserDownloadGuide(input: {
 
 function vscodeTelemetrySteps(harness: HarnessKey, origin: string): string[] {
   return harness === 'vscode' ? [`For VS Code, read GET ${origin}/api/connectors/setup locally with the connector credential. Never put a bearer in OTEL_EXPORTER_OTLP_HEADERS. Only if reporting.allowed and telemetrySetup permit the loopback relay, ask me before enabling metrics. For the Copilot extension in the default Windows VS Code profile, with consent and the verified client, run relayhall connector telemetry on --name <installed-name>, restart VS Code with OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta and check relayhall connector telemetry status --name <installed-name> after a Copilot interaction. On other profiles or without this client, use only a trusted local relay with protected credential storage or leave export off and report the missing relay. Distinguish presence from confirmed metrics.`] : [];
+}
+
+function vscodeFallbackTelemetrySteps(harness: HarnessKey, origin: string): string[] {
+  if (harness !== 'vscode') return [];
+  return [
+    `For VS Code metrics telemetry: inspect telemetrySetup from the POST ${origin}/api/connectors/pairing/exchange response and confirm with GET ${origin}/api/connectors/setup using the connector credential from local secure storage. Only if reporting.allowed is true and telemetrySetup permits loopback metrics export (signal "metrics", temporality "delta", transport "loopback"), ask me explicitly for consent before enabling metrics; if I decline or policy/hints disallow reporting, leave telemetry export off.`,
+    `Never put the paired connector credential or any broad bearer token in OTEL_EXPORTER_OTLP_HEADERS or VS Code settings.json. With consent granted: if the verified relayhall CLI is present (per telemetrySetup.command), run relayhall connector telemetry on --name <installed-name>. Otherwise, on the no-CLI fallback path, bind a trusted local loopback OTLP relay (http://127.0.0.1:<port>/<secret>) that reads the credential from protected local storage (keep broad credentials out of exporter settings), write only the safe VS Code settings (github.copilot.chat.otel.enabled = true, github.copilot.chat.otel.exporterType = "otlp-http", github.copilot.chat.otel.otlpEndpoint = "http://127.0.0.1:<port>/<secret>", github.copilot.chat.otel.captureContent = false, github.copilot.chat.otel.captureIdentity = false, and settingsSync.ignoredSettings listing all five keys), restart VS Code with OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta, and verify delta metrics reach ${origin}/api/telemetry/otlp/v1/metrics after a Copilot interaction (or leave export off and report the missing relay if no trusted local relay exists). Distinguish presence from confirmed metrics.`,
+  ];
 }
 
 export function composePairingBootstrapPrompt(input: {
@@ -1110,7 +1175,7 @@ export function composeAgentExchangeBootstrapPrompt(input: {
     `2. Use exactly one path. With a trusted CLI, run relayhall connector status first. If a connector for harness ${input.harness} and board ${origin} exists, stop and ask me. Otherwise run with the code on stdin only: ${cliLine}`,
     `3. Only when no CLI and no supported distribution are available, use the same code locally from stdin in a shell script. POST ${exchangeUrl} without redirects with {"code":"<code from stdin>","deviceOs":"${input.os}"}. On HTTP 202 show only the three words, keep claimSecret in memory and poll the same request with claimSecret until confirmed or expired. Respect Retry-After. On HTTP 200 issued, store the token directly in ${configTarget}. Never put it in chat or command arguments.`,
     `4. ${PAIRING_PERSON_APPROVES}`,
-    ...vscodeTelemetrySteps(input.harness, origin),
+    ...vscodeFallbackTelemetrySteps(input.harness, origin),
     `5. Open the "relayhall" MCP server at ${origin}/api/mcp, call relayhall_brief_compile with {"session": true}, and give me a compact readiness matrix with real ids and any remaining gaps.`,
     `Do not arm or claim unrelated work.`,
   ].join('\n');

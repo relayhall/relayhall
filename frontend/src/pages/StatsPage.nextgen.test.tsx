@@ -411,4 +411,105 @@ describe('StatsPage Next-Gen M1a/M1b/M1c', () => {
     expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)[\s\S]*\.chart-spline-stroke[\s\S]*animation:\s*none/);
     expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)[\s\S]*\.chart-live-pulse-ring[\s\S]*animation:\s*none/);
   });
+
+  test('b4748ca1: stacked area skips SVG paths, crosshair dots, and live pulse on zero-value series without dropping legend, tooltip, or isolation', async () => {
+    const stackedBuckets = [
+      '2026-12-01T00:00:00.000Z',
+      '2026-12-02T00:00:00.000Z',
+      '2026-12-03T00:00:00.000Z',
+      '2026-12-04T00:00:00.000Z',
+    ];
+    const partials = [false, false, false, true];
+    const multiSeries = [
+      { key: 'relayhall', label: 'RelayHall', color: 'var(--chart-series-1)', values: [100, 110, 105, 100], partialFlags: partials },
+      { key: 'cink', label: 'cink.uk', color: 'var(--chart-series-2)', values: [40, 46, 40, 40], partialFlags: partials },
+      { key: 'oz', label: 'OZ — migracja RelayHall', color: 'var(--chart-series-3)', values: [0, 0, 0, 0], partialFlags: partials },
+      { key: 'no-proj', label: 'No project', color: 'var(--chart-series-4)', values: [140, 150, 148, 140], partialFlags: partials },
+      { key: '__other__', label: 'other', color: 'var(--chart-series-other)', values: [0, 0, 0, 0], partialFlags: partials },
+    ];
+
+    const { container, rerender } = render(
+      <SplineAreaChart
+        buckets={stackedBuckets}
+        grain="day"
+        mode="area"
+        ariaLabel="Multi-project stacked work"
+        series={multiSeries}
+      />,
+    );
+
+    // Zero-only series emit zero SVG paths, dots, or live indicators in stacked non-isolated mode.
+    expect(container.querySelector('[data-series-area="oz"]')).toBeNull();
+    expect(container.querySelector('[data-series-stroke="oz"]')).toBeNull();
+    expect(container.querySelector('[data-series-area="__other__"]')).toBeNull();
+    expect(container.querySelector('[data-series-stroke="__other__"]')).toBeNull();
+    expect(container.querySelector('g[data-series-key="oz"] .chart-live-indicator')).toBeNull();
+    expect(container.querySelector('g[data-series-key="__other__"] .chart-live-indicator')).toBeNull();
+
+    // Active series retain area, stroke, and live indicators.
+    for (const activeKey of ['relayhall', 'cink', 'no-proj']) {
+      expect(container.querySelector(`[data-series-area="${activeKey}"]`)).not.toBeNull();
+      expect(container.querySelector(`[data-series-stroke="${activeKey}"]`)).not.toBeNull();
+      expect(container.querySelector(`g[data-series-key="${activeKey}"] .chart-live-indicator`)).not.toBeNull();
+    }
+
+    // Hover crosshair draws dots ONLY for the 3 active series, while tooltip keeps all 5.
+    const hitBands = container.querySelectorAll('.chart-hit-band');
+    fireEvent.mouseEnter(hitBands[1]);
+    const dots = [...container.querySelectorAll('.chart-crosshair-dot')];
+    expect(dots).toHaveLength(3);
+    expect(dots.map((d) => d.getAttribute('fill'))).toEqual([
+      'var(--chart-series-1)',
+      'var(--chart-series-2)',
+      'var(--chart-series-4)',
+    ]);
+    const tooltipText = container.querySelector('.chart-tooltip')?.textContent ?? '';
+    expect(tooltipText).toContain('OZ — migracja RelayHall');
+    expect(tooltipText).toContain('other');
+
+    // All 5 legend items remain interactive; isolating OZ draws its 0 baseline + crosshair dot + live dot.
+    const legendButtons = [...container.querySelectorAll('.chart-legend button')];
+    expect(legendButtons).toHaveLength(5);
+    const ozBtn = legendButtons.find((btn) => btn.textContent?.includes('OZ — migracja RelayHall'))!;
+    fireEvent.click(ozBtn);
+    expect(ozBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(container.querySelector('[data-series-stroke="oz"]')).not.toBeNull();
+    expect(container.querySelector('g[data-series-key="oz"] .chart-live-indicator')).not.toBeNull();
+    fireEvent.mouseEnter(container.querySelectorAll('.chart-hit-band')[1]);
+    expect(container.querySelectorAll('.chart-crosshair-dot')).toHaveLength(1);
+    fireEvent.click(ozBtn); // un-isolate
+
+    // Unstacked line mode still draws zero series normally.
+    rerender(
+      <SplineAreaChart
+        buckets={stackedBuckets}
+        grain="day"
+        mode="line"
+        ariaLabel="Multi-project line work"
+        series={multiSeries}
+      />,
+    );
+    expect(container.querySelector('[data-series-stroke="oz"]')).not.toBeNull();
+    expect(container.querySelector('[data-series-stroke="__other__"]')).not.toBeNull();
+    fireEvent.mouseEnter(container.querySelectorAll('.chart-hit-band')[1]);
+    expect(container.querySelectorAll('.chart-crosshair-dot')).toHaveLength(5);
+
+    // Partially active stacked series splits stroke around zero-thickness interior stretch [0, 50, 0, 0, 40].
+    rerender(
+      <SplineAreaChart
+        buckets={[...stackedBuckets, '2026-12-05T00:00:00.000Z']}
+        grain="day"
+        mode="area"
+        ariaLabel="Partially active stroke split"
+        series={[
+          { key: 'base', label: 'Base', color: 'var(--chart-series-1)', values: [10, 20, 30, 40, 50] },
+          { key: 'partial-top', label: 'Partial Top', color: 'var(--chart-series-2)', values: [0, 50, 0, 0, 40] },
+        ]}
+      />,
+    );
+    expect(container.querySelectorAll('[data-series-stroke="partial-top"]')).toHaveLength(2);
+    expect(container.querySelectorAll('[data-series-area="partial-top"]')).toHaveLength(1);
+    fireEvent.mouseEnter(container.querySelectorAll('.chart-hit-band')[2]); // bucket 2 has partial-top = 0
+    expect(container.querySelectorAll('.chart-crosshair-dot')).toHaveLength(1);
+  });
 });

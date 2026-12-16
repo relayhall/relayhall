@@ -56,6 +56,15 @@ export function isUploadableAssetKind(value: string): value is UploadableAssetKi
   return (UPLOADABLE_ASSET_KINDS as string[]).includes(value);
 }
 
+/** Audit action for clearing one asset kind. Asset kinds are hyphenated
+ * ('custom-css') but audit_events.action only admits [a-z0-9_.], matching the
+ * step-up action family ('appearance.custom_css.save'). */
+export function appearanceClearAuditAction(
+  kind: 'font-body' | 'font-mono' | 'custom-css' | 'custom-js',
+): string {
+  return `appearance.${kind.replace(/-/g, '_')}.clear`;
+}
+
 export interface AppearanceLink {
   kind: AppearanceLinkKind;
   label: string;
@@ -1027,7 +1036,11 @@ export class AppearanceService {
       if (actor) {
         await auditService.record(
           {
-            action: `appearance.${kind}.clear`,
+            // audit_events.action is CHECK-constrained to ^[a-z][a-z0-9_.]{2,127}$
+            // (migration 087), so the hyphenated asset kind must not reach it:
+            // 'appearance.custom-css.clear' violated the constraint, rolled the
+            // whole clear back and answered 500 (RELAYHAL-55).
+            action: appearanceClearAuditAction(kind),
             actor,
             resourceType: 'appearance',
             resourceId: 'singleton',

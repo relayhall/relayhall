@@ -31,6 +31,7 @@ interface PhaseFormProps {
   projectName: string;
   /** The Project's owner, for the default-Verifier display hint only (card 41e24358). */
   projectOwnerPrincipalId: string | null;
+  projectDefaultWorkerPrincipalId?: string | null;
   projectDefaultShepherdPrincipalId?: string | null;
   projectDefaultVerifierPrincipalId?: string | null;
   /** The Phase being edited; null opens the form for a new Phase. */
@@ -53,7 +54,7 @@ interface PhaseFormProps {
  * server decides every write.
  */
 export function PhaseForm({
-  projectId, projectName, projectOwnerPrincipalId, projectDefaultShepherdPrincipalId, projectDefaultVerifierPrincipalId, editing, nextPosition = 0,
+  projectId, projectName, projectOwnerPrincipalId, projectDefaultWorkerPrincipalId, projectDefaultShepherdPrincipalId, projectDefaultVerifierPrincipalId, editing, nextPosition = 0,
   onSaved, onCancel, onPhaseChanged, onMessage,
 }: PhaseFormProps) {
   const { me, scopes } = useMyPrincipal();
@@ -168,11 +169,16 @@ export function PhaseForm({
           projectId={projectId}
           revision={editing.revision}
           projectName={projectName}
+          workerPrincipalId={editing.defaultWorkerPrincipalId}
           shepherdPrincipalId={editing.defaultShepherdPrincipalId}
           verifierPrincipalId={editing.defaultVerifierPrincipalId}
+          inheritedWorkerPrincipalId={projectDefaultWorkerPrincipalId}
           inheritedShepherdPrincipalId={projectDefaultShepherdPrincipalId}
           inheritedVerifierPrincipalId={projectDefaultVerifierPrincipalId}
           canEdit={editing.status !== 'archived' && canSetDefaultVerifier(me, scopes, projectOwnerPrincipalId)}
+          onWorkerSaved={saved => {
+            onPhaseChanged?.({ ...editing, revision: saved.revision, defaultWorkerPrincipalId: saved.defaultWorkerPrincipalId });
+          }}
           onShepherdSaved={saved => {
             onPhaseChanged?.({ ...editing, revision: saved.revision, defaultShepherdPrincipalId: saved.defaultShepherdPrincipalId });
           }}

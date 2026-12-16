@@ -29,7 +29,12 @@ def inputs():
     return {str(p.relative_to(ROOT)):digest(p) for p in paths if p.is_file()}
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output-dir',required=True);args=parser.parse_args()
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output-dir');parser.add_argument('--describe',action='store_true');args=parser.parse_args()
+    for name,relative,old,_new,_selector,_tokens in CASES:
+        assert (ROOT/'backend'/relative).read_text().count(old)==1,(name,'anchor count')
+    if args.describe:
+        print(json.dumps([{'control':name,'file':'backend/'+relative,'selector':selector} for name,relative,_,_,selector,_ in CASES],indent=2));return
+    if not args.output_dir:parser.error('--output-dir is required unless --describe is set')
     out=Path(args.output_dir).resolve();out.mkdir(mode=0o700,parents=False,exist_ok=False)
     copy=out/'private-copy';backend=copy/'backend';backend.mkdir(parents=True)
     before=inputs(); receipt={'scope':'mocked nonmigration projection only','liveDatabaseProven':False,'scriptSha256':digest(Path(__file__)),'sourceBefore':before,'controls':[]}

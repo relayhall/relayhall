@@ -288,3 +288,116 @@ it('Q3c: subtask status completion maps to verify while owner completionMode sta
   expect(pointAuthorizationTarget('PATCH', '/tasks/' + id + '/subtasks/by-id/1/status', { status: 'completed', completionMode: 'owner' })).toMatchObject({ action: 'write' });
   expect(pointAuthorizationTarget('PUT', '/tasks/' + id + '/subtasks/by-id/1', { completed: true })).toMatchObject({ action: 'verify' });
 });
+
+describe('Track 14D (d341b1cb): assigned Verifier subtask skip authority', () => {
+  const setupByIdSubtask = (currentSubtaskStatus: string = 'empty') => {
+    const prevQuery = query.getMockImplementation()!;
+    query.mockImplementation(async (sql: string, values?: any[]) => {
+      if (sql.includes('FROM tasks WHERE id = $1 FOR UPDATE')) return { rows: [{ ...row }] };
+      if (sql.includes('FROM subtasks s')) return { rows: [{ id: '7', index: 0, status: currentSubtaskStatus, note: null }] };
+      return prevQuery(sql, values);
+    });
+    jest.spyOn(manager as any, 'getTask').mockResolvedValue({ id, status: row.status });
+  };
+
+  it('(a) allows assigned independent Verifier (role=agent, not owner) to skip an empty subtask, preserves blockedReason in note, and passes verdictEligible: true', async () => {
+    const accountControl = require('../services/AccountControlService');
+    const { shepherdAcknowledgeService } = require('../services/ShepherdAcknowledgeService');
+    const controlSpy = jest.spyOn(accountControl, 'taskAccountControl').mockResolvedValue(null);
+    const ackSpy = jest.spyOn(shepherdAcknowledgeService, 'enforceByTaskId').mockResolvedValue(undefined);
+    try {
+      row.verifier_principal_id = pid;
+      row.owner_principal_id = other;
+      auth.mockResolvedValue(new Set([id]));
+      setupByIdSubtask('empty');
+
+      await expect(
+        manager.updateSubtaskStatusById(
+          id,
+          '7',
+          'skipped',
+          'agent',
+          undefined,
+          'Superseded by verified slice',
+          actor,
+          false,
+        ),
+      ).resolves.toMatchObject({ id });
+
+      expect(ackSpy).toHaveBeenCalledWith(expect.anything(), id, actor, {
+        act: 'subtask',
+        category: 'work',
+        verdictEligible: true,
+      });
+      const updateCall = query.mock.calls.find(([sql]) => String(sql).includes('UPDATE subtasks'));
+      expect(updateCall).toBeDefined();
+      expect(updateCall![1]).toEqual([
+        'skipped',
+        'Superseded by verified slice',
+        null,
+        null,
+        expect.any(String),
+        id,
+        '7',
+      ]);
+      expect(statements()).toContain('COMMIT');
+    } finally {
+      controlSpy.mockRestore();
+      ackSpy.mockRestore();
+    }
+  });
+
+  it('(b) refuses non-Verifier agent skipping with ForbiddenFault before any write', async () => {
+    const accountControl = require('../services/AccountControlService');
+    const controlSpy = jest.spyOn(accountControl, 'taskAccountControl').mockResolvedValue(null);
+    try {
+      row.verifier_principal_id = other;
+      row.owner_principal_id = other;
+      auth.mockResolvedValue(new Set([id]));
+      setupByIdSubtask('empty');
+
+      await expect(
+        manager.updateSubtaskStatusById(id, '7', 'skipped', 'agent', undefined, 'unauthorized skip', actor, false),
+      ).rejects.toBeInstanceOf(ForbiddenFault);
+      expect(statements().some((sql) => sql.includes('UPDATE subtasks'))).toBe(false);
+    } finally {
+      controlSpy.mockRestore();
+    }
+  });
+
+  it('(c) refuses Task owner/claimant without account control skipping as agent with ForbiddenFault', async () => {
+    const accountControl = require('../services/AccountControlService');
+    const controlSpy = jest.spyOn(accountControl, 'taskAccountControl').mockResolvedValue(null);
+    try {
+      row.verifier_principal_id = pid;
+      row.owner_principal_id = pid;
+      auth.mockResolvedValue(new Set([id]));
+      setupByIdSubtask('empty');
+
+      await expect(
+        manager.updateSubtaskStatusById(id, '7', 'skipped', 'agent', undefined, 'owner skip as agent', actor, false),
+      ).rejects.toBeInstanceOf(ForbiddenFault);
+      expect(statements().some((sql) => sql.includes('UPDATE subtasks'))).toBe(false);
+    } finally {
+      controlSpy.mockRestore();
+    }
+  });
+
+  it('(d) still throws 409 SUBTASK_NOT_IN_REVIEW when assigned Verifier tries to complete an empty subtask', async () => {
+    const accountControl = require('../services/AccountControlService');
+    const controlSpy = jest.spyOn(accountControl, 'taskAccountControl').mockResolvedValue(null);
+    try {
+      row.verifier_principal_id = pid;
+      row.owner_principal_id = other;
+      auth.mockResolvedValue(new Set([id]));
+      setupByIdSubtask('empty');
+
+      await expect(
+        manager.updateSubtaskStatusById(id, '7', 'completed', 'agent', 'approve empty', undefined, actor, false),
+      ).rejects.toMatchObject({ status: 409, code: 'SUBTASK_NOT_IN_REVIEW' });
+      expect(statements().some((sql) => sql.includes('UPDATE subtasks'))).toBe(false);
+    } finally {
+      controlSpy.mockRestore();
+    }
+  });
+});

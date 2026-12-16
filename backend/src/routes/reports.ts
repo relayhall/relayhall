@@ -22,6 +22,7 @@ import { isStringTooLongError, sendStringTooLongError, sendApiError } from '../u
 import { scopesSatisfy } from '../utils/scopeMap';
 import { currentGatewayOboContext } from '../utils/gatewayOboContext';
 import { gatewayClearanceRefusedBody } from '../services/gateway/GatewaySecurity';
+import { AssignmentAccessError } from '../services/AccessVehicleService';
 import { TaskElementError, type TaskElementActor } from '../services/TaskElementService';
 import { taskReportLinkService, LINK_ROUTE_REQUIRED_MESSAGE, UNLINK_ROUTE_REQUIRED_MESSAGE } from '../services/TaskReportLinkService';
 import {
@@ -71,9 +72,11 @@ function parseTaskIds(value: unknown): string[] | null {
 }
 
 function sendLinkDoorRefusal(res: Response, error: unknown): boolean {
-  if (!(error instanceof TaskElementError)) return false;
-  sendApiError(res, error.status, error.code, error.message, undefined, error.field ? { field: error.field } : undefined);
-  return true;
+  if (error instanceof TaskElementError || error instanceof AssignmentAccessError) {
+    sendApiError(res, error.status, error.code, error.message, undefined, error.field ? { field: error.field } : undefined);
+    return true;
+  }
+  return false;
 }
 
 function sendFlatReviewContention(res: Response, error: unknown): boolean {

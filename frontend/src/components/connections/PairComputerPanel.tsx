@@ -5,7 +5,8 @@ import { authenticatedFetch } from '../../utils/auth';
 import { formatDateTime } from '../../utils/dateFormat';
 import {
   ClientDistributionStatus, Connection, ConnectionCredential, ConnectionTransport, PairingComputerOs,
-  PairingReservationStatus, detectDefaultComputerOs, isHarnessTemplate, servablePlatformForOs, templateForDescription,
+  PairingReservationStatus, detectDefaultComputerOs, isHarnessTemplate, resolveActiveBoardOrigin,
+  servablePlatformForOs, templateForDescription,
 } from '../../types/connections';
 import {
   OS_LABEL, PAIR_COMPUTER_LABEL, SEPARATE_CONNECTION_NOTE, confirmationSwitchedOffNote,
@@ -306,7 +307,7 @@ export const PairComputerPanel: React.FC<PairComputerPanelProps> = ({
       )}
 
       {phase.kind === 'pairing' ? (
-        <PairingSetupPane data={phase.data} origin={typeof window !== 'undefined' ? window.location.origin : ''} />
+        <PairingSetupPane data={phase.data} origin={resolveActiveBoardOrigin()} />
       ) : phase.kind === 'switched-off' ? (
         <p className="conn-warn" role="alert" data-testid="pair-computer-unavailable">
           {confirmationSwitchedOffNote(name, phase.cancelled)}

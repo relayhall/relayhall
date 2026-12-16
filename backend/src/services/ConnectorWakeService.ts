@@ -219,7 +219,9 @@ export function wakeKindsOpenedBy(
   else if (protocol >= 3 && event.name === 'task.review_waiting') kinds.push('review_waiting');
   else if (protocol >= 3 && event.name === 'task.guidance') kinds.push('guidance');
   else if (protocol >= 3 && event.name === 'task.armable') kinds.push('armable');
-  else if (protocol >= 3 && event.name === 'subtask.review_requested') kinds.push('orchestrate', 'verify');
+  else if (event.name === 'subtask.review_requested') {
+    kinds.push(...(protocol >= 3 ? (['orchestrate', 'verify'] as const) : (['verify'] as const)));
+  }
   else if (event.name === 'task.updated' || event.name === 'task.created') {
     const payload = (event.payload ?? {}) as Record<string, unknown>;
     const fields = Array.isArray(payload.fields) ? payload.fields : [];
@@ -1412,13 +1414,38 @@ export class ConnectorWakeService {
       // Card e8abb985 OL-2 (design §4.1): a withdrawn Connector choice withdraws the implement wake.
       const implDrifted = !implInvalid && await executionDriftService.suppressWakeIfNeedsAdjustment(this.pool, wake.taskId, 'implementer');
       const implUnconfirmed = await this.isImplementWakeUnconfirmed(wake.taskId, wake.serviceId);
+      // Task e40a192e: if a verified device binding exists for this connector, enforce confirmed + non-lost/stale/conflicting state before sending wake.
+      let verifiedDeviceBlocked = false;
+      try {
+        const devBindRes = await this.pool.query(
+          `SELECT b.binding_state, cd.availability, cd.lost_at, cd.retired_at
+             FROM connector_device_bindings b
+             LEFT JOIN connector_devices cd ON cd.id = b.device_id
+            WHERE b.connector_principal_id = $1
+            ORDER BY CASE WHEN b.binding_state IN ('confirmed', 'pending_confirmation', 'stale', 'conflicting') AND b.revoked_at IS NULL THEN 0 ELSE 1 END,
+                     b.updated_at DESC
+            LIMIT 1`,
+          [wake.principalId],
+        );
+        const dbRow = devBindRes.rows?.[0];
+        if (dbRow) {
+          const st = String(dbRow.binding_state ?? '');
+          const avail = String(dbRow.availability ?? 'unknown');
+          if (st !== 'confirmed' || dbRow.lost_at || dbRow.retired_at || avail === 'offline') {
+            verifiedDeviceBlocked = true;
+          }
+        }
+      } catch {
+        // Resilient when running mocked pools without migration 246 tables.
+      }
       if (!row || row.project_status === 'archived'
         || String(row.execution_service_id ?? '') !== wake.serviceId
         || row.status !== 'todo' || row.auto_start !== true
         || toolDisabled
         || implInvalid
         || implDrifted
-        || implUnconfirmed) {
+        || implUnconfirmed
+        || verifiedDeviceBlocked) {
         await this.settle(wake, 'superseded', { taskStatus: row ? String(row.status) : null }, SYSTEM_ACTOR);
         return;
       }

@@ -380,6 +380,16 @@ def main():
                              'failed': sorted(failed), 'red': semantic})
             (out / 'receipts.json').write_text(json.dumps(receipts, indent=2))
             print(f"{'RED ' if semantic else 'MISS'} {name} -> {sorted(failed)}", flush=True)
+            if not semantic:
+                missing = sorted(set(must_fail) - failed)
+                extra = sorted(failed - set(must_fail))
+                detail = (suite_messages + '\n' + messages).strip()
+                excerpt = ' | '.join(line.strip() for line in detail.splitlines() if line.strip())[:500]
+                print(
+                    f"  MISS detail: exit={code} tests={len(tests)}/{len(baseline_titles[suite])} "
+                    f"missing={missing} extra={extra}" + (f" msg={excerpt!r}" if excerpt else ""),
+                    flush=True,
+                )
             if not semantic and not args.discover:
                 raise SystemExit(f'control did not fail at its declared assertions: {name}')
     finally:

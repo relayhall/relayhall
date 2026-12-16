@@ -176,6 +176,30 @@ function armPool(): void {
     if (sql.startsWith('INSERT INTO connector_tool_settings')) {
       return { rows: [] };
     }
+    if (sql.startsWith('UPDATE principals SET status = \'disabled\'')) {
+      state.sqls.push(`SQL:${sql}`);
+      return { rows: [] };
+    }
+    if (sql.startsWith('UPDATE principal_credentials')) {
+      state.sqls.push(`SQL:${sql}`);
+      return { rows: [] };
+    }
+    if (sql.startsWith('UPDATE connector_pairing_reservations')) {
+      state.sqls.push(`SQL:${sql}`);
+      return { rows: [] };
+    }
+    if (sql.startsWith('UPDATE connector_device_bindings')) {
+      state.sqls.push(`SQL:${sql}`);
+      return { rows: [{ device_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd' }] };
+    }
+    if (sql.startsWith('UPDATE connector_devices d')) {
+      state.sqls.push(`SQL:${sql}`);
+      return { rows: [] };
+    }
+    if (sql.startsWith('DELETE FROM connector_health_notice_dismissals')) {
+      state.sqls.push(`SQL:${sql}`);
+      return { rows: [] };
+    }
     throw new Error(`unexpected sql: ${sql.slice(0, 90)}`);
   };
   (pool.query as jest.Mock).mockImplementation(query);
@@ -684,6 +708,17 @@ describe('E1112: flagged Connector unflag & retire guarantees', () => {
     const updateSql = state.sqls.find((m) => m.startsWith('SQL:UPDATE services') && m.includes("status = 'retired'"));
     expect(updateSql).toContain('decision_wake_enabled = FALSE');
     expect(updateSql).toContain('decision_wake_account_principal_id = NULL');
+  });
+
+  it('retireService on a connector cancels open pairing reservations, retires active device bindings/devices, and deletes health notice dismissals', async () => {
+    const CONN_PID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    state.head = headRow({ status: 'draft', principal_id: CONN_PID, decision_wake_enabled: false });
+    const retired = await registry.retireService(SERVICE_ID, REVISION, 'p');
+    expect(retired.status).toBe('retired');
+    expect(state.sqls.some((s) => s.startsWith('SQL:UPDATE connector_pairing_reservations') && s.includes("state = 'cancelled'"))).toBe(true);
+    expect(state.sqls.some((s) => s.startsWith('SQL:UPDATE connector_device_bindings') && s.includes("binding_state = 'retired'"))).toBe(true);
+    expect(state.sqls.some((s) => s.startsWith('SQL:UPDATE connector_devices d') && s.includes("availability = 'offline'"))).toBe(true);
+    expect(state.sqls.some((s) => s.startsWith('SQL:DELETE FROM connector_health_notice_dismissals'))).toBe(true);
   });
 
   it('updateOwnerPlane allows decisionWakeEnabled=false even when parent Account is disabled or principal_id is absent', async () => {

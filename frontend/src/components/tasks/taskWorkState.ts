@@ -53,6 +53,16 @@ function activeWriteSessions(sessions: TaskSessionActivity | undefined | null): 
   return (sessions?.sessions ?? []).filter(session => session.state === 'active' && session.linkSource === 'mcp_write');
 }
 
+export function activeReportedSessions(sessions: TaskSessionActivity | undefined | null): TaskLinkedSession[] {
+  return (sessions?.sessions ?? []).filter(
+    session => session.state === 'active' && session.linkSource === 'envelope_correlation' && session.isFocusedTask !== false,
+  );
+}
+
+export function activeReadOnlySessions(sessions: TaskSessionActivity | undefined | null): TaskLinkedSession[] {
+  return (sessions?.sessions ?? []).filter(session => session.state === 'active' && session.linkSource === 'mcp_read');
+}
+
 function minutesAgo(iso: string | null | undefined, now: number): string | null {
   if (!iso) return null;
   const at = Date.parse(iso);
@@ -83,11 +93,23 @@ export function taskWorkState(
 
   const now = context.now ?? Date.now();
   const assignee = assigneeOf(task);
-  const assigneeName = assignee ? (context.assigneeName || 'the Assignee') : null;
+  const assigneeName = assignee ? (context.assigneeName || 'the Worker') : null;
   // The gates the board card applies.
   const beat = activityApplies({ status: task.status }) ? heartbeat ?? null : null;
   const linked = sessionActivityApplies({ status: task.status }) ? sessions ?? null : null;
   const writers = activeWriteSessions(linked);
+  const reported = activeReportedSessions(linked)
+    .slice()
+    .sort((a, b) => (Date.parse(b.lastSeenAt) || 0) - (Date.parse(a.lastSeenAt) || 0));
+  const readOnly = activeReadOnlySessions(linked);
+  const newestReported = reported[0] ?? null;
+  const reportedBy = newestReported?.by && newestReported.by.kind !== 'hidden' && newestReported.by.label
+    ? newestReported.by.label
+    : 'an agent';
+  const reportedAge = newestReported ? minutesAgo(newestReported.lastSeenAt, now) : null;
+  const reportedLine = newestReported
+    ? `Telemetry active · ${reportedBy}${reportedAge ? ` · ${reportedAge}` : ''}`
+    : null;
   const implementer = writers.find(session => session.agentRole === 'implementer'
     || (session.agentRole == null && assignee !== null && session.connectorId !== null
       && session.connectorId.toLowerCase() === assignee.toLowerCase()));
@@ -100,7 +122,7 @@ export function taskWorkState(
     ? `Edited over MCP ${writeAge === null || writeAge < 60_000 ? 'just now' : `${formatElapsed(writeAge)} ago`} · ${writer}`
     : null;
   const heartbeatLine = beat && beat.receivedAt && beat.state !== 'unknown' && beat.state !== 'unavailable'
-    ? `${assigneeName ? `Assignee ${assigneeName}` : 'Heartbeat'} · heartbeat ${minutesAgo(beat.receivedAt, now)}`
+    ? `${assigneeName ? `Worker ${assigneeName}` : 'Heartbeat'} · heartbeat ${minutesAgo(beat.receivedAt, now)}`
     : null;
 
   const make = (kind: TaskWorkStateKind, label: string, tone: TaskWorkTone, lines: Array<string | null>, worked = false): TaskWorkState => ({
@@ -117,17 +139,31 @@ export function taskWorkState(
     if (beat?.state === 'active' || implementer) {
       return make('working', 'Working', 'active', [heartbeatLine], true);
     }
+    // Coherence rule: active reporter telemetry while In Progress (except lease_expired) shows Working.
+    if (task.possiblyStalledReason !== 'lease_expired' && reported.length > 0) {
+      return make(
+        'working',
+        'Working',
+        'active',
+        [reportedLine, task.possiblyStalledAt ? 'No direct Task write recently' : null],
+        true,
+      );
+    }
     // Row 4: stalled.
     if (task.possiblyStalledAt || beat?.state === 'stale' || linked?.needsAttention) {
       const reason = task.possiblyStalledReason === 'lease_expired'
         ? 'Lease expired'
         : beat?.state === 'stale' && beat.receivedAt
           ? `No heartbeat for ${formatElapsed(Math.max(0, now - Date.parse(beat.receivedAt)))}`
-          : linked?.needsAttention ? 'Its agent session went quiet' : 'No recent activity';
-      return make('stalled', 'Stalled', 'attention', [reason, assigneeName ? `Assignee ${assigneeName}` : null]);
+          : linked?.needsAttention
+            ? 'Its agent session went quiet'
+            : readOnly.length > 0
+              ? 'No recent Task writes (read-only session linked)'
+              : 'No recent activity';
+      return make('stalled', 'Stalled', 'attention', [reason, reportedLine, assigneeName ? `Worker ${assigneeName}` : null]);
     }
     // Row 5: In Progress with nobody holding it.
-    if (!assignee) return make('unassigned', 'Unassigned', 'attention', ['In Progress with no Assignee']);
+    if (!assignee) return make('unassigned', 'Unassigned', 'attention', ['In Progress with no Worker']);
     // Row 6: claimed and quiet.
     return make('idle', 'Idle', 'idle', [beat?.receivedAt
       ? `Claimed by ${assigneeName} · last heartbeat ${minutesAgo(beat.receivedAt, now)}`

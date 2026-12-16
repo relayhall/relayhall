@@ -205,7 +205,7 @@ Run `relayhall --help` (or `relayhall <verb> --help`) for the full flag list;
 | `limits get [PRINCIPAL] [--json]` (effective limits and headroom: each quota's limit, source `override`/`warrant`/`default`, window, used and left; your own by default; F7-QUOTA S2) | `GET /principals/me/quotas`, `GET /principals/{id}/quotas` | `relayhall_quota_get` |
 | `limits set PRINCIPAL QUOTA LIMIT --reason R [--expires-at T] [--json]` (login session only, an `rh_` credential is refused before sending; a raise above the default is an administrator's, with a password step-up for `quota.override.set` on `PRINCIPAL:QUOTA`) | `PUT /principals/{id}/quotas/{quota}` | none (V-F7Q-1; an agent files `relayhall_access_request` with `principal.quota`) |
 | `limits clear PRINCIPAL QUOTA [--json]` (login session; the owning Account or an administrator) | `DELETE /principals/{id}/quotas/{quota}` | none (V-F7Q-1) |
-| `telemetry backfill [--product claude-code|codex|all] [--path] [--since] [--until] [--dry-run] [--reset-watermarks] [--json]` | `POST /telemetry/events/batch?mode=backfill` | none (connector/CLI historical backfill) |
+| `telemetry backfill [--product claude-code\|codex\|all] [--path] [--since] [--until] [--dry-run] [--reset-watermarks] [--json]` | `GET /principals/me`, `GET /services`, `GET /services/{id}/descriptor`, then `POST /telemetry/events/batch?mode=backfill` | none (connector/CLI historical backfill) |
 | `knowledge-status SOURCE [--json]` | `GET /knowledge-source-status/{id}` | `relayhall_knowledge_source_status_get` (or `relayhall_knowledge_statistics_get` with `source`) |
 | `knowledge-sources admin [--json]` (administrator: login session, or an administrator credential, E612; starts with the built-in default connector's status and next step, and tags its row `[default]`, E543) | `GET /knowledge-source-administration` | `relayhall_knowledge_source_administration_list` |
 | `knowledge-digestion [--json]` (read-only administrator view of deployment embeddings, OCR, and transcription settings + honest badges; configuration edits stay on Administration -> Digestion in the dashboard, E1259) | `GET /knowledge-digestion-settings` | none (read-only via `relayhall_knowledge_source_administration_list` / source descriptor) |
@@ -257,25 +257,56 @@ is refused, and the server's message says a person can make it (see
 
 ## The local connector
 
-`relayhall connector install | check | status | uninstall | mcp | run | collect | telemetry` is
-the local connector for one harness (Claude Code, Codex, VS Code or Antigravity).
+`relayhall connector install | check | status | doctor | uninstall | mcp | run | collect | telemetry` is
+the local connector for one harness (Claude Code, Codex, VS Code, Antigravity or Hermes).
 It is not a route composition: it keeps its own token in OS custody and never
 uses `--token`, `RELAYHALL_TOKEN` or the cached login (it refuses `--token`).
 `install` asks for the token at a hidden prompt (`--token-stdin` reads one line
 from stdin instead) and talks to the board over HTTPS only (`http` is accepted
-for a board on `localhost`). Windows only in this version; elsewhere it exits 3
-before asking for anything. `collect --once|--check` is its usage-quota
-collector: the harness binary passes publisher trust first, then each account's
-quota is read and posted to Usage Limits. With a `ring.json` that enables it,
-`run` is the connector's daemon: the wake receiver, catch-up, the local policy
-and unattended Claude Code and Codex CLI runs, each under a task-bounded Agent
-it mints and revokes, with `mcp --run <folder>` as that run's proxy.
-`telemetry on | off | status` points Claude Code's own usage export at the
-connector's loopback relay, which `run` then serves (Codex: not yet supported).
+for a board on `localhost`). Supports Windows (DPAPI + `schtasks`), macOS (login Keychain + `launchd`),
+and Linux (Secret Service / fail-closed `0600` `$XDG_DATA_HOME/relayhall/connector` file +
+`systemd --user` under `~/.config/systemd/user/`); unsupported platforms exit 3
+before asking for anything. For Hermes (`--harness hermes`), install writes a
+managed block under `mcp_servers:` in `$HERMES_HOME/config.yaml` (or
+`~/.hermes/config.yaml`), installs the local connection Skill into
+`$HERMES_HOME/skills`, and discovers `$HERMES_HOME/state.db` for read-only
+session telemetry. `collect --once|--check` is its usage-quota collector (and
+read-only session collector for Antigravity and Hermes): the harness binary
+passes integrity verification first, then each account's snapshot/sessions are
+read and posted. `doctor [--name NAME] [--json]` diagnoses custody, MCP config
+entries, board reachability, ring/workdir policy, capability matrix readiness,
+and local Hermes binary/config/database health. With a `ring.json` that enables
+it, `run` is the connector's daemon: the wake receiver, catch-up, the local
+policy and unattended Claude Code, Codex CLI, and Hermes CLI (`hermes chat -q`
+with an isolated per-run `HERMES_HOME`) runs, each under a task-bounded Agent it
+mints and revokes, with `mcp --run <folder>` as that run's proxy.
+`telemetry on | off | status` controls the connector's loopback relay, served by
+`run`. Claude Code exports logs. The Copilot extension in the default Windows VS Code profile can opt in to metrics with
+`relayhall connector telemetry on --name <installed-name>` when policy allows.
+Restart VS Code with `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`
+and check `relayhall connector telemetry status --name <installed-name>`.
+Keep bearer tokens out of exporter headers. Codex export is pending.
 See [connector-onboarding.md](connector-onboarding.md#the-local-connector),
 [the usage-quota collector](connector-onboarding.md#the-usage-quota-collector),
 [the ring](connector-onboarding.md#the-ring-wake-catch-up-and-runs) and
 [telemetry export](connector-onboarding.md#telemetry-export-claude-code-and-the-loopback-relay).
+
+### Connector reporting defaults
+
+`GET /connectors/setup` returns the board's installation policy for the
+connector. `reporting.allowed` says whether reporting may be enabled.
+`reporting.defaultOn` says whether setup selects it without a user choice.
+`reporting.mode` summarizes both values.
+
+| `telemetryTier` | `reporting.mode` | `allowed` | `defaultOn` |
+| --- | --- | --- | --- |
+| `none` | `disabled_by_policy` | false | false |
+| `presence` | `off_by_default` | true | false |
+| `full` | `on_by_default` | true | true |
+
+These fields describe setup defaults. Check `relayhall connector telemetry status`
+for the local configuration. A presence signal alone does not confirm that usage
+metrics are being exported.
 
 ## Pairing a computer from the CLI
 

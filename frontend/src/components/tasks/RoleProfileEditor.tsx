@@ -1,16 +1,20 @@
 /**
- * Card d7d19694 (E1190 S1): the editor for ONE role's execution profile —
- * Connector (with the options its pinned descriptor declares) and unit,
- * model, effort and personality (TRM v1.4 §2.3, §3.1). It is a controlled
- * form only: it never writes, and it holds no authority rule. The caller
- * sends the draft through an existing route and shows the server's answer.
+ * Capability-driven execution profile editor for one role (Worker, Shepherd,
+ * or Verifier). When no Connector is selected (Human, Group, or Unassigned),
+ * all execution fields are hidden. When a Connector is selected, ONLY the
+ * capabilities declared by that Connector's Registry descriptor render (zero
+ * extra fields when the Connector declares none).
  */
 import type { ReactNode } from 'react';
 import ExecutionProfileEditor from './ExecutionProfileEditor';
-import { useConnectorDescriptor } from '../../hooks/useConnectorOptions';
+import {
+  useConnectorDescriptor,
+  type ConnectorDescriptor,
+  type ConnectorSummary,
+  type DescriptorField,
+} from '../../hooks/useConnectorOptions';
 import { Select } from '../ui/Select';
 import './RoleProfiles.css';
-import { THINKING_LEVEL_OPTIONS } from './taskFieldEditors';
 import { PROFILE_ROLE_LABEL, type ProfileRole, type RoleProfileDraft } from './roleProfiles';
 
 export interface RoleProfilePersonality {
@@ -25,18 +29,21 @@ export interface RoleProfileEditorProps {
   value: RoleProfileDraft;
   onChange: (next: RoleProfileDraft) => void;
   personalities: ReadonlyArray<RoleProfilePersonality>;
-  /** false: the Connector is not edited here (the Assignee's Connector is the
-   *  Execution assignment); `connectorNote` says where it is. */
+  /** false: the Connector is not edited here; `connectorNote` says where it is. */
   showConnector?: boolean;
   hideServiceSelect?: boolean;
   connectorNote?: ReactNode;
-  /** 'escalation': model and effort only (what a Shepherd may raise). */
+  /** 'escalation': model and effort options only. */
   fields?: 'all' | 'escalation';
   disabled?: boolean;
   personalityDisabled?: boolean;
-  /** v3.8 §5.3 (E1342): when a Person holds the role, kept model/effort are
-   *  greyed out / disabled with a clear note and preserved untouched on save. */
+  /** Kept for compatibility when viewing legacy person-held profiles. */
   personHeld?: boolean;
+  /** Optional pre-fetched connectors & descriptor (BP-FORM props-only mode). */
+  connectors?: ConnectorSummary[];
+  descriptor?: ConnectorDescriptor | null;
+  descriptorLoading?: boolean;
+  descriptorError?: string | null;
 }
 
 export function RoleProfileEditor({
@@ -52,13 +59,39 @@ export function RoleProfileEditor({
   disabled = false,
   personalityDisabled = false,
   personHeld = false,
+  connectors,
+  descriptor: providedDescriptor,
+  descriptorLoading: providedDescriptorLoading,
+  descriptorError: providedDescriptorError,
 }: RoleProfileEditorProps) {
   const label = PROFILE_ROLE_LABEL[role];
   const escalationOnly = fields === 'escalation';
   const hasConnector = Boolean(value.execution?.serviceId);
-  const { descriptor } = useConnectorDescriptor(value.execution?.serviceId ?? null);
-  const descriptorDeclaresUnits = Boolean(descriptor?.units && descriptor.units.length > 0);
-  const knownEffort = THINKING_LEVEL_OPTIONS.includes(value.effort);
+  const connectedDescriptor = useConnectorDescriptor(
+    providedDescriptor === undefined ? (value.execution?.serviceId ?? null) : null,
+  );
+  const descriptor = providedDescriptor !== undefined ? providedDescriptor : connectedDescriptor.descriptor;
+  const descriptorLoading = providedDescriptor !== undefined ? Boolean(providedDescriptorLoading) : connectedDescriptor.loading;
+  const descriptorError = providedDescriptor !== undefined ? (providedDescriptorError ?? null) : connectedDescriptor.error;
+
+  // When Human, Group, or Unassigned is selected (no Connector), hide all execution fields.
+  if (!hasConnector || personHeld) {
+    return connectorNote ? (
+      <div className="role-profile-editor">
+        <p className="task-detail-hint">{connectorNote}</p>
+      </div>
+    ) : null;
+  }
+
+  const descriptorHasCapabilities = Boolean(
+    descriptor && (descriptor.options.length > 0 || (descriptor.units && descriptor.units.length > 0)),
+  );
+  const showPersonality = Boolean(
+    !escalationOnly
+    && descriptorHasCapabilities
+    && descriptor?.personality !== 'ignored'
+    && (personalities.length > 0 || Boolean(value.personalityId)),
+  );
   const knownPersonality = !value.personalityId || personalities.some(p => p.id === value.personalityId);
   const executionValue = value.execution
     ? {
@@ -68,75 +101,50 @@ export function RoleProfileEditor({
       }
     : null;
 
+  const optionFilter = escalationOnly
+    ? (field: DescriptorField) => field.key === 'model' || field.key === 'effort'
+    : undefined;
+
   return (
     <div className="role-profile-editor">
       {!escalationOnly && showConnector && hideServiceSelect && connectorNote ? (
         <p className="task-detail-hint">{connectorNote}</p>
       ) : null}
-      {!escalationOnly && showConnector ? (
+      {showConnector ? (
         <ExecutionProfileEditor
           idPrefix={`${idPrefix}-execution`}
           serviceLabel={`${label} Connector`}
           unitLabel={`${label} unit`}
           role={role}
           value={executionValue}
+          connectors={connectors}
+          descriptor={providedDescriptor}
+          descriptorLoading={providedDescriptorLoading}
+          descriptorError={providedDescriptorError}
           hideServiceSelect={hideServiceSelect}
+          showUnitPicker={!escalationOnly}
+          compact
+          optionFilter={optionFilter}
           disabled={disabled}
-          onChange={execution =>
+          onChange={execution => {
+            const optModel = typeof execution?.options?.model === 'string' ? execution.options.model : '';
+            const optEffort = typeof execution?.options?.effort === 'string' ? execution.options.effort : '';
+            const declaresModel = Boolean(descriptor?.options.some(o => o.key === 'model'));
+            const declaresEffort = Boolean(descriptor?.options.some(o => o.key === 'effort'));
+            const hasOptModel = Boolean(execution?.options && 'model' in execution.options);
+            const hasOptEffort = Boolean(execution?.options && 'effort' in execution.options);
             onChange({
               ...value,
               execution,
               unitRef: execution?.unitRef || '',
               unitInputs: execution?.unitInputs ? { ...execution.unitInputs } : {},
-            })
-          }
+              model: declaresModel || hasOptModel ? optModel : value.model,
+              effort: declaresEffort || hasOptEffort ? optEffort : value.effort,
+            });
+          }}
         />
       ) : null}
-      {!escalationOnly && showConnector && hasConnector && !descriptorDeclaresUnits ? (
-        <div className="task-detail-ai-field">
-          <label htmlFor={`${idPrefix}-unit`}>{label} unit (optional)</label>
-          <input
-            id={`${idPrefix}-unit`}
-            value={value.unitRef}
-            disabled={disabled}
-            placeholder="A unit the Connector declares"
-            onChange={event => onChange({ ...value, unitRef: event.target.value })}
-          />
-        </div>
-      ) : null}
-      {!escalationOnly && !showConnector && connectorNote ? (
-        <p className="task-detail-hint">{connectorNote}</p>
-      ) : null}
-      <div className={personHeld ? 'task-role-execution-held' : undefined}>
-        <div className="task-detail-ai-field">
-          <label htmlFor={`${idPrefix}-model`}>{label} model</label>
-          <input
-            id={`${idPrefix}-model`}
-            value={value.model}
-            disabled={disabled || personHeld}
-            placeholder="Default model"
-            onChange={event => onChange({ ...value, model: event.target.value })}
-          />
-        </div>
-        <div className="task-detail-ai-field">
-          <label htmlFor={`${idPrefix}-effort`}>{label} effort</label>
-          <Select
-            id={`${idPrefix}-effort`}
-            value={value.effort}
-            disabled={disabled || personHeld}
-            onChange={event => onChange({ ...value, effort: event.target.value })}
-          >
-            {THINKING_LEVEL_OPTIONS.map(level => <option key={level} value={level}>{level || 'Default'}</option>)}
-            {!knownEffort && value.effort ? <option value={value.effort}>{value.effort}</option> : null}
-          </Select>
-        </div>
-        {personHeld ? (
-          <p className="task-detail-hint task-role-held-note">
-            Kept unused while a Person holds this role (applies if a Connector takes it).
-          </p>
-        ) : null}
-      </div>
-      {!escalationOnly ? (
+      {showPersonality && !descriptorLoading && !descriptorError ? (
         <div className="task-detail-ai-field">
           <label htmlFor={`${idPrefix}-personality`}>{label} personality</label>
           <Select

@@ -91,6 +91,14 @@ import { listMyRequests, parseMyRequestsQuery } from '../services/MyRequestsServ
 
 const router = Router();
 
+function viewerActorRole(req: AuthRequest): string {
+  return resolveActorRole({
+    handle: req.userId ?? '',
+    principalRole: req.principal?.role ?? null,
+    sessionRole: req.sessionRole ?? null,
+  });
+}
+
 function sendApprovalError(res: Response, e: unknown): boolean {
   if (e instanceof ContentChangedSinceViewError) {
     res.status(e.status).json({
@@ -232,12 +240,42 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
       const fp = !requesterSide ? fingerprintConfirmationFor(approval, requesterAccounts, viewer.principalId) : undefined;
       return fp ? { ...redacted, fingerprintConfirmation: fp } : redacted;
     }));
+    const described = listed.some((approval) => approval.accessRequest)
+      ? await approvalService.describeAccessRequests(listed, standing)
+      : listed;
+    const hasAuthorityEdit = described.some((approval) => approval.kind === 'authority-edit');
+    let authorityEditDecidableIds: string[] | undefined;
+    if (hasAuthorityEdit) {
+      const [live, editRequesterAccounts] = await Promise.all([
+        approvalService.deciderLive(viewer.principalId),
+        requesterAccountIdsFor(described.filter((approval) => approval.kind === 'authority-edit')),
+      ]);
+      const role = viewerActorRole(req);
+      authorityEditDecidableIds = [];
+      if (live) {
+        for (const approval of described) {
+          if (approval.kind !== 'authority-edit' || approval.status !== 'pending') continue;
+          const ownsSubtree = (editRequesterAccounts.get(approval.requesterPrincipalId)?.toLowerCase() ?? null) === viewer.principalId.toLowerCase();
+          const itemStanding = approvalDeciderStanding({
+            principalId: viewer.principalId,
+            isRoot: viewer.isRoot,
+            administratorOk: viewer.administrator.ok,
+            actorRole: role,
+            scopes: req.scopes ?? [],
+            authMethod: viewer.authMethod,
+            principalKind: req.principal?.kind ?? null,
+          }, 'authority-edit', null, { record: approval, ownsSubtree });
+          if (itemStanding !== null) authorityEditDecidableIds.push(approval.id);
+        }
+      }
+    }
     res.json({
       success: true,
-      approvals: listed.some((approval) => approval.accessRequest)
-        ? await approvalService.describeAccessRequests(listed, standing)
-        : listed,
-      viewer: viewerStanding(viewer),
+      approvals: described,
+      viewer: {
+        ...viewerStanding(viewer),
+        ...(authorityEditDecidableIds !== undefined ? { authorityEditDecidableIds } : {}),
+      },
     });
   } catch (e) {
     if (sendApprovalError(res, e)) return;
@@ -277,6 +315,7 @@ async function listHub(req: AuthRequest, res: Response, viewer: ApprovalsViewer)
     isRoot: viewer.isRoot,
     administratorOk: viewer.administrator.ok,
     principalKind: req.principal?.kind ?? null,
+    actorRole: viewerActorRole(req),
     scopes: req.scopes ?? null,
     actor: req.authorizationActor ?? actorFromRequest(req),
     authMethod: viewer.authMethod,
@@ -311,7 +350,14 @@ async function listMine(req: AuthRequest, res: Response, viewer: ApprovalsViewer
     principalId: viewer.principalId,
     handle: req.userId ?? null,
     actor: req.authorizationActor ?? actorFromRequest(req),
-    decider: { isRoot: viewer.isRoot, administratorOk: viewer.administrator.ok, authMethod: viewer.authMethod },
+    decider: {
+      isRoot: viewer.isRoot,
+      administratorOk: viewer.administrator.ok,
+      authMethod: viewer.authMethod,
+      scopes: req.scopes ?? [],
+      actorRole: viewerActorRole(req),
+      principalKind: req.principal?.kind ?? null,
+    },
   }, parsed.query);
   res.json({ success: true, view: 'mine', approvals: page.approvals, limit: parsed.query.limit, nextCursor: page.nextCursor });
 }
@@ -333,11 +379,19 @@ router.get('/:id', async (req: AuthRequest, res: Response): Promise<void> => {
       res.json({ success: true, approval, events: await approvalService.events(approval.id), viewer: viewerStanding(viewer) });
       return;
     }
+    const role = viewerActorRole(req);
+    const ownsSubtree = approval.kind === 'authority-edit' && !(viewer.isRoot || viewer.administrator.ok)
+      ? await inOwnSubtree(viewer, approval)
+      : undefined;
     const standing = {
       principalId: viewer.principalId, isRoot: viewer.isRoot, isAdministrator: viewer.administrator.ok,
       // clause 11 (credential kind): the ceiling is what THIS session may put
       // on a credential, read from its own scope set.
       scopes: req.scopes ?? [],
+      role,
+      ownsSubtree,
+      authMethod: viewer.authMethod,
+      principalKind: req.principal?.kind ?? null,
     };
     const [described] = await approvalService.describeAccessRequests([approval], standing);
     // E325 section 6: a change carries its before/after view (field diff,
@@ -446,11 +500,26 @@ async function decide(req: AuthRequest, res: Response, decision: 'approve' | 'de
     // administrator login session. Refused BEFORE the step-up is consumed,
     // with the act's own code and a durable audit (§5.2 r8).
     // The rule is ONE function, shared with the hub's `decidable`.
+    const role = viewerActorRole(req);
+    const authorityEditContext = approval.kind === 'authority-edit' && !viewer.isRoot && !viewer.administrator.ok
+      ? { record: approval, ownsSubtree: await inOwnSubtree(viewer, approval) }
+      : undefined;
     const standing = approvalDeciderStanding(
-      { isRoot: viewer.isRoot, administratorOk: viewer.administrator.ok }, approval.kind ?? 'agent-mint',
+      {
+        principalId: viewer.principalId,
+        isRoot: viewer.isRoot,
+        administratorOk: viewer.administrator.ok,
+        actorRole: role,
+        scopes: req.scopes ?? [],
+        authMethod: viewer.authMethod,
+        principalKind: req.principal?.kind ?? null,
+      },
+      approval.kind ?? 'agent-mint',
       // E325 section 5.1: a change on a root-ceiling target is decided by a root session only.
-      approval.change?.targetType ?? null);
-    let deciderStanding: 'root' | 'administrator' | undefined;
+      approval.change?.targetType ?? null,
+      authorityEditContext,
+    );
+    let deciderStanding: 'root' | 'administrator' | 'owning-account' | undefined;
     // D-02 (E43 Q1): an agent-mint item is decided by root, the owning
     // Account over its own subtree (§6.1), or an administrator session; the
     // decision audit records which. concealForeign above has already admitted
@@ -463,7 +532,7 @@ async function decide(req: AuthRequest, res: Response, decision: 'approve' | 'de
       // decide transaction (root, an administrator login session, or the owner
       // tier); every refusal there rolls the step-up's consumption back.
     } else {
-      if (standing === 'root' || standing === 'administrator') {
+      if (standing === 'root' || standing === 'administrator' || (approval.kind === 'authority-edit' && standing === 'owning-account')) {
         deciderStanding = standing;
       } else {
         // Fail closed: a refusal here always carries the act's own code,
@@ -514,6 +583,9 @@ async function decide(req: AuthRequest, res: Response, decision: 'approve' | 'de
       denialReason: decision === 'deny' ? req.body?.reason : undefined,
       deciderPrincipalId: viewer.principalId,
       deciderStanding,
+      deciderRole: role,
+      deciderAuthMethod: viewer.authMethod ?? null,
+      deciderPrincipalKind: req.principal?.kind ?? null,
       deciderViewer: approval.kind === 'change' ? changeViewer(viewer) : undefined,
       deciderRequest: approval.kind === 'change' ? changeDeciderRequestOf(req) : undefined,
       // clause 11 (credential kind): the decider session's scope set NOW.

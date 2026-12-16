@@ -386,6 +386,14 @@ describe('OpenAPI lists the four reads, with the parameters the routes read', ()
         .filter((entry) => entry.name !== 'relayhall_skill_file_get')
         // Card 2bc7b303 Gap C: bulk unarchive MCP tool postdates every digest here.
         .filter((entry) => entry.name !== 'relayhall_task_unarchive_bulk')
+        // Card 1f225c9f: Task review & Stuck control MCP tools postdate every digest here.
+        .filter((entry) => ![
+          'relayhall_task_review_controls_get',
+          'relayhall_task_stuck_raise',
+          'relayhall_task_stuck_respond',
+          'relayhall_task_review_allowance_extend',
+          'relayhall_task_resume',
+        ].includes(entry.name))
         .map((entry) => (entry.name === 'relayhall_telemetry_stats_get' ? { ...entry, description: PRE_STATS_V2_STATS_DESCRIPTION } : entry))
         // Card e8abb985 OL-3: the adjust kind named in relayhall_action_items_list postdates every digest here.
         .map((entry) => (entry.name === 'relayhall_action_items_list'

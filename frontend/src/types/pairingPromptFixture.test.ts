@@ -87,10 +87,20 @@ describe('verified bootstrap and VS Code metrics', () => {
     expect(prompt).toContain('Stop on network errors or failed verification');
     expect(prompt).toContain('Only when no CLI and no supported distribution');
     expect(prompt).toContain('/api/connectors/pairing/exchange');
+    expect(prompt).toContain('telemetrySetup');
     expect(prompt).toContain('/api/connectors/setup');
-    expect(prompt).toContain('ask me before enabling metrics');
-    expect(prompt).toContain('Never put a bearer in OTEL_EXPORTER_OTLP_HEADERS');
-    expect(prompt).toContain('leave export off');
+    expect(prompt).toContain('reporting.allowed is true');
+    expect(prompt).toContain('ask me explicitly for consent before enabling metrics');
+    expect(prompt).toContain('leave telemetry export off');
+    expect(prompt).toContain('Never put the paired connector credential or any broad bearer token in OTEL_EXPORTER_OTLP_HEADERS or VS Code settings.json');
+    expect(prompt).toContain('github.copilot.chat.otel.otlpEndpoint = "http://127.0.0.1:<port>/<secret>"');
+    expect(prompt).toContain('github.copilot.chat.otel.captureContent = false');
+    expect(prompt).toContain('github.copilot.chat.otel.captureIdentity = false');
+    expect(prompt).toContain('settingsSync.ignoredSettings');
     expect(prompt).toContain('TEMPORALITY_PREFERENCE=delta');
+    expect(prompt).toContain('/api/telemetry/otlp/v1/metrics');
+
+    const nonVscode = composeAgentExchangeBootstrapPrompt({ ...input, harness: 'claude-code', harnessLabel: 'Claude Code', os: 'linux' });
+    expect(nonVscode).not.toContain('github.copilot.chat.otel');
   });
 });

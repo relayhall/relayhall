@@ -67,13 +67,144 @@ def test_memory_backend_refuses_a_malformed_token():
     assert not store.exists("laptop")
 
 
-@pytest.mark.parametrize("platform", ["linux", "darwin", "freebsd13"])
-def test_macos_and_linux_are_refused_with_the_reason(platform):
+@pytest.mark.parametrize("platform", ["freebsd13", "sunos5"])
+def test_unsupported_platforms_are_refused_with_the_reason(platform):
     with pytest.raises(custody.UnsupportedPlatform) as refused:
         custody.custody_for_platform(platform, {"LOCALAPPDATA": "/tmp/x"})
     text = str(refused.value)
-    assert "Windows only" in text and "Nothing was installed" in text
+    assert "Nothing was installed" in text
     assert "macOS" in text and "Linux" in text
+
+
+def test_macos_and_linux_default_roots_and_custody_selection(tmp_path):
+    mac = custody.custody_for_platform("darwin", {"HOME": str(tmp_path)})
+    assert isinstance(mac, custody.MacOSKeychainCustody)
+    assert mac.kind == "macos-keychain"
+    assert custody.default_root({"HOME": str(tmp_path)}, platform="darwin") == (
+        tmp_path / "Library" / "Application Support" / "RelayHall" / "connector"
+    )
+
+    lin = custody.custody_for_platform("linux", {"HOME": str(tmp_path), "XDG_DATA_HOME": str(tmp_path / "xdg")})
+    assert isinstance(lin, custody.LinuxCustody)
+    assert custody.default_root({"HOME": str(tmp_path), "XDG_DATA_HOME": str(tmp_path / "xdg")}, platform="linux") == (
+        tmp_path / "xdg" / "relayhall" / "connector"
+    )
+
+
+def test_macos_keychain_round_trip_uses_stdin_never_argv(tmp_path):
+    import types
+    items = {}
+    calls = []
+
+    def fake_runner(argv, *, stdin_text=None, env=None):
+        calls.append((list(argv), stdin_text, env))
+        assert TOKEN not in argv
+        assert "RELAYHALL_TOKEN" not in (env or {})
+        if argv[1] == "-i":
+            # Parse add-generic-password -U -s "..." -a "..." -l "..." -w "..."
+            assert stdin_text is not None and TOKEN in stdin_text
+            parts = stdin_text.strip().split(" -")
+            acct = [p[2:].strip('"') for p in parts if p.startswith("a ")][0]
+            items[acct] = TOKEN
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        if argv[1] == "find-generic-password":
+            acct = argv[argv.index("-a") + 1]
+            if acct not in items:
+                return types.SimpleNamespace(returncode=44, stdout="", stderr="SecKeychainSearchCopyNext: item not found")
+            return types.SimpleNamespace(returncode=0, stdout=items[acct] + "\n" if "-w" in argv else "", stderr="")
+        if argv[1] == "delete-generic-password":
+            acct = argv[argv.index("-a") + 1]
+            if acct not in items:
+                return types.SimpleNamespace(returncode=44, stdout="", stderr="could not be found")
+            del items[acct]
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    store = custody.MacOSKeychainCustody(tmp_path, runner=fake_runner, which_fn=lambda _: "/usr/bin/security")
+    assert not store.exists("laptop", board_id="a1b2c3d4")
+    store.store("laptop", TOKEN, board_id="a1b2c3d4")
+    assert store.exists("laptop", board_id="a1b2c3d4")
+    assert store.load("laptop", board_id="a1b2c3d4") == TOKEN
+    assert store.delete("laptop", board_id="a1b2c3d4") is True
+    assert store.delete("laptop", board_id="a1b2c3d4") is False
+    with pytest.raises(custody.CustodyError) as err:
+        store.load("laptop", board_id="a1b2c3d4")
+    assert TOKEN.split(".")[1] not in str(err.value)
+
+
+def test_linux_secret_service_round_trip_uses_stdin_and_clears_file(tmp_path):
+    import types
+    keyring = {}
+
+    def fake_runner(argv, *, stdin_text=None, env=None):
+        assert TOKEN not in argv
+        assert "RELAYHALL_TOKEN" not in (env or {})
+        cmd = argv[1]
+        acct = argv[argv.index("account") + 1]
+        if cmd == "store":
+            assert stdin_text == TOKEN
+            keyring[acct] = stdin_text
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd == "lookup":
+            if acct not in keyring:
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout=keyring[acct] + "\n", stderr="")
+        if cmd == "clear":
+            keyring.pop(acct, None)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    store = custody.LinuxCustody(
+        tmp_path,
+        runner=fake_runner,
+        which_fn=lambda name: "/usr/bin/secret-tool" if name == "secret-tool" else None,
+        environ={"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"},
+    )
+    assert store.kind == "linux-secret-service"
+    # Pre-existing stale headless file should be cleaned when Secret Service store succeeds.
+    stale = store._file_store.store("laptop", TOKEN, board_id="deadbeef")
+    assert stale.is_file()
+    store.store("laptop", TOKEN, board_id="deadbeef")
+    assert not stale.exists()
+    assert store.exists("laptop", board_id="deadbeef")
+    assert store.load("laptop", board_id="deadbeef") == TOKEN
+    assert store.delete("laptop", board_id="deadbeef") is True
+    assert not store.exists("laptop", board_id="deadbeef")
+
+
+def test_linux_headless_file_0600_and_fail_closed_guards(tmp_path):
+    import os
+    import stat
+
+    store = custody.LinuxCustody(
+        tmp_path,
+        which_fn=lambda _: None,
+        environ={},
+    )
+    assert store.kind == "linux-file-0600"
+    path = store.store("headless-conn", TOKEN, board_id="0123abcd")
+    assert path == tmp_path / "boards" / "0123abcd" / "headless-conn" / "token"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert store.load("headless-conn", board_id="0123abcd") == TOKEN
+
+    if os.name == "posix":
+        # Widening file permissions must fail closed on read.
+        os.chmod(path, 0o644)
+        with pytest.raises(custody.CustodyError, match="overly permissive"):
+            store.load("headless-conn", board_id="0123abcd")
+        os.chmod(path, 0o600)
+        assert store.load("headless-conn", board_id="0123abcd") == TOKEN
+
+        # Symlink target must fail closed.
+        real = tmp_path / "outside-token"
+        real.write_text(TOKEN, encoding="utf-8")
+        path.unlink()
+        path.symlink_to(real)
+        with pytest.raises(custody.CustodyError, match="symbolic link"):
+            store.load("headless-conn", board_id="0123abcd")
+        path.unlink()
+        os.chmod(path.parent, 0o700)
 
 
 def test_windows_gets_dpapi_under_localappdata(tmp_path):

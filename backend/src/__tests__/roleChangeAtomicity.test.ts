@@ -91,11 +91,11 @@ function answer(sql: string, params: unknown[], on: 'pool' | 'client'): { rows: 
     }
     return { rows: [], rowCount: 0 };
   }
-  if (text.startsWith('SELECT * FROM principals WHERE id')) {
+  if (text.startsWith('SELECT *') && text.includes('FROM principals WHERE id')) {
     const row = tableFor().get(String(params[0]));
     return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
   }
-  if (text.startsWith('SELECT * FROM principals WHERE handle')) {
+  if (text.startsWith('SELECT *') && text.includes('FROM principals WHERE handle')) {
     const row = Array.from(tableFor().values()).find((r) => r.handle === params[0]);
     return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
   }

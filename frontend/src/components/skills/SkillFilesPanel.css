@@ -230,6 +230,40 @@
   color: var(--text-error);
 }
 
+.skill-files-row-invalid {
+  border-color: var(--text-error);
+  background: var(--status-danger-soft);
+}
+
+.skill-files-row-info-edit {
+  align-items: flex-start;
+}
+
+.skill-files-row-icon {
+  margin-top: var(--space-2);
+  flex-shrink: 0;
+}
+
+.skill-files-path-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.skill-files-name-input {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  width: 100%;
+  min-width: 0;
+}
+
+.skill-files-name-input[aria-invalid='true'],
+.skill-files-upload-prefix .form-input[aria-invalid='true'] {
+  border-color: var(--text-error);
+}
+
 @media (max-width: 640px) {
   .skill-files-row-main {
     flex-direction: column;

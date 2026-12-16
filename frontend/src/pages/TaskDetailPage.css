@@ -442,6 +442,12 @@
   font: inherit;
 }
 
+.task-detail-verifier-return-hint {
+  margin: var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
 .task-detail-verifier-return-actions {
   display: flex;
   justify-content: flex-end;
@@ -1503,12 +1509,9 @@
 }
 
 .task-detail-page--view .task-detail-left-rail,
-.task-detail-page--view .task-detail-work {
-  padding: 0 var(--col-pad-x) var(--space-3);
-}
-
+.task-detail-page--view .task-detail-work,
 .task-detail-page--view .task-detail-timeline {
-  padding: var(--space-3);
+  padding: 0 var(--col-pad-x) var(--space-3);
 }
 
 /* Header: the title wraps (2 lines, 3 on narrow) instead of ending in an
@@ -1585,8 +1588,11 @@
 }
 
 .task-detail-labeled-control-prefix {
+  display: inline-flex;
+  align-items: center;
   color: var(--text-tertiary);
   font-size: var(--text-xs);
+  line-height: 1.2;
   white-space: nowrap;
 }
 
@@ -1615,9 +1621,12 @@
 .task-detail-page--view .task-detail-page-header-controls label.task-detail-labeled-control > select {
   min-block-size: var(--control-compact);
   margin-block: -1px;
+  padding-block: 0;
   padding-inline: var(--space-1);
   border: 0;
   background: transparent;
+  font-family: inherit;
+  line-height: 1.2;
 }
 
 .task-detail-page--view .task-detail-page-header-controls label.task-detail-labeled-control > select:focus-visible {
@@ -2057,21 +2066,25 @@
     border-inline-end: 0;
   }
 
+  /* E1487 / 96eb5f87: true column-packed masonry (columns fill top-to-bottom
+     independently instead of locking every card in a CSS Grid row to the
+     tallest sibling). Keep overflow visible so expanded disclosures and
+     in-tile editors are never clipped inside a column box. */
   .task-detail-page--details-expanded .task-detail-rail-mosaic {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr));
-    grid-auto-flow: dense;
-    gap: var(--space-4);
-    align-items: start;
+    display: block;
+    column-width: 18rem;
+    column-gap: var(--space-4);
   }
 
   .task-detail-page--details-expanded .task-detail-rail-mosaic-item {
-    min-width: 0;
+    display: inline-block;
     inline-size: 100%;
-  }
-
-  .task-detail-page--details-expanded .task-detail-rail-mosaic-item[data-wide-relations="true"] {
-    grid-column: span 2;
+    min-width: 0;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    margin-block-end: var(--space-4);
+    vertical-align: top;
+    overflow: visible;
   }
 
   .task-detail-page--details-expanded .task-detail-rail-mosaic-item[data-wide-relations="true"] .task-detail-reference-list {
@@ -2084,11 +2097,19 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
-  .task-detail-page--details-expanded .task-detail-rail-mosaic-item > .task-detail-rail-group,
+  .task-detail-page--details-expanded .task-detail-rail-mosaic-item > .task-detail-rail-group:not(.task-role-tile),
   .task-detail-page--details-expanded .task-detail-rail-mosaic-item > .task-detail-advanced {
     padding: var(--space-3);
     margin-block-end: var(--space-0);
     border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+  }
+
+  .task-detail-page--details-expanded .task-detail-rail-mosaic-item > .task-role-tile {
+    padding: var(--space-3);
+    margin-block-end: var(--space-0);
+    border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
     background: var(--bg-elevated);
   }
@@ -2218,7 +2239,7 @@
   min-width: 0;
 }
 
-.task-detail-page--view .task-detail-rail-group,
+.task-detail-page--view .task-detail-rail-group:not(.task-role-tile),
 .task-detail-page--view .task-detail-advanced {
   padding-block: var(--space-0);
   margin-block-end: var(--space-0);
@@ -2736,7 +2757,8 @@
 }
 
 @media (min-width: 1280px) {
-  .task-detail-left-rail .task-detail-column-header {
+  .task-detail-left-rail .task-detail-column-header,
+  .task-detail-timeline .task-detail-column-header {
     background: var(--bg-surface);
   }
 }
@@ -2950,6 +2972,8 @@
   /* The select fills its 44 px label, so the row's controls share one top edge. */
   .task-detail-page--view .task-detail-page-header-controls label.task-detail-labeled-control > select {
     min-block-size: 44px;
+    padding-block: 0;
+    line-height: 1.2;
   }
 
   .task-detail-page--view .task-detail-header-cluster--utilities {

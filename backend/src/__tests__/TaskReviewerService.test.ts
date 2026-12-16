@@ -288,21 +288,18 @@ describe('TaskReviewerService', () => {
     expect(deps.notifyEscalation).not.toHaveBeenCalled();
   });
 
-  test('escalates tasks that are missing success criteria and sends a notification', async () => {
+  test('evaluates tasks without custom success criteria using built-in default baseline instead of escalating for missing criteria', async () => {
     const task = makeTask({ maxRetries: 2 as any });
     const deps = createDeps(task);
 
     const service = new TaskReviewerService(deps);
     const outcome = await service.runReview(task.id);
 
-    expect(outcome.decision).toBe('escalate');
-    expect(outcome.applied.status).toBe('stuck');
-    expect(outcome.findings.some((finding) => finding.message.includes('success criteria'))).toBe(true);
-    expect(deps.updateTask).toHaveBeenCalledWith(task.id, expect.objectContaining({
-      status: 'stuck',
-      subtasks: [expect.objectContaining({ status: 'stuck', completed: false })],
-    }));
-    expect(deps.notifyEscalation).toHaveBeenCalledTimes(1);
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.applied.status).toBe('todo');
+    expect(outcome.evidence.successCriteria.length).toBeGreaterThanOrEqual(2);
+    expect(outcome.findings.some((finding) => /missing success criteria/i.test(finding.message))).toBe(false);
+    expect(deps.notifyEscalation).not.toHaveBeenCalled();
   });
 
   test('supersedes an older failing Report only through the recorded supersession link, preserving it as resolved history', async () => {
@@ -666,5 +663,174 @@ describe('TaskReviewerService', () => {
     expect(outcome.historyEntry.statusAfter).toBe('review');
     expect(deps.updateTask).not.toHaveBeenCalled();
     expect(deps.notifyEscalation).not.toHaveBeenCalled();
+  });
+
+  test('synthesizes built-in default baseline criteria in runReview when custom criteria are absent', async () => {
+    const task = makeTask({
+      description: 'Compare deliverables against Task description and Subtasks',
+      successCriteria: [],
+      definitionOfDone: undefined,
+    });
+    const deps = createDeps(task, [{
+      id: 'report-default-criteria',
+      title: 'Baseline review evidence',
+      summary: 'Checks and deliverables match description',
+      content: 'npm test passed cleanly; deliverables verified against Task Description and Subtasks.',
+    }]);
+
+    const outcome = await new TaskReviewerService(deps).runReview(task.id);
+
+    expect(outcome.decision).toBe('pass');
+    expect(outcome.evidence.successCriteria.length).toBeGreaterThanOrEqual(2);
+    expect(outcome.evidence.successCriteria[0]).toContain('Task Description');
+  });
+
+  test('ignores inline markdown formatting and zero-count failure summaries when passing reports', async () => {
+    const task = makeTask({
+      successCriteria: ['All Verifier tests pass'],
+    });
+    const deps = createDeps(task, [
+      {
+        id: 'report-md-zero',
+        title: 'Verification with markdown counts',
+        summary: '**vitest**: 145 passed (`0` failed, `0` skipped)',
+        content: [
+          'Unit `vitest` suite: **145** passed (`0` failed, `0` skipped).',
+          'Integration `jest` tests: *failed=0*, `failed: 0`, _no_ failed assertions, **zero** failed.',
+          'Playwright UI tests (`desktop-1440`, `mobile-390`): `failed5xx=[]`, `0` skipped, 16 passed.',
+          'Typecheck (`type-check`): `0/145` failed, exited 0.',
+        ].join('\n'),
+      },
+    ]);
+
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+
+    expect(outcome.decision).toBe('pass');
+    expect(outcome.findings).toEqual([]);
+    expect((outcome.evidence.testSignals ?? []).length).toBeGreaterThanOrEqual(1);
+    expect(outcome.evidence.reports[0]?.disposition).toBe('current_pass');
+  });
+
+  test('ignores benign compound test-topic phrases in passing reports without false positives', async () => {
+    const task = makeTask({
+      successCriteria: ['All Verifier tests pass'],
+    });
+    const deps = createDeps(task, [
+      {
+        id: 'report-benign-topics',
+        title: 'Regression verification report',
+        summary: 'All suites passed cleanly',
+        content: [
+          'vitest: failure-handling regression coverage and failure mode / failure case / failure path checks passed.',
+          'jest: fail-closed 401 posture and fail-safe fallback tests passed (0 failed).',
+          'AccessMapService tests covering 504 timeout fix, timeout handling, and timeout regression: 281 passed.',
+          'UI tests covering failed save/clear/draft coverage and failed login validation: 19 passed.',
+        ].join('\n'),
+      },
+    ]);
+
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+
+    expect(outcome.decision).toBe('pass');
+    expect(outcome.findings).toEqual([]);
+    expect((outcome.evidence.testSignals ?? []).length).toBeGreaterThanOrEqual(1);
+    expect(outcome.evidence.reports[0]?.disposition).toBe('current_pass');
+  });
+
+  test('negative control: still catches real failures on markdown-formatted lines and mixed benign+failure lines', async () => {
+    const mixedLines = [
+      'vitest (`0` failed in unit, `fail-closed` ok) — integration tests failed with 2 failed tests',
+      'jest: failure-handling regression coverage failed with 1 failed test',
+      'npm test: 0 failed in unit suite; type-check timed out',
+      'vitest: failed save/clear/draft coverage — 2 failed',
+      '**pytest** `failed` with **3** failures in smoke suite',
+    ];
+
+    for (const [idx, badLine] of mixedLines.entries()) {
+      const task = makeTask({
+        successCriteria: ['All Verifier tests pass'],
+      });
+      const deps = createDeps(task, [
+        {
+          id: `report-mixed-${idx}`,
+          title: 'Mixed signal verification',
+          summary: 'Verification run',
+          content: [
+            'vitest: 10 passed (`0` failed).',
+            badLine,
+          ].join('\n'),
+        },
+      ]);
+
+      const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+      expect(outcome.decision).toBe('reject');
+      expect(outcome.evidence.reports[0]?.disposition).toBe('conflicting');
+      expect(
+        outcome.findings.some(
+          (f) => f.severity === 'error' && (f.message.includes('unresolved failing') || f.message.includes('ambiguous or conflicting')),
+        ),
+      ).toBe(true);
+    }
+  });
+
+  test('Track 14F: ignores sanitized release/outcome quotes (failure alert, meta-signal taxonomy, negated findings) while failing closed on mixed/real lines', async () => {
+    const cleanTask = makeTask({
+      successCriteria: ['All Verifier tests pass'],
+    });
+    const cleanDeps = createDeps(cleanTask, [
+      {
+        id: 'report-14f-clean',
+        title: 'Verification summary quoting prior gate findings and failure UI coverage',
+        summary: 'All suites passed cleanly (`0` failed)',
+        content: [
+          'Regression test suites closing empty/null Custom CSS, Clear Custom CSS UI + failure alert, reverse classic -> relayhall Orb switch, and Orb save failure handling: 32 passed.',
+          'Failure toast, failure notice, failure indicator, and failure warning regression tests passed.',
+          'The automated review cited ambiguous or conflicting current test/build signals and an unresolved failing test/build signal in the C2 paragraph.',
+          'The automated gate cited conflicting current test/build signals and an unresolved negative signal.',
+          'The linked verification output neither establishes a new Sidebar test failure nor shows any regression.',
+          'Static analysis does not establish a new build error and does not identify any test timeout.',
+          'vitest: 44 passed (`0` failed).',
+        ].join('\n'),
+      },
+    ]);
+
+    const cleanOutcome = await new TaskReviewerService(cleanDeps).runReview(cleanTask.id, { dryRun: true });
+    expect(cleanOutcome.decision).toBe('pass');
+    expect(cleanOutcome.findings).toEqual([]);
+    expect((cleanOutcome.evidence.testSignals ?? []).length).toBeGreaterThanOrEqual(1);
+    expect(cleanOutcome.evidence.reports[0]?.disposition).toBe('current_pass');
+
+    const badMixedLines = [
+      'Clear Custom CSS UI + failure alert regression tests: jest: 1 failed',
+      'The automated review cited ambiguous or conflicting current test/build signals and an unresolved failing test/build signal — tests failed in CI',
+      'neither establishes a new Sidebar test failure, however build failed',
+      'tests failed',
+      'build failed',
+    ];
+    for (const [idx, badLine] of badMixedLines.entries()) {
+      const badTask = makeTask({
+        successCriteria: ['All Verifier tests pass'],
+      });
+      const badDeps = createDeps(badTask, [
+        {
+          id: `report-14f-bad-${idx}`,
+          title: 'Mixed or genuinely failing run',
+          summary: 'Verification run',
+          content: [
+            'vitest: 10 passed (`0` failed).',
+            badLine,
+          ].join('\n'),
+        },
+      ]);
+
+      const badOutcome = await new TaskReviewerService(badDeps).runReview(badTask.id, { dryRun: true });
+      expect(badOutcome.decision).toBe('reject');
+      expect(badOutcome.evidence.reports[0]?.disposition).toBe('conflicting');
+      expect(
+        badOutcome.findings.some(
+          (f) => f.severity === 'error' && (f.message.includes('unresolved failing') || f.message.includes('ambiguous or conflicting')),
+        ),
+      ).toBe(true);
+    }
   });
 });

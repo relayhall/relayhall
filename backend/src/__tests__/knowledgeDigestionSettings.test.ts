@@ -5,6 +5,7 @@ import {
   descriptorDigestionFromSettings,
   honestDigestionBadges,
   previewDigestionWarnings,
+  settingsFromDescriptor,
   validateDigestionInput,
 } from '../services/KnowledgeDigestionSettingsService';
 
@@ -263,5 +264,142 @@ describe('ATT-B5 KnowledgeDigestionSettingsService validation, badges, and E1259
         },
       }),
     ).toThrow(/https/);
+  });
+
+  it('supports E1516 config-driven local & external OCR and Vision with E1259/public-HTTP fail-closed rules', () => {
+    const defaults = defaultDigestionSettings();
+    expect(defaults.ocr.provider).toBe('tesseract');
+    expect(defaults.ocr.mode).toBe('openai-vision');
+    expect(defaults.ocr.maxPages).toBe(8);
+    expect(defaults.vision.enabled).toBe(false);
+    expect(defaults.vision.provider).toBe('off');
+    expect(defaults.vision.maxTokens).toBe(512);
+
+    const localOcrAndVis = validateDigestionInput({
+      ocr: {
+        enabled: true,
+        languages: ['eng'],
+        provider: 'local',
+        mode: 'ocr-json',
+        providerName: 'local-ocr',
+        model: 'qwen2.5-vl-7b',
+        endpoint: 'http://127.0.0.1:8080/v1',
+        secretRef: 'secret-ref:local/ocr',
+        maxPages: 12,
+      },
+      vision: {
+        enabled: true,
+        provider: 'local',
+        providerName: 'local-vlm',
+        model: 'qwen2.5-vl-7b',
+        endpoint: 'http://vlm:8080/v1',
+        maxTokens: 768,
+      },
+    });
+    expect(localOcrAndVis.ocr.provider).toBe('local');
+    expect(localOcrAndVis.ocr.mode).toBe('ocr-json');
+    expect(localOcrAndVis.ocr.maxPages).toBe(12);
+    expect(localOcrAndVis.vision.enabled).toBe(true);
+    expect(localOcrAndVis.vision.provider).toBe('local');
+    expect(localOcrAndVis.vision.maxTokens).toBe(768);
+    expect(honestDigestionBadges(localOcrAndVis)).toEqual(
+      expect.arrayContaining(['OCR (local-ocr)', 'captions (local-vlm)']),
+    );
+
+    const extOcrAndVis = validateDigestionInput({
+      ocr: {
+        enabled: true,
+        languages: ['eng', 'pol'],
+        provider: 'external',
+        mode: 'openai-vision',
+        providerName: 'mistral-ocr',
+        model: 'mistral-ocr-latest',
+        endpoint: 'https://api.mistral.ai/v1',
+        egressRule: 'relaybrain-prod-ocr',
+        secretRef: 'secret-ref:prod/mistral',
+        maxPages: 16,
+      },
+      vision: {
+        enabled: true,
+        provider: 'external',
+        providerName: 'openai',
+        model: 'gpt-4o-mini',
+        endpoint: 'https://api.openai.com/v1',
+        egressRule: 'relaybrain-prod-vision',
+        secretRef: 'secret-ref:prod/openai-vision',
+        maxTokens: 1024,
+      },
+    });
+    const warnings = previewDigestionWarnings(extOcrAndVis);
+    expect(warnings.some((w) => w.includes('mistral-ocr (mistral-ocr-latest) for OCR'))).toBe(true);
+    expect(warnings.some((w) => w.includes('openai (gpt-4o-mini) for image captioning'))).toBe(true);
+    expect(honestDigestionBadges(extOcrAndVis)).toEqual(
+      expect.arrayContaining(['OCR sent to mistral-ocr', 'captions sent to openai']),
+    );
+
+    const descDig = descriptorDigestionFromSettings(extOcrAndVis, 'docling');
+    expect(descDig.ocrProvider).toBe('mistral-ocr');
+    expect(descDig.captions).toBe(true);
+    expect(descDig.visionProvider).toBe('openai');
+    expect(descDig.visionModel).toBe('gpt-4o-mini');
+    expect(JSON.stringify(descDig)).not.toContain('secret-ref:');
+    expect(JSON.stringify(descDig)).not.toContain('relaybrain-prod-ocr');
+    expect(JSON.stringify(descDig)).not.toContain('api.mistral.ai');
+
+    const roundTrip = settingsFromDescriptor(descDig, {
+      ocrProvider: 'external',
+      ocrMode: 'openai-vision',
+      ocrModel: 'mistral-ocr-latest',
+      ocrEndpoint: 'https://api.mistral.ai/v1',
+      ocrEgressRule: 'relaybrain-prod-ocr',
+      ocrSecretRef: 'secret-ref:prod/mistral',
+      ocrMaxPages: 16,
+      visionProvider: 'external',
+      visionEndpoint: 'https://api.openai.com/v1',
+      visionEgressRule: 'relaybrain-prod-vision',
+      visionSecretRef: 'secret-ref:prod/openai-vision',
+      visionMaxTokens: 1024,
+    });
+    expect(roundTrip.ocr.endpoint).toBe('https://api.mistral.ai/v1');
+    expect(roundTrip.ocr.maxPages).toBe(16);
+    expect(roundTrip.vision.provider).toBe('external');
+    expect(roundTrip.vision.maxTokens).toBe(1024);
+
+    // Reject public plain HTTP for local OCR/Vision, egressRule on local, and out-of-range bounds
+    for (const badEndpoint of ['http://public.example.com/v1', 'http://198.51.100.10:8080/v1']) {
+      expect(() =>
+        validateDigestionInput({
+          ocr: { enabled: true, provider: 'local', model: 'm', endpoint: badEndpoint },
+        }),
+      ).toThrow(/loopback or private/);
+      expect(() =>
+        validateDigestionInput({
+          vision: { enabled: true, provider: 'local', model: 'm', endpoint: badEndpoint },
+        }),
+      ).toThrow(/loopback or private/);
+    }
+    expect(() =>
+      validateDigestionInput({
+        ocr: { enabled: true, provider: 'local', model: 'm', endpoint: 'http://127.0.0.1:8080/v1', egressRule: 'rule-1' },
+      }),
+    ).toThrow(/egressRule/);
+    expect(() =>
+      validateDigestionInput({ ocr: { enabled: true, maxPages: 33 } }),
+    ).toThrow(/maxPages/);
+    expect(() =>
+      validateDigestionInput({ vision: { enabled: true, provider: 'local', model: 'm', endpoint: 'http://127.0.0.1:8080/v1', maxTokens: 63 } }),
+    ).toThrow(/maxTokens/);
+    expect(() =>
+      validateDigestionInput({
+        vision: {
+          enabled: true,
+          provider: 'external',
+          providerName: 'openai',
+          model: 'gpt-4o-mini',
+          endpoint: 'https://api.openai.com/v1',
+          egressRule: 'rule-1',
+        },
+      }),
+    ).toThrow(/secret reference/);
   });
 });

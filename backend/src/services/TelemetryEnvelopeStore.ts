@@ -57,6 +57,10 @@ import {
 } from './TelemetryOtlpExporter';
 import { attributionCandidates, type TaskAttributionResolver } from './TaskAttributionAuthorityService';
 import { sessionTaskLinkService } from './SessionTaskLinkService';
+import {
+  usageCostAnalyticsService,
+  type TelemetryUsageAttributionRecorder,
+} from './UsageCostAnalyticsService';
 import { logCaughtWarning } from '../utils/secretSafeLog';
 
 export type TelemetryEnvelopeStoreOutcome =
@@ -185,6 +189,7 @@ export class TelemetryEnvelopeStore {
     private readonly pool: Pool = defaultPool,
     private readonly exporter: TelemetryOtlpExporter = telemetryOtlpExporter,
     private readonly links: TelemetryEnvelopeLinkWriter | null = null,
+    private readonly attributionRecorder: TelemetryUsageAttributionRecorder | null = null,
   ) {}
 
   /**
@@ -355,6 +360,16 @@ export class TelemetryEnvelopeStore {
         observedAt: policyOptions.observedAt as Date,
       }).catch((err) => logCaughtWarning('[TelemetryEnvelopeStore] session-task link write failed:', err));
     }
+    if (row.event_id !== null && this.attributionRecorder) {
+      await this.attributionRecorder.recordEnvelope({
+        eventId: row.event_id,
+        idempotencyKey: identity.key,
+        binding,
+        record,
+        sessionRef: policy.sessionRef,
+        observedAt: policyOptions.observedAt as Date,
+      }).catch((err) => logCaughtWarning('[TelemetryEnvelopeStore] usage attribution write failed:', err));
+    }
     if (row.event_id !== null && this.exporter.isActive()) {
       this.exporter.enqueue({
         eventId: row.event_id,
@@ -394,4 +409,9 @@ function failure(validation: TelemetryValidationFailure): TelemetryEnvelopeStore
   };
 }
 
-export const telemetryEnvelopeStore = new TelemetryEnvelopeStore(defaultPool, telemetryOtlpExporter, sessionTaskLinkService);
+export const telemetryEnvelopeStore = new TelemetryEnvelopeStore(
+  defaultPool,
+  telemetryOtlpExporter,
+  sessionTaskLinkService,
+  usageCostAnalyticsService,
+);

@@ -82,7 +82,28 @@ export const SESSION_STATE_HINTS: Record<TelemetrySessionState, string> = {
   finished: 'the source reported this session ended',
 };
 
+export interface TelemetryReportedUsage {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedReadTokens: number | null;
+  cachedWriteTokens: number | null;
+  reasoningTokens: number | null;
+  toolTokens: number | null;
+  totalTokens: number | null;
+  allTokens: number | null;
+  allTokensUnknownConvention: number | null;
+  allTokensUnknownConventionEvents?: number;
+  modelCallDurationMs: number | null;
+  tokenEvents: number;
+  completeBaseTokenEvents?: number;
+  observedEvents: number;
+  models: string[];
+  requestedModels: string[];
+  modelsTruncated?: boolean;
+}
+
 export interface TelemetryPresenceRow {
+  reportedUsage?: TelemetryReportedUsage;
   connectorId: string;
   connectorHandle: string | null;
   /** The Connector's display name, when its principal has one. */
@@ -227,6 +248,16 @@ export interface TelemetryConnectorTile {
   channels: TelemetryPresenceRow[];
   adapterHealth: TelemetryAdapterHealthState[];
   connectorFrame: { state: TelemetryPresenceState; receivedAt: string; kind: string } | null;
+  verifiedDevice?: {
+    deviceId: string | null;
+    bindingState: string;
+    availability: string;
+    reportingFreshness: string;
+    launchReadiness: string;
+    launchBlockers: string[];
+    visibleDeviceLabel: string | null;
+    organizationKey: string;
+  } | null;
 }
 
 const PRESENCE_STATE_RANK: Record<TelemetryPresenceState, number> = {
@@ -319,7 +350,56 @@ export function collapsePresenceByConnector(sources: readonly TelemetryPresenceR
   return tiles;
 }
 
+export type TelemetrySessionTaskLinkSource = 'mcp_read' | 'mcp_write' | 'envelope_correlation';
+
+export interface TelemetrySessionTaskLinkDetail {
+  taskId: string;
+  linkSource: TelemetrySessionTaskLinkSource;
+  firstLinkedAt: string;
+  lastLinkedAt: string;
+  lastWriteAt: string | null;
+}
+
+export type TelemetryChannelBindingSource =
+  | 'mcp_bootstrap_attestation'
+  | 'envelope_pair_attestation'
+  | 'operator_verified';
+
+export interface TelemetryConnectedSession {
+  linkId: string;
+  connectorId: string;
+  sourceProduct: string;
+  sessionRef: string;
+  bindingSource: TelemetryChannelBindingSource;
+  firstLinkedAt: string;
+  lastLinkedAt: string;
+  state: TelemetrySessionState | null;
+  models: string[];
+  efforts: string[];
+  totalTokens: number | null;
+  allTokens: number | null;
+  allTokensUnknownConvention: number | null;
+  linkedTasks: string[];
+  linkDetails: TelemetrySessionTaskLinkDetail[];
+  sharedTaskCount: number;
+}
+
+export type SessionLinkageFilter = 'all' | 'verified' | 'unmatched';
+
+export const TASK_LINK_SOURCE_LABELS: Record<TelemetrySessionTaskLinkSource, string> = {
+  mcp_write: 'MCP write',
+  mcp_read: 'MCP read',
+  envelope_correlation: 'Telemetry 1.2',
+};
+
+export const CHANNEL_BINDING_SOURCE_LABELS: Record<TelemetryChannelBindingSource, string> = {
+  mcp_bootstrap_attestation: 'Bootstrap attestation',
+  envelope_pair_attestation: 'Envelope attestation',
+  operator_verified: 'Operator verified',
+};
+
 export interface TelemetrySessionRow {
+  reportedUsage?: TelemetryReportedUsage;
   sessionRef: string;
   connectorId: string;
   connectorHandle: string | null;
@@ -348,8 +428,27 @@ export interface TelemetrySessionRow {
    * older board still renders.
    */
   linkedTasks?: string[];
+  /** Task-link provenance details (`mcp_write`, `mcp_read`, `envelope_correlation`). */
+  linkDetails?: TelemetrySessionTaskLinkDetail[];
+  /** Verified cross-channel peer sessions backed by prospective attestation. */
+  connectedSessions?: TelemetryConnectedSession[];
   /** Card 89796bca: the owning Account, in the wide view only (absent in "My agents"). */
   account?: TelemetryOwningAccount | null;
+}
+
+export function sessionHasVerifiedCrossChannelLink(session: TelemetrySessionRow): boolean {
+  return Array.isArray(session.connectedSessions) && session.connectedSessions.length > 0;
+}
+
+export function sessionIsUnmatched(session: TelemetrySessionRow): boolean {
+  if (sessionHasVerifiedCrossChannelLink(session)) return false;
+  // Older boards or payloads without cross-channel linkage fields never invent an Unmatched badge.
+  if (session.connectedSessions === undefined && session.linkDetails === undefined) return false;
+  if (session.sourceProduct === MCP_ACTION_LOG_PRODUCT) {
+    // An MCP session with no connected native usage peer is unmatched for native model/token attribution.
+    return true;
+  }
+  return (session.linkedTasks?.length ?? 0) === 0;
 }
 
 /**
@@ -425,6 +524,7 @@ export interface TelemetrySessionPage {
 
 /** What the Sessions page asks for. Filters are omitted when unset. */
 export interface TelemetrySessionQuery {
+  includeUsage?: boolean;
   /** Card 89796bca: sent only when `all`; mine is the board's default. */
   whose?: TelemetryWhose;
   cursor?: string;
@@ -458,6 +558,7 @@ export interface TelemetryTimelineEvent {
   phase: string | null;
   modelProvider: string | null;
   modelResolved: string | null;
+  modelRequested?: string | null;
   operation: string | null;
   /** Slice S-D2: the effort this row stated; null or absent when it stated none. */
   reasoningEffort?: string | null;
@@ -466,8 +567,14 @@ export interface TelemetryTimelineEvent {
   durationMs: number | null;
   inputTokens: number | null;
   outputTokens: number | null;
+  cachedReadTokens?: number | null;
+  cachedWriteTokens?: number | null;
+  reasoningTokens?: number | null;
+  toolTokens?: number | null;
+  totalTokens?: number | null;
   allTokens?: number | null;
   allTokensUnknownConvention?: number | null;
+  allTokensConventionUnknown?: boolean;
   contextUtilization: number | null;
 }
 
@@ -499,7 +606,7 @@ export const MCP_ACTION_LOG_PRODUCT = 'mcp';
  * harness's own telemetry source (for example `claude-code`).
  */
 export const MCP_PRESENCE_NOTE =
-  'mcp rows are presence from board calls: models and tokens come from the harness source (for example claude-code).';
+  'MCP board calls report activity. For models and tokens, check the native runtime reporter and its adapter health.';
 
 /**
  * One MCP tool call in a session's action log (card `ab8f78e9`, owner ruling
@@ -600,13 +707,33 @@ export class TelemetryApiError extends Error {
   }
 }
 
-async function readProjection<T>(path: string): Promise<T> {
-  const response = await authenticatedFetch(`${API_BASE_URL}${path}`);
+async function readProjection<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const url = `${API_BASE_URL}${path}`;
+  const response = signal ? await authenticatedFetch(url, { signal }) : await authenticatedFetch(url);
   const body = await response.json().catch(() => null);
   if (!response.ok || !body?.success) {
     const message = typeof body?.error === 'string' && body.error.length > 0
       ? body.error
       : `Telemetry read failed (${response.status})`;
+    const code = typeof body?.code === 'string' ? body.code : null;
+    const details = body && typeof body === 'object' ? (body as Record<string, unknown>) : null;
+    throw new TelemetryApiError(message, response.status, code, details);
+  }
+  return body as T;
+}
+
+async function mutateProjection<T>(path: string, method: 'POST' | 'PATCH', payload: unknown): Promise<T> {
+  const url = `${API_BASE_URL}${path}`;
+  const response = await authenticatedFetch(url, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok || !body?.success) {
+    const message = typeof body?.error === 'string' && body.error.length > 0
+      ? body.error
+      : `Pricing action failed (${response.status})`;
     const code = typeof body?.code === 'string' ? body.code : null;
     const details = body && typeof body === 'object' ? (body as Record<string, unknown>) : null;
     throw new TelemetryApiError(message, response.status, code, details);
@@ -620,11 +747,109 @@ async function readProjection<T>(path: string): Promise<T> {
  * health column covers the same sources as its coverage table (V-164 C1).
  */
 export async function fetchPresence(
-  query: { whose?: TelemetryWhose } = {},
-): Promise<{ sources: TelemetryPresenceRow[] } & TelemetryWhoseAnswer> {
-  const body = await readProjection<{ sources?: TelemetryPresenceRow[]; whose?: unknown; canWiden?: unknown }>(
-    query.whose === 'all' ? '/telemetry/presence?whose=all' : '/telemetry/presence');
-  return { sources: Array.isArray(body.sources) ? body.sources : [], ...whoseAnswer(body) };
+  query: { whose?: TelemetryWhose; includeUsage?: boolean } = {},
+): Promise<{ sources: TelemetryPresenceRow[]; sourceUsageContext?: string } & TelemetryWhoseAnswer> {
+  const params = new URLSearchParams();
+  if (query.whose === 'all') params.set('whose', 'all');
+  if (query.includeUsage) params.set('includeUsage', 'true');
+  const body = await readProjection<{
+    sources?: TelemetryPresenceRow[]; whose?: unknown; canWiden?: unknown; sourceUsageContext?: unknown;
+  }>(
+    params.size > 0 ? `/telemetry/presence?${params.toString()}` : '/telemetry/presence');
+  const context = body.sourceUsageContext;
+  return {
+    sources: Array.isArray(body.sources) ? body.sources : [],
+    ...whoseAnswer(body),
+    ...(typeof context === 'string' && /^[a-f0-9]{64}$/.test(context) ? { sourceUsageContext: context } : {}),
+  };
+}
+
+type SourceUsageRequest = {
+  whose: TelemetryWhose; connectorId: string; sourceProduct: string; sourceUsageContext: string;
+};
+type SourceUsagePage = Pick<SourceUsageRequest, 'connectorId' | 'sourceProduct'> & {
+  reportedUsage: TelemetryReportedUsage;
+  anchor: string;
+  scopeTag: string;
+  nextBefore: string | null;
+};
+
+const SOURCE_USAGE_RECOVERY_PAGES = 40;
+const SOURCE_USAGE_MODEL_CAP = 64;
+const SOURCE_USAGE_METRICS = [
+  'inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens',
+  'reasoningTokens', 'toolTokens', 'totalTokens', 'allTokens',
+  'allTokensUnknownConvention', 'modelCallDurationMs',
+] as const;
+
+function sumSourceUsage(left: TelemetryReportedUsage, right: TelemetryReportedUsage): TelemetryReportedUsage {
+  const result = { ...left };
+  for (const name of SOURCE_USAGE_METRICS) {
+    const first = left[name];
+    const second = right[name];
+    result[name] = first === null && second === null ? null : (first ?? 0) + (second ?? 0);
+  }
+  result.observedEvents += right.observedEvents;
+  result.tokenEvents += right.tokenEvents;
+  result.completeBaseTokenEvents = (left.completeBaseTokenEvents ?? 0) + (right.completeBaseTokenEvents ?? 0);
+  result.allTokensUnknownConventionEvents =
+    (left.allTokensUnknownConventionEvents ?? 0) + (right.allTokensUnknownConventionEvents ?? 0);
+  const models = [...new Set([...left.models, ...right.models])].sort();
+  const requested = [...new Set([...left.requestedModels, ...right.requestedModels])].sort();
+  result.models = models.slice(0, SOURCE_USAGE_MODEL_CAP);
+  result.requestedModels = requested.slice(0, SOURCE_USAGE_MODEL_CAP);
+  result.modelsTruncated = Boolean(left.modelsTruncated || right.modelsTruncated
+    || models.length > SOURCE_USAGE_MODEL_CAP || requested.length > SOURCE_USAGE_MODEL_CAP);
+  return result;
+}
+
+/** Recover an exact selected channel. Unfinished pages never become visible totals. */
+export async function recoverSourceUsage(
+  query: SourceUsageRequest,
+  signal: AbortSignal,
+  onProgress: (observedEvents: number) => void,
+  canReadPage: () => boolean = () => true,
+): Promise<{ usage: TelemetryReportedUsage; anchor: string } | null> {
+  let last: SourceUsagePage | undefined;
+  let total: TelemetryReportedUsage | undefined;
+  for (let index = 0; index < SOURCE_USAGE_RECOVERY_PAGES; index += 1) {
+    if (signal.aborted || !canReadPage()) return null;
+    const params = new URLSearchParams({
+      includeUsage: 'true',
+      usageConnectorId: query.connectorId,
+      usageSourceProduct: query.sourceProduct,
+    });
+    if (query.whose === 'all') params.set('whose', 'all');
+    if (last?.nextBefore) {
+      params.set('usageAnchor', last.anchor);
+      params.set('usageBefore', last.nextBefore);
+      params.set('usageScope', last.scopeTag);
+    }
+    const request = new AbortController();
+    const cancel = () => request.abort();
+    signal.addEventListener('abort', cancel, { once: true });
+    const timeout = setTimeout(cancel, 2_500);
+    let response: { sourceUsage?: SourceUsagePage; whose?: TelemetryWhose; sourceUsageContext?: string };
+    try {
+      response = await readProjection(`/telemetry/presence?${params.toString()}`, request.signal);
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      clearTimeout(timeout);
+    }
+    const page = response.sourceUsage;
+    if (request.signal.aborted || response.whose !== query.whose
+      || response.sourceUsageContext !== query.sourceUsageContext || !page
+      || page.connectorId !== query.connectorId || page.sourceProduct !== query.sourceProduct
+      || !page.reportedUsage || typeof page.anchor !== 'string' || typeof page.scopeTag !== 'string'
+      || (last && (last.anchor !== page.anchor || last.scopeTag !== page.scopeTag))
+      || (page.nextBefore !== null && (typeof page.nextBefore !== 'string'
+        || page.nextBefore >= (last?.nextBefore ?? page.anchor.replace('Z', '000Z'))))) return null;
+    total = total ? sumSourceUsage(total, page.reportedUsage) : page.reportedUsage;
+    onProgress(total.observedEvents);
+    if (page.nextBefore === null) return { usage: total, anchor: page.anchor };
+    last = page;
+  }
+  return null;
 }
 
 function count(value: unknown): number {
@@ -651,6 +876,7 @@ export async function fetchSessions(query: TelemetrySessionQuery = {}): Promise<
   } else {
     params.set('offset', String(query.offset ?? 0));
   }
+  if (query.includeUsage) params.set('includeUsage', 'true');
   if (query.includeTotals === false) params.set('includeTotals', 'false');
   else if (query.includeTotals === true) params.set('includeTotals', 'true');
   if (query.includeShort) params.set('includeShort', 'true');
@@ -716,6 +942,22 @@ export function fetchSession(key: {
   });
   return readProjection(
     `/telemetry/sessions/${encodeURIComponent(key.sessionRef)}?${query.toString()}`);
+}
+
+export async function revokeSessionChannelLink(linkId: string): Promise<void> {
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/telemetry/session-links/${encodeURIComponent(linkId)}/revoke`,
+    { method: 'POST' },
+  );
+  const body = await response.json().catch(() => null);
+  if (!response.ok || !body?.success) {
+    const message = typeof body?.error === 'string' && body.error.length > 0
+      ? body.error
+      : `Failed to revoke session link (${response.status})`;
+    const code = typeof body?.code === 'string' ? body.code : null;
+    const details = body && typeof body === 'object' ? (body as Record<string, unknown>) : null;
+    throw new TelemetryApiError(message, response.status, code, details);
+  }
 }
 
 export interface StatsSliceFilterParams {
@@ -1214,4 +1456,457 @@ export function formatWorkPartialHistoryNotice(workData: Pick<WorkStatsResponse,
     fromLabel = Number.isNaN(parsed.getTime()) ? raw : parsed.toISOString().slice(0, 10);
   }
   return `Partial history: daily rollups recorded from ${fromLabel} (plus last 7 days live); earlier unbackfilled days are excluded.`;
+}
+
+// ───────────────────── Model Usage, Inference Time & Historical Cost (de79d9cd) ─────────────────────
+
+export type UsageCostGrain = 'hour' | 'day' | 'week' | 'month';
+export type PriceScopeKind = 'reference' | 'organization' | 'group';
+export type FxConversionMode = 'separate' | 'explicit_dated_fx';
+export type PricingStatus = 'priced' | 'missing_rate' | 'missing_usage' | 'unapplicable_unit';
+
+export interface UsageCurrencyAmountSummary {
+  currency: string;
+  amount: string;
+  baseAmount?: string;
+  discountAmount?: string;
+  calls: number;
+}
+
+export interface UsageCoverageSummary {
+  totalCalls: number;
+  pricedCalls: number;
+  unpricedCalls: number;
+  missingRateCalls: number;
+  missingUsageCalls: number;
+  usagePresentCalls: number;
+  missingUsageMetricCalls: number;
+  durationPresentCalls: number;
+  zeroDurationCalls: number;
+  missingDurationCalls: number;
+  attributedCalls: number;
+  partialAttributionCalls: number;
+  unattributedCalls: number;
+  externalConnectorCalls: number;
+  multiTaskCalls: number;
+  sharedGroupMembershipCalls: number;
+}
+
+export interface UsageTokenSummary {
+  inputTokens: number | null;
+  standardInputTokens: number | null;
+  outputTokens: number | null;
+  cachedReadTokens: number | null;
+  cachedWriteTokens: number | null;
+  reasoningTokens: number | null;
+  toolTokens: number | null;
+  totalTokens: number | null;
+}
+
+export interface UsageDurationSummary {
+  inferenceDurationMs: number | null;
+  wallClockDurationMs: number | null;
+  concurrencyFactor: number | null;
+  presentCalls: number;
+  zeroDurationCalls: number;
+  missingDurationCalls: number;
+}
+
+export interface UsageModelBreakdownRow {
+  provider: string;
+  api: string;
+  model: string;
+  modelVersion: string;
+  calls: number;
+  pricedCalls: number;
+  unpricedCalls: number;
+  tokens: UsageTokenSummary;
+  duration: UsageDurationSummary;
+  estimatedCharges: UsageCurrencyAmountSummary[];
+  actualCharges: UsageCurrencyAmountSummary[];
+}
+
+export interface UsageGroupRollupRow {
+  groupId: string | null;
+  groupName: string;
+  attributionKind: 'home_group' | 'single_membership' | 'unattributed';
+  calls: number;
+  pricedCalls: number;
+  unpricedCalls: number;
+  tokens: UsageTokenSummary;
+  duration: UsageDurationSummary;
+  estimatedCharges: UsageCurrencyAmountSummary[];
+  actualCharges: UsageCurrencyAmountSummary[];
+}
+
+export interface UsageProjectRollupRow {
+  projectId: string | null;
+  projectName: string;
+  calls: number;
+  pricedCalls: number;
+  unpricedCalls: number;
+  tokens: UsageTokenSummary;
+  duration: UsageDurationSummary;
+  estimatedCharges: UsageCurrencyAmountSummary[];
+  actualCharges: UsageCurrencyAmountSummary[];
+}
+
+export interface UsageTimeBucketRow {
+  bucket: string;
+  timezone: string;
+  calls: number;
+  pricedCalls: number;
+  unpricedCalls: number;
+  tokens: UsageTokenSummary;
+  duration: UsageDurationSummary;
+  estimatedCharges: UsageCurrencyAmountSummary[];
+  actualCharges: UsageCurrencyAmountSummary[];
+}
+
+export interface UsageDrillDownRow {
+  eventId: string;
+  occurredAt: string;
+  observedAt: string;
+  accountId: string | null;
+  accountHandle: string | null;
+  connectorId: string | null;
+  sourceProduct: string;
+  sessionRef: string | null;
+  primaryTaskId: string | null;
+  taskIds: string[];
+  projectId: string | null;
+  projectName: string | null;
+  groupId: string | null;
+  groupName: string | null;
+  attributionStatus: string;
+  attributionNotes: string | null;
+  provider: string | null;
+  api: string | null;
+  model: string | null;
+  modelVersion: string;
+  calls: number;
+  inputTokens: number | null;
+  standardInputTokens: number | null;
+  cachedReadTokens: number | null;
+  cachedWriteTokens: number | null;
+  outputTokens: number | null;
+  reasoningTokens: number | null;
+  toolTokens: number | null;
+  totalTokens: number | null;
+  durationMs: number | null;
+  pricingStatus: PricingStatus;
+  priceVersionId: string | null;
+  currency: string | null;
+  baseAmount: string | null;
+  discountAmount: string | null;
+  estimatedAmount: string | null;
+  actualAmount: string | null;
+  actualCurrency: string | null;
+  actualBasis: string | null;
+}
+
+export interface UsageCostAnalyticsResponse {
+  success: true;
+  audience: 'estate' | 'own';
+  from: string;
+  to: string;
+  grain: UsageCostGrain;
+  billingTimezone: string;
+  fxConversionMode: FxConversionMode;
+  targetCurrency: string;
+  definitions: {
+    tokenOverlapRule: string;
+    concurrencyDurationRule: string;
+    unpricedVsZeroRule: string;
+    movedTaskAndGroupRule: string;
+  };
+  totals: {
+    calls: number;
+    tokens: UsageTokenSummary;
+    duration: UsageDurationSummary;
+    coverage: UsageCoverageSummary;
+    estimatedCharges: UsageCurrencyAmountSummary[];
+    actualCharges: UsageCurrencyAmountSummary[];
+    convertedEstimate: {
+      targetCurrency: string;
+      amount: string;
+      convertedCalls: number;
+      unconvertedCurrencies: string[];
+      unconvertedCalls: number;
+    } | null;
+  };
+  reconciliation: {
+    scopeCalls: number;
+    groupRollupCallsSum: number;
+    projectRollupCallsSum: number;
+    callsDeltaGroup: number;
+    callsDeltaProject: number;
+    estimatedByCurrency: UsageCurrencyAmountSummary[];
+    groupEstimatedDeltaByCurrency: Record<string, string>;
+    projectEstimatedDeltaByCurrency: Record<string, string>;
+    reconciled: boolean;
+  };
+  modelBreakdown: UsageModelBreakdownRow[];
+  groupRollups: UsageGroupRollupRow[];
+  projectRollups: UsageProjectRollupRow[];
+  timeBuckets: UsageTimeBucketRow[];
+  drillDown: {
+    page: number;
+    pageSize: number;
+    totalRows: number;
+    totalPages: number;
+    rows: UsageDrillDownRow[];
+  };
+}
+
+export interface PriceTierRuleDto {
+  label?: string;
+  minInputTokens?: number | null;
+  maxInputTokens?: number | null;
+  discountPercent?: number | null;
+  rateMultiplier?: number | null;
+}
+
+export interface ModelPriceVersionDto {
+  id: string;
+  entryId: string;
+  versionNumber: number;
+  effectiveFrom: string;
+  effectiveTo: string | null;
+  recordedAt: string;
+  recordedByPrincipalId: string | null;
+  recordedByHandle: string | null;
+  currency: string;
+  perUnitTokens: number;
+  inputRate: string;
+  cachedReadRate: string | null;
+  cachedWriteRate: string | null;
+  outputRate: string;
+  reasoningRate: string | null;
+  toolRate: string | null;
+  cachedReadsIncludedInInput: boolean;
+  fixedPerCallRate: string;
+  perSecondRate: string;
+  discountPercent: string;
+  tierRules: PriceTierRuleDto[];
+  notes: string;
+  supersedesVersionId: string | null;
+  isArchived: boolean;
+}
+
+export interface ModelPriceEntryDto {
+  id: string;
+  scopeKind: PriceScopeKind;
+  scopeId: string;
+  provider: string;
+  api: string;
+  modelPattern: string;
+  modelVersion: string;
+  isCustomOrLocal: boolean;
+  displayName: string;
+  provenanceSource: string | null;
+  provenanceUrl: string | null;
+  sourceDate: string | null;
+  createdByPrincipalId: string | null;
+  createdAt: string;
+  versions: ModelPriceVersionDto[];
+}
+
+export interface OrganizationBillingSettingsDto {
+  organizationKey: string;
+  billingTimezone: string;
+  defaultCurrency: string;
+  fxConversionMode: FxConversionMode;
+  updatedByPrincipalId: string | null;
+  updatedAt: string;
+}
+
+export interface ModelFxRateDto {
+  id: string;
+  fromCurrency: string;
+  toCurrency: string;
+  rate: string;
+  effectiveFrom: string;
+  effectiveTo: string | null;
+  source: string;
+  recordedByPrincipalId: string | null;
+  recordedAt: string;
+}
+
+export interface PricingCatalogueResponse {
+  success: true;
+  audience: 'estate' | 'own';
+  canManagePricing: boolean;
+  settings: OrganizationBillingSettingsDto;
+  entries: ModelPriceEntryDto[];
+  fxRates: ModelFxRateDto[];
+}
+
+export interface RecalculationRunDto {
+  id: string;
+  requestedByPrincipalId: string | null;
+  requestedByHandle: string;
+  reason: string;
+  scopeFilter: Record<string, unknown>;
+  eventsEvaluated: number;
+  eventsRepriced: number;
+  eventsUnpriced: number;
+  createdAt: string;
+}
+
+export interface UsageCostQueryParams {
+  range?: TelemetrySeriesRange;
+  from?: string | null;
+  to?: string | null;
+  grain?: UsageCostGrain;
+  timezone?: string | null;
+  provider?: string | null;
+  api?: string | null;
+  model?: string | null;
+  project?: string | null;
+  group?: string | null;
+  accounts?: readonly string[];
+  connector?: string | null;
+  currencyConversion?: FxConversionMode | null;
+  targetCurrency?: string | null;
+  page?: number;
+  pageSize?: number;
+}
+
+export async function fetchUsageCostAnalytics(
+  opts: UsageCostQueryParams = {},
+): Promise<UsageCostAnalyticsResponse> {
+  const params = new URLSearchParams();
+  if (opts.range) params.set('range', opts.range);
+  if (opts.from) params.set('from', opts.from);
+  if (opts.to) params.set('to', opts.to);
+  if (opts.grain) params.set('grain', opts.grain);
+  if (opts.timezone) params.set('timezone', opts.timezone);
+  if (opts.provider) params.set('provider', opts.provider);
+  if (opts.api) params.set('api', opts.api);
+  if (opts.model) params.set('model', opts.model);
+  if (opts.project) params.set('project', opts.project);
+  if (opts.group) params.set('group', opts.group);
+  if (opts.accounts && opts.accounts.length > 0) params.set('account', opts.accounts.join(','));
+  if (opts.connector) params.set('connector', opts.connector);
+  if (opts.currencyConversion) params.set('currencyConversion', opts.currencyConversion);
+  if (opts.targetCurrency) params.set('targetCurrency', opts.targetCurrency);
+  if (opts.page) params.set('page', String(opts.page));
+  if (opts.pageSize) params.set('pageSize', String(opts.pageSize));
+  const body = await readProjection<Partial<UsageCostAnalyticsResponse>>(`/stats/usage-cost?${params.toString()}`);
+  if (!body?.totals || !Array.isArray(body.modelBreakdown)) {
+    throw new TelemetryApiError('Unexpected /stats/usage-cost response', 500, 'INVALID_RESPONSE');
+  }
+  return body as UsageCostAnalyticsResponse;
+}
+
+export async function fetchPricingCatalogue(includeArchived = false): Promise<PricingCatalogueResponse> {
+  const suffix = includeArchived ? '?includeArchived=true' : '';
+  return readProjection<PricingCatalogueResponse>(`/stats/pricing/catalogue${suffix}`);
+}
+
+export async function fetchPricingRecalculations(): Promise<{ success: true; runs: RecalculationRunDto[] }> {
+  return readProjection('/stats/pricing/recalculations');
+}
+
+export async function fetchEventEstimateHistory(eventId: string): Promise<{
+  success: true;
+  eventId: string;
+  history: Array<{
+    id: string;
+    estimationVersion: number;
+    isCurrent: boolean;
+    priceVersionId: string | null;
+    recalculationRunId: string | null;
+    pricingStatus: PricingStatus;
+    currency: string | null;
+    baseAmount: string | null;
+    discountAmount: string | null;
+    estimatedAmount: string | null;
+    appliedInputs: Record<string, unknown>;
+    calculatedAt: string;
+    supersededAt: string | null;
+  }>;
+}> {
+  return readProjection(`/stats/pricing/events/${encodeURIComponent(eventId)}/history`);
+}
+
+export async function updateBillingSettings(input: {
+  billingTimezone?: string;
+  defaultCurrency?: string;
+  fxConversionMode?: FxConversionMode;
+}): Promise<{ success: true; settings: OrganizationBillingSettingsDto }> {
+  return mutateProjection('/stats/pricing/settings', 'PATCH', input);
+}
+
+export async function createPricingEntry(input: Record<string, unknown>): Promise<{
+  success: true;
+  entry: ModelPriceEntryDto;
+  version: ModelPriceVersionDto;
+}> {
+  return mutateProjection('/stats/pricing/entries', 'POST', input);
+}
+
+export async function addPricingVersion(
+  entryId: string,
+  input: Record<string, unknown>,
+): Promise<{ success: true; version: ModelPriceVersionDto }> {
+  return mutateProjection(`/stats/pricing/entries/${encodeURIComponent(entryId)}/versions`, 'POST', input);
+}
+
+export async function addPricingFxRate(input: Record<string, unknown>): Promise<{
+  success: true;
+  fxRate: ModelFxRateDto;
+}> {
+  return mutateProjection('/stats/pricing/fx', 'POST', input);
+}
+
+export async function previewPricingChange(input: Record<string, unknown>): Promise<{
+  success: true;
+  preview: {
+    evaluatedEvents: number;
+    newlyPricedEvents: number;
+    changedEvents: number;
+    currentTotalsByCurrency: Record<string, string>;
+    proposedTotalsByCurrency: Record<string, string>;
+    samples: Array<{
+      eventId: string;
+      occurredAt: string;
+      provider: string | null;
+      model: string | null;
+      beforeStatus: string;
+      beforeCurrency: string | null;
+      beforeAmount: string | null;
+      afterStatus: string;
+      afterCurrency: string | null;
+      afterAmount: string | null;
+    }>;
+  };
+}> {
+  return mutateProjection('/stats/pricing/preview', 'POST', input);
+}
+
+export async function recalculateHistoricalPricing(input: {
+  reason: string;
+  from?: string | null;
+  to?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  onlyMissingOrVersion?: boolean;
+}): Promise<{ success: true; run: RecalculationRunDto }> {
+  return mutateProjection('/stats/pricing/recalculate', 'POST', input);
+}
+
+export function formatDurationMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return 'Missing';
+  if (ms === 0) return '0 ms';
+  if (ms < 1000) return `${ms} ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(sec >= 10 ? 1 : 2)} s`;
+  return formatDuration(ms);
+}
+
+export function formatCurrencySummaries(rows: readonly UsageCurrencyAmountSummary[]): string {
+  if (!rows || rows.length === 0) return 'Unpriced';
+  return rows.map((r) => `${r.currency} ${formatAmount(r.amount)}`).join(' + ');
 }

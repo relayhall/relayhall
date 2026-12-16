@@ -148,6 +148,36 @@ describe('ScrollTable', () => {
     expect(region.querySelector('table')).toBeNull();
   });
 
+  test('preserves the outer offsets and the one annotated event pane across dialog moves', () => {
+    render(
+      <ScrollTable caption="Sessions" stickyColumns={2} bounded>
+        <table><tbody><tr><td>
+          <div role="region" aria-label="Session event timeline" tabIndex={0} data-scroll-table-preserve-scroll>
+            Events
+          </div>
+        </td></tr></tbody></table>
+      </ScrollTable>,
+    );
+    const inline = screen.getByRole('region', { name: 'Sessions (table)' });
+    const pane = within(inline).getByRole('region', { name: 'Session event timeline' });
+    inline.scrollTop = 120;
+    inline.scrollLeft = 32;
+    pane.scrollTop = 220;
+    pane.scrollLeft = 78;
+    fireEvent.click(screen.getByRole('button', { name: 'Expand table' }));
+    const dialog = screen.getByRole('dialog', { name: 'Sessions' });
+    const expanded = dialog.querySelector<HTMLElement>('.table-expand-dialog-body')!;
+    expect(within(dialog).getByRole('region', { name: 'Session event timeline' })).toBe(pane);
+    expect([expanded.scrollTop, expanded.scrollLeft, pane.scrollTop, pane.scrollLeft]).toEqual([120, 32, 220, 78]);
+    expanded.scrollTop = 180;
+    expanded.scrollLeft = 68;
+    pane.scrollTop = 310;
+    pane.scrollLeft = 99;
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close table' }));
+    expect(within(inline).getByRole('region', { name: 'Session event timeline' })).toBe(pane);
+    expect([inline.scrollTop, inline.scrollLeft, pane.scrollTop, pane.scrollLeft]).toEqual([180, 68, 310, 99]);
+  });
+
   test('stickyColumns={1} pins one column', () => {
     render(<ScrollTable caption="Panel" stickyColumns={1}><Rows /></ScrollTable>);
     const frame = screen.getByRole('region', { name: 'Panel (table)' }).closest('.scroll-table')!;

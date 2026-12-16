@@ -1,4 +1,4 @@
-import { aggregateFactsOf, bandKeyOf, laneKeyOf, type MapGraph, type MapTaskNode, type PlacedElement, type PlacedTile } from './mapGraphModel';
+import { aggregateFactsOf, archivedFinishedCountFor, bandKeyOf, laneKeyOf, type MapGraph, type MapTaskNode, type PlacedElement, type PlacedTile } from './mapGraphModel';
 import type { PlaneLayoutResult } from './mapPlaneModel';
 
 export interface PendingPlane {
@@ -30,6 +30,8 @@ export function projectPendingPlane(accepted: PlaneLayoutResult, prior: MapGraph
   }
   const laneNodes = new Map<string, MapTaskNode[]>();
   const bandNodes = new Map<string, MapTaskNode[]>();
+  const factLaneNodes = new Map<string, MapTaskNode[]>();
+  const factBandNodes = new Map<string, MapTaskNode[]>();
   const add = (groups: Map<string, MapTaskNode[]>, key: string | null | undefined, node: MapTaskNode) => {
     if (!key) return;
     const group = groups.get(key);
@@ -38,6 +40,9 @@ export function projectPendingPlane(accepted: PlaneLayoutResult, prior: MapGraph
   for (const tile of tiles.values()) {
     add(laneNodes, tile.laneId, tile.node);
     add(bandNodes, tile.bandId, tile.node);
+    const originLane = laneKeyOf(tile.node);
+    add(factLaneNodes, originLane, tile.node);
+    add(factBandNodes, `band:${originLane}:${bandKeyOf(tile.node)}`, tile.node);
   }
   const reports = new Map((current.reports ?? []).map(report => [report.id + '\0' + report.taskId, report]));
   const visibleReports = new Map<string, NonNullable<MapGraph['reports']>[number]>();
@@ -60,17 +65,31 @@ export function projectPendingPlane(accepted: PlaneLayoutResult, prior: MapGraph
       }
     } else if (element.kind === 'band' || element.kind === 'hull') {
       const nodes = bandNodes.get(element.id);
-      if (nodes?.length) elements.push({ ...element, ...phaseText(element.id, nodes),
-        ...(element.kind === 'band' ? { facts: aggregateFactsOf(nodes) } : {}) });
+      if (nodes?.length) {
+        const bandPrefix = `band:${element.laneId}:`;
+        const bandKey = element.id.startsWith(bandPrefix) ? element.id.slice(bandPrefix.length) : undefined;
+        const factNodes = factBandNodes.get(element.id) ?? nodes;
+        elements.push({ ...element, ...phaseText(element.id, nodes),
+          ...(element.kind === 'band'
+            ? { facts: aggregateFactsOf(factNodes, archivedFinishedCountFor(current, element.laneId, bandKey)) }
+            : {}) });
+      }
     } else if (element.kind === 'chip') {
       const nodes = bandNodes.get(element.bandId);
       if (nodes?.length) elements.push({ ...element, ...phaseText(element.bandId, nodes) });
     } else if (element.kind === 'container') {
       const nodes = laneNodes.get(element.laneId);
-      if (nodes?.length) elements.push({ ...element, facts: aggregateFactsOf(nodes), taskIds: nodes.map(n => n.id) });
+      const factNodes = element.laneId.startsWith('\u0000') ? nodes : (factLaneNodes.get(element.laneId) ?? nodes);
+      if (nodes?.length && factNodes) elements.push({
+        ...element,
+        facts: aggregateFactsOf(factNodes, archivedFinishedCountFor(current, element.laneId)),
+        taskIds: nodes.map(n => n.id),
+      });
     } else if (element.kind === 'lane') {
-      const nodes = laneNodes.get(element.id.slice('lane:'.length));
-      if (nodes?.length) elements.push({ ...element, ...aggregateFactsOf(nodes) });
+      const laneKey = element.id.slice('lane:'.length);
+      const nodes = laneNodes.get(laneKey);
+      const factNodes = laneKey.startsWith('\u0000') ? nodes : (factLaneNodes.get(laneKey) ?? nodes);
+      if (factNodes?.length) elements.push({ ...element, ...aggregateFactsOf(factNodes, archivedFinishedCountFor(current, laneKey)) });
     }
   }
   const nodes = [...tiles.values()].map(tile => tile.node);
@@ -78,7 +97,9 @@ export function projectPendingPlane(accepted: PlaneLayoutResult, prior: MapGraph
   const graph: MapGraph = { nodes,
     edges: current.edges.filter(edge => tiles.has(edge.from) && tiles.has(edge.to)),
     phases: current.phases.filter(phase => phaseIds.has(phase.id)),
-    reports: [...visibleReports.values()] };
+    reports: [...visibleReports.values()],
+    ...(current.archivedFinished ? { archivedFinished: current.archivedFinished } : {}),
+  };
   const topology = (graph: MapGraph) => JSON.stringify([
     graph.nodes.map(n => [n.id, n.project, n.phaseId, n.status === 'archived']),
     graph.edges.map(e => [e.from, e.to, e.kind]),

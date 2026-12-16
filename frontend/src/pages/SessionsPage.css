@@ -25,3 +25,180 @@
   line-height: var(--leading-tight);
   color: var(--text-primary);
 }
+
+.telemetry-channel-usage {
+  margin-block-start: var(--space-3);
+}
+
+.telemetry-reported-usage {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.telemetry-reported-usage dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: var(--space-2);
+}
+
+.telemetry-reported-usage dl > div {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+}
+
+.telemetry-reported-usage dt {
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-medium);
+}
+
+.telemetry-reported-usage dd {
+  margin-inline-start: 0;
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetry-models-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  margin-block: var(--space-1);
+}
+
+.telemetry-model-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin: var(--space-0);
+  padding: 0;
+  list-style: none;
+}
+
+.telemetry-model-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-full);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.telemetry-usage-coverage {
+  display: block;
+  white-space: normal;
+}
+
+.telemetry-usage-timeline {
+  max-inline-size: 100%;
+  max-block-size: min(32rem, 55dvh);
+  overflow: auto;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
+  isolation: isolate;
+}
+
+.telemetry-usage-timeline:focus-visible,
+.telemetry-session-usage > summary:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: calc(-1 * var(--focus-ring-offset));
+}
+
+.telemetry-session-context {
+  /* The block budget of an open session's details, below the outer headings
+     and the active session row. */
+  --session-context-max: clamp(13rem, calc(67dvh - 6rem), 34rem);
+  /* Reserved for the event heading and its first rows, whatever the usage
+     disclosure holds (review R1: 64 model labels must not take it). */
+  --session-events-min: clamp(7rem, calc(var(--session-context-max) * 0.45), 15rem);
+  /* The usage summary line with its padding. */
+  --session-usage-summary: 3.5rem;
+  position: sticky;
+  inset-inline-start: 0;
+  inline-size: 100cqi;
+  min-inline-size: 0;
+  white-space: normal;
+  background: var(--bg-surface);
+}
+
+.telemetry-timeline-content {
+  display: flex;
+  flex-direction: column;
+}
+
+.telemetry-session-context .telemetry-timeline-content {
+  /* Allow space for the outer headings and the active session row. The usage
+     body is bounded below, so the event pane always keeps its reserve. */
+  max-block-size: var(--session-context-max);
+}
+
+.telemetry-session-context .telemetry-usage-timeline {
+  flex: 1 1 auto;
+  min-block-size: 0;
+}
+
+.telemetry-session-usage {
+  flex: none;
+  padding: var(--space-1) var(--space-3);
+  background: var(--bg-surface);
+}
+
+/* Oversized usage (many model labels, long notes) scrolls inside its own
+   region instead of shrinking the event pane. It becomes a tab stop only
+   while it overflows. */
+.telemetry-session-usage > .telemetry-session-usage-body {
+  max-block-size: max(
+    2.5rem,
+    calc(var(--session-context-max) - var(--session-events-min) - var(--session-usage-summary))
+  );
+  overflow: auto;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
+}
+
+.telemetry-session-usage-body:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: calc(-1 * var(--focus-ring-offset));
+}
+
+.telemetry-session-usage > summary {
+  min-block-size: var(--control-compact);
+  padding-block: var(--space-1);
+  color: var(--text-primary);
+  font-weight: var(--font-semibold);
+  cursor: pointer;
+}
+
+.telemetry-session-usage .telemetry-reported-usage > p {
+  margin-block: var(--space-1);
+}
+
+.telemetry-session-usage .telemetry-reported-usage dl {
+  margin-block: var(--space-1);
+}
+
+.telemetry-usage-timeline > .telemetry-table--timeline {
+  inline-size: max-content;
+  min-inline-size: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.telemetry-usage-timeline > .telemetry-table--timeline > thead > tr > th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  height: auto;
+  background: var(--bg-elevated);
+  box-shadow: inset 0 -1px var(--border-default);
+}

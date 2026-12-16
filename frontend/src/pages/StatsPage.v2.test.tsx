@@ -321,6 +321,88 @@ describe('Stats & Analytics v2 S5 + S6', () => {
     expect(calledUrls.some((u) => u.includes('account='))).toBe(false);
   });
 
+  test('searches shared Stats filter options without applying typed text', async () => {
+    const longModel = 'fixture-model-family-with-a-long-unbroken-stable-identifier';
+    const calledUrls: string[] = [];
+    mockFetch.mockImplementation(async (input: string) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.includes('/stats/subjects')) return jsonResponse(SUBJECTS_ESTATE);
+      if (url.includes('/stats/work')) return jsonResponse(WORK_BODY);
+      if (url.includes('/telemetry/stats/series')) return jsonResponse(SERIES_BODY);
+      if (url.includes('/telemetry/stats')) return jsonResponse({
+        ...STATS_BODY,
+        modelMix: [...STATS_BODY.modelMix, { ...STATS_BODY.modelMix[0], model: longModel }],
+      });
+      if (url.includes('/telemetry/presence')) return jsonResponse({ success: true, sources: [] });
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const user = userEvent.setup();
+    renderStats(`/stats?group=${GRP_1}`);
+    const location = screen.getByTestId('location-search');
+    const connector = await screen.findByRole('button', { name: 'Connector All connectors' });
+    await user.click(connector);
+    const connectorSearch = screen.getByRole('searchbox', { name: 'Search Connector' });
+    expect(connectorSearch).toHaveFocus();
+    await user.type(connectorSearch, 'StAtIoN');
+    expect(screen.getByRole('listbox', { name: 'Connector' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'All connectors' })).not.toBeInTheDocument();
+    expect(location).not.toHaveTextContent('connector=');
+    await user.click(screen.getByRole('option', { name: 'Workstation' }));
+    expect(connector).toHaveFocus();
+    await waitFor(() => expect(connector).toHaveAccessibleName('Connector Workstation'));
+    expect(location).toHaveTextContent(`connector=${CONN_1}`);
+
+    const model = screen.getByRole('button', { name: 'Model All models' });
+    model.focus();
+    await user.keyboard('{ArrowDown}');
+    const modelSearch = screen.getByRole('searchbox', { name: 'Search Model' });
+    await user.type(modelSearch, 'unmatched');
+    expect(screen.getByText('No matching options')).toHaveAttribute('role', 'status');
+    await user.keyboard('{Enter}{Escape}');
+    expect(model).toHaveFocus();
+    expect(model).toHaveAttribute('aria-expanded', 'false');
+    expect(location).not.toHaveTextContent('model=');
+    await user.click(model);
+    const reopenedModelSearch = screen.getByRole('searchbox', { name: 'Search Model' });
+    expect(reopenedModelSearch).toHaveValue('');
+    await user.type(reopenedModelSearch, 'StAbLe-IdEnT');
+    expect(reopenedModelSearch).toHaveAttribute('aria-activedescendant', screen.getByRole('option', { name: longModel }).id);
+    await user.keyboard('{Enter}');
+    expect(model).toHaveAccessibleName(`Model ${longModel}`);
+    expect(location).toHaveTextContent(`model=${longModel}`);
+
+    const harness = screen.getByRole('button', { name: 'Harness All harnesses' });
+    await user.click(harness);
+    await user.type(screen.getByRole('searchbox', { name: 'Search Harness' }), 'De-Co');
+    await user.click(screen.getByRole('option', { name: 'claude-code' }));
+    await waitFor(() => {
+      expect(calledUrls.some((url) => {
+        const request = new URL(url, 'http://fixture.invalid');
+        return request.pathname.endsWith('/telemetry/stats/series')
+          && request.searchParams.get('connector') === CONN_1
+          && request.searchParams.get('model') === longModel
+          && request.searchParams.get('harness') === 'claude-code'
+          && request.searchParams.get('group') === GRP_1;
+      })).toBe(true);
+    });
+
+    for (const tab of ['Trends', 'Breakdowns & Health', 'Compare']) {
+      await user.click(screen.getByRole('tab', { name: tab }));
+      expect(model).toHaveAccessibleName(`Model ${longModel}`);
+    }
+    await user.click(model);
+    expect(screen.getByRole('option', { name: longModel })).toHaveAttribute('aria-selected', 'true');
+    await user.click(screen.getByRole('option', { name: 'All models' }));
+    expect(location).not.toHaveTextContent('model=');
+    expect(location).toHaveTextContent('harness=claude-code');
+    await user.click(screen.getByRole('button', { name: 'Clear filters' }));
+    expect(location).toHaveTextContent('tab=compare');
+    expect(location).not.toHaveTextContent('harness=');
+    expect(location).not.toHaveTextContent('group=');
+  });
+
   test('estate-tier renders Subject bar, AI usage + Work Overview pills, Work tab (stacked, backfilled, gap null, S6 Knowledge), and Compare tab', async () => {
     const calledUrls: string[] = [];
     mockFetch.mockImplementation(async (input: string) => {
@@ -402,10 +484,25 @@ describe('Stats & Analytics v2 S5 + S6', () => {
     expect(screen.getByText(/Offline Archive/)).toBeInTheDocument();
     expect(screen.getByText(/Content statistics unavailable/)).toBeInTheDocument();
 
-    // Select action= filter -> displays AI unaffected note
-    await user.selectOptions(screen.getByLabelText('Action (W7 MCP)'), 'relayhall_task_claim');
+    // Search Work filters without changing the applied request until a choice is made.
+    await user.click(screen.getByRole('button', { name: 'Project All projects' }));
+    const projectSearch = screen.getByRole('searchbox', { name: 'Search Project' });
+    await user.type(projectSearch, 'LaYcO');
+    expect(screen.getByTestId('location-search')).not.toHaveTextContent('project=');
+    await user.click(screen.getByRole('option', { name: 'RelayCore' }));
+
+    const action = screen.getByRole('button', { name: 'Action (W7 MCP) All MCP actions' });
+    await user.click(action);
+    await user.type(screen.getByRole('searchbox', { name: 'Search Action (W7 MCP)' }), 'TaSk_CLa');
+    expect(screen.getByTestId('location-search')).not.toHaveTextContent('action=');
+    await user.keyboard('{Enter}');
+    expect(action).toHaveFocus();
     await waitFor(() => {
-      expect(screen.getByTestId('location-search')).toHaveTextContent('action=relayhall_task_claim');
+      const location = screen.getByTestId('location-search');
+      expect(location).toHaveTextContent(`project=${PROJ_1}`);
+      expect(location).toHaveTextContent('action=relayhall_task_claim');
+      expect(location).toHaveTextContent(`group=${GRP_1}`);
+      expect(calledUrls.some((url) => url.includes('/stats/work?') && url.includes('action=relayhall_task_claim') && url.includes(`project=${PROJ_1}`))).toBe(true);
     });
     expect(screen.getByText(/applies to Work MCP actions \(W7\) only/i)).toBeInTheDocument();
 

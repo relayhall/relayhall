@@ -33,9 +33,9 @@ def board():
         yield stub
 
 
-def setup_ring(tmp_path, board, kinds=None, **policy):
+def setup_ring(tmp_path, board, kinds=None, harness="claude-code", **policy):
     routes = RingRoutes(board)
-    rt = install_for_ring(tmp_path, board)
+    rt = install_for_ring(tmp_path, board, harness=harness)
     workdir = tmp_path / "work"
     workdir.mkdir(exist_ok=True)
     extra = dict(policy)
@@ -437,3 +437,150 @@ def test_the_shepherd_tool_set_matches_the_prompt():
     assert not ring_module.SHEPHERD_TOOLS & {"relayhall_task_claim", "relayhall_task_finish", "relayhall_task_release",
                                              "relayhall_task_recover", "relayhall_task_roles_set",
                                              "relayhall_review_run", "relayhall_task_report_save"}
+
+
+def test_codex_isolation_caps_and_disable_apps_invocation(tmp_path, monkeypatch):
+    from connector_testkit import CODEX_STREAM
+
+    def fake_runner(help_bytes, rc=0):
+        return lambda argv, env, timeout, prefix: (rc, help_bytes)
+
+    both = b"Options:\n  --ignore-user-config\n  --disable <FEATURE>\n"
+    legacy = b"Options:\n  --ignore-user-config\n  --disable-telemetry\n"
+    neither = b"Options:\n  --json\n  --disable <FEATURE>\n"
+
+    assert ring_module.codex_isolation_caps("codex", {}, runner=fake_runner(both)) == {
+        "ignoreUserConfig": True, "disable": True,
+    }
+    assert ring_module.codex_isolation_caps("codex", {}, runner=fake_runner(legacy)) == {
+        "ignoreUserConfig": True, "disable": False,
+    }
+    assert ring_module.codex_isolation_caps("codex", {}, runner=fake_runner(neither)) == {
+        "ignoreUserConfig": False, "disable": True,
+    }
+    assert ring_module.codex_isolates("codex", {}, runner=fake_runner(both)) is True
+    assert ring_module.codex_isolates("codex", {}, runner=fake_runner(legacy)) is True
+    assert ring_module.codex_isolates("codex", {}, runner=fake_runner(neither)) is False
+
+    work = tmp_path / "w"
+    work.mkdir()
+    policy = ring_module.validate_policy({"schemaVersion": ring_module.RING_SCHEMA, "enabled": True})
+    argv_on, _ = ring_module.harness_invocation(
+        "codex", "codex", tmp_path, work, policy, TASK_ID, "implement", ["python", "relayhall"], disable_apps=True,
+    )
+    assert "--ignore-user-config" in argv_on
+    idx = argv_on.index("--disable")
+    assert argv_on[idx:idx + 2] == ["--disable", "apps"]
+
+    argv_off, _ = ring_module.harness_invocation(
+        "codex", "codex", tmp_path, work, policy, TASK_ID, "implement", ["python", "relayhall"], disable_apps=False,
+    )
+    assert "--ignore-user-config" in argv_off
+    assert "--disable" not in argv_off and "apps" not in argv_off
+
+    with StubBoard() as board:
+        for label, help_bytes, expect_outcome, expect_disable in (
+            ("with-disable", both, ("finished", None), True),
+            ("without-disable", legacy, ("finished", None), False),
+            ("unisolated", neither, ("refused", "HARNESS_CONFIG_NOT_ISOLATED"), False),
+        ):
+            sub = tmp_path / label
+            sub.mkdir()
+            routes = RingRoutes(board)
+            rt = install_for_ring(sub, board, harness="codex", name=f"conn-{label}")
+            wd = sub / "repo"
+            wd.mkdir()
+            write_ring_policy(rt, f"conn-{label}", wd)
+            routes.add_task(assigned_task())
+            spawn = RecordingSpawn(
+                CODEX_STREAM,
+                on_start=lambda *_args, _r=routes: _r.tasks[TASK_ID].update(status="in-progress"),
+            )
+            sock = FakeSocket()
+            monkeypatch.setattr(ring_module, "run_bounded", fake_runner(help_bytes))
+            ring = make_ring(rt, name=f"conn-{label}", sock=sock, spawn=spawn, run_root=str(sub))
+            ring.isolation_probe = ring_module.codex_isolates
+            ring.start()
+            ring.on_message(sock, json.dumps({"type": "wake.status", "enabled": True}))
+            ring.on_message(sock, json.dumps({
+                "type": "wake", "wakeId": WAKE_A, "taskId": TASK_ID, "kind": "implement", "cursor": "7", "attempt": 1,
+            }))
+            settle(ring)
+            ring.stop()
+            seen = outcomes(sock)
+            assert expect_outcome in seen, (label, seen, ring.events)
+            if expect_outcome[0] == "finished":
+                spawned_argv = spawn.calls[0]["argv"]
+                assert "--ignore-user-config" in spawned_argv
+                if expect_disable:
+                    d_idx = spawned_argv.index("--disable")
+                    assert spawned_argv[d_idx:d_idx + 2] == ["--disable", "apps"]
+                else:
+                    assert "--disable" not in spawned_argv and "apps" not in spawned_argv
+            else:
+                assert spawn.calls == []
+
+
+def test_codex_unattended_readonly_and_non_implement_pass_approval_policy_never(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    write_policy = ring_module.validate_policy({
+        "schemaVersion": ring_module.RING_SCHEMA, "enabled": True,
+        "codex": {"sandbox": "workspace-write"},
+    })
+    ro_policy = ring_module.validate_policy({
+        "schemaVersion": ring_module.RING_SCHEMA, "enabled": True,
+        "codex": {"sandbox": "read-only"},
+    })
+
+    for kind in ("verify", "armable", "orchestrate"):
+        argv, _ = ring_module.harness_invocation(
+            "codex", "codex", tmp_path, work, write_policy, TASK_ID, kind, ["python", "relayhall"],
+        )
+        assert any(argv[i:i + 2] == ["-c", 'approval_policy="never"'] for i in range(len(argv) - 1))
+        entry = argv[argv.index("-c") + 1]
+        assert entry.startswith("mcp_servers.relayhall=")
+        assert 'default_tools_approval_mode="approve"' in entry
+
+    impl_ww, _ = ring_module.harness_invocation(
+        "codex", "codex", tmp_path, work, write_policy, TASK_ID, "implement", ["python", "relayhall"],
+    )
+    assert 'approval_policy="never"' not in impl_ww
+    assert 'default_tools_approval_mode="approve"' in impl_ww[impl_ww.index("-c") + 1]
+
+    impl_ro, _ = ring_module.harness_invocation(
+        "codex", "codex", tmp_path, work, ro_policy, TASK_ID, "implement", ["python", "relayhall"],
+    )
+    assert any(impl_ro[i:i + 2] == ["-c", 'approval_policy="never"'] for i in range(len(impl_ro) - 1))
+
+
+def test_antigravity_shepherd_runs_armable_and_orchestrate_read_safe_with_isolated_home(tmp_path, board):
+    import relayhall_connector_antigravity as agy_module
+
+    s = setup_ring(
+        tmp_path, board, kinds={"armable": "run", "orchestrate": "run"}, harness="antigravity",
+        antigravity={"mode": "accept-edits", "skipPermissions": True},
+    )
+    agy_stream = [
+        {"event": "init", "init": {"tools": ["mcp__relayhall__relayhall_task_arm"], "model": "gemini-4-argon-high"}},
+        {"event": "result", "result": {"status": "SUCCESS", "usage": {"input_tokens": 50, "output_tokens": 10}}},
+    ]
+    for kind, wake_id, cursor in (("armable", WAKE_A, "7"), ("orchestrate", WAKE_B, "8")):
+        sub = tmp_path / kind
+        sub.mkdir()
+        spawn = RecordingSpawn(agy_stream)
+        ring, sock = started(s, spawn=spawn, trust_gate=None)
+        s["routes"].add_task(shepherd_task(ring, title="PRIVATE_BOARD_TEXT_NEVER_LEAKS"))
+        # Reset occurrence guard on the fresh sub-run by testing distinct kind on clean folder state:
+        ring.state.update(lambda st: (st.shepherd_last.clear(), st.shepherd_occurrences.clear()))
+        ring.on_message(sock, json.dumps(wake(kind, wake_id=wake_id, cursor=cursor)))
+        settle(ring)
+        ring.stop()
+        assert outcomes(sock) == [("started", None), ("finished", None)], (kind, outcomes(sock), ring.events)
+        call = spawn.calls[0]
+        assert "--dangerously-skip-permissions" not in call["argv"]
+        assert call["argv"][call["argv"].index("--mode") + 1] == "plan"
+        assert "PRIVATE_BOARD_TEXT_NEVER_LEAKS" not in " ".join(call["argv"])
+        assert TASK_ID in " ".join(call["argv"]) and kind in " ".join(call["argv"])
+        assert call["env"]["HOME"].endswith(agy_module.RUN_AGY_HOME_DIR)
+        assert call["env"]["USERPROFILE"] == call["env"]["HOME"]

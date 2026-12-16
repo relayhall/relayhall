@@ -231,12 +231,12 @@ describe('BP-36E9FADD Blueprint unified Execution & Roles (Assignee, Shepherd, V
     expect(screen.queryByRole('heading', { name: 'Execution defaults' })).toBeNull();
 
     const execRoles = screen.getByRole('region', { name: 'Execution & Roles' });
-    expect(within(execRoles).getByRole('heading', { name: 'Assignee' })).toBeInTheDocument();
+    expect(within(execRoles).getByRole('heading', { name: 'Worker' })).toBeInTheDocument();
     expect(within(execRoles).getByRole('heading', { name: 'Shepherd' })).toBeInTheDocument();
     expect(within(execRoles).getByRole('heading', { name: 'Verifier' })).toBeInTheDocument();
 
     // Wait for published Connectors to populate the tree pickers before selecting
-    const assigneeConnector = screen.getByLabelText('Assignee Connector');
+    const assigneeConnector = screen.getByLabelText('Worker Connector');
     await waitFor(() => expect(connectorValues(assigneeConnector)).toContain('Impl Runner'));
 
     // Select Connector for Assignee, Shepherd, and Verifier -> each loads its own Units and Descriptor options
@@ -249,7 +249,7 @@ describe('BP-36E9FADD Blueprint unified Execution & Roles (Assignee, Shepherd, V
     expect(await screen.findByLabelText('Review depth')).toBeInTheDocument();
     expect(await screen.findByLabelText('Strict checks')).toBeInTheDocument();
 
-    const implUnit = screen.getByLabelText('Assignee unit');
+    const implUnit = screen.getByLabelText('Worker unit');
     const shepUnit = screen.getByLabelText('Shepherd unit');
     const verUnit = screen.getByLabelText('Verifier unit');
     expect(within(implUnit).getByRole('option', { name: /worker-fast/ })).toBeInTheDocument();
@@ -441,7 +441,7 @@ describe('BP-36E9FADD Blueprint unified Execution & Roles (Assignee, Shepherd, V
     fireEvent.click(screen.getByRole('button', { name: 'Open task Build API' }));
     const inspector = screen.getByRole('complementary', { name: 'Task details: build-api' });
     const execSection = within(inspector).getByRole('region', { name: 'Execution and roles' });
-    expect(within(execSection).getByRole('heading', { name: 'Assignee / Implementer' })).toBeInTheDocument();
+    expect(within(execSection).getByRole('heading', { name: 'Worker / Implementer' })).toBeInTheDocument();
     expect(within(execSection).getByRole('heading', { name: 'Shepherd' })).toBeInTheDocument();
     expect(within(execSection).getByRole('heading', { name: 'Verifier' })).toBeInTheDocument();
     expect(within(execSection).getByText('Impl Runner')).toBeInTheDocument();
@@ -531,7 +531,7 @@ describe('BP-36E9FADD Blueprint unified Execution & Roles (Assignee, Shepherd, V
       />,
     );
 
-    const assigneeSelect = screen.getByLabelText('Assignee unit') as HTMLSelectElement;
+    const assigneeSelect = screen.getByLabelText('Worker unit') as HTMLSelectElement;
     expect(assigneeSelect.textContent).toContain('Deploy Worker Unit (worker-deploy)');
     expect(assigneeSelect.textContent).not.toContain('Verifier Audit Unit');
     expect(screen.getByLabelText('Branch')).toHaveValue('main');

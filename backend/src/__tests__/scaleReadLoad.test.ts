@@ -256,11 +256,20 @@ async function sessionCaller(label: string, principalId: string): Promise<Caller
  * from one to the other would otherwise read as a repair.
  */
 let acquisitions = 0;
+let peakWaiting = 0;
 const realQuery = pool.query.bind(pool);
 const realConnect = pool.connect.bind(pool);
 function installCounter(): void {
-  pool.query = (...args: any[]) => { acquisitions += 1; return realQuery(...args); };
-  pool.connect = (...args: any[]) => { acquisitions += 1; return realConnect(...args); };
+  pool.query = (...args: any[]) => {
+    acquisitions += 1;
+    peakWaiting = Math.max(peakWaiting, pool.waitingCount);
+    return realQuery(...args);
+  };
+  pool.connect = (...args: any[]) => {
+    acquisitions += 1;
+    peakWaiting = Math.max(peakWaiting, pool.waitingCount);
+    return realConnect(...args);
+  };
 }
 function removeCounter(): void {
   pool.query = realQuery;
@@ -268,6 +277,7 @@ function removeCounter(): void {
 }
 async function acquisitionsFor(fn: () => Promise<unknown>): Promise<number> {
   acquisitions = 0;
+  peakWaiting = 0;
   installCounter();
   try { await fn(); } finally { removeCounter(); }
   return acquisitions;
@@ -405,23 +415,32 @@ describe('the five reported read paths under concurrent load at estate scale', (
     // under load is a claim about an idle job.
     expect(eligibleBefore).toBeGreaterThan(0);
 
-    // Sampled on a wall-clock tick, from OUTSIDE the pool.
-    let maxWaiting = 0;
-    const sampler = setInterval(() => { maxWaiting = Math.max(maxWaiting, pool.waitingCount); }, 25);
-
+    // Measure pool acquisitions and waitingCount synchronously on every pool entry
+    // during the wave rather than polling via a 25 ms wall-clock interval (2087391).
     const answers: Array<{ path: string; caller: string; answer: Answer }> = [];
-    const archive = autoArchive.runArchive();
-    const wave: Promise<void>[] = [];
-    for (const caller of [ROOT, USER]) {
-      for (let c = 0; c < concurrency; c += 1) {
-        for (const path of READ_PATHS) {
-          wave.push(call(caller, path).then((answer) => { answers.push({ path, caller: caller.label, answer }); }));
+    let waveAcquisitions = 0;
+    let maxWaiting = 0;
+    let archived = 0;
+    acquisitions = 0;
+    peakWaiting = 0;
+    installCounter();
+    try {
+      const archive = autoArchive.runArchive();
+      const wave: Promise<void>[] = [];
+      for (const caller of [ROOT, USER]) {
+        for (let c = 0; c < concurrency; c += 1) {
+          for (const path of READ_PATHS) {
+            wave.push(call(caller, path).then((answer) => { answers.push({ path, caller: caller.label, answer }); }));
+          }
         }
       }
+      await Promise.all(wave);
+      archived = await archive;
+      waveAcquisitions = acquisitions;
+      maxWaiting = peakWaiting;
+    } finally {
+      removeCounter();
     }
-    await Promise.all(wave);
-    const archived = await archive;
-    clearInterval(sampler);
 
     const failures = answers.filter(({ answer }) => answer.status >= 500);
     // The failure report names the path, the caller and the CODE from the fixed
@@ -430,6 +449,11 @@ describe('the five reported read paths under concurrent load at estate scale', (
     expect(answers.every(({ answer }) => answer.status === 200)).toBe(true);
     expect(answers.length).toBe(READ_PATHS.length * concurrency * 2);
 
+    // Deterministic pool-pressure ceiling: every request must actually hit the
+    // pool (non-vacuous even when waitingCount stays 0) while staying bounded
+    // well below O(tasks) fan-out (~59 acqs/req measured vs ~9,186 per fan-out).
+    expect(waveAcquisitions).toBeGreaterThanOrEqual(answers.length);
+    expect(waveAcquisitions).toBeLessThanOrEqual(answers.length * 100);
     expect(maxWaiting).toBeLessThan(WAITING_CEILING);
 
     // The job did its whole job, beside the load. `archived` is compared to a

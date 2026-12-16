@@ -18,6 +18,7 @@ import {
   sessionIdleMs,
   REVOKE_REASONS,
 } from '../services/LoginSessionService';
+import { principalService } from '../services/PrincipalService';
 
 beforeEach(() => {
   queryMock.mockReset();
@@ -125,5 +126,26 @@ describe('revocation vocabulary', () => {
     expect(await loginSessionService.revoke('sess-1', 'logout')).toBe(false);
     const [sql] = queryMock.mock.calls[0] as [string];
     expect(String(sql)).toContain('revoked_at IS NULL');
+  });
+
+  it('bumps principal last_seen_at on mint and on touch when principalId is provided', async () => {
+    const bumpSpy = jest.spyOn(principalService, 'bumpLastSeen').mockImplementation(() => undefined);
+    try {
+      queryMock.mockResolvedValueOnce({ rows: [{ id: 'sess-mint' }] });
+      await loginSessionService.mint({
+        principalId: '11111111-1111-4111-8111-111111111111',
+      });
+      expect(bumpSpy).toHaveBeenCalledWith('11111111-1111-4111-8111-111111111111');
+
+      bumpSpy.mockClear();
+      queryMock.mockResolvedValue({ rows: [], rowCount: 1 });
+      loginSessionService.touch('sess-a');
+      expect(bumpSpy).not.toHaveBeenCalled();
+
+      loginSessionService.touch('sess-b', '22222222-2222-4222-8222-222222222222');
+      expect(bumpSpy).toHaveBeenCalledWith('22222222-2222-4222-8222-222222222222');
+    } finally {
+      bumpSpy.mockRestore();
+    }
   });
 });

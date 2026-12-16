@@ -404,7 +404,17 @@ export class TaskReviewAttemptService {
             row.task_id,
             `review -> ${nextStatus}`,
             feedActor?.principalId ?? null,
-            { from: 'review', to: nextStatus, attemptId: String(row.id), decision: finalDecision },
+            {
+              from: 'review',
+              to: nextStatus,
+              attemptId: String(row.id),
+              decision: finalDecision,
+              ...(finalDecision === 'escalate' ? {
+                origin: incrementAttempt && attemptCount >= Number(row.max_retries)
+                  ? 'review_attempts_exhausted'
+                  : 'verifier_escalation',
+              } : {}),
+            },
           ],
         );
       }
@@ -439,6 +449,14 @@ export class TaskReviewAttemptService {
         await accessVehicleService.detach(client, row.task_id,
           { handle: 'system', authMethod: 'system' },
           'AZ-S7: the task reached a terminal status');
+        const { autoTaskRoleWarrantService } = require('./AutoTaskRoleWarrantService') as typeof import('./AutoTaskRoleWarrantService');
+        await autoTaskRoleWarrantService.revokeTaskAutoWarrants(
+          client,
+          String(row.task_id),
+          'task completed by verifier verdict',
+          { handle: 'system', authMethod: 'system' },
+          { skipVehicleDetach: true },
+        );
         // AZ-A9 clause 12a (ratified 2026-10-10 (E43), card 785e1eed; E15):
         // the second terminal writer reaps request-made grants and credentials
         // exactly as updateTask does — the same function, in the verdict

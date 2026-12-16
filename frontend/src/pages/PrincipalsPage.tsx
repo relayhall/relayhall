@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Users, RefreshCw, Search, Plus, X } from 'lucide-react';
-import { usePrincipals, useMyPrincipal } from '../hooks/usePrincipals';
+import { Users, RefreshCw, Search, Plus, X, ArrowUp, ArrowDown, ArrowUpDown } from 'lucide-react';
+import { usePrincipals, useMyPrincipal, type PrincipalSortKey, type PrincipalSortDir } from '../hooks/usePrincipals';
 import { PrincipalAvatar } from '../components/PrincipalAvatar';
 import { Button } from '../components/Button';
 import { CreateIdentityWizard } from '../components/identity/CreateIdentityWizard';
@@ -34,8 +34,59 @@ const PROTECTED_HANDLES: Record<string, string> = {
    but it no longer crowds the live directory: each kind folds its non-active
    rows into one collapsed section, with a count. Nothing is deleted. */
 type StatusFilter = 'all' | 'active' | 'non-active';
-type SortKey = 'handle' | 'kind' | 'last-seen';
+type SortKey = PrincipalSortKey;
+type SortDir = PrincipalSortDir;
 type PrincipalsTab = 'directory' | 'roles';
+
+const SORTABLE_COLUMNS: ReadonlyArray<{ key: SortKey; label: string }> = [
+  { key: 'handle', label: 'Identity' },
+  { key: 'role', label: 'Role' },
+  { key: 'harness', label: 'Harness' },
+  { key: 'status', label: 'Status' },
+  { key: 'last-seen', label: 'Last seen' },
+];
+
+function defaultSortDir(sort: SortKey): SortDir {
+  return sort === 'last-seen' ? 'desc' : 'asc';
+}
+
+function compareNullableText(aRaw: string | null | undefined, bRaw: string | null | undefined, dir: SortDir): number {
+  const a = (aRaw ?? '').trim().toLowerCase();
+  const b = (bRaw ?? '').trim().toLowerCase();
+  if (!a && !b) return 0;
+  if (!a) return 1;
+  if (!b) return -1;
+  const cmp = a.localeCompare(b);
+  return dir === 'desc' ? -cmp : cmp;
+}
+
+function comparePrincipals(a: Principal, b: Principal, sortBy: SortKey, sortDir: SortDir): number {
+  const dirFactor = sortDir === 'desc' ? -1 : 1;
+  if (sortBy === 'last-seen') {
+    const aVal = a.lastSeenAt ? new Date(a.lastSeenAt).getTime() : NaN;
+    const bVal = b.lastSeenAt ? new Date(b.lastSeenAt).getTime() : NaN;
+    const aHas = !Number.isNaN(aVal);
+    const bHas = !Number.isNaN(bVal);
+    if (!aHas && !bHas) return a.handle.localeCompare(b.handle) || a.id.localeCompare(b.id);
+    if (!aHas) return 1;
+    if (!bHas) return -1;
+    if (aVal !== bVal) return (aVal - bVal) * dirFactor;
+    return a.handle.localeCompare(b.handle) || a.id.localeCompare(b.id);
+  }
+  if (sortBy === 'role') {
+    return compareNullableText(a.role, b.role, sortDir) || a.handle.localeCompare(b.handle) || a.id.localeCompare(b.id);
+  }
+  if (sortBy === 'harness') {
+    return compareNullableText(a.harness, b.harness, sortDir) || a.handle.localeCompare(b.handle) || a.id.localeCompare(b.id);
+  }
+  if (sortBy === 'status') {
+    return (a.status.localeCompare(b.status) * dirFactor) || a.handle.localeCompare(b.handle) || a.id.localeCompare(b.id);
+  }
+  if (sortBy === 'kind') {
+    return (a.kind.localeCompare(b.kind) * dirFactor) || a.handle.localeCompare(b.handle) || a.id.localeCompare(b.id);
+  }
+  return (a.handle.localeCompare(b.handle) * dirFactor) || a.id.localeCompare(b.id);
+}
 
 const principalsTabId = (tab: PrincipalsTab): string => `principals-tab-${tab}`;
 const principalsPanelId = (tab: PrincipalsTab): string => `principals-panel-${tab}`;
@@ -44,11 +95,6 @@ const PRINCIPALS_TAB_OPTIONS: Array<SegmentedOption<PrincipalsTab>> = [
   { value: 'directory', label: 'Identities' },
   { value: 'roles', label: 'Roles & passwords' },
 ];
-
-function lastSeenValue(principal: Principal): number {
-  const seen = principal.lastSeenAt ? new Date(principal.lastSeenAt).getTime() : NaN;
-  return Number.isNaN(seen) ? -Infinity : seen;
-}
 
 function formatLastSeen(value?: string | null): string {
   if (!value) return '—';
@@ -92,6 +138,8 @@ export const PrincipalsPage: React.FC = () => {
   const [kindFilter, setKindFilter] = useState<PrincipalKind | 'all'>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [sortBy, setSortBy] = useState<SortKey>('handle');
+  const [sortDir, setSortDir] = useState<SortDir>('asc');
+  const [explicitSortDir, setExplicitSortDir] = useState(false);
   const [roleTargetSearch, setRoleTargetSearch] = useState('');
   const [debouncedRoleSearch, setDebouncedRoleSearch] = useState('');
 
@@ -133,6 +181,7 @@ export const PrincipalsPage: React.FC = () => {
     kind: 'human',
     status: statusFilter,
     sort: sortBy,
+    sortDir: explicitSortDir ? sortDir : undefined,
   });
   const dirService = usePrincipals({
     paged: true,
@@ -141,6 +190,7 @@ export const PrincipalsPage: React.FC = () => {
     kind: 'service',
     status: statusFilter,
     sort: sortBy,
+    sortDir: explicitSortDir ? sortDir : undefined,
   });
   const dirAgent = usePrincipals({
     paged: true,
@@ -149,6 +199,7 @@ export const PrincipalsPage: React.FC = () => {
     kind: 'agent',
     status: statusFilter,
     sort: sortBy,
+    sortDir: explicitSortDir ? sortDir : undefined,
   });
 
   // Query each eligible kind independently on Roles & passwords so large numbers
@@ -326,11 +377,7 @@ export const PrincipalsPage: React.FC = () => {
 
   const grouped = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    const order = (a: Principal, b: Principal) => (sortBy === 'last-seen'
-      ? lastSeenValue(b) - lastSeenValue(a) || a.handle.localeCompare(b.handle)
-      : sortBy === 'kind'
-        ? a.kind.localeCompare(b.kind) || a.handle.localeCompare(b.handle)
-        : a.handle.localeCompare(b.handle));
+    const order = (a: Principal, b: Principal) => comparePrincipals(a, b, sortBy, sortDir);
 
     return activeKinds.map((kind) => {
       const qState = dirByKind[kind];
@@ -355,7 +402,23 @@ export const PrincipalsPage: React.FC = () => {
         folded: statusFilter === 'active' ? [] : matches.filter((p) => p.status !== 'active'),
       };
     }).filter((group) => group.rows.length + group.folded.length > 0);
-  }, [activeKinds, dirByKind, query, statusFilter, sortBy]);
+  }, [activeKinds, dirByKind, query, statusFilter, sortBy, sortDir]);
+
+  const toggleColumnSort = (column: SortKey) => {
+    if (sortBy === column) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(column);
+      setSortDir(defaultSortDir(column));
+    }
+    setExplicitSortDir(true);
+  };
+
+  const handleSortSelectChange = (nextSort: SortKey) => {
+    setSortBy(nextSort);
+    setSortDir(defaultSortDir(nextSort));
+    setExplicitSortDir(false);
+  };
 
   const filtersActive = Boolean(query.trim() || serverQuery || kindFilter !== 'all' || statusFilter !== 'all');
   const clearFilters = () => {
@@ -372,11 +435,28 @@ export const PrincipalsPage: React.FC = () => {
     <ScrollTable caption={label}>
     <div className="principals-table" role="table" aria-label={label}>
       <div className="principals-row principals-row--head" role="row">
-        <span role="columnheader">Identity</span>
-        <span role="columnheader">Role</span>
-        <span role="columnheader">Harness</span>
-        <span role="columnheader">Status</span>
-        <span role="columnheader">Last seen</span>
+        {SORTABLE_COLUMNS.map((col) => {
+          const isSorted = sortBy === col.key;
+          const ariaSort = isSorted ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none';
+          const SortIcon = isSorted ? (sortDir === 'asc' ? ArrowUp : ArrowDown) : ArrowUpDown;
+          return (
+            <span
+              key={col.key}
+              className="principals-sort-cell"
+              role="columnheader"
+              aria-sort={ariaSort}
+            >
+              <button
+                type="button"
+                className={`principals-sort-btn${isSorted ? ' principals-sort-btn--active' : ''}`}
+                onClick={() => toggleColumnSort(col.key)}
+              >
+                <span>{col.label}</span>
+                <SortIcon size={16} className="principals-sort-icon" aria-hidden="true" />
+              </button>
+            </span>
+          );
+        })}
       </div>
       {rows.map((p: Principal) => (
         <div
@@ -613,9 +693,12 @@ export const PrincipalsPage: React.FC = () => {
               </select>
             </label>
             <label className="principals-select" htmlFor="principals-sort">Sort
-              <select id="principals-sort" className="principals-select-control" value={sortBy} onChange={(e) => setSortBy(e.target.value as SortKey)}>
+              <select id="principals-sort" className="principals-select-control" value={sortBy} onChange={(e) => handleSortSelectChange(e.target.value as SortKey)}>
                 <option value="handle">Handle A to Z</option>
                 <option value="kind">Kind, then handle</option>
+                <option value="role">Role</option>
+                <option value="harness">Harness</option>
+                <option value="status">Status</option>
                 <option value="last-seen">Last seen, newest first</option>
               </select>
             </label>

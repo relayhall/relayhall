@@ -176,6 +176,14 @@ Complete Workflows:
 
 import sys
 import os
+
+for _stream_name in ("stdout", "stderr"):
+    _stream = getattr(sys, _stream_name, None)
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 import json
 import hashlib
 import argparse
@@ -272,7 +280,7 @@ def get_token():
     # 3. Cached token file (token.json — written by 'relayhall login')
     if os.path.exists(TOKEN_FILE):
         try:
-            with open(TOKEN_FILE) as f:
+            with open(TOKEN_FILE, encoding="utf-8") as f:
                 cached = json.load(f)
             # Check if token expires in more than 1 hour
             if cached.get("expires_at", 0) > time.time() + 3600:
@@ -283,7 +291,7 @@ def get_token():
     # 3b. Shared config file (config.json — also used by other tools)
     if os.path.exists(CONFIG_FILE):
         try:
-            with open(CONFIG_FILE) as f:
+            with open(CONFIG_FILE, encoding="utf-8") as f:
                 cfg = json.load(f)
             token = cfg.get("api_token") or cfg.get("token")
             if token:
@@ -343,7 +351,7 @@ def get_dashboard_url():
         return DASHBOARD_URL.rstrip("/")
     if os.path.exists(CONFIG_FILE):
         try:
-            with open(CONFIG_FILE) as f:
+            with open(CONFIG_FILE, encoding="utf-8") as f:
                 cfg = json.load(f)
             url = cfg.get("dashboard_url", "")
             if url:
@@ -4446,7 +4454,7 @@ def cmd_report_create(args):
     content = args.content
     if args.file:
         try:
-            with open(args.file, "r") as f:
+            with open(args.file, "r", encoding="utf-8") as f:
                 content = f.read()
         except FileNotFoundError:
             print(f"❌ File not found: {args.file}", file=sys.stderr)
@@ -4565,7 +4573,7 @@ def cmd_report_update(args):
         data["content"] = args.content
     if args.file:
         try:
-            with open(args.file, "r") as f:
+            with open(args.file, "r", encoding="utf-8") as f:
                 data["content"] = f.read()
         except FileNotFoundError:
             print(f"❌ File not found: {args.file}", file=sys.stderr)
@@ -5224,7 +5232,7 @@ def cmd_skill_create(args):
         data["usage_instructions"] = args.usage
     elif args.usage_file:
         try:
-            with open(args.usage_file) as f:
+            with open(args.usage_file, encoding="utf-8") as f:
                 data["usage_instructions"] = f.read()
         except FileNotFoundError:
             print(f"❌ File not found: {args.usage_file}", file=sys.stderr)
@@ -5277,7 +5285,7 @@ def cmd_skill_update(args):
         data["usage_instructions"] = args.usage
     elif args.usage_file:
         try:
-            with open(args.usage_file) as f:
+            with open(args.usage_file, encoding="utf-8") as f:
                 data["usage_instructions"] = f.read()
         except FileNotFoundError:
             print(f"❌ File not found: {args.usage_file}", file=sys.stderr)
@@ -5587,7 +5595,7 @@ def cmd_charter_set(args):
     project_id = resolve_project_id(args.project)
     if args.file:
         try:
-            with open(args.file, "r") as f:
+            with open(args.file, "r", encoding="utf-8") as f:
                 content = f.read()
         except OSError as e:
             print(f"❌ Cannot read {args.file}: {e}", file=sys.stderr)
@@ -6072,6 +6080,13 @@ def cmd_service_client_status(args):
         state = "configured" if envelope.get("configured") else f"unconfigured ({envelope.get('reason', 'no signing key is set')})"
         fp = envelope.get("instanceKeyFingerprint")
         print(f"Connector client distribution: {state}" + (f" [fingerprint {fp}]" if fp else ""))
+        msg = (envelope.get("message") or "").strip()
+        if msg:
+            print(f"   Status: {msg}")
+        else:
+            missing = envelope.get("missingBundlePlatforms") or []
+            if missing:
+                print(f"   Missing bundles: {', '.join(str(p) for p in missing)}")
         for item in envelope.get("platforms") or []:
             print(f"   {item.get('platform')}: {item.get('version')} digest={str(item.get('sourceDigest') or '')[:12]} servable={item.get('servable')}")
     finish_resource_call(status, text, args.json, render)
@@ -6133,7 +6148,7 @@ def cmd_service_publish_descriptor(args):
     """Publish a NEW immutable capability-descriptor version (services:write)."""
     if args.file:
         try:
-            with open(args.file, "r") as f:
+            with open(args.file, "r", encoding="utf-8") as f:
                 raw = f.read()
         except OSError as e:
             print(f"❌ Cannot read {args.file}: {e}", file=sys.stderr)
@@ -6257,7 +6272,7 @@ def cmd_service_update_owner_plane(args):
             resource_usage_error("Pass either --file or --owner-plane, not both")
         if args.file:
             try:
-                with open(args.file, "r") as f:
+                with open(args.file, "r", encoding="utf-8") as f:
                     raw = f.read()
             except OSError as e:
                 print(f"❌ Cannot read {args.file}: {e}", file=sys.stderr)
@@ -9235,10 +9250,17 @@ def _render_telemetry_backfill(summary):
           f"{summary.get('filesSkippedWatermark', 0)} unchanged (watermark), "
           f"{summary.get('filesProcessed', 0)} processed")
     print(f"  Events: {summary.get('eventsPrepared', 0)} prepared, "
-          f"{summary.get('accepted', 0)} accepted, "
-          f"{summary.get('duplicates', 0)} duplicates, "
-          f"{summary.get('refused', 0)} refused")
-    print(f"  Tokens: in={tok.get('input', 0)} out={tok.get('output', 0)} "
+          f"{summary.get('eventsAttempted', 0)} attempted, "
+          f"{summary.get('accepted', 0)} verified as accepted, "
+          f"{summary.get('alreadyVerified', 0)} previously verified, "
+          f"{summary.get('localRepeats', 0)} identical local repeats")
+    if summary.get("eventsUnresolved"):
+        duplicates = summary.get("duplicates")
+        refused = summary.get("refused")
+        print(f"  Unresolved: {summary['eventsUnresolved']}. "
+              f"Receiver reported {duplicates if duplicates is not None else 'unknown'} duplicates "
+              f"and {refused if refused is not None else 'unknown'} refusals.")
+    print(f"  Prepared tokens: in={tok.get('input', 0)} out={tok.get('output', 0)} "
           f"cached_read={tok.get('cachedRead', 0)} cached_write={tok.get('cachedWrite', 0)} "
           f"reasoning={tok.get('reasoning', 0)}")
 
@@ -9251,15 +9273,13 @@ def cmd_telemetry_backfill(args):
         sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
         import relayhall_telemetry_backfill as backfill_mod
 
-    post_fn = None
-    if not getattr(args, "dry_run", False):
-        api_url = get_api_url()
-        token = get_token()
-        if not token:
-            resource_usage_error("Authentication required: set RELAYHALL_TOKEN or run `relayhall login` (or pass --dry-run)")
-        post_fn = lambda body_bytes: backfill_mod.post_backfill_batch(api_url, token, body_bytes)
-
     try:
+        destination = None
+        if not getattr(args, "dry_run", False):
+            token = get_token()
+            if not token:
+                resource_usage_error("A Connector credential is required for backfill. Use --dry-run for a local preview.")
+            destination = backfill_mod.BackfillDestination(get_api_url(), token)
         summary = backfill_mod.run_backfill(
             product=getattr(args, "product", "all") or "all",
             custom_path=getattr(args, "path", None),
@@ -9268,10 +9288,16 @@ def cmd_telemetry_backfill(args):
             dry_run=bool(getattr(args, "dry_run", False)),
             reset_watermarks=bool(getattr(args, "reset_watermarks", False)),
             watermark_path=getattr(args, "watermark_file", None),
-            post_fn=post_fn,
+            destination=destination,
         )
     except backfill_mod.BackfillError as err:
-        print(f"❌ {err}", file=sys.stderr)
+        summary = getattr(err, "summary", {})
+        if getattr(args, "json", False):
+            print(json.dumps({**summary, "status": "stopped", "error": str(err)}, ensure_ascii=True))
+        else:
+            print(f"❌ {err}", file=sys.stderr)
+            if summary:
+                _render_telemetry_backfill(summary)
         sys.exit(6)
 
     if getattr(args, "json", False):
@@ -12314,7 +12340,7 @@ def cmd_knowledge(args):
         # Knowledge views design v5 section 12 (S4): one page of a source's note list, one GET of the REST route,
         # printed as returned (titles and snippets stay source-authored JSON strings, escaped below).
         query = {"sourceId": args.source_id}
-        for key in ("compartment", "category", "type", "group", "order", "after"):
+        for key in ("compartment", "category", "type", "group", "connectivity", "order", "after"):
             value = getattr(args, key)
             if value: query[key] = value
         result = api("GET", "/knowledge-notes?" + urllib.parse.urlencode(query))
@@ -13502,6 +13528,7 @@ Subtask Workflow (6-state lifecycle):
     knowledge_notes.add_argument("--category", help="Narrow to one of the source's categories")
     knowledge_notes.add_argument("--type", help="Narrow to one note type, e.g. moc for maps of content")
     knowledge_notes.add_argument("--group", choices=["compartment", "category", "moc"], help="Group overview clusters by compartment, category or moc")
+    knowledge_notes.add_argument("--connectivity", choices=["all", "unlinked", "linked"], help="Filter by graph connectivity (unlinked/linked require source support)")
     knowledge_notes.add_argument("--order", choices=["title", "path"], help="Sort by title (the source's default) or path")
     knowledge_notes.add_argument("--after", help="The sealed cursor of the previous page")
     knowledge_propose = knowledge_sub.add_parser("propose", help="Propose a note; returns the exact bytes and audience, writes nothing")
@@ -14364,8 +14391,8 @@ Subtask Workflow (6-state lifecycle):
     p_telemetry_backfill.add_argument("--since", help="Only import events on or after YYYY-MM-DD or RFC3339 timestamp")
     p_telemetry_backfill.add_argument("--until", help="Only import events on or before YYYY-MM-DD or RFC3339 timestamp")
     p_telemetry_backfill.add_argument("--dry-run", dest="dry_run", action="store_true", help="Parse and summarize without uploading or advancing watermarks")
-    p_telemetry_backfill.add_argument("--reset-watermarks", dest="reset_watermarks", action="store_true", help="Re-read all files regardless of local watermarks")
-    p_telemetry_backfill.add_argument("--watermark-file", dest="watermark_file", help="Override local watermark state file path")
+    p_telemetry_backfill.add_argument("--reset-watermarks", dest="reset_watermarks", action="store_true", help="Rescan local history while preserving verified receipts and unresolved attempts")
+    p_telemetry_backfill.add_argument("--watermark-file", dest="watermark_file", help="Override the local backfill receipt state file")
     p_telemetry_backfill.add_argument("--json", action="store_true", help="Emit JSON summary")
 
     # E548 / E549 / E612: the Sources tab reads and the three registration reads,
@@ -14809,6 +14836,16 @@ Subtask Workflow (6-state lifecycle):
     if cmd in ("blueprint", "blueprints"):
         return run_blueprint(args, api)
     if cmd == "connection-skill":
+        if getattr(args, "board", None) and not _CLI_API:
+            raw_board = str(args.board).strip().rstrip("/")
+            if raw_board.endswith("/api/mcp"):
+                _CLI_API = raw_board[:-4]
+            elif raw_board.endswith("/mcp"):
+                _CLI_API = raw_board[:-4]
+            elif raw_board.endswith("/api"):
+                _CLI_API = raw_board
+            else:
+                _CLI_API = raw_board + "/api"
         sys.exit(run_connection_skill(args, api, get_api_url()))
     if cmd == "connector":
         # The connector never takes the global --token (it reads its own from

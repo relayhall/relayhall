@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -15,7 +14,6 @@ import {
   RefreshCw,
   ShieldAlert,
   Target,
-  X,
   XCircle,
 } from 'lucide-react';
 import { formatDate } from '../../utils/dateFormat';
@@ -25,7 +23,6 @@ import { KpiGrid, type KpiTileItem } from '../ui/KpiGrid';
 import { ScrollTable } from '../ui/ScrollTable';
 import { SegmentedControl, type SegmentedOption } from '../ui/SegmentedControl';
 import type { KnowledgeSource } from './knowledgeModel';
-import { knowledgeReadPath } from './knowledgeRead';
 import {
   ALL_OVERVIEW_SOURCE_ID,
   buildVectorCollectionRows,
@@ -36,17 +33,17 @@ import {
   formatDecimal,
   formatPercent,
   loadContentStatistics,
-  loadOrphanNotes,
   orderOverviewSources,
   resolveOverviewSelection,
   type AllSourcesContentStatisticsData,
   type BoardOverviewStats,
+  type BoardPublicationStatus,
   type DigestionStatusCounts,
   type GrowthQueryParams,
-  type OrphanNoteEntry,
   type OverviewLoadResult,
 } from './knowledgeOverview';
 import { KnowledgeOverviewGrowthCard } from './KnowledgeOverviewGrowthCard';
+import { KnowledgeUnlinkedDialog } from './KnowledgeUnlinkedDialog';
 import { KnowledgeProcessingSection } from './KnowledgeProcessingSection';
 import './KnowledgeOverviewTab.css';
 
@@ -57,7 +54,7 @@ interface KnowledgeOverviewTabProps {
   sourcesLoaded: boolean;
   initialSourceId?: string;
   onSourceChange?: (sourceId: string | undefined) => void;
-  onOpenBrowseNotes?: (sourceId: string) => void;
+  onOpenBrowseNotes?: (sourceId: string, show?: 'moc' | 'all') => void;
 }
 
 interface HealthPillProps {
@@ -414,6 +411,168 @@ function AllSourcesGrowthCard({
   );
 }
 
+function BoardPublicationCard({
+  publication,
+}: {
+  publication?: BoardPublicationStatus;
+}) {
+  const effective: BoardPublicationStatus = publication ?? {
+    enabled: false,
+    state: 'off',
+    contractTaskId: '778bb8e5-31af-48f7-a036-081325fed4af',
+    designReportId: '21e3ecbe-cf28-4eeb-b437-44ce3db5ce49',
+    lastSuccessfulSyncAt: null,
+    pendingChanges: null,
+    exclusionReasons: [
+      'Automatic Board-to-RelayBrain publication (v2) is off until Task 778bb8e5 authorization and isolated boundary rehearsal (Report 21e3ecbe) complete.',
+      'Private, assignment-only, and ambiguously linked Board records remain excluded from shared project publication.',
+    ],
+    lastError: null,
+    nextStep: 'Keep Board-to-RelayBrain publication off; authorize and rehearse the isolated project-inherited pilot in Task 778bb8e5.',
+  };
+
+  const badgeClass = effective.state === 'active'
+    ? 'knowledge-overview-status-chip knowledge-overview-status-chip--ok'
+    : effective.state === 'unavailable'
+      ? 'knowledge-overview-status-chip knowledge-overview-status-chip--down'
+      : 'knowledge-overview-status-chip knowledge-overview-status-chip--warn';
+
+  const stateLabel = effective.state === 'active'
+    ? 'Active'
+    : effective.state === 'unavailable'
+      ? 'Unavailable'
+      : 'Off';
+
+  return (
+    <section className="knowledge-overview-card" aria-labelledby="ko-board-publication">
+      <div className="knowledge-overview-card-head">
+        <GitBranch size={16} className="knowledge-overview-card-icon" aria-hidden="true" />
+        <h3 id="ko-board-publication" className="knowledge-overview-card-title">Board-to-RelayBrain publication</h3>
+        <span className={badgeClass}>{stateLabel}</span>
+      </div>
+      <p className="knowledge-overview-card-note">
+        Separate from Board SQL search indexing. Creating a Board Report does not copy it into RelayBrain; project notes created manually do not indicate an automatic feed.
+      </p>
+      <div className="knowledge-overview-pipeline-meta">
+        <span><strong>Last successful sync:</strong> {effective.lastSuccessfulSyncAt ?? 'None (publication off)'}</span>
+        <span><strong>Pending changes:</strong> {effective.pendingChanges !== null ? formatCount(effective.pendingChanges) : 'Not queued while off'}</span>
+        <span><strong>Errors:</strong> {effective.lastError ?? 'None'}</span>
+        <span><strong>Exclusion reasons:</strong> {effective.exclusionReasons.join(' ')}</span>
+        <span><strong>Next step:</strong> {effective.nextStep}</span>
+      </div>
+    </section>
+  );
+}
+
+function PipelineAndConnectivitySection({
+  boardIndexingText,
+  boardIndexingTone,
+  digestion,
+  notesCount,
+  documentsCount,
+  unlinkedCount,
+  audience,
+  onInspectUnlinked,
+}: {
+  boardIndexingText: string;
+  boardIndexingTone: 'ok' | 'warn';
+  digestion: DigestionStatusCounts;
+  notesCount: number | null;
+  documentsCount: number | null;
+  unlinkedCount: number | null;
+  audience: 'estate' | 'own';
+  onInspectUnlinked: () => void;
+}) {
+  const totalLive = typeof notesCount === 'number' && typeof documentsCount === 'number'
+    ? notesCount + documentsCount
+    : notesCount;
+  const connectedCount = typeof totalLive === 'number' && typeof unlinkedCount === 'number'
+    ? Math.max(0, totalLive - unlinkedCount)
+    : null;
+
+  return (
+    <section className="knowledge-overview-card" aria-labelledby="ko-pipelines-separation">
+      <div className="knowledge-overview-card-head">
+        <Layers size={16} className="knowledge-overview-card-icon" aria-hidden="true" />
+        <h3 id="ko-pipelines-separation" className="knowledge-overview-card-title">
+          Indexing, publication, digestion &amp; graph connectivity
+        </h3>
+      </div>
+      <div className="knowledge-overview-pipeline-grid">
+        <article className="knowledge-overview-pipeline-lane">
+          <div className="knowledge-overview-pipeline-head">
+            <strong>Board indexing</strong>
+            <span className={boardIndexingTone === 'ok'
+              ? 'knowledge-overview-status-chip knowledge-overview-status-chip--ok'
+              : 'knowledge-overview-status-chip knowledge-overview-status-chip--warn'}
+            >
+              {boardIndexingText}
+            </span>
+          </div>
+          <p className="knowledge-overview-card-note">
+            Covers eligible Board Reports, Tasks, and Skills in Core SQL search. Does not copy items to RelayBrain.
+          </p>
+          <p className="knowledge-overview-card-note">
+            <strong>Next step:</strong> Switch source to Board to inspect trigram index details, or search Board items directly.
+          </p>
+        </article>
+
+        <article className="knowledge-overview-pipeline-lane">
+          <div className="knowledge-overview-pipeline-head">
+            <strong>Board-to-RelayBrain publication</strong>
+            <span className="knowledge-overview-status-chip knowledge-overview-status-chip--warn">Off</span>
+          </div>
+          <p className="knowledge-overview-card-note">
+            Off pending Task 778bb8e5 &amp; Report 21e3ecbe. Last sync: None · Pending: Not queued · Private/assigned items stay excluded.
+          </p>
+          <p className="knowledge-overview-card-note">
+            <strong>Next step:</strong> Keep automatic publication off until isolated rehearsal &amp; reader checks pass on 778bb8e5.
+          </p>
+        </article>
+
+        <article className="knowledge-overview-pipeline-lane">
+          <div className="knowledge-overview-pipeline-head">
+            <strong>Document processing</strong>
+            <span className={digestion.available
+              ? 'knowledge-overview-status-chip knowledge-overview-status-chip--ok'
+              : 'knowledge-overview-status-chip knowledge-overview-status-chip--warn'}
+            >
+              {digestion.available ? 'Available' : 'Unavailable'}
+            </span>
+          </div>
+          <p className="knowledge-overview-card-note">
+            {digestion.available
+              ? `Digested: ${formatCount(digestion.digested)} · Working: ${formatCount(digestion.working)} · Paused: ${formatCount(digestion.reviewPaused)} · Failed: ${formatCount(digestion.failed)}. Measures uploaded documents only, not missing Board Reports.`
+              : 'Document digestion queue is unavailable for this source.'}
+          </p>
+          <p className="knowledge-overview-card-note">
+            <strong>Next step:</strong> Review failed or paused uploads separately from graph link counts.
+          </p>
+        </article>
+
+        <article className="knowledge-overview-pipeline-lane">
+          <div className="knowledge-overview-pipeline-head">
+            <strong>Graph connectivity</strong>
+            <span className="knowledge-overview-status-chip knowledge-overview-status-chip--warn">
+              {typeof unlinkedCount === 'number' ? `${formatCount(unlinkedCount)} unlinked` : 'Predicate v3'}
+            </span>
+          </div>
+          <p className="knowledge-overview-card-note">
+            {audience === 'estate'
+              ? `Estate live records: ${formatCount(notesCount)} notes + ${formatCount(documentsCount)} documents (${connectedCount !== null ? `${formatCount(connectedCount)} connected` : 'resolved links'}).`
+              : `Your readable scope: ${formatCount(notesCount)} records (${formatCount(documentsCount)} documents; ${connectedCount !== null ? `${formatCount(connectedCount)} connected` : 'resolved links'}).`}
+          </p>
+          <div>
+            <Button variant="secondary" size="compact" onClick={onInspectUnlinked}>
+              Inspect unlinked items &amp; reasons
+            </Button>
+          </div>
+        </article>
+      </div>
+    </section>
+  );
+}
+
 function AllSourcesOverviewSection({
   data,
   growthQuery,
@@ -569,6 +728,9 @@ function AllSourcesOverviewSection({
             );
           })}
         </div>
+        <p className="knowledge-overview-card-note">
+          Board indexing covers eligible Board items in SQL search. Automatic Board-to-RelayBrain publication is Off (Task 778bb8e5); external RelayBrain totals count native notes and documents separately from Board objects.
+        </p>
       </section>
     </>
   );
@@ -795,146 +957,9 @@ function BoardOverviewSection({
           )}
         </section>
       </div>
+
+      <BoardPublicationCard publication={board.boardPublication} />
     </>
-  );
-}
-
-function OrphanNotesDialog({
-  sourceId,
-  sourceName,
-  orphanCount,
-  onClose,
-  onOpenBrowseNotes,
-}: {
-  sourceId: string;
-  sourceName: string;
-  orphanCount: number;
-  onClose: () => void;
-  onOpenBrowseNotes?: (sourceId: string) => void;
-}) {
-  const [state, setState] = useState<
-    | { status: 'loading' }
-    | { status: 'ready'; notes: OrphanNoteEntry[]; truncated: boolean }
-    | { status: 'error'; message: string }
-  >({ status: 'loading' });
-  const closeBtnRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    closeBtnRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
-  useEffect(() => {
-    let live = true;
-    setState({ status: 'loading' });
-    void loadOrphanNotes(sourceId).then((res) => {
-      if (!live) return;
-      if (res.ok) setState({ status: 'ready', notes: res.notes, truncated: res.truncated });
-      else setState({ status: 'error', message: res.message });
-    });
-    return () => { live = false; };
-  }, [sourceId]);
-
-  return (
-    <div
-      className="knowledge-overview-modal-backdrop"
-      role="presentation"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        className="knowledge-overview-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="ko-orphans-dialog-title"
-      >
-        <div className="knowledge-overview-modal-head">
-          <div>
-            <h3 id="ko-orphans-dialog-title" className="knowledge-overview-modal-title">
-              {`Orphan notes (${formatCount(orphanCount)})`}
-            </h3>
-            <p className="knowledge-overview-card-note">
-              {`Unlinked notes without inbound or outbound wikilinks in ${sourceName}`}
-            </p>
-          </div>
-          <button
-            ref={closeBtnRef}
-            type="button"
-            className="knowledge-overview-modal-close"
-            aria-label="Close orphan notes dialog"
-            onClick={onClose}
-          >
-            <X size={16} aria-hidden="true" />
-          </button>
-        </div>
-
-        <div className="knowledge-overview-modal-body">
-          {state.status === 'loading' ? (
-            <p role="status" className="knowledge-overview-card-note">
-              Loading orphan notes…
-            </p>
-          ) : state.status === 'error' ? (
-            <p role="status" className="knowledge-overview-card-note">
-              {state.message}
-            </p>
-          ) : state.notes.length === 0 ? (
-            <p className="knowledge-overview-card-note">
-              No individual orphan note rows were returned for this source. Use Notes Browse to inspect unlinked notes.
-            </p>
-          ) : (
-            <>
-              <ul className="knowledge-overview-orphan-list" aria-label="Orphan notes list">
-                {state.notes.map((note) => (
-                  <li key={note.handle} className="knowledge-overview-orphan-item">
-                    <div className="knowledge-overview-orphan-row">
-                      <Link
-                        to={knowledgeReadPath(sourceId, note.handle)}
-                        className="knowledge-overview-orphan-link"
-                        onClick={onClose}
-                      >
-                        {note.title}
-                      </Link>
-                      <span className="knowledge-overview-scope-badge">{note.compartmentLabel}</span>
-                    </div>
-                    {note.snippet ? (
-                      <p className="knowledge-overview-orphan-snippet">{note.snippet}</p>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-              {state.truncated ? (
-                <p className="knowledge-overview-card-note">
-                  Showing first page of orphan notes; open Notes Browse to page through all items.
-                </p>
-              ) : null}
-            </>
-          )}
-        </div>
-
-        <div className="knowledge-overview-modal-foot">
-          {onOpenBrowseNotes ? (
-            <Button
-              variant="secondary"
-              size="compact"
-              onClick={() => {
-                onClose();
-                onOpenBrowseNotes(sourceId);
-              }}
-            >
-              Browse notes
-            </Button>
-          ) : null}
-          <Button variant="primary" size="compact" onClick={onClose}>
-            Close
-          </Button>
-        </div>
-      </div>
-    </div>
   );
 }
 
@@ -1021,14 +1046,6 @@ export function KnowledgeOverviewTab({
   const openOrphanModal = useCallback(() => {
     setOrphansOpen(true);
   }, []);
-
-  const activeOrphanCount = useMemo(() => {
-    if (!data || !data.supported || 'mode' in data || 'board' in data) return 0;
-    if (data.audience === 'own') return data.readable?.orphans ?? 0;
-    if (!data.broker.reachable && data.native?.available) return data.native.notes?.orphans ?? 0;
-    if (data.broker.reachable) return data.broker.vaultHealth?.orphans ?? 0;
-    return 0;
-  }, [data]);
 
   const headingText = !sourcesLoaded || orderedSources.length === 0
     ? 'Knowledge overview'
@@ -1193,15 +1210,17 @@ export function KnowledgeOverviewTab({
                 },
                 {
                   key: 'orphans',
-                  label: 'Orphan notes',
+                  label: 'Unlinked items',
                   value: formatCount(n.notes?.orphans),
-                  detail: typeof n.notes?.orphans === 'number' && n.notes.orphans > 0 ? 'Open orphan list' : undefined,
+                  detail: typeof n.notes?.orphans === 'number'
+                    ? 'Notes & docs · Inspect list'
+                    : 'View predicate & breakdowns',
                   icon: <AlertTriangle size={20} />,
                   tone: 'notice',
-                  onClick: typeof n.notes?.orphans === 'number' && n.notes.orphans > 0 ? openOrphanModal : undefined,
-                  ariaLabel: typeof n.notes?.orphans === 'number' && n.notes.orphans > 0
-                    ? `Orphan notes: ${formatCount(n.notes.orphans)}. Open orphan notes list`
-                    : undefined,
+                  onClick: openOrphanModal,
+                  ariaLabel: typeof n.notes?.orphans === 'number'
+                    ? `Unlinked items: ${formatCount(n.notes.orphans)} (notes and documents). Open unlinked items breakdown and list`
+                    : 'Unlinked items breakdown and list',
                 },
                 {
                   key: 'cas-storage',
@@ -1325,6 +1344,16 @@ export function KnowledgeOverviewTab({
                   {data.processing ? (
                     <KnowledgeProcessingSection key={data.sourceId} sourceId={data.sourceId} initial={data.processing} />
                   ) : null}
+                  <PipelineAndConnectivitySection
+                    boardIndexingText="Board SQL (separate)"
+                    boardIndexingTone="ok"
+                    digestion={data.digestion}
+                    notesCount={n.notes?.total ?? null}
+                    documentsCount={n.notes?.documents ?? null}
+                    unlinkedCount={n.notes?.orphans ?? null}
+                    audience="estate"
+                    onInspectUnlinked={openOrphanModal}
+                  />
                 </>
               );
             })()
@@ -1400,12 +1429,13 @@ export function KnowledgeOverviewTab({
                     }]
                   : [{
                       key: 'orphans',
-                      label: 'Orphan notes',
+                      label: 'Unlinked items',
                       value: formatCount(brokerOrphans),
-                      detail: typeof brokerOrphans === 'number' && brokerOrphans > 0 ? 'Open orphan list' : undefined,
+                      detail: 'Inspect list & reasons',
                       icon: <AlertTriangle size={20} />,
                       tone: 'notice' as const,
-                      onClick: typeof brokerOrphans === 'number' && brokerOrphans > 0 ? openOrphanModal : undefined,
+                      onClick: openOrphanModal,
+                      ariaLabel: `Unlinked items: ${formatCount(brokerOrphans)}. Open unlinked items breakdown and list`,
                     }]),
                 {
                   key: 'storage',
@@ -1609,15 +1639,13 @@ export function KnowledgeOverviewTab({
                 },
                 {
                   key: 'orphans',
-                  label: 'Readable orphans',
+                  label: 'Readable unlinked',
                   value: formatCount(r.orphans),
-                  detail: r.orphans > 0 ? 'Open orphan list' : undefined,
+                  detail: 'Notes & docs · Inspect list',
                   icon: <AlertTriangle size={20} />,
                   tone: 'notice',
-                  onClick: r.orphans > 0 ? openOrphanModal : undefined,
-                  ariaLabel: r.orphans > 0
-                    ? `Readable orphans: ${formatCount(r.orphans)}. Open orphan notes list`
-                    : undefined,
+                  onClick: openOrphanModal,
+                  ariaLabel: `Readable unlinked items: ${formatCount(r.orphans)} (notes and documents). Open unlinked items breakdown and list`,
                 },
                 ...(hasOwnCompartments
                   ? [{
@@ -1681,6 +1709,17 @@ export function KnowledgeOverviewTab({
                       ) : null}
                     </section>
                   </div>
+
+                  <PipelineAndConnectivitySection
+                    boardIndexingText="Board SQL (separate)"
+                    boardIndexingTone="ok"
+                    digestion={data.digestion}
+                    notesCount={r.notes}
+                    documentsCount={r.documents}
+                    unlinkedCount={r.orphans}
+                    audience="own"
+                    onInspectUnlinked={openOrphanModal}
+                  />
                 </>
               );
             })()
@@ -1697,11 +1736,18 @@ export function KnowledgeOverviewTab({
         </>
       ) : null}
 
-      {orphansOpen && activeSource ? (
-        <OrphanNotesDialog
+      {orphansOpen && activeSource && data && !('mode' in data) && !('board' in data) ? (
+        <KnowledgeUnlinkedDialog
           sourceId={activeSource.id}
           sourceName={activeSource.name}
-          orphanCount={activeOrphanCount}
+          audience={data.audience}
+          estateCount={data.audience === 'estate' && data.supported ? (data.native?.notes?.orphans ?? (data.broker.reachable ? data.broker.vaultHealth?.orphans ?? null : null)) : null}
+          estateNotesCount={data.audience === 'estate' && data.supported ? (data.native?.notes?.total ?? (data.broker.reachable ? data.broker.vaultNotes?.total ?? null : null)) : null}
+          estateDocumentsCount={data.audience === 'estate' && data.supported ? (data.native?.notes?.documents ?? null) : null}
+          ownReadable={data.audience === 'own' && data.supported ? data.readable : null}
+          estateGrowth={data.audience === 'estate' && data.supported ? (data.native?.growth ?? null) : null}
+          estateByNoteType={data.audience === 'estate' && data.supported ? (data.native?.notes?.byNoteType ?? null) : null}
+          graphPredicateVersion={data.supported ? (data.audience === 'estate' ? data.native?.graphPredicateVersion : data.readable?.graphPredicateVersion) : undefined}
           onClose={() => setOrphansOpen(false)}
           onOpenBrowseNotes={onOpenBrowseNotes}
         />

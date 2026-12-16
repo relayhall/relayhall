@@ -35,6 +35,7 @@ export interface Phase {
   status: PhaseStatus;
   position: number;
   /** Card 41e24358: the Verifier new cards landing here inherit; null = the Project's. */
+  defaultWorkerPrincipalId?: string | null;
   defaultVerifierPrincipalId?: string | null;
   defaultShepherdPrincipalId?: string | null;
   stallTimeoutMinutes?: number;
@@ -59,6 +60,7 @@ export function PhasesPage() {
   const { scopes } = useMyPrincipal();
   // Card 41e24358: who owns the Project decides who may set a Phase default.
   const [projectOwnerPrincipalId, setProjectOwnerPrincipalId] = useState<string | null>(null);
+  const [projectDefaultWorkerPrincipalId, setProjectDefaultWorkerPrincipalId] = useState<string | null | undefined>(undefined);
   const [projectDefaultShepherdPrincipalId, setProjectDefaultShepherdPrincipalId] = useState<string | null | undefined>(undefined);
   const [projectDefaultVerifierPrincipalId, setProjectDefaultVerifierPrincipalId] = useState<string | null | undefined>(undefined);
   const canCapture = scopes?.some(scope => ['root','*','blueprints:write'].includes(scope));
@@ -109,6 +111,7 @@ export function PhasesPage() {
         setCanReorder(data?.viewer?.canReorder === true);
         setProjectName(projectData.project?.name ?? '');
         setProjectOwnerPrincipalId(projectData.project?.ownerPrincipalId ?? null);
+        setProjectDefaultWorkerPrincipalId(projectData.project?.defaultWorkerPrincipalId ?? null);
         setProjectDefaultShepherdPrincipalId(projectData.project?.defaultShepherdPrincipalId ?? null);
         setProjectDefaultVerifierPrincipalId(projectData.project?.defaultVerifierPrincipalId ?? null);
       } catch (err) {
@@ -333,6 +336,7 @@ export function PhasesPage() {
           projectId={id}
           projectName={projectName}
           projectOwnerPrincipalId={projectOwnerPrincipalId}
+          projectDefaultWorkerPrincipalId={projectDefaultWorkerPrincipalId}
           projectDefaultShepherdPrincipalId={projectDefaultShepherdPrincipalId}
           projectDefaultVerifierPrincipalId={projectDefaultVerifierPrincipalId}
           editing={editing}

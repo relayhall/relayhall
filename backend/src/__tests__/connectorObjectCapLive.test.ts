@@ -729,4 +729,82 @@ describeLive('D1 Option A2 + OAuth-A Live Contract Suite (33329326, E945)', () =
     const listed = listRes.json.connectors.find((c: any) => c.principalId === connS2.principalId);
     expect(listed?.objectCap).toMatchObject({ mode: 'projects', projectIds: [projA1] });
   });
+
+  it('RELAYHAL-44: PATCH /principals/me/connectors/:id/device allows only active owner session and refuses unrelated non-admin, administrator, revoked ownership, and bearer with exact refusal text', async () => {
+    const devConn = await registerPublishedConnector(USER_A, 'relayhal44-device');
+
+    // 1. Non-admin owner login session is allowed and persists device settings in PostgreSQL
+    const ownerOk = await call(USER_A, 'PATCH', `/principals/me/connectors/${devConn.principalId}/device`, {
+      deviceName: 'Owner Desk',
+      shareOsHostname: false,
+    });
+    expect(ownerOk.status).toBe(200);
+    expect(ownerOk.json).toEqual({
+      success: true,
+      connectorId: devConn.principalId,
+      deviceName: 'Owner Desk',
+      shareOsHostname: false,
+    });
+    const afterOwner = (await pool.query(
+      'SELECT device_name, share_os_hostname FROM principals WHERE id = $1',
+      [devConn.principalId],
+    )).rows[0];
+    expect(afterOwner).toEqual({ device_name: 'Owner Desk', share_os_hostname: false });
+
+    // 2. Unrelated non-admin is refused with 404 CONNECTOR_NOT_FOUND + exact refusal text
+    const nonAdminForeign = await call(USER_B, 'PATCH', `/principals/me/connectors/${devConn.principalId}/device`, {
+      deviceName: 'Foreign Write',
+    });
+    expect(nonAdminForeign.status).toBe(404);
+    expect(nonAdminForeign.json.code).toBe('CONNECTOR_NOT_FOUND');
+    expect(nonAdminForeign.json.error).toBe('Connector was not found under this Account');
+
+    // 3. Administrators (ROOT and OPERATOR) without ownership are refused -> admin status confers no edit rights
+    const rootForeign = await call(ROOT, 'PATCH', `/principals/me/connectors/${devConn.principalId}/device`, {
+      deviceName: 'Root Override',
+    });
+    expect(rootForeign.status).toBe(404);
+    expect(rootForeign.json.code).toBe('CONNECTOR_NOT_FOUND');
+    expect(rootForeign.json.error).toBe('Connector was not found under this Account');
+
+    const opForeign = await call(OPERATOR, 'PATCH', `/principals/me/connectors/${devConn.principalId}/device`, {
+      deviceName: 'Operator Override',
+    });
+    expect(opForeign.status).toBe(404);
+    expect(opForeign.json.code).toBe('CONNECTOR_NOT_FOUND');
+    expect(opForeign.json.error).toBe('Connector was not found under this Account');
+
+    // 4. Bearer token (even belonging to the owner's connector) is refused OWNER_SESSION_REQUIRED
+    const bearerRefused = await call(USER_A_CONN, 'PATCH', `/principals/me/connectors/${devConn.principalId}/device`, {
+      deviceName: 'Bearer Write',
+    });
+    expect(bearerRefused.status).toBe(403);
+    expect(bearerRefused.json.code).toBe('OWNER_SESSION_REQUIRED');
+    expect(bearerRefused.json.error).toBe('A current stored login session of the owning human Account is required to update Connector device settings');
+
+    // 5. Revoked ownership (reassigned to USER_B): former owner USER_A is now refused with exact text
+    await pool.query('UPDATE principals SET parent_principal_id = $2 WHERE id = $1', [devConn.principalId, USER_B.principalId]);
+    const formerOwnerRefused = await call(USER_A, 'PATCH', `/principals/me/connectors/${devConn.principalId}/device`, {
+      deviceName: 'Former Owner Write',
+    });
+    expect(formerOwnerRefused.status).toBe(404);
+    expect(formerOwnerRefused.json.code).toBe('CONNECTOR_NOT_FOUND');
+    expect(formerOwnerRefused.json.error).toBe('Connector was not found under this Account');
+
+    // New owner succeeds, while disabled connector refuses CONNECTOR_NOT_ACTIVE
+    const newOwnerOk = await call(USER_B, 'PATCH', `/principals/me/connectors/${devConn.principalId}/device`, {
+      deviceName: 'New Owner Desk',
+      shareOsHostname: true,
+    });
+    expect(newOwnerOk.status).toBe(200);
+    expect(newOwnerOk.json.deviceName).toBe('New Owner Desk');
+
+    await pool.query(`UPDATE principals SET status = 'disabled' WHERE id = $1`, [devConn.principalId]);
+    const disabledRefused = await call(USER_B, 'PATCH', `/principals/me/connectors/${devConn.principalId}/device`, {
+      deviceName: 'Disabled Write',
+    });
+    expect(disabledRefused.status).toBe(409);
+    expect(disabledRefused.json.code).toBe('CONNECTOR_NOT_ACTIVE');
+    expect(disabledRefused.json.error).toBe('Device settings can only be changed on an active Connector');
+  });
 });

@@ -1679,6 +1679,52 @@ describe('owner sketches: Organic archive core and outward branches', () => {
     expect(findOverlaps(layout.elements)).toEqual([]);
     expect(layoutOrganicPlane(graph,planeSizes(graph),JSON.parse(JSON.stringify(layout.anchors)) as MapPlaneAnchors)).toEqual(layout);
   });
+  test('Organic Project container, lane header, band, and region cluster facts include archived tiles placed in ORGANIC_CORE', () => {
+    const graph: MapGraph = {
+      nodes: [
+        { id: 'act-1', title: 'Active 1', status: 'in-progress', priority: 'normal', project: 'Branch project', phaseId: 'p0', updated: '2026-09-08T00:00:00Z' },
+        { id: 'done-1', title: 'Done 1', status: 'completed', priority: 'normal', project: 'Branch project', phaseId: 'p0', updated: '2026-09-08T00:00:00Z' },
+        { id: 'arch-done-1', title: 'Archived done 1', status: 'archived', archiveDisposition: 'completed', priority: 'normal', project: 'Branch project', phaseId: 'p0', updated: '2026-09-08T00:00:00Z' },
+        { id: 'arch-done-2', title: 'Archived done 2', status: 'archived', archiveDisposition: null, priority: 'normal', project: 'Branch project', phaseId: 'p1', updated: '2026-09-08T00:00:00Z' },
+        { id: 'arch-drop', title: 'Archived drop', status: 'archived', archiveDisposition: 'abandoned', priority: 'normal', project: 'Branch project', phaseId: 'p0', updated: '2026-09-08T00:00:00Z' },
+      ],
+      phases: [
+        { id: 'p0', name: 'Phase 0', goal: null, projectId: 'proj', position: 0 },
+        { id: 'p1', name: 'Phase 1', goal: null, projectId: 'proj', position: 1 },
+      ],
+      edges: [],
+    };
+    const organic = layoutOrganicPlane(graph, planeSizes(graph));
+    const horizontal = layoutHorizontalPlane(graph, planeSizes(graph));
+
+    // Archived tiles remain visually in ORGANIC_CORE
+    for (const archId of ['arch-done-1', 'arch-done-2', 'arch-drop']) {
+      expect(tilesOf(organic).find(t => t.id === archId)!.laneId).toBe(ORGANIC_CORE);
+    }
+
+    // Yet Project container, lane header, and Phase band facts match Horizontal / Project Overview
+    const orgContainer = organic.elements.find((e): e is PlacedContainer => e.kind === 'container' && e.laneId === 'Branch project')!;
+    const horContainer = horizontal.elements.find((e): e is PlacedContainer => e.kind === 'container' && e.laneId === 'Branch project')!;
+    expect(orgContainer.facts).toEqual(horContainer.facts);
+    expect(orgContainer.facts).toMatchObject({ taskCount: 5, completed: 1, archived: 2, abandoned: 1, inProgress: 1, progress: 0.75 });
+
+    const orgLane = organic.elements.find(e => e.kind === 'lane' && e.id === 'lane:Branch project') as Extract<PlacedElement, { kind: 'lane' }>;
+    const horLane = horizontal.elements.find(e => e.kind === 'lane' && e.id === 'lane:Branch project') as Extract<PlacedElement, { kind: 'lane' }>;
+    expect(orgLane.taskCount).toBe(horLane.taskCount);
+    expect(orgLane.archived).toBe(horLane.archived);
+    expect(orgLane.completed).toBe(horLane.completed);
+    expect(orgLane.abandoned).toBe(horLane.abandoned);
+    expect(orgLane.progress).toBe(horLane.progress);
+
+    const orgBand = organic.elements.find((e): e is PlacedBand => e.kind === 'band' && e.id === 'band:Branch project:p0')!;
+    const horBand = horizontal.elements.find((e): e is PlacedBand => e.kind === 'band' && e.id === 'band:Branch project:p0')!;
+    expect(orgBand.facts).toEqual(horBand.facts);
+    expect(orgBand.facts).toMatchObject({ taskCount: 4, completed: 1, archived: 1, abandoned: 1, inProgress: 1 });
+
+    const region = organic.organicRegions!.find(r => r.laneId === 'Branch project')!;
+    const clusterP0 = region.clusters.find(c => c.phaseId === 'p0')!;
+    expect(clusterP0.facts).toEqual(horBand.facts);
+  });
   test('unphased tasks contribute Project ground without a false Phase', () => {
     const graph=fixture();
     graph.nodes.push({...graph.nodes[0],id:'connector',phaseId:null});

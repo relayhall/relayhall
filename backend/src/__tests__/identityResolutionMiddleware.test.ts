@@ -58,7 +58,7 @@ function scriptDb(options: {
       return Promise.reject(Object.assign(new Error('db down'), { code: 'ECONNREFUSED' }));
     }
     const text = String(sql);
-    if (text.includes('FROM auth_sessions s')) {
+    if (text.includes('FROM auth_sessions s') && !text.includes('FROM principals')) {
       return Promise.resolve({
         rows: options.sessionRole ? [{ session_id: 'session-1', role_snapshot: options.sessionRole, principal_id: PRINCIPAL_ID }] : [],
       });

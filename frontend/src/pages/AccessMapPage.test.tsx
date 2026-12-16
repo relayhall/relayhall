@@ -2042,4 +2042,231 @@ describe('F2 c07f9402 Access Explorer selector & UUID hygiene', () => {
     fireEvent.click(await screen.findByRole('treeitem', { name: /Bob Candidate/ }));
     expect(within(inspector).getByLabelText('Candidate Account UUID (optional)')).toHaveValue(BOB_ID);
   });
+
+  it('Why panel searches Principal and Target by name with collapsed Advanced raw ID fallback', async () => {
+    const ALICE_ID = '11111111-1111-4111-8111-111111111111';
+    const BOB_ID = '22222222-2222-4222-8222-222222222222';
+    const TASK_ID = '44444444-4444-4444-8444-444444444444';
+    const aliceNode = { id: `account:${ALICE_ID}`, kind: 'account', label: 'Alice', status: 'active', attrs: {} };
+    const taskNode = { id: `task:${TASK_ID}`, kind: 'task', label: 'Audit Runbook', status: 'todo', attrs: {} };
+    const whyCalls: string[] = [];
+
+    mockUsePrincipals.mockReturnValue({
+      principals: [
+        { id: ALICE_ID, kind: 'human', handle: 'alice', displayName: 'Alice', role: 'admin', status: 'active' },
+        { id: BOB_ID, kind: 'human', handle: 'bob', displayName: 'Bob Maintainer', role: 'user', status: 'active' },
+      ],
+      byId: new Map(), byHandle: new Map(), loading: false, failed: false,
+    });
+    mockFetch.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/access-map/categories')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, node: aliceNode, categories: [], projection: 'root', evaluatedAt: '2026-12-15T00:00:00Z', semantics: 'Active-only map' }) };
+      }
+      if (url.includes('/access-map/neighbours')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, node: aliceNode, nodes: [], edges: [], nextCursor: null, projection: 'root', evaluatedAt: '2026-12-15T00:00:00Z', semantics: 'Active-only map' }) };
+      }
+      if (url.includes('/access-map/search')) {
+        if (url.includes('q=audit')) {
+          return { ok: true, status: 200, json: async () => ({ success: true, nodes: [taskNode] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ success: true, nodes: [] }) };
+      }
+      if (url.includes('/access-map/why')) {
+        whyCalls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            verdicts: [{ action: 'read', allowed: true, bases: ['direct-owner'], nominatedBy: [] }],
+            boardWide: { readableByEveryAuthenticatedPrincipal: false, administratorRoles: ['admin'], rootSentinel: 'root' },
+            semantics: 'Active-only map',
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={['/access-map']}>
+        <AccessMapPage />
+      </MemoryRouter>,
+    );
+
+    const inspector = container.querySelector('aside.access-map-details-panel') as HTMLElement;
+    await within(inspector).findByRole('heading', { name: /Why can this principal reach/i });
+
+    // Pre-filled with focused principal
+    expect(within(inspector).getByTestId('why-principal-selected')).toHaveTextContent('Selected: Alice');
+
+    // Advanced raw ID starts collapsed
+    const rawSummary = within(inspector).getByText('Advanced (raw ID)');
+    expect(rawSummary.closest('details')).not.toHaveAttribute('open');
+
+    // Search & pick another Principal by name
+    const principalInput = within(inspector).getByRole('combobox', { name: 'Principal' });
+    fireEvent.change(principalInput, { target: { value: 'bo' } });
+    fireEvent.click(await within(inspector).findByRole('option', { name: /Bob Maintainer/ }));
+    expect(within(inspector).getByTestId('why-principal-selected')).toHaveTextContent('Selected: Bob Maintainer');
+
+    // Search & pick Target by name
+    const targetInput = within(inspector).getByRole('combobox', { name: 'Target' });
+    fireEvent.change(targetInput, { target: { value: 'audit' } });
+    fireEvent.click(await within(inspector).findByRole('option', { name: /Audit Runbook/ }));
+    expect(within(inspector).getByTestId('why-target-selected')).toHaveTextContent('Selected: Audit Runbook');
+
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Explain why' }));
+    expect(await within(inspector).findByText(/direct-owner/)).toBeInTheDocument();
+    expect(whyCalls).toHaveLength(1);
+    const qs = new URLSearchParams(whyCalls[0].split('?')[1]);
+    expect(qs.get('principal')).toBe(BOB_ID);
+    expect(qs.get('object')).toBe(`task:${TASK_ID}`);
+
+    // You shortcut resets Principal back to Alice
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Use signed-in principal as Why principal' }));
+    expect(within(inspector).getByTestId('why-principal-selected')).toHaveTextContent('Selected: Alice');
+  });
+
+  it('Simulate change searches Group, Candidate, Object, Phase, Subject, and Resource by name across all 5 modes with collapsed Advanced UUID fallback', async () => {
+    const ALICE_ID = '11111111-1111-4111-8111-111111111111';
+    const BOB_ID = '22222222-2222-4222-8222-222222222222';
+    const GRP_ID = '33333333-3333-4333-8333-333333333333';
+    const PROJ_ID = '44444444-4444-4444-8444-444444444444';
+    const PHASE_ID = '55555555-5555-4555-8555-555555555555';
+    const TOOL_ID = '66666666-6666-4666-8666-666666666666';
+
+    const aliceNode = { id: `account:${ALICE_ID}`, kind: 'account', label: 'Alice', status: 'active', attrs: {} };
+    const grpNode = { id: `group:${GRP_ID}`, kind: 'group', label: 'Platform Security', status: 'active', attrs: {} };
+    const projNode = { id: `project:${PROJ_ID}`, kind: 'project', label: 'Apollo Launch', status: 'active', attrs: {} };
+    const phaseNode = { id: `phase:${PHASE_ID}`, kind: 'phase', label: 'Secret Phase', status: 'active', attrs: {} };
+    const toolNode = { id: `tool:${TOOL_ID}`, kind: 'tool', label: 'Deploy Runner', status: 'active', attrs: {} };
+    const simCalls: URLSearchParams[] = [];
+
+    mockUsePrincipals.mockReturnValue({
+      principals: [
+        { id: ALICE_ID, kind: 'human', handle: 'alice', displayName: 'Alice', role: 'admin', status: 'active' },
+        { id: BOB_ID, kind: 'human', handle: 'bob', displayName: 'Bob Candidate', role: 'user', status: 'active' },
+      ],
+      byId: new Map(), byHandle: new Map(), loading: false, failed: false,
+    });
+    mockFetch.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/access-map/categories')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, node: aliceNode, categories: [], projection: 'root', evaluatedAt: '2026-12-15T00:00:00Z', semantics: 'Active-only map' }) };
+      }
+      if (url.includes('/access-map/neighbours')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, node: aliceNode, nodes: [], edges: [], nextCursor: null, projection: 'root', evaluatedAt: '2026-12-15T00:00:00Z', semantics: 'Active-only map' }) };
+      }
+      if (url.includes('/access-map/search')) {
+        if (url.includes('q=plat')) return { ok: true, status: 200, json: async () => ({ success: true, nodes: [grpNode] }) };
+        if (url.includes('q=apol')) return { ok: true, status: 200, json: async () => ({ success: true, nodes: [projNode] }) };
+        if (url.includes('q=secr')) return { ok: true, status: 200, json: async () => ({ success: true, nodes: [phaseNode] }) };
+        if (url.includes('q=depl')) return { ok: true, status: 200, json: async () => ({ success: true, nodes: [toolNode] }) };
+        return { ok: true, status: 200, json: async () => ({ success: true, nodes: [] }) };
+      }
+      if (url.includes('/access-map/simulate/summary')) {
+        simCalls.push(new URLSearchParams(url.split('?')[1]));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            change: { kind: 'membership', group: { groupId: GRP_ID, name: 'Platform Security' }, tier: 'use' },
+            mode: 'delta',
+            canApply: false,
+            numbersOnly: false,
+            perType: [],
+            actions: [],
+            semantics: 'Active-only map',
+            evaluatedAt: '2026-12-15T00:00:00Z',
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={['/access-map']}>
+        <AccessMapPage />
+      </MemoryRouter>,
+    );
+
+    const inspector = container.querySelector('aside.access-map-details-panel') as HTMLElement;
+    const simPanel = await within(inspector).findByTestId('access-map-simulate-panel');
+
+    // Advanced (UUID) starts collapsed
+    expect(within(simPanel).getByText('Advanced (UUID)').closest('details')).not.toHaveAttribute('open');
+
+    // 1. membership: pick Group and Candidate by name
+    fireEvent.change(within(simPanel).getByRole('combobox', { name: 'Group' }), { target: { value: 'plat' } });
+    fireEvent.click(await within(simPanel).findByRole('option', { name: /Platform Security/ }));
+    fireEvent.change(within(simPanel).getByRole('combobox', { name: 'Candidate principal (optional)' }), { target: { value: 'bob' } });
+    fireEvent.click(await within(simPanel).findByRole('option', { name: /Bob Candidate/ }));
+    fireEvent.click(within(simPanel).getByRole('button', { name: 'Run simulation' }));
+    await waitFor(() => expect(simCalls).toHaveLength(1));
+    expect(simCalls[0].get('changeKind')).toBe('membership');
+    expect(simCalls[0].get('groupId')).toBe(GRP_ID);
+    expect(simCalls[0].get('candidateId')).toBe(BOB_ID);
+
+    // 2. objectRole: pick Object and Subject group by name
+    fireEvent.change(within(simPanel).getByLabelText('Change kind'), { target: { value: 'objectRole' } });
+    fireEvent.change(within(simPanel).getByRole('combobox', { name: 'Object' }), { target: { value: 'apol' } });
+    fireEvent.click(await within(simPanel).findByRole('option', { name: /Apollo Launch/ }));
+    expect(within(simPanel).getByLabelText('Object type')).toHaveValue('project');
+    fireEvent.change(within(simPanel).getByLabelText('Subject kind'), { target: { value: 'group' } });
+    fireEvent.change(within(simPanel).getByRole('combobox', { name: 'Subject group (optional)' }), { target: { value: 'plat' } });
+    fireEvent.click(await within(simPanel).findByRole('option', { name: /Platform Security/ }));
+    fireEvent.click(within(simPanel).getByRole('button', { name: 'Run simulation' }));
+    await waitFor(() => expect(simCalls).toHaveLength(2));
+    expect(simCalls[1].get('changeKind')).toBe('objectRole');
+    expect(simCalls[1].get('objectType')).toBe('project');
+    expect(simCalls[1].get('objectId')).toBe(PROJ_ID);
+    expect(simCalls[1].get('subjectType')).toBe('group');
+    expect(simCalls[1].get('subjectId')).toBe(GRP_ID);
+
+    // 3. phaseRole: pick Phase and Subject account by name
+    fireEvent.change(within(simPanel).getByLabelText('Change kind'), { target: { value: 'phaseRole' } });
+    fireEvent.change(within(simPanel).getByRole('combobox', { name: 'Phase' }), { target: { value: 'secr' } });
+    fireEvent.click(await within(simPanel).findByRole('option', { name: /Secret Phase/ }));
+    fireEvent.change(within(simPanel).getByLabelText('Subject kind'), { target: { value: 'account' } });
+    fireEvent.change(within(simPanel).getByRole('combobox', { name: 'Subject account (optional)' }), { target: { value: 'bob' } });
+    fireEvent.click(await within(simPanel).findByRole('option', { name: /Bob Candidate/ }));
+    fireEvent.click(within(simPanel).getByRole('button', { name: 'Run simulation' }));
+    await waitFor(() => expect(simCalls).toHaveLength(3));
+    expect(simCalls[2].get('changeKind')).toBe('phaseRole');
+    expect(simCalls[2].get('phaseId')).toBe(PHASE_ID);
+    expect(simCalls[2].get('subjectType')).toBe('account');
+    expect(simCalls[2].get('subjectId')).toBe(BOB_ID);
+
+    // 4. grant: pick Principal grantee + Resource by name, then clear back to wildcard
+    fireEvent.change(within(simPanel).getByLabelText('Change kind'), { target: { value: 'grant' } });
+    fireEvent.change(within(simPanel).getByLabelText('Grantee type'), { target: { value: 'principal' } });
+    fireEvent.change(within(simPanel).getByRole('combobox', { name: 'Candidate principal' }), { target: { value: 'bob' } });
+    fireEvent.click(await within(simPanel).findByRole('option', { name: /Bob Candidate/ }));
+    fireEvent.change(within(simPanel).getByRole('combobox', { name: 'Resource (optional wildcard)' }), { target: { value: 'depl' } });
+    fireEvent.click(await within(simPanel).findByRole('option', { name: /Deploy Runner/ }));
+    expect(within(simPanel).getByLabelText('Resource type')).toHaveValue('tool');
+    fireEvent.click(within(simPanel).getByRole('button', { name: 'Run simulation' }));
+    await waitFor(() => expect(simCalls).toHaveLength(4));
+    expect(simCalls[3].get('changeKind')).toBe('grant');
+    expect(simCalls[3].get('granteeType')).toBe('principal');
+    expect(simCalls[3].get('candidateId')).toBe(BOB_ID);
+    expect(simCalls[3].get('resourceType')).toBe('tool');
+    expect(simCalls[3].get('resourceId')).toBe(TOOL_ID);
+
+    // Clear back to wildcard
+    fireEvent.click(within(simPanel).getByRole('button', { name: 'Use typed wildcard for Resource' }));
+    expect(within(simPanel).queryByTestId('sim-resource-selected')).not.toBeInTheDocument();
+
+    // 5. toolAudience: You shortcut populates Subject account
+    fireEvent.change(within(simPanel).getByLabelText('Change kind'), { target: { value: 'toolAudience' } });
+    fireEvent.click(within(simPanel).getByRole('button', { name: 'Use signed-in principal as Subject' }));
+    fireEvent.click(within(simPanel).getByRole('button', { name: 'Run simulation' }));
+    await waitFor(() => expect(simCalls).toHaveLength(5));
+    expect(simCalls[4].get('changeKind')).toBe('toolAudience');
+    expect(simCalls[4].get('area')).toBe('tasks');
+    expect(simCalls[4].get('subjectType')).toBe('account');
+    expect(simCalls[4].get('subjectId')).toBe(ALICE_ID);
+  });
 });

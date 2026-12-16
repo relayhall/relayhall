@@ -803,6 +803,8 @@ module.exports = {
     '<rootDir>/src/__tests__/workMetricRollupsLive.test.ts',
     // Stats v2 S4 (card 529a9c61): GET /stats/work and /stats/compare live PG16 suite; ci-full runs it in test:telemetry-projection.
     '<rootDir>/src/__tests__/workStatsLive.test.ts',
+    // Card de79d9cd: model usage, inference duration & historical cost live PG16 suite; ci-full runs it in test:telemetry-projection.
+    '<rootDir>/src/__tests__/modelPricingLive.test.ts',
     // Sessions "My agents" (card 89796bca): whose mine|all on the real routes, MCP and the CLI; live PG16,
     // ci-full runs it via npm run test:telemetry-projection.
     '<rootDir>/src/__tests__/telemetrySessionsWhoseLive.test.ts',
@@ -876,6 +878,26 @@ module.exports = {
     '<rootDir>/src/__tests__/rolePermissionWarrantLive.test.ts',
     // E1549 Slice 2 (ce190068): Knowledge board overview stats & All sources parity live PG16 suite; npm run test:knowledge-board-overview.
     '<rootDir>/src/__tests__/knowledgeBoardOverviewLive.test.ts',
+    // Task 1f225c9f: Review controls, Stuck explanation, atomic rework charge & bounded extension live PG16 suite; npm run test:review-controls.
+    '<rootDir>/src/__tests__/reviewControls1f225c9fLive.test.ts',
+    // Card 68396ce9: Action queue reconciliation & isolated per-project staged rollout preview live PG16 suite; npm run test:action-reconciliation.
+    '<rootDir>/src/__tests__/actionQueueReconciliationLive.test.ts',
+    // Task 89b72105 / RELAYHAL-83: Verify-dispatch live PG16 regression suite (npm run test:verify-dispatch).
+    '<rootDir>/src/__tests__/verifyDispatch89b72105Live.test.ts',
+    // Card 125fbef7 (F6 Alerts): Credential expiry & stale connector telemetry alerts live PG16 suite (npm run test:connector-alerts).
+    '<rootDir>/src/__tests__/connectorAlerts125fbef7Live.test.ts',
+    // TaskShepherdRecoveryService live task_references schema regression suite (npm run test:shepherd-refs).
+    '<rootDir>/src/__tests__/shepherdRecoveryTaskRefLive.test.ts',
+    // Card 2bc7b303 / 2085883 (E560 §14 CS-5): auth & step-up baselines + negative controls live PG16 suite (npm run test:cs5-drill).
+    '<rootDir>/src/__tests__/cs5NegativeControlsLive.test.ts',
+    // Task 6b8cd289 (Auto-Warrants): automatic narrow task role warrants live PG16 suite (npm run test:auto-role-warrants).
+    '<rootDir>/src/__tests__/autoTaskRoleWarrantsLive.test.ts',
+    // Wave 8 Track 8A (572888df): unified 3-role tiles, Default Worker & searchable Warrants live PG16 suite.
+    '<rootDir>/src/__tests__/wave8UnifiedRolesLive.test.ts',
+    // Beta.277 hotfix: live PG16 verification for connectorDeviceBindingService.listInventory (JSONB scopes/transport).
+    '<rootDir>/src/__tests__/connectorDeviceInventoryLive.test.ts',
+    // Track 10B: live PG16 verification for Task Report link recompute & AssignmentAccessError mapping.
+    '<rootDir>/src/__tests__/reportLinkRoleRecomputeLive.test.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   // No module mapping for the MCP SDK: `@modelcontextprotocol/server` (v2,

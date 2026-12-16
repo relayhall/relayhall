@@ -759,6 +759,10 @@
   color: var(--status-in-progress);
 }
 
+.map-lane-counter--review {
+  color: var(--status-review);
+}
+
 .map-lane-counter--stuck {
   color: var(--status-danger);
 }
@@ -1691,7 +1695,7 @@ a.map-lane-name {
 .map-plane--branched .map-tile { transition: left 500ms var(--ease-out), top 500ms var(--ease-out), opacity var(--transition-base) var(--ease-out); }
 
 /* Secondary metadata must remain legible on every status-tinted region. */
-.map-plane[data-plane-lod] :is(.map-aggregate-lane:not(.map-aggregate-kicker), .map-aggregate-count, .map-lane-counter:not(.map-lane-counter--done):not(.map-lane-counter--live):not(.map-lane-counter--stuck):not(.map-lane-counter--next)) {
+.map-plane[data-plane-lod] :is(.map-aggregate-lane:not(.map-aggregate-kicker), .map-aggregate-count, .map-lane-counter:not(.map-lane-counter--done):not(.map-lane-counter--live):not(.map-lane-counter--review):not(.map-lane-counter--stuck):not(.map-lane-counter--next)) {
   color: var(--text-primary);
 }
 

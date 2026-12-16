@@ -272,6 +272,11 @@ export function useMapData(query: MapGraphQuery): UseMapDataResult {
             edges: delta.edges,
             phases: delta.phases,
             reports: delta.reports,
+            ...(delta.archivedFinished !== undefined
+              ? { archivedFinished: delta.archivedFinished }
+              : !scope.includeArchived && previous.archivedFinished
+                ? { archivedFinished: previous.archivedFinished }
+                : { archivedFinished: undefined }),
             generatedAt: delta.generatedAt,
             fullCount: delta.fullCount,
           };
@@ -387,7 +392,8 @@ export function useMapData(query: MapGraphQuery): UseMapDataResult {
       subscribe('task.created', onUpsert),
       subscribe('task.deleted', onRemove),
       subscribe('task.archived', event => {
-        if (queryRef.current.includeArchived) scheduleDeltaReconcile(); else onRemove(event);
+        if (queryRef.current.includeArchived) scheduleDeltaReconcile();
+        else { onRemove(event); scheduleDeltaReconcile(); }
       }),
       subscribe('tasks.updated', scheduleDeltaReconcile),
       subscribe('project.authority_changed', invalidateGraph),
@@ -415,6 +421,7 @@ export function useMapData(query: MapGraphQuery): UseMapDataResult {
     edges: uniqueMapEdges(data?.edges ?? []),
     phases: data?.phases ?? [],
     reports: data?.reports ?? [],
+    ...(data?.archivedFinished ? { archivedFinished: data.archivedFinished } : {}),
   }), [data]);
 
   return {

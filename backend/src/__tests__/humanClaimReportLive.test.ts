@@ -165,8 +165,17 @@ test('a non-Assignee human with Task write is refused the claim and Report maint
 // Each refusal the route can reach: the projection names the reason first, the
 // route answers that reason (never 200), the Assignee is unchanged, and one
 // denied task.claim row records it.
+test('signed-in human claims an unarmed (autoStart=false) Task directly in 1 click without affecting /tasks/next',async()=>{
+  const user=await human(),task=await created(user);
+  expect((await pool.query('SELECT auto_start FROM tasks WHERE id=$1',[task.id])).rows[0].auto_start).toBe(false);
+  expect((await view(user,task.id)).lifecycleAccess.claim).toEqual({allowed:true,reason:null});
+  expect((await call(user,'GET','/tasks/next')).body.task).toBeNull();
+  const res=await claim(user,task.id);
+  expect([res.status,res.body.success,res.body.claim]).toEqual([200,true,{outcome:'claimed'}]);
+  expect(await assignee(task.id)).toBe(user.id);
+  expect(await claimAudit(task.id)).toEqual([{outcome:'success',actor:user.id,reason:null}]);
+});
 test.each([
-  ['unarmed','TASK_NOT_ARMED','TASK_NOT_ARMED'],
   ['verifier','INDEPENDENT_VERIFIER','CLAIMANT_VERIFIER_CONFLICT'],
   ['blocked','TASK_BLOCKED','TASK_DEPENDENCY_BLOCKED'],
   ['assigned','TASK_ALREADY_ASSIGNED','TASK_ALREADY_ASSIGNED'],

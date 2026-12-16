@@ -63,6 +63,7 @@ import {
   type ChangeDeciderArm, type CredentialReach, type RelationshipEdge,
 } from './ChangeRequestService';
 import { ownerKindOf, type OwnerKind } from '../utils/ownerFacts';
+import { evaluateAuthorityEditSelfApprove } from '../utils/authorityEditStanding';
 import { SEALED_FIELD_KEYS, taskContentConsentService } from './TaskContentConsentService';
 import { isLoginSessionKind } from '../utils/administratorSession';
 import { connectorHoldService, releaseRouteOf, CONNECTOR_HOLD_RELEASE_STEP_UP_ACTION } from './ConnectorHoldService';
@@ -135,15 +136,39 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  */
 export type ApprovalDeciderStanding = 'root' | 'administrator' | 'owning-account';
 export function approvalDeciderStanding(
-  viewer: { isRoot: boolean; administratorOk: boolean },
+  viewer: {
+    principalId?: string;
+    isRoot: boolean;
+    administratorOk: boolean;
+    actorRole?: string | null;
+    scopes?: string[] | null;
+    authMethod?: string | null;
+    principalKind?: string | null;
+  },
   kind: string,
   // E325 section 5.1 (kind change): the target type, for the targets a root
   // login session alone decides.
   targetType: string | null = null,
+  authorityEditContext?: {
+    record: ApprovalRecord;
+    ownsSubtree: boolean;
+  },
 ): ApprovalDeciderStanding | null {
   if (viewer.isRoot) return 'root';
   if (kind === 'agent-mint') return 'owning-account';
   if (kind === 'change' && changeTargetNeedsRootSession(targetType)) return null;
+  if (kind === 'authority-edit' && authorityEditContext && !viewer.administratorOk) {
+    const check = evaluateAuthorityEditSelfApprove(authorityEditContext.record.authorityEdit, {
+      isRoot: viewer.isRoot,
+      isAdministrator: viewer.administratorOk,
+      ownsSubtree: authorityEditContext.ownsSubtree,
+      role: viewer.actorRole,
+      sessionScopes: viewer.scopes ?? [],
+      authMethod: viewer.authMethod,
+      principalKind: viewer.principalKind,
+    });
+    if (check.eligible) return 'owning-account';
+  }
   return viewer.administratorOk ? 'administrator' : null;
 }
 
@@ -169,6 +194,9 @@ export function decidersRule(kind: string, targetType: string | null = null): st
   if (kind === LIFECYCLE_STALE_KIND) {
     return 'Root or an administrator signed in to the dashboard: renew the host exporter configuration or apply a deliberate stop on Services; clears automatically on the next good renewal.';
   }
+  if (kind === 'authority-edit') {
+    return 'Root, an administrator signed in to the dashboard, or the Account that owns the connector (for scopes it holds itself), with step-up.';
+  }
   return 'Root, or an administrator signed in to the dashboard, with step-up.';
 }
 
@@ -192,6 +220,7 @@ export interface HubViewer {
   /** The session's own id and handle: the report.delete evidence hint asks the direct delete's standing check as THIS session (E767 amendment A1). */
   sessionId?: string | null;
   handle?: string | null;
+  actorRole?: string | null;
 }
 
 export interface HubRef { id: string; title: string | null }
@@ -432,6 +461,10 @@ export class ApprovalHubService {
     const scoped = opts?.statusOnly === 'decided' ? listed.filter((approval) => approval.status !== 'pending') : listed;
     if (opts?.decidableOnly) {
       const live = await approvalService.deciderLive(viewer.principalId);
+      const needsOwnerCheck = scoped.some((r) => r.kind === 'authority-edit') && !viewer.isRoot && !viewer.administratorOk;
+      const requesterAccounts = needsOwnerCheck
+        ? await requesterAccountIdsFor(scoped.filter((r) => r.kind === 'authority-edit'))
+        : new Map<string, string | null>();
       return await Promise.all(scoped.map(async (record): Promise<HubApprovalItem> => {
         const kind = record.kind ?? 'agent-mint';
         const arm = kind === 'change'
@@ -439,8 +472,19 @@ export class ApprovalHubService {
             principalId: viewer.principalId, isRoot: viewer.isRoot, administratorOk: viewer.administratorOk, authMethod: viewer.authMethod ?? null,
           }, record)
           : null;
+        const ownsSubtree = kind === 'authority-edit'
+          ? (requesterAccounts.get(record.requesterPrincipalId)?.toLowerCase() ?? null) === viewer.principalId.toLowerCase()
+          : false;
         const deciderStanding = kind === 'change' ? arm?.standing ?? null
-          : approvalDeciderStanding({ isRoot: viewer.isRoot, administratorOk: viewer.administratorOk }, kind, record.change?.targetType ?? null);
+          : approvalDeciderStanding({
+            principalId: viewer.principalId,
+            isRoot: viewer.isRoot,
+            administratorOk: viewer.administratorOk,
+            actorRole: viewer.actorRole,
+            scopes: viewer.scopes,
+            authMethod: viewer.authMethod,
+            principalKind: viewer.principalKind,
+          }, kind, record.change?.targetType ?? null, kind === 'authority-edit' ? { record, ownsSubtree } : undefined);
         return {
           ...record,
           refs: { task: null, phase: null, project: null },
@@ -606,8 +650,19 @@ export class ApprovalHubService {
     return await Promise.all(located.map(async ({ record, at }) => {
       const kind = record.kind ?? 'agent-mint';
       const arm = changeArms.get(record.id) ?? null;
+      const ownsSubtree = kind === 'authority-edit'
+        ? (requesterAccounts.get(record.requesterPrincipalId)?.toLowerCase() ?? null) === viewer.principalId.toLowerCase()
+        : false;
       const standing = kind === 'change' ? arm?.standing ?? null
-        : approvalDeciderStanding({ isRoot: viewer.isRoot, administratorOk: viewer.administratorOk }, kind, record.change?.targetType ?? null);
+        : approvalDeciderStanding({
+          principalId: viewer.principalId,
+          isRoot: viewer.isRoot,
+          administratorOk: viewer.administratorOk,
+          actorRole: viewer.actorRole,
+          scopes: viewer.scopes,
+          authMethod: viewer.authMethod,
+          principalKind: viewer.principalKind,
+        }, kind, record.change?.targetType ?? null, kind === 'authority-edit' ? { record, ownsSubtree } : undefined);
       // AZ-A9 clause 7: the decider of a grant or credential request sees the
       // objects it decides about (and E325: the decider of a change request).
       const decidesAccessRequest = (Boolean(record.accessRequest) || kind === 'change') && standing !== null && standing !== 'owning-account';
@@ -1134,7 +1189,7 @@ export function isHubGroupFilter(value: string): boolean {
 export async function requesterAccountIdsFor(records: readonly ApprovalRecord[]): Promise<Map<string, string | null>> {
   const requesterAccounts = new Map<string, string | null>();
   for (const record of records) {
-    if (record.kind !== 'change') continue;
+    if (record.kind !== 'change' && record.kind !== 'authority-edit') continue;
     if (requesterAccounts.has(record.requesterPrincipalId)) continue;
     const root = (await pool.query(
       `WITH RECURSIVE up AS (

@@ -65,7 +65,7 @@ function principalRow() {
 function scriptSession(roleSnapshot: string | null) {
   queryMock.mockImplementation((sql: string) => {
     const text = String(sql);
-    if (text.includes('FROM auth_sessions s')) {
+    if (text.includes('FROM auth_sessions s') && !text.includes('FROM principals')) {
       return Promise.resolve({
         rows: [{ session_id: 'sess-w1', role_snapshot: roleSnapshot, principal_id: PRINCIPAL_ID }],
       });
@@ -179,7 +179,7 @@ describe('the session token is hashed, never queried raw', () => {
   it('sends only the digest to the database', async () => {
     scriptSession(null);
     await invokeWithSession();
-    const lookup = queryMock.mock.calls.find((call) => String(call[0]).includes('FROM auth_sessions s'));
+    const lookup = queryMock.mock.calls.find((call) => String(call[0]).includes('FROM auth_sessions s') && !String(call[0]).includes('FROM principals'));
     const expected = crypto.createHash('sha256').update(SESSION_TOKEN).digest('hex');
     expect(lookup?.[1]?.[0]).toBe(expected);
     expect(JSON.stringify(lookup?.[1])).not.toContain(SESSION_TOKEN);

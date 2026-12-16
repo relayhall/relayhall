@@ -70,6 +70,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 /** A native store note ref (RelayBrain 0017). */
 export const NATIVE_NOTE_REF = /^note\/[0-9a-f]{32}$/;
+/** A native store document ref (RelayBrain 0022/0029). */
+export const NATIVE_DOC_REF = /^doc\/[0-9a-f]{32}$/;
+/** Either native store record ref (note or document) in the same native deployment. */
+export const NATIVE_RECORD_REF = /^(?:note|doc)\/[0-9a-f]{32}$/;
 
 export type KnowledgeNeighbourhoodRefusal =
   // the caller's own input
@@ -134,10 +138,10 @@ export function knowledgeNeighbourhoodUrl(endpoint: string): string | null {
   return knowledgeNotesUrl(endpoint, 'neighbourhood');
 }
 
-/** Whether a ref is of the start note's family: native refs with native, the source's other §7.2 refs with theirs. */
+/** Whether a ref is of the start note's family: native records (note/<32hex> or doc/<32hex>) with native, the source's other §7.2 refs with theirs. */
 export function sameNoteFamily(start: string, ref: unknown): ref is string {
   if (typeof ref !== 'string') return false;
-  return NATIVE_NOTE_REF.test(start) ? NATIVE_NOTE_REF.test(ref) : validRef(ref) && !NATIVE_NOTE_REF.test(ref);
+  return NATIVE_RECORD_REF.test(start) ? NATIVE_RECORD_REF.test(ref) : validRef(ref) && !NATIVE_RECORD_REF.test(ref);
 }
 
 /** The caller's depth: absent = 1; else exactly '1'/'2' (query) or 1/2. */

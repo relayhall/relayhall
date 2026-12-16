@@ -107,7 +107,7 @@ const TASK_PATH = /^\/tasks\/[^/]+$/;
  * assigned Shepherd's force-release (the handler forces only for the Task's
  * own Shepherd with point `shepherd` authority; anyone else may release only
  * its own claim, which a Shepherd-only credential cannot hold). */
-const SHEPHERD_POST_PATH = /^\/tasks\/[^/]+\/(?:arm|park|rearm|recover|release|guide)$/;
+const SHEPHERD_POST_PATH = /^\/tasks\/[^/]+\/(?:arm|park|rearm|recover|release|guide|shepherd-recovery\/(?:ack|attempts|progress))$/;
 const STREAM_PATH = /^\/tasks\/[^/]+\/stream$/;
 const ROLES_PATH = /^\/tasks\/[^/]+\/roles$/;
 
@@ -122,7 +122,15 @@ const ROLES_PATH = /^\/tasks\/[^/]+\/roles$/;
  * current Shepherd. Clearing the Verifier (null), the Shepherd field,
  * `verificationNone` and any other or additional field need `tasks:write`;
  * a mixed body is refused whole. */
-const SHEPHERD_ROLES_KEYS = new Set(['verifierPrincipalId', 'verifierWarrantId', 'roleGrantExpiresAt']);
+const SHEPHERD_ROLES_KEYS = new Set([
+  'implementerPrincipalId',
+  'intendedAssigneePrincipalId',
+  'implementerWarrantId',
+  'verifierPrincipalId',
+  'verifierWarrantId',
+  'roleProfiles',
+  'roleGrantExpiresAt',
+]);
 
 export function isShepherdRolesPatch(body: unknown): boolean {
   if (!body || typeof body !== 'object' || Array.isArray(body)
@@ -132,9 +140,30 @@ export function isShepherdRolesPatch(body: unknown): boolean {
   if (keys.length === 0 || !keys.every((key) => SHEPHERD_ROLES_KEYS.has(key))) return false;
   if ('verifierPrincipalId' in row && typeof row.verifierPrincipalId !== 'string') return false;
   if ('verifierWarrantId' in row && row.verifierWarrantId !== null && typeof row.verifierWarrantId !== 'string') return false;
-  if (!('verifierPrincipalId' in row) && !('verifierWarrantId' in row)) return false;
+  if ('implementerPrincipalId' in row && row.implementerPrincipalId !== null && typeof row.implementerPrincipalId !== 'string') return false;
+  if ('intendedAssigneePrincipalId' in row && row.intendedAssigneePrincipalId !== null && typeof row.intendedAssigneePrincipalId !== 'string') return false;
+  if ('implementerWarrantId' in row && row.implementerWarrantId !== null && typeof row.implementerWarrantId !== 'string') return false;
+  if ('roleProfiles' in row) {
+    const rp = row.roleProfiles;
+    if (!rp || typeof rp !== 'object' || Array.isArray(rp)) return false;
+    const rpKeys = Object.keys(rp as Record<string, unknown>);
+    if (rpKeys.length === 0 || !rpKeys.every((k) => k === 'implementer' || k === 'verifier')) return false;
+    if ('verifier' in (rp as Record<string, unknown>)) {
+      const vp = (rp as Record<string, unknown>).verifier;
+      if (!vp || typeof vp !== 'object' || Array.isArray(vp)) return false;
+    }
+  }
+  const hasRoleField = (
+    'verifierPrincipalId' in row
+    || 'verifierWarrantId' in row
+    || 'implementerPrincipalId' in row
+    || 'intendedAssigneePrincipalId' in row
+    || 'implementerWarrantId' in row
+    || 'roleProfiles' in row
+  );
+  if (!hasRoleField) return false;
   if ('roleGrantExpiresAt' in row) {
-    if (typeof row.verifierPrincipalId !== 'string') return false;
+    if (typeof row.verifierPrincipalId !== 'string' && typeof row.implementerPrincipalId !== 'string') return false;
     const expiry = row.roleGrantExpiresAt;
     if (typeof expiry !== 'string' && (!expiry || typeof expiry !== 'object' || Array.isArray(expiry))) return false;
   }
@@ -144,7 +173,7 @@ export function isShepherdRolesPatch(body: unknown): boolean {
 /** The Verifier's own acts: the reviewer run/reject/escalate, the Subtask
  * verdicts, and the Report link door (link and unlink; the handler decides
  * standing). */
-const VERIFY_POST_PATH = /^\/(?:tasks\/reviewer\/[^/]+\/(?:run|reject|escalate)|tasks\/[^/]+\/subtasks\/(?:by-id\/[^/]+|\d+)\/(?:approve|reject|escalate|skip)|tasks\/[^/]+\/report-links(?:\/[^/]+\/unlink)?)$/;
+const VERIFY_POST_PATH = /^\/(?:tasks\/reviewer\/[^/]+\/(?:run|reject|escalate)|tasks\/[^/]+\/subtasks\/(?:by-id\/[^/]+|\d+)\/(?:approve|reject|escalate|skip)|tasks\/[^/]+\/report-links(?:\/[^/]+\/unlink)?|tasks\/[^/]+\/verify-dispatch\/[^/]+\/(?:ack|reconcile|verdict))$/;
 
 /** Is this request one of the Shepherd's bounded acts? */
 export function isShepherdRouteAct(mountedPath: string, act: RouteAct | undefined): boolean {

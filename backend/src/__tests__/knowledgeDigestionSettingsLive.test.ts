@@ -329,7 +329,7 @@ describeLive('ATT-B5 deployment digestion settings live (PostgreSQL 16 + routers
     expect(preview.status).toBe(200);
     expect(preview.json.badges).toEqual(['sent to gemini-embedding-2', 'not transcribed (off)']);
     expect(preview.json.warnings.some((w: string) => w.includes('sent to gemini-embedding-2') && w.includes('cannot erase'))).toBe(true);
-    expect(preview.json.externalProviders).toEqual({ embeddings: true, transcription: false });
+    expect(preview.json.externalProviders).toEqual({ embeddings: true, ocr: false, vision: false, transcription: false });
 
     const stepUp = await stepUpService.mint(adminSession.principalId, KNOWLEDGE_DIGESTION_STEP_UP_ACTION, source.id.toLowerCase(), 'password');
     const updated = await call(adminSession, 'PUT', `/knowledge-digestion-settings/${source.id}`, {

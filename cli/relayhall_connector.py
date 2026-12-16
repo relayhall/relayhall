@@ -46,13 +46,14 @@ Everything machine-specific lives in the connector's local state folder,
 `%LOCALAPPDATA%\\RelayHall\\connector\\<name>\\connector.json`, which install
 writes and which never holds the token.
 
-macOS and Linux custody is a later release: there, install refuses before it
-asks for anything (exit 3).
+macOS (login Keychain + launchd LaunchAgents) and Linux (Secret Service or
+fail-closed 0600 headless file + systemd --user) are supported beside Windows.
 """
 import datetime
 import http.client
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -67,9 +68,11 @@ import urllib.request
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
+import relayhall_connector_adapters as adapters_module
 import relayhall_connector_antigravity as antigravity_module
 import relayhall_connector_collector as collector_module
 import relayhall_connector_custody as custody_module
+import relayhall_connector_hermes as hermes_module
 import relayhall_connector_identity as identity_module
 import relayhall_connector_layout as layout_module
 import relayhall_connector_local_quotas as local_quotas_module
@@ -119,6 +122,7 @@ HARNESSES = {
     # Owner ruling E475 (2): Antigravity's own MCP config file and its global
     # skills folder (see config_path and relayhall_connection_skill).
     "antigravity": {"label": "Antigravity", "config": "antigravity-json", "skill": "antigravity"},
+    "hermes": {"label": "Hermes", "config": "hermes-yaml", "skill": "hermes"},
 }
 
 # Antigravity's MCP config is plain JSON, so the installer's managed "block" is
@@ -203,7 +207,24 @@ class Runtime:
     def root(self):
         if self.state_root is not None:
             return Path(self.state_root)
-        return custody_module.default_root(self.environ)
+        return custody_module.default_root(self.environ, self.platform)
+
+    def posix_uid(self):
+        uid = self.environ.get("UID")
+        if uid and str(uid).isdigit():
+            return int(uid)
+        getuid = getattr(os, "getuid", None)
+        return getuid() if callable(getuid) else 1000
+
+    def posix_user(self):
+        user = (self.environ.get("USER") or self.environ.get("LOGNAME") or "").strip()
+        if user:
+            return user
+        try:
+            import pwd
+            return pwd.getpwuid(self.posix_uid()).pw_name
+        except Exception:
+            return str(self.posix_uid())
 
     def child_env(self):
         """The environment a child process gets: this one, minus any board token."""
@@ -342,8 +363,13 @@ class Runtime:
         # The collector's lock, child processes and trust reads follow the REAL operating system, never the
         # platform a test runtime claims. An Antigravity connector also reports its sessions (telemetry design v3
         # section 2): relayhall_connector_antigravity, the same lock, record and quota contract.
-        build = antigravity_module.AntigravityCollector if manifest.get("harness") == "antigravity" \
-            else collector_module.Collector
+        harness = manifest.get("harness")
+        if harness == "antigravity":
+            build = antigravity_module.AntigravityCollector
+        elif harness == "hermes":
+            build = hermes_module.HermesCollector
+        else:
+            build = collector_module.Collector
         return build(
             name, manifest, state_dir(self, name), lambda: load_custody_token(self, name, manifest), self.child_env(),
             opener=self.opener_for(manifest["board"]))
@@ -377,7 +403,7 @@ def validate_alias(alias):
     return alias
 
 
-def board_json_with_headers(rt, board, method, path, token=None, timeout=30, payload=None):
+def board_json_with_headers(rt, board, method, path, token=None, timeout=30, payload=None, headers=None):
     """(status, lowercased headers dict, parsed body) for one board call."""
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     request = urllib.request.Request(board + "/api" + path, data=data, method=method)
@@ -386,14 +412,17 @@ def board_json_with_headers(rt, board, method, path, token=None, timeout=30, pay
         request.add_header("Content-Type", "application/json")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
-    headers = {}
+    for key, value in (headers or {}).items():
+        if value is not None:
+            request.add_header(str(key), str(value))
+    resp_headers = {}
     try:
         with rt.opener_for(board).open(request, timeout=timeout) as response:
             status, body = response.status, response.read()
-            headers = {k.lower(): v for k, v in getattr(response, "headers", {}).items()}
+            resp_headers = {k.lower(): v for k, v in getattr(response, "headers", {}).items()}
     except urllib.error.HTTPError as error:
         status = error.code
-        headers = {k.lower(): v for k, v in (getattr(error, "headers", None) or {}).items()}
+        resp_headers = {k.lower(): v for k, v in (getattr(error, "headers", None) or {}).items()}
         try:
             body = error.read()
         except OSError:
@@ -408,12 +437,14 @@ def board_json_with_headers(rt, board, method, path, token=None, timeout=30, pay
         parsed = json.loads(body.decode("utf-8")) if body else None
     except (UnicodeDecodeError, ValueError):
         parsed = None
-    return status, headers, parsed
+    return status, resp_headers, parsed
 
 
-def board_json(rt, board, method, path, token=None, timeout=30, payload=None):
+def board_json(rt, board, method, path, token=None, timeout=30, payload=None, headers=None):
     """(status, parsed body) for one board call. Unreachable is a ConnectorError."""
-    status, _headers, parsed = board_json_with_headers(rt, board, method, path, token=token, timeout=timeout, payload=payload)
+    status, _headers, parsed = board_json_with_headers(
+        rt, board, method, path, token=token, timeout=timeout, payload=payload, headers=headers,
+    )
     return status, parsed
 
 
@@ -440,6 +471,24 @@ def whoami(rt, board, token):
 
 def missing_harness_scopes(scopes):
     return [scope for scope in HARNESS_SCOPES if scope not in scopes]
+
+
+def role_readiness_for_scopes(scopes):
+    """Per-role credential scope readiness for Worker (implement), Shepherd, and Verifier dispatches."""
+    held = set(scopes or [])
+    impl_missing = [scope for scope in ring_module.IMPLEMENT_SCOPES if scope not in held]
+    shepherd_missing = [scope for scope in ring_module.SHEPHERD_SCOPES if scope not in held]
+    verify_missing = [scope for scope in ring_module.VERIFY_SCOPES if scope not in held]
+    verify_legacy = verify_missing == ["tasks:verify"] and "tasks:write" in held
+    return {
+        "implement": {"ready": len(impl_missing) == 0, "missingScopes": impl_missing},
+        "shepherd": {"ready": len(shepherd_missing) == 0, "missingScopes": shepherd_missing},
+        "verify": {
+            "ready": len(verify_missing) == 0 or verify_legacy,
+            "missingScopes": verify_missing,
+            "legacyTasksWriteFallback": verify_legacy,
+        },
+    }
 
 
 def mcp_probe(rt, board, token):
@@ -710,6 +759,8 @@ def config_path(rt, harness):
         # The path owner ruling E475 (2) names, and the one a working Antigravity
         # install reads: `mcpServers` of ~/.gemini/config/mcp_config.json.
         return _home(rt) / ".gemini" / "config" / "mcp_config.json"
+    if kind == "hermes-yaml":
+        return hermes_module.hermes_config_path(rt.environ, _home(rt))
     return None
 
 
@@ -1119,12 +1170,31 @@ def plan_toml(rt, harness, alias, name, token):
     return ConfigPlan(harness, path, "toml", before, after, replaced, kept)
 
 
+def plan_yaml(rt, harness, alias, name, token):
+    path = config_path(rt, harness)
+    before = _read_text(path)
+    try:
+        plan = hermes_module.plan_hermes_yaml(
+            path, alias, name, rt.python, proxy_args(rt, name),
+            before_text=before, token=token,
+            holds_token_fn=holds_token, refuse_fn=refuse_credential_entry,
+        )
+    except hermes_module.HermesConfigError as error:
+        raise ConnectorError(str(error)) from None
+    return ConfigPlan(
+        harness, plan["path"], "yaml", plan["before"], plan["after"],
+        plan["replaced"], plan["kept"], plan["createdContainer"],
+    )
+
+
 def plan_config(rt, harness, alias, name, token):
     kind = HARNESSES[harness]["config"]
     if kind in ("claude-json", "vscode-json", "antigravity-json"):
         return plan_json(rt, harness, alias, name, token)
     if kind == "codex-toml":
         return plan_toml(rt, harness, alias, name, token)
+    if kind == "hermes-yaml":
+        return plan_yaml(rt, harness, alias, name, token)
     return None
 
 
@@ -1236,6 +1306,18 @@ def remove_config(rt, manifest, record, notes):
         notes.append(f"MCP entry: {'restored the earlier' if previous is not None else 'removed the'} {alias!r} "
                      f"entry in {path}.")
         return True
+    if record["kind"] == "yaml":
+        status, after_text, note = hermes_module.remove_hermes_yaml(
+            current, manifest, record, backup_text=backup_text
+        )
+        notes.append(note)
+        if status == "delete":
+            path.unlink()
+            return True
+        if status == "write":
+            _write_text(path, after_text)
+            return True
+        return status == "noop"
     lines = current.split("\n")
     try:
         blocks = managed_blocks(lines)
@@ -1285,6 +1367,9 @@ def config_state(rt, manifest):
             return f"unreadable ({path} is not plain JSON)"
         owned = entry_owner(manifest["harness"], entry) == manifest["name"]
         return f"present in {path}" if owned else f"missing from {path}"
+    if record["kind"] == "yaml":
+        return (f"present in {path}" if hermes_module.hermes_config_present(text, manifest["name"])
+                else f"missing from {path}")
     try:
         present = manifest["name"] in managed_blocks(text.split("\n"))
     except ConnectorError:
@@ -1476,7 +1561,122 @@ def task_query_state_argv(task):
     return ["schtasks", "/Query", "/TN", task, "/FO", "CSV", "/NH", "/V"]
 
 
+def launchd_label(name):
+    return f"com.relayhall.connector.{validate_name(name)}"
+
+
+def launchd_plist_path(rt, name):
+    return _home(rt) / "Library" / "LaunchAgents" / f"{launchd_label(name)}.plist"
+
+
+def render_launchd_plist(name, python_path, script_path, log_dir):
+    label = launchd_label(name)
+    payload = {
+        "Label": label,
+        "ProgramArguments": [str(python_path), str(script_path), "connector", "run", "--name", name],
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 60,
+        "StandardOutPath": str(Path(log_dir) / "daemon.out.log"),
+        "StandardErrorPath": str(Path(log_dir) / "daemon.err.log"),
+    }
+    return plistlib.dumps(payload, sort_keys=True).decode("utf-8")
+
+
+def systemd_unit_name(name):
+    return f"relayhall-connector-{validate_name(name)}.service"
+
+
+def _xdg_config_home(rt):
+    xdg = (rt.environ.get("XDG_CONFIG_HOME") or "").strip()
+    if xdg:
+        return Path(xdg)
+    return _home(rt) / ".config"
+
+
+def systemd_unit_path(rt, name):
+    return _xdg_config_home(rt) / "systemd" / "user" / systemd_unit_name(name)
+
+
+def render_systemd_unit(name, python_path, script_path):
+    exec_cmd = " ".join([shlex.quote(str(python_path)), shlex.quote(str(script_path)), "connector", "run", "--name", name])
+    return (
+        "[Unit]\n"
+        f"Description=RelayHall connector {validate_name(name)}\n"
+        "After=network-online.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={exec_cmd}\n"
+        "Restart=on-failure\n"
+        "RestartSec=30\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def check_systemd_linger(rt):
+    """Return (enabled_or_unknown_bool, status_text) via loginctl or /var/lib/systemd/linger/<user>."""
+    user = rt.posix_user()
+    try:
+        res = rt.run(["loginctl", "show-user", user, "-p", "Linger", "--value"])
+        val = (res.stdout or "").strip().lower()
+        if res.returncode == 0 and val in ("yes", "no"):
+            return val == "yes", val
+    except (OSError, subprocess.SubprocessError):
+        pass
+    linger_file = Path("/var/lib/systemd/linger") / user
+    if linger_file.is_file():
+        return True, "yes"
+    return False, f"no (run: sudo loginctl enable-linger {user})"
+
+
 def register_task(rt, name):
+    plat = (rt.platform or sys.platform).lower()
+    if plat == "darwin":
+        label = launchd_label(name)
+        plist_path = launchd_plist_path(rt, name)
+        log_dir = state_dir(rt, name) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        plist_path.write_text(
+            render_launchd_plist(name, rt.python, rt.script, log_dir),
+            encoding="utf-8",
+        )
+        domain_target = f"gui/{rt.posix_uid()}"
+        rt.run(["launchctl", "bootout", f"{domain_target}/{label}"])
+        result = rt.run(["launchctl", "bootstrap", domain_target, str(plist_path)])
+        if result.returncode != 0:
+            fallback = rt.run(["launchctl", "load", "-w", str(plist_path)])
+            if fallback.returncode != 0:
+                detail = (result.stderr or result.stdout or fallback.stderr or fallback.stdout or "").strip()[:300]
+                raise ConnectorError(f"launchd refused the LaunchAgent {label!r}: {detail}")
+        return {"kind": "launchd", "name": label, "plistPath": str(plist_path)}
+
+    if plat.startswith("linux"):
+        unit = systemd_unit_name(name)
+        unit_path = systemd_unit_path(rt, name)
+        unit_path.parent.mkdir(parents=True, exist_ok=True)
+        unit_path.write_text(
+            render_systemd_unit(name, rt.python, rt.script),
+            encoding="utf-8",
+        )
+        reload_res = rt.run(["systemctl", "--user", "daemon-reload"])
+        if reload_res.returncode != 0:
+            raise ConnectorError(
+                f"systemd --user daemon-reload failed for {unit!r}: "
+                f"{(reload_res.stderr or reload_res.stdout or '').strip()[:300]}"
+            )
+        enable_res = rt.run(["systemctl", "--user", "enable", "--now", unit])
+        if enable_res.returncode != 0:
+            raise ConnectorError(
+                f"systemd --user refused to enable {unit!r}: "
+                f"{(enable_res.stderr or enable_res.stdout or '').strip()[:300]}"
+            )
+        linger_ok, linger_note = check_systemd_linger(rt)
+        return {"kind": "systemd-user", "name": unit, "unitPath": str(unit_path), "linger": linger_ok, "lingerNote": linger_note}
+
     task = task_name(name)
     xml = render_task_xml(name, rt.windows_user(), rt.pythonw(), task_arguments(rt, name))
     xml_path = state_dir(rt, name) / "task.xml"
@@ -1497,6 +1697,27 @@ def register_task(rt, name):
 
 
 def task_is_ours(rt, record, name):
+    kind = record.get("kind") or ("launchd" if (rt.platform or sys.platform) == "darwin"
+                                  else "systemd-user" if str(rt.platform or sys.platform).startswith("linux")
+                                  else "schtasks")
+    if kind == "launchd":
+        plist_path = Path(record.get("plistPath") or launchd_plist_path(rt, name))
+        if not plist_path.is_file():
+            return None
+        try:
+            text = plist_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        return f"<string>{name}</string>" in text and "<string>connector</string>" in text and "<string>run</string>" in text
+    if kind == "systemd-user":
+        unit_path = Path(record.get("unitPath") or systemd_unit_path(rt, name))
+        if not unit_path.is_file():
+            return None
+        try:
+            text = unit_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        return f"connector run --name {name}" in text
     result = rt.run(task_query_xml_argv(record["name"]))
     if result.returncode != 0:
         return None  # not registered
@@ -1504,6 +1725,31 @@ def task_is_ours(rt, record, name):
 
 
 def task_state(rt, record):
+    kind = record.get("kind") or ("launchd" if (rt.platform or sys.platform) == "darwin"
+                                  else "systemd-user" if str(rt.platform or sys.platform).startswith("linux")
+                                  else "schtasks")
+    if kind == "launchd":
+        label = record["name"]
+        domain_target = f"gui/{rt.posix_uid()}/{label}"
+        res = rt.run(["launchctl", "print", domain_target])
+        if res.returncode != 0:
+            res = rt.run(["launchctl", "list", label])
+            if res.returncode != 0:
+                plist_path = record.get("plistPath")
+                return "plist present (not loaded)" if plist_path and Path(plist_path).is_file() else "not registered"
+        out = (res.stdout or "").lower()
+        return "loaded (running)" if "state = running" in out or '"pid"' in out else "loaded (launchd)"
+    if kind == "systemd-user":
+        unit = record["name"]
+        active = rt.run(["systemctl", "--user", "is-active", unit])
+        if active.returncode != 0 and not (active.stdout or "").strip():
+            unit_path = record.get("unitPath")
+            return "unit present (not loaded)" if unit_path and Path(unit_path).is_file() else "not registered"
+        enabled = rt.run(["systemctl", "--user", "is-enabled", unit])
+        act_str = (active.stdout or "").strip() or "inactive"
+        en_str = (enabled.stdout or "").strip() or "unknown"
+        _ok, linger_note = check_systemd_linger(rt)
+        return f"{act_str}, {en_str}, linger={linger_note}"
     result = rt.run(task_query_state_argv(record["name"]))
     if result.returncode != 0:
         return "not registered"
@@ -1516,6 +1762,9 @@ def task_state(rt, record):
 
 
 def remove_task(rt, record, name, notes):
+    kind = record.get("kind") or ("launchd" if (rt.platform or sys.platform) == "darwin"
+                                  else "systemd-user" if str(rt.platform or sys.platform).startswith("linux")
+                                  else "schtasks")
     ours = task_is_ours(rt, record, name)
     if ours is None:
         notes.append(f"task: {record['name']!r} is not registered; nothing to remove.")
@@ -1523,6 +1772,33 @@ def remove_task(rt, record, name, notes):
     if not ours:
         notes.append(f"task: {record['name']!r} no longer runs this connector; left as it is.")
         return False
+    if kind == "launchd":
+        label = record["name"]
+        plist_path = Path(record.get("plistPath") or launchd_plist_path(rt, name))
+        boot = rt.run(["launchctl", "bootout", f"gui/{rt.posix_uid()}/{label}"])
+        if boot.returncode != 0:
+            rt.run(["launchctl", "unload", "-w", str(plist_path)])
+        try:
+            plist_path.unlink()
+        except FileNotFoundError:
+            pass
+        notes.append(f"task: removed launchd agent {label!r}.")
+        return True
+    if kind == "systemd-user":
+        unit = record["name"]
+        unit_path = Path(record.get("unitPath") or systemd_unit_path(rt, name))
+        dis = rt.run(["systemctl", "--user", "disable", "--now", unit])
+        if dis.returncode != 0:
+            notes.append(f"task: systemd --user could not disable {unit!r}: "
+                         f"{(dis.stderr or dis.stdout or '').strip()[:300]}")
+            return False
+        try:
+            unit_path.unlink()
+        except FileNotFoundError:
+            pass
+        rt.run(["systemctl", "--user", "daemon-reload"])
+        notes.append(f"task: removed systemd user unit {unit!r}.")
+        return True
     result = rt.run(task_delete_argv(record["name"]))
     if result.returncode != 0:
         notes.append(f"task: Task Scheduler refused to delete {record['name']!r}: "
@@ -1719,7 +1995,16 @@ def cmd_install(args, rt):
                     publisher_public_key=pub_key,
                     instance_public_key=parsed_inst_pub,
                 )
-                update_module.verify_staged_files_against_manifest(bundle_path, verified_manifest)
+                installed_bundle = layout_module.is_installed_app_dir(
+                    bundle_path,
+                    rt.client_root(),
+                    manifest=verified_manifest,
+                )
+                update_module.verify_staged_files_against_manifest(
+                    bundle_path,
+                    verified_manifest,
+                    allow_installed_runtime_ref=installed_bundle,
+                )
         except (LayoutError, SigningError, UpdateVerificationError) as error:
             raise ConnectorError(f"{error} Nothing was changed.") from None
 
@@ -1869,9 +2154,12 @@ def cmd_install(args, rt):
                 or board_setup is not None
                 or getattr(args, "reporting", None) is not None
                 or getattr(args, "wake", None) is not None
+                or bool(getattr(args, "workdir", None))
+                or bool(getattr(args, "install_harness", False))
             )
             setup_notes = []
             if full_setup:
+                folder = state_dir(rt, name)
                 hook_rec, hook_note = setup_module.install_session_hook(
                     rt, manifest, token, moment,
                     home=_home(rt),
@@ -1897,13 +2185,54 @@ def cmd_install(args, rt):
                     collector_module=collector_module,
                     iso_fn=_iso,
                 ))
-                setup_notes.extend(setup_module.apply_wake_setup(
-                    manifest,
-                    folder=state_dir(rt, name),
-                    desired_wake=getattr(args, "wake", None) or "notify",
-                    ring_module=ring_module,
-                    save_manifest_fn=lambda m: save_manifest(rt, m),
-                ))
+                ring_policy = None
+                try:
+                    ring_policy = ring_module.load_policy(folder)
+                except ring_module.RingError:
+                    ring_policy = None
+                cli_probe = (
+                    setup_module.install_harness_cli(harness, rt.environ, runner=ring_module.run_bounded, platform=rt.platform)
+                    if getattr(args, "install_harness", False)
+                    else setup_module.detect_harness_cli(harness, rt.environ, runner=ring_module.run_bounded)
+                )
+                if cli_probe.get("installed"):
+                    setup_notes.append(f"harness cli: {cli_probe['cli']} ready ({cli_probe['binaryPath']}, isolated={cli_probe['isolated']})")
+                elif getattr(args, "install_harness", False):
+                    setup_notes.append(f"harness cli: {cli_probe.get('cli') or harness} install incomplete ({cli_probe.get('detail')})")
+                auth_probe = setup_module.check_isolated_harness_auth(harness, rt.environ, _home(rt), policy=ring_policy)
+                if auth_probe.get("authPath"):
+                    setup_notes.append(f"isolated auth: {'ok' if auth_probe['ok'] else 'missing'} ({auth_probe['detail']})")
+
+                workdirs_arg = getattr(args, "workdir", None) or []
+                if workdirs_arg:
+                    valid_ring = setup_module.build_valid_ring_policy(
+                        harness,
+                        ring_module=ring_module,
+                        enabled=True,
+                        unattended=True,
+                        workdirs=workdirs_arg,
+                        existing=ring_policy,
+                        auth_file=auth_probe["authPath"] if auth_probe.get("ok") else None,
+                        binary_path=cli_probe.get("binaryPath") if cli_probe.get("trusted") else None,
+                        service_id=(board_setup or {}).get("serviceId") if isinstance(board_setup, dict) else None,
+                    )
+                    setup_module._write_json_atomic(folder / ring_module.RING_FILE, valid_ring)
+                    ring_policy = valid_ring
+                    manifest["wake"] = {"mode": "run", "ringGenerated": True}
+                    save_manifest(rt, manifest)
+                    setup_notes.append(f"wake: generated validated {ring_module.RING_FILE} with {len(valid_ring['workdirs'])} workdir(s)")
+                else:
+                    setup_notes.extend(setup_module.apply_wake_setup(
+                        manifest,
+                        folder=folder,
+                        desired_wake=getattr(args, "wake", None) or "notify",
+                        ring_module=ring_module,
+                        save_manifest_fn=lambda m: save_manifest(rt, m),
+                    ))
+                    try:
+                        ring_policy = ring_module.load_policy(folder)
+                    except ring_module.RingError:
+                        ring_policy = None
                 cs_res = setup_module.send_client_state_report(
                     rt, name, manifest, token,
                     folder=state_dir(rt, name),
@@ -1920,6 +2249,17 @@ def cmd_install(args, rt):
                 )
                 if cs_res.get("ok"):
                     setup_notes.append("client state: reported to board (§7.1)")
+                desc_res = setup_module.publish_connector_descriptor(
+                    rt, name, manifest, token,
+                    board_json_fn=board_json, board_setup=board_setup,
+                    policy=ring_policy, runner=ring_module.run_bounded,
+                )
+                if desc_res.get("published"):
+                    setup_notes.append(f"descriptor: published v{desc_res.get('version')} ({len(desc_res['models'])} live model(s))")
+                elif desc_res.get("unchanged"):
+                    setup_notes.append(f"descriptor: live model(s) already current ({len(desc_res['models'])})")
+                elif not desc_res.get("skipped"):
+                    setup_notes.append(f"descriptor: sync deferred ({desc_res.get('reason')}, HTTP {desc_res.get('status')})")
         except Exception as error:  # roll back what this run recorded, then report without the token
             notes = []
             if not previous:
@@ -1959,6 +2299,8 @@ def cmd_install(args, rt):
         elif skill_note:
             say(rt, f"  skill      {skill_note}")
         say(rt, f"  task       {manifest['task']['name']!r} runs the connector at sign-in (per user, no administrator)")
+        if manifest["task"].get("kind") == "systemd-user" and manifest["task"].get("linger") is False:
+            say(rt, f"  warning    systemd user linger is disabled; run `sudo loginctl enable-linger {rt.posix_user()}` so background runs survive logout.")
         if manifest.get("sessionHook"):
             say(rt, f"  hook       {manifest['sessionHook']['settingsPath']} (SessionStart)")
         for s_note in setup_notes:
@@ -2171,13 +2513,21 @@ def check_ring(rt, name, manifest, record, token):
                                     f"verify {runs['verify']}, stuck {runs['stuck']}; at most "
                                     f"{policy['maxConcurrentRuns']} run(s), {len(policy['workdirs'])} working folder(s)")
         if policy["enabled"] and manifest.get("task"):
-            result = rt.run(task_query_xml_argv(manifest["task"]["name"]))
-            text = result.stdout or ""
-            limited = result.returncode == 0 and f"<ExecutionTimeLimit>{TASK_EXECUTION_LIMIT}</ExecutionTimeLimit>" \
-                not in text
-            record("ring task", not limited, "the task lets the daemon run" if not limited else
-                   "the registered task still stops the connector after 15 minutes; re-run `relayhall connector "
-                   "install` once to register it again")
+            task_rec = manifest["task"]
+            kind = task_rec.get("kind") or ("schtasks" if (rt.platform or sys.platform) == "win32" else "posix")
+            if kind == "schtasks":
+                result = rt.run(task_query_xml_argv(task_rec["name"]))
+                text = result.stdout or ""
+                limited = result.returncode == 0 and f"<ExecutionTimeLimit>{TASK_EXECUTION_LIMIT}</ExecutionTimeLimit>" \
+                    not in text
+                record("ring task", not limited, "the task lets the daemon run" if not limited else
+                       "the registered task still stops the connector after 15 minutes; re-run `relayhall connector "
+                       "install` once to register it again")
+            else:
+                ours = task_is_ours(rt, task_rec, name)
+                record("ring task", bool(ours), "the background service targets this connector" if ours else
+                       "the background service unit/plist is missing or targets another command; re-run "
+                       "`relayhall connector install`")
     ok, detail = wake_status(rt, manifest["board"], token)
     record("wake", ok, detail)
 
@@ -2334,8 +2684,9 @@ def cmd_mcp_run(args, rt):
         raise ConnectorError(f"the run folder cannot serve a proxy ({error.code}).") from None
     # TRM Shepherd execution delta v2 section 3.5: a Shepherd run's proxy exposes only the Shepherd tools.
     allowed = ring_module.SHEPHERD_TOOLS if record.get("kind") in ring_module.SHEPHERD_RUN_KINDS else None
+    ready_file = Path(args.run) / "mcp-ready.json"
     proxy = McpProxy(agent_secret, mcp_url_for(board), stdout=rt.stdout_binary(), stderr=rt.stderr,
-                     opener=rt.opener_for(board), allowed_tools=allowed)
+                     opener=rt.opener_for(board), allowed_tools=allowed, ready_file=ready_file)
     return proxy.serve(rt.stdin_binary())
 
 
@@ -2441,6 +2792,10 @@ def run_ring(rt, name, manifest, policy, moment, relay=None):
             config_state_fn=config_state, settings_path_fn=relay_module.settings_path,
             load_settings_fn=relay_module._load_settings, identity_module=identity_module,
             collector_module=collector_module, ring_module=ring_module, force=True,
+        )
+        setup_module.publish_connector_descriptor(
+            rt, name, manifest, daemon_token,
+            board_json_fn=board_json, policy=policy, runner=ring_module.run_bounded,
         )
     except Exception:
         pass
@@ -2880,20 +3235,482 @@ def cmd_configure(args, rt):
     )
     if cs.get("ok"):
         notes.append("client state: reported to board (§7.1)")
+    try:
+        ring_pol = ring_module.load_policy(state_dir(rt, name))
+    except ring_module.RingError:
+        ring_pol = None
+    desc_res = setup_module.publish_connector_descriptor(
+        rt, name, manifest, token,
+        board_json_fn=board_json, board_setup=board_setup,
+        policy=ring_pol, runner=ring_module.run_bounded,
+    )
+    if desc_res.get("published"):
+        notes.append(f"descriptor: published v{desc_res.get('version')} ({len(desc_res['models'])} live model(s))")
+    elif desc_res.get("unchanged"):
+        notes.append(f"descriptor: live model(s) already current ({len(desc_res['models'])})")
+    elif not desc_res.get("skipped"):
+        notes.append(f"descriptor: sync deferred ({desc_res.get('reason')}, HTTP {desc_res.get('status')})")
     say(rt, f"Configured RelayHall connector {name!r}.")
     for row_text in notes:
         say(rt, f"  {row_text}")
     return 0
 
 
-def cmd_session_hook(_args, rt):
+def cmd_session_hook(args, rt):
     """Emit deterministic Claude Code SessionStart JSON with zero credentials."""
-    say(rt, setup_module.session_hook_output())
+    board_url = getattr(args, "board", None)
+    if not board_url:
+        name_arg = getattr(args, "name", None)
+        names = [validate_name(name_arg)] if name_arg else installed_names(rt)
+        boards = set()
+        for cname in names:
+            man = load_manifest(rt, cname)
+            if isinstance(man, dict) and isinstance(man.get("board"), str) and man["board"].strip():
+                boards.add(man["board"].strip())
+        if len(boards) == 1:
+            board_url = next(iter(boards))
+    say(rt, setup_module.session_hook_output(board_url=board_url))
     return 0
 
 
+def cmd_doctor(args, rt):
+    """Comprehensive diagnostic report for installed connectors and Hermes/provider readiness."""
+    name_arg = getattr(args, "name", None)
+    names = [validate_name(name_arg)] if name_arg else installed_names(rt)
+    reports = []
+    overall_ok = True
+    for name in names:
+        manifest = load_manifest(rt, name)
+        if not manifest:
+            reports.append({"name": name, "installed": False, "ok": False})
+            overall_ok = False
+            continue
+        folder = state_dir(rt, name)
+        harness = manifest.get("harness") or ""
+        token = None
+        custody_ok = False
+        custody_detail = "missing"
+        try:
+            token = load_custody_token(rt, name, manifest)
+            custody_ok = True
+            custody_detail = rt.custody().label
+        except CustodyError as error:
+            custody_detail = inert_error(str(error))
+        board_ok = None
+        role_readiness = None
+        if token:
+            try:
+                status, _ = board_json(rt, manifest["board"], "GET", "/health")
+                board_ok = status is not None and status < 500
+            except ConnectorError:
+                board_ok = False
+            if board_ok:
+                try:
+                    _principal, token_scopes = whoami(rt, manifest["board"], token)
+                    role_readiness = role_readiness_for_scopes(token_scopes)
+                except ConnectorError:
+                    role_readiness = None
+        mcp_state = config_state(rt, manifest)
+        mcp_ok = mcp_state.startswith("present in ")
+        ring_policy = None
+        ring_error = None
+        try:
+            ring_policy = ring_module.load_policy(folder)
+        except ring_module.RingError as error:
+            ring_error = error.board_code
+
+        fix_mode = bool(getattr(args, "fix", False))
+        install_harness_flag = bool(getattr(args, "install_harness", False))
+        agy_binary_override = ((ring_policy or {}).get("antigravity") or {}).get("binary") if harness == "antigravity" else None
+        cli_probe = (
+            setup_module.install_harness_cli(harness, rt.environ, runner=ring_module.run_bounded, platform=rt.platform)
+            if (install_harness_flag or fix_mode)
+            else setup_module.detect_harness_cli(
+                harness, rt.environ, binary_override=agy_binary_override, runner=ring_module.run_bounded,
+            )
+        )
+        if fix_mode and not mcp_ok and token:
+            try:
+                plan = plan_config(rt, harness, manifest.get("alias") or DEFAULT_ALIAS, name, token)
+                if plan is not None and not plan.unchanged:
+                    apply_config(rt, plan, manifest, rt.now(), backup=True)
+                    mcp_state = config_state(rt, manifest)
+                    mcp_ok = mcp_state.startswith("present in ")
+            except Exception:
+                pass
+        auth_probe = setup_module.check_isolated_harness_auth(harness, rt.environ, _home(rt), policy=ring_policy)
+        workdirs_arg = getattr(args, "workdir", None) or []
+        if fix_mode and (ring_policy is None or ring_error is not None or workdirs_arg):
+            valid_ring = setup_module.build_valid_ring_policy(
+                harness,
+                ring_module=ring_module,
+                enabled=True,
+                unattended=bool(getattr(args, "enable_runs", False) or workdirs_arg),
+                workdirs=workdirs_arg,
+                existing=ring_policy,
+                auth_file=auth_probe["authPath"] if auth_probe.get("ok") else None,
+                binary_path=cli_probe.get("binaryPath") if cli_probe.get("trusted") else None,
+            )
+            setup_module._write_json_atomic(folder / ring_module.RING_FILE, valid_ring)
+            ring_policy = valid_ring
+            ring_error = None
+
+        workdir_ok = bool(ring_policy and ring_policy.get("workdirs")) and any(
+            ring_module.Path(rule["path"]).is_dir() and not ring_module._has_symlink_ancestor(rule["path"])
+            for rule in (ring_policy or {}).get("workdirs") or []
+        )
+        hermes_probe = None
+        if harness == "hermes":
+            hcfg = (ring_policy or {}).get("hermes") or {}
+            hermes_probe = hermes_module.probe_hermes_health(
+                rt.environ, _home(rt), binary_override=hcfg.get("binary"),
+                docker_image=hcfg.get("dockerImage"), docker_binary=hcfg.get("dockerBinary"),
+                runner=ring_module.run_bounded
+            )
+        antigravity_probe = None
+        if harness == "antigravity":
+            agcfg = (ring_policy or {}).get("antigravity") or {}
+            antigravity_probe = antigravity_module.probe_agy_health(
+                rt.environ, _home(rt), binary_override=agcfg.get("binary"),
+                runner=ring_module.run_bounded, auth_file=agcfg.get("authFile"),
+            )
+        conn_ok = bool(custody_ok and mcp_ok and (board_ok is not False) and ring_error is None)
+        if not conn_ok:
+            overall_ok = False
+        reports.append({
+            "name": name,
+            "installed": True,
+            "harness": harness,
+            "board": manifest.get("board"),
+            "custody": {"ok": custody_ok, "detail": custody_detail},
+            "boardReachable": board_ok,
+            "mcpEntry": {"ok": mcp_ok, "detail": mcp_state},
+            "harnessCli": cli_probe,
+            "isolatedAuth": auth_probe,
+            "collectorConfigured": (folder / collector_module.COLLECTOR_FILE).is_file(),
+            "ring": {
+                "configured": ring_policy is not None,
+                "enabled": bool(ring_policy and ring_policy.get("enabled")),
+                "error": ring_error,
+                "workdirOk": workdir_ok,
+            },
+            "hermes": hermes_probe,
+            "antigravity": antigravity_probe,
+            "roleReadiness": role_readiness,
+            "ok": conn_ok,
+        })
+    readiness = {}
+    for rep in reports:
+        if rep.get("installed") and rep.get("harness"):
+            row = {"workdirOk": rep["ring"]["workdirOk"], "authValid": rep["custody"]["ok"]}
+            if rep.get("hermes") is not None:
+                row["trustOk"] = rep["hermes"]["binaryTrusted"]
+                row["isolationOk"] = rep["hermes"]["isolatesChatFlags"]
+            if rep.get("antigravity") is not None:
+                row["trustOk"] = rep["antigravity"]["binaryTrusted"]
+                row["isolationOk"] = rep["antigravity"]["isolatesCliFlags"]
+            readiness[rep["harness"]] = row
+    matrix = adapters_module.provider_capability_matrix(readiness_by_provider=readiness)
+    harness_envs = {
+        h: setup_module.detect_harness_cli(h, rt.environ, runner=ring_module.run_bounded)
+        for h in ("antigravity", "claude-code", "codex", "hermes")
+    }
+    agy_env_probe = antigravity_module.probe_agy_health(rt.environ, _home(rt), runner=ring_module.run_bounded)
+    configured_agy_rep = next(
+        (rep.get("antigravity") for rep in reports if rep.get("harness") == "antigravity" and isinstance(rep.get("antigravity"), dict) and rep["antigravity"].get("binaryPath")),
+        None,
+    )
+    if configured_agy_rep:
+        if not harness_envs["antigravity"].get("installed"):
+            harness_envs["antigravity"] = setup_module.detect_harness_cli(
+                "antigravity", rt.environ, binary_override=configured_agy_rep["binaryPath"], runner=ring_module.run_bounded,
+            )
+        if not agy_env_probe.get("binaryPath"):
+            agy_env_probe = antigravity_module.probe_agy_health(
+                rt.environ, _home(rt), binary_override=configured_agy_rep["binaryPath"], runner=ring_module.run_bounded,
+            )
+    payload = {
+        "schemaVersion": "rh.connector-doctor/1",
+        "ok": overall_ok,
+        "connectors": reports,
+        "harnessEnvironments": harness_envs,
+        "hermesEnvironment": hermes_module.probe_hermes_health(rt.environ, _home(rt), runner=ring_module.run_bounded),
+        "antigravityEnvironment": agy_env_probe,
+        "matrix": matrix,
+    }
+    if getattr(args, "json", False):
+        say(rt, json.dumps(payload, indent=2))
+        return 0 if overall_ok else EXIT_FAILED
+    if not reports:
+        say(rt, "No RelayHall connector installed; inspected provider capability matrix.")
+    for rep in reports:
+        if not rep.get("installed"):
+            say(rt, f"connector {rep['name']!r}: NOT INSTALLED")
+            continue
+        say(rt, f"Doctor report for {rep['name']!r} ({rep['harness']}, {rep['board']})")
+        say(rt, f"  {'ok  ' if rep['custody']['ok'] else 'FAIL'}  custody: {rep['custody']['detail']}")
+        say(rt, f"  {'ok  ' if rep['mcpEntry']['ok'] else 'FAIL'}  mcp entry: {rep['mcpEntry']['detail']}")
+        if rep["boardReachable"] is not None:
+            say(rt, f"  {'ok  ' if rep['boardReachable'] else 'FAIL'}  board health: "
+                    f"{'reachable' if rep['boardReachable'] else 'unreachable'}")
+        if rep.get("hermes"):
+            hp = rep["hermes"]
+            say(rt, f"  {'ok  ' if hp['binaryTrusted'] else 'info'}  hermes binary: "
+                    f"{hp['binaryPath'] or 'not on PATH'} (isolated={hp['isolatesChatFlags']})")
+            say(rt, f"  info  hermes home: {hp['hermesHome']} (config={hp['configExists']}, db={hp['stateDbExists']})")
+        if rep.get("antigravity"):
+            ap = rep["antigravity"]
+            say(rt, f"  {'ok  ' if ap['binaryTrusted'] else 'info'}  antigravity CLI (agy): "
+                    f"{ap['binaryPath'] or 'not installed'} (isolated={ap['isolatesCliFlags']})")
+            say(rt, f"  info  antigravity home: {ap['antigravityHome']} "
+                    f"(mcpConfig={ap['mcpConfigExists']}, summariesDb={ap['summariesDbExists']})")
+        if isinstance(rep.get("roleReadiness"), dict):
+            rr = rep["roleReadiness"]
+            parts = []
+            for rname, label in (("implement", "worker"), ("shepherd", "shepherd"), ("verify", "verifier")):
+                entry = rr.get(rname) or {}
+                if entry.get("ready"):
+                    suffix = " (legacy tasks:write)" if entry.get("legacyTasksWriteFallback") else ""
+                    parts.append(f"{label}=ready{suffix}")
+                else:
+                    missing_str = ",".join(entry.get("missingScopes") or [])
+                    parts.append(f"{label}=widen({missing_str})")
+            say(rt, f"  info  roles: {', '.join(parts)}")
+    return 0 if overall_ok else EXIT_FAILED
+
+
+def cmd_matrix(args, rt):
+    """Show the verified provider capability contract and live readiness matrix."""
+    name = getattr(args, "name", None)
+    manifest = None
+    policy = None
+    custom_adapters = None
+    readiness = {}
+    if name:
+        name = validate_name(name)
+        manifest = load_manifest(rt, name)
+        if not manifest:
+            raise ConnectorError(f"connector {name!r} is not installed.")
+        folder = state_dir(rt, name)
+        try:
+            policy = ring_module.load_policy(folder)
+        except ring_module.RingError:
+            policy = None
+        if policy:
+            custom_adapters = policy.get("customAdapters")
+            harness = manifest.get("harness")
+            if harness:
+                workdir_ok = bool(policy.get("workdirs")) and any(
+                    ring_module.Path(rule["path"]).is_dir() and not ring_module._has_symlink_ancestor(rule["path"])
+                    for rule in policy.get("workdirs") or []
+                )
+                readiness[harness] = {
+                    "workdirOk": workdir_ok,
+                    "authValid": True,
+                }
+                if harness == "antigravity":
+                    agcfg = policy.get("antigravity") or {}
+                    ap = antigravity_module.probe_agy_health(
+                        rt.environ, _home(rt), binary_override=agcfg.get("binary"),
+                        runner=ring_module.run_bounded,
+                    )
+                    readiness[harness]["trustOk"] = ap["binaryTrusted"]
+                    readiness[harness]["isolationOk"] = ap["isolatesCliFlags"]
+    matrix = adapters_module.provider_capability_matrix(
+        custom_adapters=custom_adapters,
+        readiness_by_provider=readiness,
+    )
+    if getattr(args, "json", False):
+        say(rt, json.dumps(matrix, indent=2))
+        return 0
+    for row in matrix["providers"]:
+        say(
+            rt,
+            f"{row['providerId']} ({row['displayName']}): state={row['effectiveState']} "
+            f"unattended={row['unattendedStart']} notify={row['notificationOnly']} "
+            f"manualOpen={row['manualOpen']} telemetry={row['telemetryMode']}",
+        )
+    return 0
+
+
+def cmd_disable(args, rt):
+    """Disable unattended ring execution without deleting local custody or sign-in state."""
+    name = resolve_name(rt, getattr(args, "name", None))
+    manifest = load_manifest(rt, name)
+    if not manifest:
+        raise ConnectorError(f"connector {name!r} is not installed.")
+    folder = state_dir(rt, name)
+    ring_path = folder / ring_module.RING_FILE
+    existing = collector_module._read_json(ring_path)
+    if existing is None:
+        raw = {
+            "schemaVersion": ring_module.RING_SCHEMA,
+            "enabled": False,
+            "kinds": dict(ring_module.DEFAULT_KINDS),
+            "hold": False,
+            "notify": True,
+        }
+    else:
+        raw = dict(existing)
+        raw["enabled"] = False
+    reason = str(getattr(args, "reason", None) or "disabled by operator")[:240]
+    stamp = _iso(rt.now())
+    raw["disabledAt"] = stamp
+    raw["disabledReason"] = reason
+    ring_module.validate_policy(raw)
+    ring_module.write_state(ring_path, raw)
+    st = ring_module.RingState(folder)
+    st.update(lambda s: (setattr(s, "disabled_at", stamp), setattr(s, "disabled_reason", reason)))
+    say(rt, f"Disabled unattended ring execution for {name!r} ({reason}); custody and sign-in kept.")
+    return 0
+
+
+def cmd_enable(args, rt):
+    """Re-enable unattended ring execution after verifying policy, folder, and capability contract."""
+    name = resolve_name(rt, getattr(args, "name", None))
+    manifest = load_manifest(rt, name)
+    if not manifest:
+        raise ConnectorError(f"connector {name!r} is not installed.")
+    folder = state_dir(rt, name)
+    ring_path = folder / ring_module.RING_FILE
+    existing = collector_module._read_json(ring_path)
+    if not isinstance(existing, dict):
+        raise ConnectorError(f"ring policy {ring_path} is missing; run `connector configure` first.")
+    raw = dict(existing)
+    harness = manifest.get("harness") or ""
+    contract = adapters_module.resolve_provider_contract(harness, custom_adapters=raw.get("customAdapters"))
+    kinds = dict(raw.get("kinds") or ring_module.DEFAULT_KINDS)
+    if contract["unattendedStart"] != "qualified":
+        running_kinds = [k for k in ("implement", "verify", "armable", "orchestrate") if kinds.get(k) == "run"]
+        if running_kinds:
+            if not getattr(args, "allow_notify_only", False):
+                code = "ADAPTER_MANUAL_ONLY" if contract["manualOpen"] else "ADAPTER_UNSUPPORTED"
+                raise ConnectorError(f"{code}: provider {harness!r} cannot run unattended ({contract['launchNotes']})")
+            for k in running_kinds:
+                kinds[k] = "notify"
+            raw["kinds"] = kinds
+    raw["enabled"] = True
+    raw.pop("disabledAt", None)
+    raw.pop("disabledReason", None)
+    ring_module.validate_policy(raw)
+    ring_module.write_state(ring_path, raw)
+    st = ring_module.RingState(folder)
+    st.update(lambda s: (setattr(s, "disabled_at", None), setattr(s, "disabled_reason", None)))
+    say(rt, f"Enabled ring policy for {name!r}.")
+    return 0
+
+
+def cmd_rollback(args, rt):
+    """Atomically roll back a board's client bundle to its previous verified digest."""
+    conn_name, manifest, board_id, _board_dir, board_record = _resolve_update_target(args, rt)
+    cur_ver = board_record.get("installedVersion") or "unknown"
+    prev_ver = board_record.get("previousVersion") or "unknown"
+    prev_dig = board_record.get("previousSourceDigest")
+    if not prev_dig:
+        raise LayoutError("ROLLBACK_UNAVAILABLE: no previous verified bundle digest recorded for rollback.")
+    if not getattr(args, "yes", False):
+        if not _ask_machine_yes(rt, f"Roll back client {cur_ver} -> {prev_ver} ({prev_dig[:12]})? [yes/no]: "):
+            raise UpdateVerificationError("ROLLBACK_DECLINED", "Rollback canceled at the machine; nothing was changed.")
+    res = layout_module.rollback_board_bundle(
+        rt.client_root(),
+        board_id,
+        platform_name=rt.platform,
+        link_fn=rt.link_dir,
+        path_fn=rt.update_user_path,
+        now_iso=_iso(rt.now()),
+    )
+    if manifest and conn_name:
+        manifest["clientVersion"] = res["installedVersion"]
+        if isinstance(manifest.get("bundleLayout"), dict):
+            manifest["bundleLayout"]["sourceDigest"] = res["sourceDigest"]
+            manifest["bundleLayout"]["runtimeDigest"] = res["runtimeDigest"]
+        save_manifest(rt, manifest)
+    say(rt, f"Rolled back connector client on {res['board']} to {res['installedVersion']} ({res['sourceDigest'][:12]}).")
+    return 0
+
+
+def cmd_trust_check(args, rt):
+    """Review served-set and publisher/instance distribution trust before installing or updating."""
+    board_arg = getattr(args, "board", None)
+    name_arg = getattr(args, "name", None)
+    trust_root = getattr(args, "trust_root", None) or "publisher"
+    installed_version = None
+    last_seq = 0
+    instance_key = None
+    if board_arg and not name_arg:
+        board_url = validate_board(board_arg)
+    else:
+        conn_name, manifest, _bid, _bdir, board_record = _resolve_update_target(args, rt)
+        board_url = validate_board(board_record["board"])
+        trust_root = getattr(args, "trust_root", None) or board_record.get("trustRoot") or "publisher"
+        installed_version = board_record.get("installedVersion") or (manifest.get("clientVersion") if manifest else None)
+        last_seq = int(board_record.get("lastServedSetSequence") or 0)
+        if board_record.get("instancePublicKey"):
+            instance_key = signing_module.parse_ed25519_public_key(board_record["instancePublicKey"])
+
+    pub_override = getattr(rt, "publisher_key_path", None)
+    pub_key = None
+    pub_err = None
+    try:
+        pub_key = signing_module.load_bundled_publisher_public_key(rt.script, override_path=pub_override)
+    except SigningError as error:
+        pub_err = error.code
+    plat_key = getattr(args, "platform", None) or update_module.platform_key_for_identity(
+        rt.platform, getattr(rt, "machine", None)
+    )
+    report = update_module.review_distribution_trust(
+        board_url=board_url,
+        platform_key=plat_key,
+        trust_root=trust_root,
+        instance_public_key=instance_key,
+        publisher_public_key=pub_key,
+        publisher_key_error=pub_err,
+        installed_version=installed_version,
+        last_sequence=last_seq,
+        opener=rt.opener_for(board_url),
+        now_utc=rt.now(),
+    )
+    if getattr(args, "json", False):
+        say(rt, json.dumps(report, indent=2))
+    else:
+        status_label = "TRUSTED" if report["trusted"] else f"UNTRUSTED ({', '.join(report['issues'])})"
+        say(rt, f"distribution trust  {board_url} ({plat_key}): {status_label}")
+        say(rt, f"publisher key       {'configured' if report['publisherKeyConfigured'] else 'unconfigured'}")
+        if report.get("servedVersion"):
+            say(rt, f"served version      {report['servedVersion']} (signer={report.get('signerKind')})")
+    return 0 if report["trusted"] else EXIT_FAILED
+
+
+def cmd_sync_descriptor(args, rt):
+    """Discover live harness models (`agy models`, etc.) and publish to the Service Capability Descriptor."""
+    name = resolve_name(rt, getattr(args, "name", None))
+    manifest = load_manifest(rt, name)
+    if not manifest:
+        raise ConnectorError(f"connector {name!r} is not installed.")
+    token = load_custody_token(rt, name, manifest)
+    try:
+        policy = ring_module.load_policy(state_dir(rt, name))
+    except ring_module.RingError:
+        policy = None
+    res = setup_module.publish_connector_descriptor(
+        rt, name, manifest, token,
+        board_json_fn=board_json, policy=policy, runner=ring_module.run_bounded,
+    )
+    if getattr(args, "json", False):
+        say(rt, json.dumps(res, indent=2))
+    elif res.get("published"):
+        say(rt, f"Published live capability descriptor v{res.get('version')} for {name!r} ({len(res['models'])} models).")
+    elif res.get("unchanged"):
+        say(rt, f"Capability descriptor for {name!r} is already up to date ({len(res['models'])} models).")
+    else:
+        say(rt, f"Descriptor sync for {name!r} did not publish ({res.get('reason')}, status={res.get('status')}).")
+    return 0 if res.get("ok") else EXIT_FAILED
+
+
 VERBS = {"install": cmd_install, "configure": cmd_configure, "session-hook": cmd_session_hook,
-         "check": cmd_check, "status": cmd_status, "update": cmd_update,
+         "sync-descriptor": cmd_sync_descriptor,
+         "check": cmd_check, "status": cmd_status, "doctor": cmd_doctor, "update": cmd_update, "rollback": cmd_rollback,
+         "trust-check": cmd_trust_check, "matrix": cmd_matrix, "enable": cmd_enable, "disable": cmd_disable,
          "uninstall": cmd_uninstall, "mcp": cmd_mcp, "run": cmd_run, "collect": cmd_collect,
          "telemetry": cmd_telemetry, "statusline": cmd_statusline, "default": cmd_default}
 
@@ -2931,6 +3748,10 @@ def register(sub):
                          help="Configure wake receiver mode (default: receive and notify; never switches unattended runs on)")
     install.add_argument("--no-device-name", action="store_true",
                          help="Do not share the local OS hostname with the board when pairing")
+    install.add_argument("--workdir", action="append", default=None,
+                         help="Approved working directory for ring.json (repeatable; enables validated ring.json)")
+    install.add_argument("--install-harness", action="store_true",
+                         help="Detect and install the harness CLI (agy/claude/codex/hermes) if missing")
     cfg = verbs.add_parser("configure", help="Regenerate reporting and wake settings from board descriptor/policy")
     cfg.add_argument("--name", help="Connector name (default: the only one installed)")
     cfg.add_argument("--reporting", choices=("on", "off"), default=None,
@@ -2938,13 +3759,44 @@ def register(sub):
     cfg.add_argument("--wake", choices=("notify", "off", "keep"), default="keep",
                      help="Update wake receiver mode without switching unattended runs on")
     cfg.add_argument("--yes", action="store_true", help="Confirm widening non-interactively")
-    verbs.add_parser("session-hook", help="Print Claude Code SessionStart JSON (called by user hook)")
+    sh = verbs.add_parser("session-hook", help="Print Claude Code SessionStart JSON (called by user hook)")
+    sh.add_argument("--name", help="Connector name (default: single installed connector)")
+    sh.add_argument("--board", help="Active board origin URL")
     upd = verbs.add_parser("update", help="Download, verify (§6.2), and replace the installed client bundle")
     upd.add_argument("--name", help="Connector name to update")
     upd.add_argument("--board", help="Board alias, boardId, or origin URL")
     upd.add_argument("--platform", help="Override target platform key (e.g. windows-x64)")
     upd.add_argument("--yes", action="store_true", help="Confirm update installation non-interactively")
     upd.add_argument("--confirm-downgrade", action="store_true", help="Second yes required for admin-pinned downgrade")
+    rb = verbs.add_parser("rollback", help="Roll back an updated client bundle to its previous verified version")
+    rb.add_argument("--name", help="Connector name")
+    rb.add_argument("--board", help="Board alias, boardId, or origin URL")
+    rb.add_argument("--yes", action="store_true", help="Confirm rollback non-interactively")
+    tc = verbs.add_parser("trust-check", help="Review distribution served-set and publisher trust before install")
+    tc.add_argument("--name", help="Connector name")
+    tc.add_argument("--board", help="Board origin URL")
+    tc.add_argument("--platform", help="Target platform key (e.g. windows-x64)")
+    tc.add_argument("--trust-root", choices=layout_module.TRUST_ROOTS, help="Trust root mode (publisher or instance)")
+    tc.add_argument("--json", action="store_true", help="Print JSON trust report")
+    mx = verbs.add_parser("matrix", help="Show the verified provider capability contract and launch matrix")
+    mx.add_argument("--name", help="Include live readiness checks for an installed connector")
+    mx.add_argument("--json", action="store_true", help="Print JSON capability matrix")
+    doc = verbs.add_parser("doctor", help="Diagnose connector custody, config, collector, ring, Hermes, and Antigravity readiness")
+    doc.add_argument("--name", help="Connector name (default: all installed connectors)")
+    doc.add_argument("--json", action="store_true", help="Print JSON diagnostic report")
+    doc.add_argument("--fix", action="store_true", help="Automate harness CLI detect/install, MCP config repair, and valid ring.json generation")
+    doc.add_argument("--install-harness", action="store_true", help="Install missing harness CLI (agy/claude/codex/hermes)")
+    doc.add_argument("--workdir", action="append", default=None, help="Approved working directory for generated ring.json")
+    doc.add_argument("--enable-runs", action="store_true", help="Enable unattended implement/verify runs in generated ring.json")
+    sd = verbs.add_parser("sync-descriptor", help="Discover live harness models and publish Service Capability Descriptor")
+    sd.add_argument("--name", help="Connector name (default: the only one installed)")
+    sd.add_argument("--json", action="store_true", help="Print JSON sync result")
+    en = verbs.add_parser("enable", help="Enable ring policy after verifying contract and working folders")
+    en.add_argument("--name", help="Connector name (default: the only one installed)")
+    en.add_argument("--allow-notify-only", action="store_true", help="Downgrade unattended kinds to notify for manual/unsupported providers")
+    dis = verbs.add_parser("disable", help="Disable unattended ring execution while preserving custody")
+    dis.add_argument("--name", help="Connector name (default: the only one installed)")
+    dis.add_argument("--reason", help="Operator reason recorded in ring state")
     default_p = verbs.add_parser("default", help="Switch the plain `relayhall` launcher to a chosen board")
     default_p.add_argument("board", nargs="?", help="Board alias, boardId, or origin URL")
     default_p.add_argument("--list", dest="list_boards", action="store_true", help="List installed boards")
@@ -2993,7 +3845,10 @@ def run(args, global_token=None, rt=None):
     try:
         # install validates its arguments first, then refuses the same way. A run's proxy (`mcp --run`) reads
         # only its run folder, never the connector's custody; `statusline` caches only rate_limits locally.
-        if verb not in ("install", "statusline", "session-hook") and not (verb == "mcp" and getattr(args, "run", None)):
+        if (verb not in ("install", "statusline", "session-hook")
+                and not (verb == "mcp" and getattr(args, "run", None))
+                and not (verb == "matrix" and not getattr(args, "name", None))
+                and not (verb == "trust-check" and getattr(args, "board", None) and not getattr(args, "name", None))):
             rt.custody()  # macOS and Linux: the Windows-only sentence, before any local state is read
         return VERBS[verb](args, rt)
     except relay_module.TelemetryUnsupported as error:

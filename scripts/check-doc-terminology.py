@@ -93,7 +93,9 @@ PROSE_PATTERNS = (
     # D-11/G5 (A15): 'owner' stays ratified as the deployment's human
     # authority; only the task-holder collocations are retired.
     (re.compile(r"\btask\s+owners?\b|\bowners?\s+of\s+(?:a|the)\s+task\b|\bowning\s+agent\b", re.IGNORECASE),
-     "a Task's holder is the 'Assignee' (D-11); 'owner' means the deployment's human authority"),
+     "a Task's holder is the 'Worker' (D-11); 'owner' means the deployment's human authority"),
+    (re.compile(r"\btask\s+assignees?\b|\bintended\s+assignees?\b|\bassignees?\s+of\s+(?:a|the)\s+task\b", re.IGNORECASE),
+     "the user-facing Task holder role is 'Worker'; keep historical wire identifiers inside code spans"),
     # D-12/A11.3 (A15, tightened by d0378b78): 'blocked' is retired as a
     # STATE word. The rule fires only in state position: beside a RATIFIED
     # lifecycle token (the pre-D12 pseudo-states 'planned'/'active' were

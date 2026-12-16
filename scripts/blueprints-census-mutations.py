@@ -5,11 +5,11 @@ Only the census test imports execute (fs/path/TypeScript). Production sources ar
 parsed as text; no production module, database, migration, browser or Git runs.
 """
 import argparse,datetime,hashlib,json,os,pathlib,shutil,subprocess,sys
-p=argparse.ArgumentParser();p.add_argument('--root',type=pathlib.Path,required=True);p.add_argument('--output',type=pathlib.Path,required=True);p.add_argument('--control',action='append');args=p.parse_args()
-root=args.root.resolve();out=args.output.resolve()
+p=argparse.ArgumentParser();p.add_argument('--root',type=pathlib.Path);p.add_argument('--output',type=pathlib.Path);p.add_argument('--control',action='append');p.add_argument('--describe',action='store_true');args=p.parse_args()
+if not args.describe and (not args.root or not args.output):
+ p.error('--root and --output are required unless --describe is set')
+root=(args.root or pathlib.Path(__file__).resolve().parents[1]).resolve()
 assert root.is_dir() and (root/'backend/src/services/BlueprintInstantiationService.ts').is_file()
-assert root!=out and root not in out.parents and out not in root.parents,'Output must be outside the live tree'
-out.mkdir(parents=True,exist_ok=False);tree=out/'source-copy';tree.mkdir()
 digest=lambda data:hashlib.sha256(data).hexdigest()
 copied={};receipts=[]
 inst='backend/src/services/BlueprintInstantiationService.ts'
@@ -22,6 +22,16 @@ cases=[
  ('d16-second-builder',inst,'const plan = await buildBlueprintPlan(version.document, input.parameterValues, this.registry.bodyConfiguration,',"const plan = await (async (..._args: Parameters<typeof buildBlueprintPlan>) => ({target:{mode:'new-project' as const},project:null,phases:[],tasks:[],reports:[],dependencies:[],references:[],authority:[],humanGates:[],counts:{},parameterValues:{},refusals:[]}))(version.document, input.parameterValues, this.registry.bodyConfiguration,",'D16 each entry point uses exactly the shared plan builder'),
 ]
 known={c[0] for c in cases};assert not args.control or set(args.control)<=known,'Unknown control'
+for name,relative,needle,_replacement,_selector in cases:
+ if args.control and name not in args.control:continue
+ target_file=root/relative;assert target_file.is_file(),(name,'target file missing')
+ if needle:assert target_file.read_text().count(needle)==1,(name,'mutation anchor must be unique')
+if args.describe:
+ print(json.dumps([{'control':name,'file':relative,'selector':selector} for name,relative,_needle,_replacement,selector in cases if not args.control or name in args.control],indent=2))
+ sys.exit(0)
+out=args.output.resolve()
+assert root!=out and root not in out.parents and out not in root.parents,'Output must be outside the live tree'
+out.mkdir(parents=True,exist_ok=False);tree=out/'source-copy';tree.mkdir()
 def copy(relative):
  source=root/relative;data=source.read_bytes();target=tree/relative;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(data);copied[str(relative)]=digest(data)
 def invoke(label,selector=None):

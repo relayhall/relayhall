@@ -1,5 +1,6 @@
 import React, { useId, useMemo, useState } from 'react';
 import { Search, X } from 'lucide-react';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import type {
   StatsSubjectsResponse,
   TelemetryStats,
@@ -235,57 +236,45 @@ export const StatsSubjectBar: React.FC<StatsSubjectBarProps> = ({
           <label htmlFor={`${baseId}-connector`} className="stats-filter-label">
             Connector
           </label>
-          <select
+          <SearchableSelect
             id={`${baseId}-connector`}
-            className="stats-filter-select"
             value={connector ?? ''}
-            onChange={(e) => onConnectorChange(e.target.value || null)}
-          >
-            <option value="">All connectors</option>
-            {connectorOptions.map(([id, label]) => (
-              <option key={id} value={id}>
-                {label}
-              </option>
-            ))}
-          </select>
+            onChange={(next) => onConnectorChange(next || null)}
+            options={[
+              { value: '', label: 'All connectors' },
+              ...connectorOptions.map(([id, label]) => ({ value: id, label })),
+            ]}
+          />
         </div>
 
         <div className="stats-select-field">
           <label htmlFor={`${baseId}-model`} className="stats-filter-label">
             Model
           </label>
-          <select
+          <SearchableSelect
             id={`${baseId}-model`}
-            className="stats-filter-select"
             value={model ?? ''}
-            onChange={(e) => onModelChange(e.target.value || null)}
-          >
-            <option value="">All models</option>
-            {modelOptions.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
-          </select>
+            onChange={(next) => onModelChange(next || null)}
+            options={[
+              { value: '', label: 'All models' },
+              ...modelOptions.map((name) => ({ value: name, label: name })),
+            ]}
+          />
         </div>
 
         <div className="stats-select-field">
           <label htmlFor={`${baseId}-harness`} className="stats-filter-label">
             Harness
           </label>
-          <select
+          <SearchableSelect
             id={`${baseId}-harness`}
-            className="stats-filter-select"
             value={harness ?? ''}
-            onChange={(e) => onHarnessChange(e.target.value || null)}
-          >
-            <option value="">All harnesses</option>
-            {harnessOptions.map((h) => (
-              <option key={h} value={h}>
-                {h}
-              </option>
-            ))}
-          </select>
+            onChange={(next) => onHarnessChange(next || null)}
+            options={[
+              { value: '', label: 'All harnesses' },
+              ...harnessOptions.map((name) => ({ value: name, label: name })),
+            ]}
+          />
         </div>
 
         {hasAnyFilter && (

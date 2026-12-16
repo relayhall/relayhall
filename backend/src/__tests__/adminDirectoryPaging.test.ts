@@ -58,7 +58,10 @@ describe('parsePrincipalPageQuery search/status/sort extensions', () => {
     [{ q: 'x'.repeat(PRINCIPAL_QUERY_MAX_LENGTH + 1) }, 'q'],
     [{ status: 'paused' }, 'status'],
     [{ status: ['active'] }, 'status'],
-    [{ sort: 'role' }, 'sort'],
+    [{ sort: 'unknown' }, 'sort'],
+    [{ sortBy: 'unknown' }, 'sortBy'],
+    [{ sort: 'role', sortBy: 'harness' }, 'sortBy'],
+    [{ sortDir: 'sideways' }, 'sortDir'],
     [{ sort: ['handle'] }, 'sort'],
     [{ limit: String(PRINCIPAL_PAGE_MAX_LIMIT + 1) }, 'limit'],
   ])('refuses invalid principal query %j naming field %s', (query, field) => {
@@ -131,6 +134,7 @@ describe('SQL visibility & wildcard-escaping invariants in pagePrincipals & page
       limit: 50,
       offset: 0,
       sort: 'handle',
+      sortDir: 'asc',
       returned: 1,
       total: 1,
       hasMore: false,
@@ -341,8 +345,9 @@ describe('active-first ordering and cross-sort keyset cursors in PrincipalServic
       cursor: { s: 'last-seen', af: 1, t: 0, ts: '2026-12-03T11:00:00.000001Z', h: 'admin', i: '55555555-5555-4555-8555-555555555555' },
     });
     const [selectSql, selectParams] = mockQuery.mock.calls[0];
-    expect(selectSql).toContain("to_char(last_seen_at AT TIME ZONE 'UTC'");
-    expect(selectSql).toContain("last_seen_at IS NULL OR last_seen_at < $");
+    expect(selectSql).toContain("to_char(effective_last_seen_at AT TIME ZONE 'UTC'");
+    expect(selectSql).toContain("effective_last_seen_at IS NULL OR effective_last_seen_at < $");
+    expect(selectSql).toContain('auth_sessions s WHERE s.principal_id = principals.id');
     expect(selectParams).toContain('2026-12-03T11:00:00.000001Z');
     expect(decodePrincipalCursor(page.pagination.nextCursor!)).toEqual({
       s: 'last-seen',
@@ -352,5 +357,75 @@ describe('active-first ordering and cross-sort keyset cursors in PrincipalServic
       h: 'walter',
       i: id,
     });
+  });
+
+  test('supports sortBy, sortDir, and cursors for role, harness, status, and last-seen asc', async () => {
+    const parsed = parsePrincipalPageQuery({ sortBy: 'role', sortDir: 'desc', limit: '10' });
+    expect(parsed).toEqual({ ok: true, page: { limit: 10, offset: 0, sort: 'role', sortDir: 'desc' } });
+
+    const roleCursor = encodePrincipalCursor({
+      s: 'role',
+      d: 'desc',
+      af: 1,
+      t: 0,
+      v: 'member',
+      h: 'alice',
+      i: '11111111-1111-4111-8111-111111111111',
+    });
+    expect(parsePrincipalPageQuery({ sort: 'role', sortDir: 'asc', cursor: roleCursor }).ok).toBe(false);
+    expect(parsePrincipalPageQuery({ sortBy: 'role', sortDir: 'desc', cursor: roleCursor }).ok).toBe(true);
+
+    const idA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const idB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    mockQuery
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: idA,
+            kind: 'human',
+            handle: 'alice',
+            display_name: 'Alice',
+            status: 'active',
+            role: 'admin',
+            harness: 'Claude',
+            metadata: {},
+            last_seen_at: null,
+            effective_last_seen_at: '2026-12-04T09:00:00Z',
+          },
+          {
+            id: idB,
+            kind: 'human',
+            handle: 'bob',
+            display_name: 'Bob',
+            status: 'active',
+            role: null,
+            harness: null,
+            metadata: {},
+            last_seen_at: null,
+            effective_last_seen_at: null,
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [{ total: 2, before: 0 }] });
+
+    const harnessPage = await principalService.pagePrincipals(false, 'human', {
+      limit: 1,
+      offset: 0,
+      sort: 'harness',
+      sortDir: 'desc',
+    });
+    expect(harnessPage.principals[0].lastSeenAt).toBe('2026-12-04T09:00:00.000Z');
+    expect(harnessPage.pagination.sortDir).toBe('desc');
+    expect(decodePrincipalCursor(harnessPage.pagination.nextCursor!)).toEqual({
+      s: 'harness',
+      d: 'desc',
+      af: 1,
+      t: 0,
+      v: 'claude',
+      h: 'alice',
+      i: idA,
+    });
+    const [harnessSql] = mockQuery.mock.calls[0];
+    expect(harnessSql).toContain("NULLIF(LOWER(TRIM(harness)), '') DESC NULLS LAST");
   });
 });

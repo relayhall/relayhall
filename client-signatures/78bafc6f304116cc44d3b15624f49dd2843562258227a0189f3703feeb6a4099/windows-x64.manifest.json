@@ -1,0 +1,230 @@
+{
+  "appLayer": {
+    "filename": "relayhall-connector.pyz",
+    "sha256": "514608970a17a5991ab3c50488547d351bdbd1d10903e76864a0ed2ef3bdb414",
+    "size": 522605
+  },
+  "architecture": "x64",
+  "builderSha256": "9cc69572508a74e6b57324f44488542737d60e357b5e3fc1fcda18d973f9a98c",
+  "commit": "843d54b965e784df039bab3ece4029f4bfde5cf1",
+  "files": [
+    {
+      "path": "NOTICE.runtime.txt",
+      "sha256": "8bccf3ce6d874cf30abbb04a0058525e14edb85ddd6c67264ed71f7935d178b5",
+      "size": 871
+    },
+    {
+      "path": "relayhall-connector.pyz",
+      "sha256": "514608970a17a5991ab3c50488547d351bdbd1d10903e76864a0ed2ef3bdb414",
+      "size": 522605
+    },
+    {
+      "path": "relayhall-icon.ico",
+      "sha256": "9ebb42b20f8be80a5a8323ef656a8233feca1aef566dea76b38905e202a0b5ff",
+      "size": 2836
+    },
+    {
+      "path": "relayhall-icon.png",
+      "sha256": "a2707d626492681264d8e7b1e003eec079f6ba11a6b5484990d7d798c4bc69c4",
+      "size": 3789
+    },
+    {
+      "path": "relayhall.cmd",
+      "sha256": "0e1a59e27d0b3fcb3d9894937b66f88602be197992138ddca8f1757bfded4456",
+      "size": 73
+    },
+    {
+      "path": "runtime/LICENSE.txt",
+      "sha256": "62bec384df47b0328307db41455ff6ea2559e5546b394ac69148561b21703120",
+      "size": 33861
+    },
+    {
+      "path": "runtime/_asyncio.pyd",
+      "sha256": "53b36f719ee1905e56003a5d8af169fe05917787af66d00c86ceaf996a7d5caf",
+      "size": 73048
+    },
+    {
+      "path": "runtime/_bz2.pyd",
+      "sha256": "df21ec68d062eb375dba4ea8332aa859d0d4b91f9eddc45e1cebfd54742044e2",
+      "size": 86872
+    },
+    {
+      "path": "runtime/_ctypes.pyd",
+      "sha256": "c95add0b1a541b723c9090c23abeadb8f642b31bb33f2e1ae005fbb8a331ef73",
+      "size": 134488
+    },
+    {
+      "path": "runtime/_decimal.pyd",
+      "sha256": "e80e2c4533958c717f40238155bd9f4101df23f832e1dddb8be4e83f7ad3355a",
+      "size": 286040
+    },
+    {
+      "path": "runtime/_elementtree.pyd",
+      "sha256": "739dcb145cb775608f16fc4f99cf923329b2108ea5ff2a5094baaf5fa7be64c9",
+      "size": 136536
+    },
+    {
+      "path": "runtime/_hashlib.pyd",
+      "sha256": "8770291fed8af2ea8e9fd2ed695e8c56f8e26848c91d320d1a22ddf404d02116",
+      "size": 69464
+    },
+    {
+      "path": "runtime/_lzma.pyd",
+      "sha256": "1ddce9934889905b482f8587656f28ae1988365a55ae86ca4438873fd0184340",
+      "size": 159576
+    },
+    {
+      "path": "runtime/_multiprocessing.pyd",
+      "sha256": "f812b488ea8ae37c7da58f3068a1d08b1c66f9a7858610652bc4329843e0b876",
+      "size": 38232
+    },
+    {
+      "path": "runtime/_overlapped.pyd",
+      "sha256": "3555e7a0250f379e12a7be5c736477246e411d58cea35be51226956038ad72a6",
+      "size": 57688
+    },
+    {
+      "path": "runtime/_queue.pyd",
+      "sha256": "0d316914b426e71bbd263b78fe23622ac1c8e6f86bae42ef6ffbb609e6257e3a",
+      "size": 35160
+    },
+    {
+      "path": "runtime/_socket.pyd",
+      "sha256": "a69f3a7e281009c86868dd56c2e933ca2634a3979fdc2a4ca751ee4ef5e6ece7",
+      "size": 86360
+    },
+    {
+      "path": "runtime/_sqlite3.pyd",
+      "sha256": "0c71b7c8fcdd0d9b32b68b4b133380d3d57b5866056df7fe2bc2dde2d552cdd2",
+      "size": 130904
+    },
+    {
+      "path": "runtime/_ssl.pyd",
+      "sha256": "eb860d3a4ad45e3d7975c5fdc3994798ee9b7ab685fa920c2656878b7dcd3029",
+      "size": 182104
+    },
+    {
+      "path": "runtime/_uuid.pyd",
+      "sha256": "118d5c36b649da58313ea5b0617dac96d2e35fc08739efa919547e189fb4d65c",
+      "size": 27992
+    },
+    {
+      "path": "runtime/_wmi.pyd",
+      "sha256": "1800304e19246edfdb56a14ffabc129b6b5b73e25dbedd2302e75a9eb4d78352",
+      "size": 39768
+    },
+    {
+      "path": "runtime/_zoneinfo.pyd",
+      "sha256": "971fecaef31b529c71e572f626778ffa3d75c171edeeb0c8952a2a8b774ae2dc",
+      "size": 50520
+    },
+    {
+      "path": "runtime/libcrypto-3.dll",
+      "sha256": "e03dd02fdcfb791981c9962827cfcf495f2a47a514c1526efb57f847a9df514a",
+      "size": 5229424
+    },
+    {
+      "path": "runtime/libffi-8.dll",
+      "sha256": "eff52743773eb550fcc6ce3efc37c85724502233b6b002a35496d828bd7b280a",
+      "size": 39696
+    },
+    {
+      "path": "runtime/libssl-3.dll",
+      "sha256": "1e4bc0638682bfcbb36f4465d6a2e9944d917a60f05ecc8ddf9e96847e05e13f",
+      "size": 794992
+    },
+    {
+      "path": "runtime/pyexpat.pyd",
+      "sha256": "c00c4177b57a4e519fdb0e14381ec03f1ef4d627ee10280382e8e06030c61958",
+      "size": 217944
+    },
+    {
+      "path": "runtime/python.cat",
+      "sha256": "8e0984c3b70f592c7de1a7bd432e6b240c994244a2c6bade4028859c09598205",
+      "size": 574021
+    },
+    {
+      "path": "runtime/python.exe",
+      "sha256": "a2a4eff8d0b0c845284c607d50a3b5b966ac5a3121736a2e38e165bd6644d9fe",
+      "size": 105816
+    },
+    {
+      "path": "runtime/python3.dll",
+      "sha256": "ca9313dce359c129edc385af4d0c2322e6b3fdad4969d5c2fbc36e0886da58bf",
+      "size": 72536
+    },
+    {
+      "path": "runtime/python313._pth",
+      "sha256": "fdfd6b7b1b71a2f702d5cab53dd18857592dc3f1606da750fdd3d14cbbb65f5d",
+      "size": 75
+    },
+    {
+      "path": "runtime/python313.dll",
+      "sha256": "265a27242ee97f81eeac6a556fd7de56baff2222f2334386d8f948e359a649d8",
+      "size": 6117208
+    },
+    {
+      "path": "runtime/python313.zip",
+      "sha256": "a2a62d45f06fd4d275819385a83e7e51ebd80631858bd5292d509b94819137fc",
+      "size": 3343592
+    },
+    {
+      "path": "runtime/pythonw.exe",
+      "sha256": "ed4d992783c84334069efc57ae62c972bd1c3afd9b1413269fdd29b4d8a4d88b",
+      "size": 104280
+    },
+    {
+      "path": "runtime/select.pyd",
+      "sha256": "7d061afc87ba79f90878af39a1ebc7b4cf238d52e5bbe16ff7e176cbba266ec0",
+      "size": 33112
+    },
+    {
+      "path": "runtime/sqlite3.dll",
+      "sha256": "596991399257e1f12bba9169b6e78c29d6327a82ad92f757ee7ba7f323f65469",
+      "size": 1584984
+    },
+    {
+      "path": "runtime/unicodedata.pyd",
+      "sha256": "85ec764b02ad20bd168779f4716841d8291d3be0d3a243dcfb05abe684a517dd",
+      "size": 712024
+    },
+    {
+      "path": "runtime/vcruntime140.dll",
+      "sha256": "052ad6a20d375957e82aa6a3c441ea548d89be0981516ca7eb306e063d5027f4",
+      "size": 120400
+    },
+    {
+      "path": "runtime/vcruntime140_1.dll",
+      "sha256": "6a99bc0128e0c7d6cbbf615fcc26909565e17d4ca3451b97f8987f9c6acbc6c8",
+      "size": 49776
+    },
+    {
+      "path": "runtime/winsound.pyd",
+      "sha256": "19f4c04717d5ab47de5bcce2e067991ce3224c3c82073abe684695cc8e800648",
+      "size": 32088
+    }
+  ],
+  "launcher": {
+    "filename": "relayhall.cmd",
+    "sha256": "0e1a59e27d0b3fcb3d9894937b66f88602be197992138ddca8f1757bfded4456",
+    "size": 73
+  },
+  "platform": "windows",
+  "protocolVersions": {
+    "clientState": "1",
+    "mcp": "2025-03-26",
+    "telemetry": "rh.ai.telemetry/1.2",
+    "wake": "1"
+  },
+  "runtime": {
+    "archiveFilename": "python-3.13.12-embed-amd64.zip",
+    "archiveSha256": "76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0",
+    "name": "cpython-embed-windows-x64",
+    "prunedEntriesRemoved": 28,
+    "prunedStdlibSha256": "a2a62d45f06fd4d275819385a83e7e51ebd80631858bd5292d509b94819137fc",
+    "version": "3.13.12"
+  },
+  "schemaVersion": "rh.connector-bundle-manifest/1",
+  "sourceDigest": "78bafc6f304116cc44d3b15624f49dd2843562258227a0189f3703feeb6a4099",
+  "version": "1.0.0-beta.285"
+}

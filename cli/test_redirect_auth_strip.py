@@ -4,6 +4,8 @@ import importlib.util
 import json
 import threading
 import urllib.request
+
+import pytest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -180,11 +182,11 @@ def test_same_origin_redirect_preserves_credentials_and_cross_port_strips_them(m
         assert seen[-1]["cookie"] is None
         assert seen[-1]["x_custom"] == "s"
 
-        b_status, _, _ = relayhall_telemetry_backfill.post_backfill_batch(
-            origin_url, "backfill-secret", b"{}\n"
-        )
-        assert b_status == 200
-        assert seen[-1]["authorization"] is None
+        before_backfill = len(seen)
+        backfill = relayhall_telemetry_backfill.BackfillDestination(origin_url, "backfill-secret")
+        with pytest.raises(relayhall_telemetry_backfill.BackfillError, match="HTTP 302"):
+            backfill.post(b"{}\n")
+        assert len(seen) == before_backfill
 
         # 5. Direct safe_urlopen check with Authorization passed in unredirected_hdrs too.
         req = urllib.request.Request(f"{origin_url}/cross-port", method="GET")

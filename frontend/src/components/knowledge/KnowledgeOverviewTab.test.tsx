@@ -449,11 +449,16 @@ describe('KnowledgeOverviewTab', () => {
       expect.stringMatching(/windowDays=30.*granularity=day|granularity=day.*windowDays=30/),
     ));
 
-    // Clicking Orphan notes KPI tile opens Orphan Notes dialog
-    fireEvent.click(screen.getByRole('button', { name: /Orphan notes: 47/i }));
+    // Clicking Unlinked items KPI tile opens Unlinked items dialog (never using type=orphan)
+    fireEvent.click(screen.getByRole('button', { name: /Unlinked items: 47/i }));
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('Orphan notes (47)')).toBeInTheDocument();
+    expect(within(dialog).getByText('Unlinked items (47 estate)')).toBeInTheDocument();
     expect(await within(dialog).findByText('Unlinked Architecture Note')).toBeInTheDocument();
+    const notesCalls = vi.mocked(authenticatedFetch).mock.calls
+      .map((c) => String(c[0]))
+      .filter((u) => u.includes('/knowledge-notes'));
+    expect(notesCalls.some((u) => u.includes('connectivity=unlinked'))).toBe(true);
+    expect(notesCalls.some((u) => u.includes('type=orphan'))).toBe(false);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Browse notes' }));
     expect(onOpenBrowseNotes).toHaveBeenCalledWith(RELAYBRAIN.id);
 
@@ -812,5 +817,183 @@ describe('KnowledgeOverviewTab — E1549 Slice 2 All sources & RelayHall Board',
     expect(screen.queryByText('idx_reports_title_trgm')).toBeNull();
     expect(screen.queryByText(/Estate active/)).toBeNull();
     expect(screen.getByText(/Live SQL search covers 11 readable objects/)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Board-to-RelayBrain publication' })).toBeInTheDocument();
+    expect(screen.getByText('Off')).toBeInTheDocument();
+  });
+});
+
+describe('Task 72ed3810 — Unlinked items predicate, scope pairing, pagination & pipeline separation', () => {
+  test('pairs reader-scoped count with paginated mixed note/doc list on Estate overview, separates estate aggregate, and filters by project', async () => {
+    const estatePayload = {
+      success: true,
+      schemaVersion: 'rh.knowledge-source.content-statistics/1',
+      sourceId: RELAYBRAIN.id,
+      sourceName: RELAYBRAIN.name,
+      audience: 'estate',
+      supported: true,
+      broker: { reachable: false, asOf: null },
+      native: {
+        available: true,
+        asOf: '2026-12-12T23:14:51Z',
+        notes: {
+          total: 11660,
+          mocs: 140,
+          documents: 5,
+          links: 15345,
+          orphans: 1233,
+          compartments: 102,
+          byNoteType: { note: 11520, moc: 140, document: 5 },
+        },
+        vectors: { available: true, activeGeneration: 'gen-1', modelId: 'bge-m3', dimensions: 1024, indexedItems: 11659, chunks: 48000, projections: 11659, metric: 'cosine', coverageRatio: 0.9993 },
+        storage: { casObjects: 11665, casBytes: 120000000 },
+        graphPredicateVersion: 'v3',
+        growth: {
+          granularity: 'day',
+          windowDays: 30,
+          priorBaselineTotal: 511,
+          buckets: [
+            { bucketDate: '2026-12-07', newNotes: 11150, newDocuments: 4, newTotal: 11154, cumulativeNotes: 11660, cumulativeDocuments: 5, cumulativeTotal: 11665 },
+          ],
+          facets: {
+            compartments: [
+              { id: '11111111-1111-4111-8111-000000000001', label: 'Project Alpha', kind: 'project', count: 400 },
+            ],
+            noteTypes: [
+              { key: 'note', label: 'Note', count: 11520 },
+              { key: 'document', label: 'Document', count: 5 },
+            ],
+            authors: [],
+          },
+        },
+      },
+      digestion: { available: true, digested: 3, working: 0, reviewPaused: 0, failed: 2 },
+    };
+
+    const ownPayload = {
+      success: true,
+      schemaVersion: 'rh.knowledge-source.content-statistics/1',
+      sourceId: RELAYBRAIN.id,
+      sourceName: RELAYBRAIN.name,
+      audience: 'own',
+      supported: true,
+      indexComplete: true,
+      indexUpdatedAt: '2026-12-12T23:14:51Z',
+      readable: {
+        notes: 42,
+        mocs: 2,
+        documents: 1,
+        wikilinkEdges: 30,
+        orphans: 3,
+        compartments: 2,
+        byTier: null,
+        byNoteType: { note: 41, document: 1 },
+      },
+      digestion: { available: true, digested: 1, working: 0, reviewPaused: 0, failed: 0 },
+    };
+
+    const page1 = {
+      ok: true,
+      protocol_version: 2,
+      status: 'list',
+      sourceId: RELAYBRAIN.id,
+      connectivity: 'unlinked',
+      totalCount: 3,
+      notesCount: 2,
+      documentsCount: 1,
+      graphPredicateVersion: 'v3',
+      reasonBreakdown: { standalone: 1, unresolvedReferences: 1, unavailableTargets: 0, unlinkedImports: 1 },
+      notes: [
+        { handle: 'h-1', title: 'Standalone Note A', contentKind: 'docs', category: 'relaybrain:note-note', recordKind: 'note', noteType: 'note', compartment: { id: '11111111-1111-4111-8111-000000000001', label: 'Project Alpha' }, snippet: 'Stand-alone.' },
+        { handle: 'h-2', title: 'Uploaded Spec PDF', contentKind: 'docs', category: 'relaybrain:document', recordKind: 'document', noteType: 'document', compartment: { id: '11111111-1111-4111-8111-000000000001', label: 'Project Alpha' } },
+      ],
+      truncated: true,
+      after: 'sealed-cursor-page-1',
+      retrieval: { status: 'complete', reasons: [] },
+    };
+
+    const page2 = {
+      ok: true,
+      protocol_version: 2,
+      status: 'list',
+      sourceId: RELAYBRAIN.id,
+      connectivity: 'unlinked',
+      totalCount: 3,
+      notesCount: 2,
+      documentsCount: 1,
+      graphPredicateVersion: 'v3',
+      notes: [
+        { handle: 'h-3', title: 'Imported Note C', contentKind: 'docs', category: 'relaybrain:note-note', recordKind: 'note', noteType: 'note', compartment: { id: '11111111-1111-4111-8111-000000000001', label: 'Project Alpha' } },
+      ],
+      truncated: false,
+      retrieval: { status: 'complete', reasons: [] },
+    };
+
+    vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+      const u = String(url);
+      if (u.includes('/knowledge-source-content-statistics/') && u.includes('audience=own')) return ok(ownPayload);
+      if (u.includes('/knowledge-source-content-statistics/')) return ok(estatePayload);
+      if (u.includes('/knowledge-notes') && u.includes('after=sealed-cursor-page-1')) return ok(page2);
+      if (u.includes('/knowledge-notes')) return ok(page1);
+      throw new Error('Unexpected URL ' + u);
+    });
+
+    const onOpenBrowseNotes = vi.fn();
+    const { container } = renderWithRouter(
+      <KnowledgeOverviewTab sources={[RELAYBRAIN]} sourcesLoaded={true} initialSourceId={RELAYBRAIN.id} onOpenBrowseNotes={onOpenBrowseNotes} />,
+    );
+
+    const pipelineCard = await screen.findByRole('heading', { name: /Indexing, publication, digestion & graph connectivity/i });
+    expect(pipelineCard).toBeInTheDocument();
+    expect(screen.getByText('Board-to-RelayBrain publication')).toBeInTheDocument();
+    expect(screen.getByText('Off')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Inspect unlinked items & reasons/i }));
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText('3 readable')).toBeInTheDocument();
+    expect(within(dialog).getByText('1,233 unlinked')).toBeInTheDocument();
+    expect(within(dialog).getByText(/11,660 notes \+ 5 documents = 11,665 live records/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Never infer that a smaller readable list/)).toBeInTheDocument();
+    expect(within(dialog).getByText('Standalone Note A')).toBeInTheDocument();
+    expect(within(dialog).getByText('Uploaded Spec PDF')).toBeInTheDocument();
+
+    // Load more unlinked items via sealed cursor
+    fireEvent.click(within(dialog).getByRole('button', { name: /Load more unlinked items/i }));
+    expect(await within(dialog).findByText('Imported Note C')).toBeInTheDocument();
+
+    // Filter by Project breakdown chip
+    fireEvent.click(within(dialog).getByRole('button', { name: /Project Alpha/i }));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledWith(
+      expect.stringContaining('compartment=11111111-1111-4111-8111-000000000001'),
+    ));
+
+    // Switch breakdown tabs and guided MOC review
+    fireEvent.click(within(dialog).getByRole('radio', { name: 'Import date' }));
+    expect(within(dialog).getByText(/2026-12-07/)).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /Guided MOC review/i }));
+    expect(onOpenBrowseNotes).toHaveBeenCalledWith(RELAYBRAIN.id, 'moc');
+
+    const results = await axe.run(container, { rules: { 'color-contrast': { enabled: false } }, resultTypes: ['violations'] });
+    expect(results.violations).toEqual([]);
+  });
+
+  test('handles unsupported connectivity list cleanly (never fakes 0 from type=orphan)', async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+      const u = String(url);
+      if (u.includes('/knowledge-notes')) {
+        return {
+          ok: false,
+          status: 403,
+          json: async () => ({ success: false, refused: 'not_supported', code: 'not_supported' }),
+        } as Response;
+      }
+      return ok(OWN_PAYLOAD);
+    });
+
+    renderWithRouter(<KnowledgeOverviewTab sources={[RELAYBRAIN]} sourcesLoaded={true} initialSourceId={RELAYBRAIN.id} />);
+    fireEvent.click(await screen.findByRole('button', { name: /Readable unlinked items: 14/i }));
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText(/connectivity=unlinked.*not declared by this source version yet/i)).toBeInTheDocument();
+    expect(within(dialog).getByText('14 readable')).toBeInTheDocument();
   });
 });

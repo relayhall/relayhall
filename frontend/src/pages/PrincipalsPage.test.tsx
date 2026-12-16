@@ -450,4 +450,111 @@ describe('PrincipalsPage', () => {
     expect(await screen.findByText('c3-test-049')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Load more human identities/ })).not.toBeInTheDocument();
   });
+
+  test('sorts Identity, Role, Harness, Status, and Last seen on column header clicks with aria-sort and direction toggles', async () => {
+    const alice = {
+      id: 'human-alice',
+      kind: 'human',
+      handle: 'alice',
+      displayName: 'Alice',
+      role: 'member',
+      harness: 'codex',
+      status: 'active',
+      provenance: 'bootstrap',
+      lastSeenAt: '2026-12-10T10:00:00.000Z',
+    };
+    const bob = {
+      id: 'human-bob',
+      kind: 'human',
+      handle: 'bob',
+      displayName: 'Bob',
+      role: 'admin',
+      harness: null,
+      status: 'active',
+      provenance: 'bootstrap',
+      lastSeenAt: null,
+    };
+    const carol = {
+      id: 'human-carol',
+      kind: 'human',
+      handle: 'carol',
+      displayName: 'Carol',
+      role: 'viewer',
+      harness: 'claude',
+      status: 'active',
+      provenance: 'bootstrap',
+      lastSeenAt: '2026-12-12T10:00:00.000Z',
+    };
+
+    const requestedUrls: string[] = [];
+    mockFetch.mockImplementation(async (url: string) => {
+      const target = String(url);
+      requestedUrls.push(target);
+      if (target.endsWith('/principals/me')) return jsonResponse({ success: true, principal: directory[1], scopes: ['root'], delegationEligible: false });
+      if (target.includes('kind=human')) {
+        return jsonResponse({
+          success: true,
+          principals: [alice, bob, carol],
+          pagination: { limit: 50, offset: 0, sort: 'handle', sortDir: 'asc', returned: 3, total: 3, hasMore: false, nextCursor: null },
+        });
+      }
+      return jsonResponse({
+        success: true,
+        principals: [],
+        pagination: { limit: 50, offset: 0, sort: 'handle', sortDir: 'asc', returned: 0, total: 0, hasMore: false, nextCursor: null },
+      });
+    });
+
+    render(<PrincipalsPage />);
+    expect(await screen.findByRole('link', { name: 'Open alice' })).toBeInTheDocument();
+
+    const rowHandles = () => screen.getAllByRole('link', { name: /^Open / }).map((el) => el.textContent?.trim());
+
+    expect(screen.getByRole('columnheader', { name: 'Identity' })).toHaveAttribute('aria-sort', 'ascending');
+    expect(screen.getByRole('columnheader', { name: 'Role' })).toHaveAttribute('aria-sort', 'none');
+    expect(rowHandles()).toEqual(['alice', 'bob', 'carol']);
+
+    // Re-click Identity -> toggles to descending
+    await userEvent.click(screen.getByRole('button', { name: 'Identity' }));
+    expect(screen.getByRole('columnheader', { name: 'Identity' })).toHaveAttribute('aria-sort', 'descending');
+    expect(rowHandles()).toEqual(['carol', 'bob', 'alice']);
+    expect(requestedUrls.some((u) => u.includes('sort=handle&sortDir=desc'))).toBe(true);
+
+    // Click Role -> ascending (admin, member, viewer)
+    await userEvent.click(screen.getByRole('button', { name: 'Role' }));
+    expect(screen.getByRole('columnheader', { name: 'Role' })).toHaveAttribute('aria-sort', 'ascending');
+    expect(rowHandles()).toEqual(['bob', 'alice', 'carol']);
+    expect(requestedUrls.some((u) => u.includes('sort=role&sortDir=asc'))).toBe(true);
+
+    // Re-click Role -> descending (viewer, member, admin)
+    await userEvent.click(screen.getByRole('button', { name: 'Role' }));
+    expect(screen.getByRole('columnheader', { name: 'Role' })).toHaveAttribute('aria-sort', 'descending');
+    expect(rowHandles()).toEqual(['carol', 'alice', 'bob']);
+    expect(requestedUrls.some((u) => u.includes('sort=role&sortDir=desc'))).toBe(true);
+
+    // Click Harness -> ascending, nulls always last (claude, codex, null bob)
+    await userEvent.click(screen.getByRole('button', { name: 'Harness' }));
+    expect(screen.getByRole('columnheader', { name: 'Harness' })).toHaveAttribute('aria-sort', 'ascending');
+    expect(rowHandles()).toEqual(['carol', 'alice', 'bob']);
+    expect(requestedUrls.some((u) => u.includes('sort=harness&sortDir=asc'))).toBe(true);
+
+    // Click Status -> sends sort=status&sortDir=asc, re-click sends desc
+    await userEvent.click(screen.getByRole('button', { name: 'Status' }));
+    expect(screen.getByRole('columnheader', { name: 'Status' })).toHaveAttribute('aria-sort', 'ascending');
+    expect(requestedUrls.some((u) => u.includes('sort=status&sortDir=asc'))).toBe(true);
+    await userEvent.click(screen.getByRole('button', { name: 'Status' }));
+    expect(screen.getByRole('columnheader', { name: 'Status' })).toHaveAttribute('aria-sort', 'descending');
+    expect(requestedUrls.some((u) => u.includes('sort=status&sortDir=desc'))).toBe(true);
+
+    // Click Last seen -> defaults to descending (newest first, never-seen last), re-click toggles ascending (oldest first, never-seen still last)
+    await userEvent.click(screen.getByRole('button', { name: 'Last seen' }));
+    expect(screen.getByRole('columnheader', { name: 'Last seen' })).toHaveAttribute('aria-sort', 'descending');
+    expect(rowHandles()).toEqual(['carol', 'alice', 'bob']);
+    expect(requestedUrls.some((u) => u.includes('sort=last-seen&sortDir=desc'))).toBe(true);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Last seen' }));
+    expect(screen.getByRole('columnheader', { name: 'Last seen' })).toHaveAttribute('aria-sort', 'ascending');
+    expect(rowHandles()).toEqual(['alice', 'carol', 'bob']);
+    expect(requestedUrls.some((u) => u.includes('sort=last-seen&sortDir=asc'))).toBe(true);
+  });
 });

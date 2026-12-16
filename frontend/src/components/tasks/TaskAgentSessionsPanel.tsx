@@ -5,6 +5,7 @@ import type { Task } from '../../types/task';
 import {
   SESSION_ACTIVITY_DEADLINE_MS,
   SESSION_ACTIVITY_REFRESH_MS,
+  isSessionActiveElsewhere,
   readTaskSessions,
   type TaskLinkedSession,
   type TaskSessionCost,
@@ -13,11 +14,13 @@ import {
 import { formatDateTime } from '../../utils/dateFormat';
 import { useVisibleRefetchInterval } from '../../utils/visibilityPolling';
 import {
+  CHANNEL_BINDING_SOURCE_LABELS,
   formatAmount,
   formatCount,
   formatDuration,
   shortSessionRef,
   statedEfforts,
+  type TelemetryChannelBindingSource,
 } from '../../utils/telemetryProjection';
 import { sinceLastSeen } from './TaskSessionLine';
 import '../../styles/telemetry-projection.css';
@@ -56,6 +59,14 @@ function byText(session: TaskLinkedSession): string {
   const who = session.by.label ?? (session.by.kind === 'agent' ? 'an agent' : 'a connector');
   const role = session.agentRole ? AGENT_ROLE_LABELS[session.agentRole] : undefined;
   return role ? `${who} (${role})` : who;
+}
+
+function elsewhereTitle(session: TaskLinkedSession): string {
+  const lastAt = session.lastTaskActivityAt ? Date.parse(session.lastTaskActivityAt) : NaN;
+  const lastActivity = Number.isFinite(lastAt)
+    ? `; last activity on this Task ${formatDateTime(session.lastTaskActivityAt!)}`
+    : '';
+  return `Active elsewhere — working on another Task${lastActivity}`;
 }
 
 const Instant = ({ value }: { value: string }) => <time dateTime={value}>{formatDateTime(value)}</time>;
@@ -159,10 +170,20 @@ export function TaskAgentSessionsPanel({ task }: { task: Pick<Task, 'id' | 'stat
                 </p>
               </div>
             ) : null}
-            {list.activeCount > 0 && list.sessions.some(s => s.state === 'active') && !list.sessions.some(s => s.state === 'active' && s.linkSource === 'mcp_write') ? (
-              <p className="telemetry-note telemetry-task-caption" data-testid="task-sessions-passive-note">
-                Active sessions below are linked via read or reporter telemetry only (MCP read / Reported) — none has written to this Task, so the Task write indicator above counts only direct Task writes.
+            {list.activeCount > 0 && list.sessions.some(s => s.state === 'active') && !list.sessions.some(s => s.state === 'active' && s.isFocusedTask !== false) ? (
+              <p className="telemetry-note telemetry-task-caption" data-testid="task-sessions-elsewhere-note">
+                Linked sessions below are currently active elsewhere (working on another Task — not focused on this Task).
               </p>
+            ) : list.activeCount > 0 && list.sessions.some(s => s.state === 'active') && !list.sessions.some(s => s.state === 'active' && s.linkSource === 'mcp_write') ? (
+              task.status === 'in-progress' && list.sessions.some(s => s.state === 'active' && s.linkSource === 'envelope_correlation' && s.isFocusedTask !== false) ? (
+                <p className="telemetry-note telemetry-task-caption" data-testid="task-sessions-telemetry-note">
+                  Active session linked via reporter telemetry (no direct Task writes yet).
+                </p>
+              ) : (
+                <p className="telemetry-note telemetry-task-caption" data-testid="task-sessions-passive-note">
+                  Active sessions below are linked via read or reporter telemetry only (MCP read / Reported) — none has written to this Task, so the Task write indicator above counts only direct Task writes.
+                </p>
+              )
             ) : null}
             <div className="telemetry-task-summary">
               <dl className="telemetry-task-kpi-grid">
@@ -213,6 +234,30 @@ export function TaskAgentSessionsPanel({ task }: { task: Pick<Task, 'id' | 'stat
                 </div>
               </dl>
             </div>
+            {list.connectedNativeTotals && list.connectedNativeTotals.sessionCount > 0 && (
+              <div className="telemetry-connected-native-summary" data-testid="task-connected-native-summary">
+                <div className="telemetry-connected-native-head">
+                  <strong>Verified connected native usage</strong>
+                  <span className="telemetry-chip telemetry-chip--active">
+                    {`${formatCount(list.connectedNativeTotals.sessionCount)} verified peer${list.connectedNativeTotals.sessionCount === 1 ? '' : 's'}`}
+                  </span>
+                </div>
+                <dl className="telemetry-task-kpi-grid">
+                  <Stat wide label="Connected peer tokens" value={formatCount(list.connectedNativeTotals.allTokens)} />
+                  <Stat wide spanMobile label="Connected peer cost" value={costText(list.connectedNativeTotals.cost)} />
+                </dl>
+                {list.connectedNativeTotals.models.length > 0 && (
+                  <p className="telemetry-note">
+                    Peer models: {list.connectedNativeTotals.models.join(', ')}
+                  </p>
+                )}
+                <p className="telemetry-note">
+                  {list.connectedNativeTotals.sharedWithOtherTasks
+                    ? 'Full native session usage is reported above rather than split across Tasks. Because one or more connected sessions touched multiple Tasks, these tokens are not assigned exclusively to this Task and stay separate from billable attribution and Stats totals.'
+                    : 'Connected via verified prospective session attestation. Kept distinct from direct Task attribution, billable reporting, and Stats totals.'}
+                </p>
+              </div>
+            )}
             <p className="telemetry-note telemetry-task-caption">
               Wall-clock time runs from the first linked session&apos;s start to the last activity;
               summed session duration adds each session&apos;s own span, so concurrent sessions add up.
@@ -242,9 +287,26 @@ export function TaskAgentSessionsPanel({ task }: { task: Pick<Task, 'id' | 'stat
                   {list.sessions.map((session, index) => (
                     <tr key={`${session.sessionRef ?? 'hidden'}:${session.sourceProduct}:${session.startedAt}:${index}`}>
                       <td className="telemetry-session-glyph"><ProductIcon product={session.sourceProduct} /></td>
-                      <td className="telemetry-session-glyph"><StateIcon state={session.state} /></td>
+                      <td className="telemetry-session-glyph">
+                        <StateIcon
+                          state={session.state}
+                          focused={!isSessionActiveElsewhere(session)}
+                          elsewhereTitle={isSessionActiveElsewhere(session) ? elsewhereTitle(session) : undefined}
+                        />
+                      </td>
                       <td>{byText(session)}</td>
-                      <td>{LINK_SOURCE_LABELS[session.linkSource] ?? session.linkSource}</td>
+                      <td>
+                        <span>{LINK_SOURCE_LABELS[session.linkSource] ?? session.linkSource}</span>
+                        {session.connectedPeers && session.connectedPeers.length > 0 && (
+                          <div className="telemetry-session-peer-inline">
+                            {session.connectedPeers.map((peer) => (
+                              <span key={peer.linkId} className="telemetry-session-peer-tag">
+                                {`${peer.sourceProduct} ${shortSessionRef(peer.sessionRef)} (${CHANNEL_BINDING_SOURCE_LABELS[peer.bindingSource as TelemetryChannelBindingSource] ?? peer.bindingSource} · ${formatCount(peer.allTokens)} tokens${peer.sharedTaskCount > 1 ? ` · shared across ${formatCount(peer.sharedTaskCount)} Tasks` : ''})`}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </td>
                       <td><Instant value={session.startedAt} /></td>
                       <td><Instant value={session.lastSeenAt} /></td>
                       <td className="telemetry-numeric">{formatDuration(session.durationMs)}</td>

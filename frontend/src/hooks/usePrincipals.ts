@@ -23,6 +23,9 @@ interface PrincipalsResponse {
 /** The default page size the Identities page reads `GET /principals` in. */
 export const PRINCIPALS_PAGE_LIMIT = 50;
 
+export type PrincipalSortKey = 'kind' | 'handle' | 'role' | 'harness' | 'status' | 'last-seen';
+export type PrincipalSortDir = 'asc' | 'desc';
+
 export interface UsePrincipalsOptions {
   paged?: boolean;
   enabled?: boolean;
@@ -30,7 +33,8 @@ export interface UsePrincipalsOptions {
   q?: string;
   kind?: string;
   status?: 'all' | 'active' | 'non-active';
-  sort?: 'kind' | 'handle' | 'last-seen';
+  sort?: PrincipalSortKey;
+  sortDir?: PrincipalSortDir;
 }
 
 function buildPrincipalsPageParams(
@@ -39,7 +43,8 @@ function buildPrincipalsPageParams(
     q?: string;
     kind?: string;
     status?: 'all' | 'active' | 'non-active';
-    sort?: 'kind' | 'handle' | 'last-seen';
+    sort?: PrincipalSortKey;
+    sortDir?: PrincipalSortDir;
   },
   position?: { cursor: string | null; offset: number },
 ): URLSearchParams {
@@ -49,6 +54,7 @@ function buildPrincipalsPageParams(
   if (options.kind && options.kind !== 'all') params.set('kind', options.kind);
   if (options.status && options.status !== 'all') params.set('status', options.status);
   if (options.sort) params.set('sort', options.sort);
+  if (options.sortDir) params.set('sortDir', options.sortDir);
   if (position) {
     if (position.cursor) params.set('cursor', position.cursor);
     else if (position.offset > 0) params.set('offset', String(position.offset));
@@ -73,6 +79,7 @@ export function usePrincipals(options: UsePrincipalsOptions = {}) {
   const kind = options.kind ?? 'all';
   const status = options.status ?? 'all';
   const sort = options.sort;
+  const sortDir = options.sortDir;
 
   const [principals, setPrincipals] = useState<Principal[]>([]);
   /** The server's count of principals matching the active filters; null when
@@ -143,7 +150,7 @@ export function usePrincipals(options: UsePrincipalsOptions = {}) {
 
     try {
       const url = paged
-        ? `${API_BASE}/principals?${buildPrincipalsPageParams({ limit, q, kind, status, sort }).toString()}`
+        ? `${API_BASE}/principals?${buildPrincipalsPageParams({ limit, q, kind, status, sort, sortDir }).toString()}`
         : `${API_BASE}/principals`;
       const res = await authenticatedFetch(url);
       if (res.status === 503) {
@@ -175,7 +182,7 @@ export function usePrincipals(options: UsePrincipalsOptions = {}) {
         setLoading(false);
       }
     }
-  }, [paged, enabled, limit, q, kind, status, sort]);
+  }, [paged, enabled, limit, q, kind, status, sort, sortDir]);
 
   const loadMore = useCallback(async () => {
     if (!paged || !hasMoreRef.current || loadingMoreRef.current) return;
@@ -184,7 +191,7 @@ export function usePrincipals(options: UsePrincipalsOptions = {}) {
     if (mounted.current) setLoadingMore(true);
     try {
       const params = buildPrincipalsPageParams(
-        { limit, q, kind, status, sort },
+        { limit, q, kind, status, sort, sortDir },
         { cursor: nextCursorRef.current, offset: offsetRef.current },
       );
       const res = await authenticatedFetch(`${API_BASE}/principals?${params.toString()}`);
@@ -222,7 +229,7 @@ export function usePrincipals(options: UsePrincipalsOptions = {}) {
         if (mounted.current) setLoadingMore(false);
       }
     }
-  }, [paged, limit, q, kind, status, sort]);
+  }, [paged, limit, q, kind, status, sort, sortDir]);
 
   useEffect(() => {
     load();

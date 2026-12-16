@@ -417,7 +417,7 @@ describe('BlueprintMap & BlueprintBuilderPage', () => {
     expect(identityValues(shepherdSelect).some(value => value.length > 68)).toBe(false);
 
     // Pick Implementer -> loads descriptor and pins service minVersion + descriptorSha256
-    const assigneeConn = screen.getByLabelText('Assignee Connector');
+    const assigneeConn = screen.getByLabelText('Worker Connector');
     await waitFor(() => expect(connectorValues(assigneeConn)).toContain('Runner Service'));
     chooseConnectorValue(assigneeConn, 'Runner Service');
     await screen.findByLabelText('Environment mark');

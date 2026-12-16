@@ -15,12 +15,13 @@ import subprocess
 import tempfile
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--output-dir', required=True, type=Path)
+parser.add_argument('--output-dir', type=Path)
+parser.add_argument('--describe', action='store_true')
 args = parser.parse_args()
+if not args.describe and not args.output_dir:
+    parser.error('--output-dir is required unless --describe is set')
 root = Path(__file__).resolve().parents[1]
 backend = root / 'backend'
-out = args.output_dir.resolve()
-out.mkdir(parents=True, exist_ok=True)
 test = 'src/__tests__/blueprintDocumentBoundaries.test.ts'
 doc = 'src/utils/blueprintDocument.ts'
 reg = 'src/services/BlueprintRegistryService.ts'
@@ -59,6 +60,14 @@ controls = [
     ('execution-option-classifier', edits(plan, "const declared = descriptor.options.find(option => option.key === key);\n          if (declared?.type !== 'string')", "const declared = descriptor.options.find(option => option.key === key);\n          if (!declared || !['string','enum'].includes(declared.type))"), ['D3 execution option named title'], 1),
     ('uncovered-forbidden-shape', edits(doc, 'export const BLUEPRINT_FORBIDDEN_LITERAL_SHAPES = Object.freeze({', 'export const BLUEPRINT_FORBIDDEN_LITERAL_SHAPES = Object.freeze({\n  uncovered: /never-portable/i,'), ['D12 executable forbidden shape set'], 1),
 ]
+for name, replacements, _prefixes, _count in controls:
+    for file, old, _new in replacements:
+        assert (backend / file).read_text().count(old) == 1, name + ': anchor is not unique'
+if args.describe:
+    print(json.dumps([{'control': name, 'files': [f for f, _, _ in replacements]} for name, replacements, _, _ in controls], indent=2))
+    raise SystemExit(0)
+out = args.output_dir.resolve()
+out.mkdir(parents=True, exist_ok=True)
 
 receipt = []
 with tempfile.TemporaryDirectory(prefix='rh-blueprint-document-') as temporary:

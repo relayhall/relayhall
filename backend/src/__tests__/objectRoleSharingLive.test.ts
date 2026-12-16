@@ -504,6 +504,130 @@ describe('Scenario 4-5 (B4, B5, R2-N3): Report linkage & EXPLAIN plan', () => {
     expect(planRoot.JIT).toBeUndefined();
     expect(planRoot['Execution Time']).toBeLessThan(2000);
   });
+
+  it('keeps report read predicate execution under 2000ms at seeded scale (2086752)', async () => {
+    const seedTag = tag();
+    const explainClient = await pool.connect();
+    let explain: any;
+    let visibleCheck: any;
+    let openProbeId = '';
+    let restrictedProbeId = '';
+    try {
+      await explainClient.query('BEGIN');
+      await explainClient.query(
+        `WITH p AS (
+           INSERT INTO principals(kind, handle, display_name, status, role)
+           SELECT 'human', 'ors-scale-p-' || g || '-' || $1, 'p-' || g, 'active', 'user'
+           FROM generate_series(1, 100) g
+           RETURNING id
+         ),
+         proj AS (
+           INSERT INTO projects(name, status, owner_principal_id, visibility)
+           SELECT 'ors-scale-proj-' || g || '-' || $1, 'active',
+                  (SELECT id FROM p OFFSET (g % 50) LIMIT 1),
+                  CASE WHEN g % 3 = 0 THEN 'public' ELSE 'private' END
+           FROM generate_series(1, 60) g
+           RETURNING id
+         ),
+         ph AS (
+           INSERT INTO phases(project_id, name, restricted_access, position)
+           SELECT id, 'ph-' || gs, (gs = 3), gs
+           FROM proj CROSS JOIN generate_series(1, 3) gs
+           RETURNING id, project_id
+         ),
+         t AS (
+           INSERT INTO tasks(title, project_id, phase_id, owner_principal_id, creator_principal_id, visibility, restricted_access)
+           SELECT 'ors-scale-t-' || g, ph.project_id, ph.id,
+                  (SELECT id FROM p OFFSET (g % 100) LIMIT 1),
+                  (SELECT id FROM p OFFSET ((g + 1) % 100) LIMIT 1),
+                  CASE WHEN g % 4 = 0 THEN 'public' ELSE 'private' END,
+                  (g % 3 = 0)
+           FROM generate_series(1, 2500) g
+           JOIN LATERAL (SELECT id, project_id FROM ph OFFSET (g % 180) LIMIT 1) ph ON TRUE
+           RETURNING id, project_id, owner_principal_id
+         ),
+         r AS (
+           INSERT INTO reports(title, content, author, author_actor_id, author_principal_id, account_owner_principal_id, project_id, source_task_id, task_ids, visibility)
+           SELECT 'ors-scale-r-' || g, 'content', 'author', 'author',
+                  t.owner_principal_id, t.owner_principal_id, t.project_id, t.id,
+                  ARRAY[t.id],
+                  CASE WHEN g % 2 = 0 THEN 'public' WHEN g % 3 = 1 THEN 'project' ELSE 'private' END
+           FROM generate_series(1, 2500) g
+           JOIN LATERAL (SELECT id, project_id, owner_principal_id FROM t OFFSET (g % 2500) LIMIT 1) t ON TRUE
+           RETURNING id, source_task_id
+         ),
+         tr AS (
+           INSERT INTO task_references(task_id, kind, target_id, label)
+           SELECT source_task_id, 'report', id, 'ref'
+           FROM r
+           ON CONFLICT DO NOTHING
+         ),
+         gr AS (
+           INSERT INTO grants(grantee_type, grantee_id, resource_type, resource_id, verb)
+           SELECT 'principal', (SELECT id FROM p OFFSET (g % 100) LIMIT 1), 'report',
+                  (SELECT id FROM r OFFSET (g % 2500) LIMIT 1), 'read'
+           FROM generate_series(1, 300) g
+           ON CONFLICT DO NOTHING
+         )
+         INSERT INTO object_role_grants(object_type, object_id, subject_type, subject_id, role, granted_by_principal_id)
+         SELECT 'report', (SELECT id FROM r OFFSET (g % 2500) LIMIT 1), 'account', (SELECT id FROM p OFFSET (g % 100) LIMIT 1), 'user', $2
+         FROM generate_series(1, 200) g
+         ON CONFLICT DO NOTHING`,
+        [seedTag, OWNER.id],
+      );
+
+      // Explicit parity probes: public report on open task must be visible; public report on restricted task must remain hidden to BOB
+      const openTaskRes = await explainClient.query(
+        `INSERT INTO tasks(title, owner_principal_id, creator_principal_id, visibility, restricted_access)
+         VALUES ($1, $2, $2, 'private', FALSE) RETURNING id`,
+        [`ors-scale-open-${seedTag}`, OWNER.id],
+      );
+      const restrictedTaskRes = await explainClient.query(
+        `INSERT INTO tasks(title, owner_principal_id, creator_principal_id, visibility, restricted_access)
+         VALUES ($1, $2, $2, 'private', TRUE) RETURNING id`,
+        [`ors-scale-restricted-${seedTag}`, OWNER.id],
+      );
+      openProbeId = (await explainClient.query(
+        `INSERT INTO reports(title, content, author, author_actor_id, author_principal_id, account_owner_principal_id, source_task_id, task_ids, visibility)
+         VALUES ($1, 'content', 'author', 'author', $2, $2, $3, ARRAY[$3]::uuid[], 'public') RETURNING id`,
+        [`ors-scale-probe-open-${seedTag}`, OWNER.id, openTaskRes.rows[0].id],
+      )).rows[0].id;
+      restrictedProbeId = (await explainClient.query(
+        `INSERT INTO reports(title, content, author, author_actor_id, author_principal_id, account_owner_principal_id, source_task_id, task_ids, visibility)
+         VALUES ($1, 'content', 'author', 'author', $2, $2, $3, ARRAY[$3]::uuid[], 'public') RETURNING id`,
+        [`ors-scale-probe-restricted-${seedTag}`, OWNER.id, restrictedTaskRes.rows[0].id],
+      )).rows[0].id;
+
+      const cond = authorizationService.sqlCondition(
+        { principalId: BOB.id, handle: 'bob', role: 'user', scopes: ['reports:read'], authenticated: true, delegation: null },
+        'read',
+        { type: 'report', id: 'r.id', owner: 'r.account_owner_principal_id', project: 'r.project_id', visibility: 'r.visibility', createdBy: 'r.author_principal_id' },
+        1,
+        { reportsProjectAccess: true },
+      );
+
+      await explainClient.query('SET LOCAL jit = off');
+      expect((await explainClient.query('SHOW jit')).rows[0].jit).toBe('off');
+      explain = await explainClient.query(
+        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT r.id FROM reports r LEFT JOIN projects rpt_proj ON rpt_proj.id = r.project_id WHERE r.deleted_at IS NULL AND (${cond.sql})`,
+        cond.params,
+      );
+      visibleCheck = await explainClient.query(
+        `SELECT r.id FROM reports r LEFT JOIN projects rpt_proj ON rpt_proj.id = r.project_id WHERE r.deleted_at IS NULL AND r.id = ANY($${cond.params.length + 1}::uuid[]) AND (${cond.sql})`,
+        [...cond.params, [openProbeId, restrictedProbeId]],
+      );
+    } finally {
+      await explainClient.query('ROLLBACK').catch(() => undefined);
+      explainClient.release();
+    }
+    const planRoot = explain.rows[0]['QUERY PLAN'][0];
+    expect(typeof planRoot['Execution Time']).toBe('number');
+    expect(planRoot.JIT).toBeUndefined();
+    expect(planRoot['Execution Time']).toBeLessThan(2000);
+    const visibleIds = visibleCheck.rows.map((row: any) => row.id);
+    expect(visibleIds).toContain(openProbeId);
+    expect(visibleIds).not.toContain(restrictedProbeId);
+  });
 });
 
 describe('Scenario 6-8: Governance caps (V1-V7, S1, S2), B3 IDOR, Blueprint Owner, Triggers, Concurrency & Kill Switch', () => {

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Self-proof for scripts/check-drill-anchors.py (D-67, A15.2 pattern).
 
-Proves three properties against the CLI surface:
+Proves four properties against the CLI surface:
   1. Real repo passes all --describe mutation drill scripts cleanly.
   2. A synthetic --describe script with drifted anchor (exit 1) fails closed
      and names the failing script.
   3. A synthetic tree with zero --describe scripts fails closed (never silent pass).
+  4. A synthetic *-mutations.py without --describe fails closed (never silently skipped).
 """
 from __future__ import annotations
 
@@ -62,12 +63,23 @@ def main() -> int:
             return 1
 
         bad_script.unlink()
+        no_describe_script = scripts / 'sample-no-describe-mutations.py'
+        no_describe_script.write_text("print('no describe support')\n", encoding='utf-8')
+        missing = run_gate(root)
+        if missing.returncode == 0:
+            print('FAIL: *-mutations.py without --describe was silently skipped', file=sys.stderr)
+            return 1
+        if 'sample-no-describe-mutations.py' not in missing.stderr:
+            print(f'FAIL: missing --describe output did not name failing script: {missing.stderr}', file=sys.stderr)
+            return 1
+
+        no_describe_script.unlink()
         passing = run_gate(root)
         if passing.returncode != 0:
             print(f'FAIL: passing synthetic tree failed:\n{passing.stderr}', file=sys.stderr)
             return 1
 
-    print('Drill-anchor gate self-proof passed (real + empty + drifted + passing).')
+    print('Drill-anchor gate self-proof passed (real + empty + drifted + no-describe + passing).')
     return 0
 
 

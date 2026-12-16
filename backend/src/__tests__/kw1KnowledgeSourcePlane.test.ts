@@ -616,7 +616,8 @@ describe('A21 — knowledge-contents:read ships with its consuming surface', () 
       .map((line) => (/\/\^\\\/([a-z-]+)/.exec(line) ?? [])[1]);
     // Knowledge views slice S4 adds the note list, which discloses the same contents object as the links read.
     // Backlinks and graph design v1 (slice G3) adds POST /knowledge-contents/edges, a read of the same contents object.
-    expect(patterns).toEqual(['knowledge-sources', 'knowledge-sources', 'knowledge-contents', 'knowledge-contents', 'knowledge-notes', 'knowledge-queries']);
+    // Board publication pilot (778bb8e5) adds POST /board-publication/broker/get releasing brokered knowledge projections under knowledge-contents:read.
+    expect(patterns).toEqual(['knowledge-sources', 'knowledge-sources', 'knowledge-contents', 'knowledge-contents', 'knowledge-notes', 'knowledge-queries', 'board-publication']);
   });
 
   it('leaves every UNSHIPPED knowledge path failing closed to root', () => {

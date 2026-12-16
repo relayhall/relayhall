@@ -178,3 +178,63 @@ test.each([
 ])('supersessionLinkAccess %j offers the Mark superseded control for Task %s', (access, expected) => {
   expect(supersessionControlTaskId({ id: 'task-1', supersessionLinkAccess: access as any })).toBe(expected);
 });
+
+test('ReviewEvidenceBreakdown renders extracted Markdown signals cleanly and collapses long disclosures', () => {
+  const manyReports = Array.from({ length: 6 }, (_, i) => ({
+    id: `rep-pass-${i + 1}`,
+    title: `Passing Report ${i + 1}`,
+    disposition: 'current_pass' as const,
+    dispositionReason: 'Current verification evidence with positive signal',
+  }));
+  const manySignals = [
+    '- **Publish Gate & CLI**: `test-publish-gate.sh` PASS;',
+    '2. **Frontend Vitest**: `NativeReviewPanel.test.tsx` PASS;',
+    '- **Backend Jest**: 24/24 PASS;',
+    '- **Gitea CI**: 8/8 PASS;',
+  ];
+  const history = [{
+    id: 'rev-dense',
+    decision: 'reject' as const,
+    summary: 'Verifier rejected',
+    triggeredBy: 'user' as const,
+    createdAt: '2026-12-15T05:00:00.000Z',
+    completedAt: '2026-12-15T05:01:00.000Z',
+    findings: [{ severity: 'error' as const, message: 'Linked evidence contains an unresolved failing test/build signal.' }],
+    evidence: {
+      successCriteria: ['Tests pass'],
+      sessionRefs: [],
+      reports: [
+        { id: 'rep-conflict', title: 'Handover snapshot', disposition: 'conflicting' as const, dispositionReason: 'Conflicting pass and failure signals for the same candidate.' },
+        ...manyReports,
+        { id: 'rep-hist-1', title: 'Archived baseline', disposition: 'resolved_historical' as const },
+      ],
+      testSignals: manySignals,
+      resolvedTestSignals: ['- **Historical run**: `old.sh` resolved'],
+    },
+  }];
+
+  render(<MemoryRouter><ReviewEvidenceBreakdown reviewHistory={history} /></MemoryRouter>);
+
+  const unresolvedRegion = screen.getByRole('region', { name: 'Current unresolved failures' });
+  const currentPassRegion = screen.getByRole('region', { name: 'Current verification evidence' });
+  const resolvedRegion = screen.getByRole('region', { name: 'Resolved historical evidence' });
+
+  expect(unresolvedRegion).toHaveTextContent('Handover snapshot');
+  expect(unresolvedRegion).toHaveTextContent('conflicting');
+
+  const reportsSummary = screen.getByText('Linked passing reports (6)');
+  const signalsSummary = screen.getByText('Extracted verification signals (4)');
+  const resolvedSummary = screen.getByText('Show resolved historical items (2)');
+
+  expect(reportsSummary.closest('details')).not.toHaveAttribute('open');
+  expect(signalsSummary.closest('details')).not.toHaveAttribute('open');
+  expect(resolvedSummary.closest('details')).not.toHaveAttribute('open');
+
+  // Markdown bold/code formatting renders as HTML rather than literal asterisks/backticks.
+  const strongEl = currentPassRegion.querySelector('strong');
+  const codeEl = currentPassRegion.querySelector('code');
+  expect(strongEl).toHaveTextContent('Publish Gate & CLI');
+  expect(codeEl).toHaveTextContent('test-publish-gate.sh');
+  expect(currentPassRegion).not.toHaveTextContent('**Publish Gate & CLI**');
+  expect(resolvedRegion).toHaveTextContent('Archived baseline');
+});

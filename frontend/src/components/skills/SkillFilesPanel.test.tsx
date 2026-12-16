@@ -6,7 +6,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SkillVersion } from '../../types/skill';
 import { authenticatedFetch } from '../../utils/auth';
-import { SkillDraftFilesSection, SkillFilesPanel } from './SkillFilesPanel';
+import { SkillDraftFilesSection, SkillFilesPanel, validateSkillRelPathClient } from './SkillFilesPanel';
 
 vi.mock('../../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 
@@ -96,5 +96,29 @@ describe('SkillFilesPanel (E1514)', () => {
         { path: 'install.sh', sha256: 'f'.repeat(64), byteSize: 15, mime: 'text/x-shellscript', executable: true },
       ]);
     });
+  });
+
+  it('flags invalid and duplicate companion paths inline beside the filename input', async () => {
+    expect(validateSkillRelPathClient('my guide.md')).toMatch(/cannot contain spaces/i);
+    expect(validateSkillRelPathClient('../secret.txt')).toMatch(/\.\./);
+    expect(validateSkillRelPathClient('SKILL.md')).toMatch(/SKILL\.md/i);
+    expect(validateSkillRelPathClient('scripts/install.sh')).toBeNull();
+
+    const onChange = vi.fn();
+    render(
+      <SkillDraftFilesSection
+        skillId={SKILL_ID}
+        files={[
+          { path: 'my guide.md', sha256: '1'.repeat(64), byteSize: 42, mime: 'text/markdown', executable: false },
+          { path: 'scripts/run.sh', sha256: '2'.repeat(64), byteSize: 20, mime: 'text/x-shellscript', executable: true },
+        ]}
+        onChange={onChange}
+      />,
+    );
+
+    const firstInput = screen.getByLabelText('Companion file path 1') as HTMLInputElement;
+    expect(firstInput).toHaveAttribute('aria-invalid', 'true');
+    expect(firstInput).toHaveAccessibleDescription(/cannot contain spaces/i);
+    expect(screen.getByLabelText('Companion file path 2')).not.toHaveAttribute('aria-invalid', 'true');
   });
 });

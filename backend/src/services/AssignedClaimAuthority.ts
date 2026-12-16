@@ -31,7 +31,7 @@ export function assignedClaimBindingSql(t: string): string {
 }
 export function assignedClaimEligibleSql(t: string): string {
   return `(${assignedClaimBindingSql(t)} AND ${t}.owner_principal_id IS NULL
-    AND ${t}.status='todo' AND ${t}.auto_start=TRUE
+    AND ${t}.status='todo'
     AND NOT EXISTS (SELECT 1 FROM task_dependencies cd JOIN tasks cp ON cp.id=cd.depends_on_task_id
       WHERE cd.task_id=${t}.id AND NOT COALESCE((cp.status='completed'
         OR (cp.status='archived' AND cp.archive_disposition='completed')),FALSE)))`;

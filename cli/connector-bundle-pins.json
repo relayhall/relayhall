@@ -104,6 +104,478 @@
           "files": ["vcruntime140.dll", "vcruntime140_1.dll"]
         }
       ]
+    },
+    "darwin-arm64": {
+      "platform": "darwin",
+      "architecture": "arm64",
+      "runtimeName": "python-build-standalone-darwin-arm64",
+      "pythonVersion": "3.13.18",
+      "archiveFilename": "cpython-3.13.18+20261211-aarch64-apple-darwin-install_only.tar.gz",
+      "archiveFormat": "tar.gz",
+      "archivePrefix": "python/",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-aarch64-apple-darwin-install_only.tar.gz",
+      "sha256": "137a78fae17e63f1e099bb4efb721bcdd71325ad56bb2d548611a641e794f26f",
+      "sizeBytes": 23069637,
+      "stdlibDir": "lib/python3.13",
+      "prunePrefixes": [
+        "include/",
+        "share/",
+        "lib/itcl",
+        "lib/tcl",
+        "lib/tk",
+        "lib/pkgconfig/",
+        "lib/libtcl",
+        "lib/libtk",
+        "lib/libncurses",
+        "bin/idle",
+        "bin/pip",
+        "bin/pydoc",
+        "bin/python3-config",
+        "bin/python3.13-config",
+        "lib/python3.13/site-packages/",
+        "lib/python3.13/test/",
+        "lib/python3.13/ensurepip/",
+        "lib/python3.13/idlelib/",
+        "lib/python3.13/lib2to3/",
+        "lib/python3.13/tkinter/",
+        "lib/python3.13/turtledemo/",
+        "lib/python3.13/pydoc_data/",
+        "lib/python3.13/curses/",
+        "lib/python3.13/xmlrpc/",
+        "lib/python3.13/wsgiref/",
+        "lib/python3.13/dbm/",
+        "lib/python3.13/lib-dynload/_tkinter",
+        "lib/python3.13/lib-dynload/_curses",
+        "lib/python3.13/lib-dynload/readline",
+        "lib/python3.13/lib-dynload/_dbm",
+        "lib/python3.13/lib-dynload/_gdbm"
+      ],
+      "pruneExact": [
+        "lib/python3.13/pydoc.py",
+        "lib/python3.13/doctest.py",
+        "lib/python3.13/pdb.py",
+        "lib/python3.13/mailbox.py",
+        "lib/python3.13/turtle.py"
+      ],
+      "runtimeComponents": [
+        {
+          "name": "cpython",
+          "version": "3.13.18",
+          "purl": "pkg:generic/cpython@3.13.18?arch=arm64&os=darwin",
+          "license": "PSF-2.0",
+          "files": ["bin/python3", "bin/python3.13", "lib/libpython3.13.dylib"]
+        },
+        {
+          "name": "openssl",
+          "version": "3.5.10",
+          "purl": "pkg:generic/openssl@3.5.10?arch=arm64&os=darwin",
+          "license": "Apache-2.0",
+          "files": ["lib/libpython3.13.dylib"]
+        },
+        {
+          "name": "sqlite",
+          "version": "3.55.0",
+          "purl": "pkg:generic/sqlite@3.55.0?arch=arm64&os=darwin",
+          "license": "blessing",
+          "files": ["lib/python3.13/lib-dynload/_sqlite3.cpython-313-darwin.so"]
+        },
+        {
+          "name": "libffi",
+          "version": "3.4",
+          "purl": "pkg:generic/libffi@3.4?arch=arm64&os=darwin",
+          "license": "MIT",
+          "files": ["lib/python3.13/lib-dynload/_ctypes.cpython-313-darwin.so"]
+        },
+        {
+          "name": "expat",
+          "version": "2.11.0",
+          "purl": "pkg:generic/expat@2.11.0?arch=arm64&os=darwin",
+          "license": "MIT",
+          "files": ["lib/python3.13/lib-dynload/pyexpat.cpython-313-darwin.so"]
+        },
+        {
+          "name": "zlib",
+          "version": "1.4",
+          "purl": "pkg:generic/zlib@1.4?arch=arm64&os=darwin",
+          "license": "Zlib",
+          "files": ["lib/python3.13/lib-dynload/zlib.cpython-313-darwin.so"]
+        },
+        {
+          "name": "bzip2",
+          "version": "1.0.8",
+          "purl": "pkg:generic/bzip2@1.0.8?arch=arm64&os=darwin",
+          "license": "bzip2-1.0.6",
+          "files": ["lib/python3.13/lib-dynload/_bz2.cpython-313-darwin.so"]
+        },
+        {
+          "name": "xz-lzma",
+          "version": "5.8.5",
+          "purl": "pkg:generic/xz@5.8.5?arch=arm64&os=darwin",
+          "license": "0BSD",
+          "files": ["lib/python3.13/lib-dynload/_lzma.cpython-313-darwin.so"]
+        },
+        {
+          "name": "mpdecimal",
+          "version": "4.0.0",
+          "purl": "pkg:generic/mpdecimal@4.0.0?arch=arm64&os=darwin",
+          "license": "BSD-2-Clause",
+          "files": ["lib/python3.13/lib-dynload/_decimal.cpython-313-darwin.so"]
+        }
+      ]
+    },
+    "darwin-x64": {
+      "platform": "darwin",
+      "architecture": "x64",
+      "runtimeName": "python-build-standalone-darwin-x64",
+      "pythonVersion": "3.13.18",
+      "archiveFilename": "cpython-3.13.18+20261211-x86_64-apple-darwin-install_only.tar.gz",
+      "archiveFormat": "tar.gz",
+      "archivePrefix": "python/",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-x86_64-apple-darwin-install_only.tar.gz",
+      "sha256": "12948b9d71fc1e7818bb5087dd17a0a04fd8e293eab2d9a6603ad97c557c1430",
+      "sizeBytes": 22598742,
+      "stdlibDir": "lib/python3.13",
+      "prunePrefixes": [
+        "include/",
+        "share/",
+        "lib/itcl",
+        "lib/tcl",
+        "lib/tk",
+        "lib/pkgconfig/",
+        "lib/libtcl",
+        "lib/libtk",
+        "lib/libncurses",
+        "bin/idle",
+        "bin/pip",
+        "bin/pydoc",
+        "bin/python3-config",
+        "bin/python3.13-config",
+        "lib/python3.13/site-packages/",
+        "lib/python3.13/test/",
+        "lib/python3.13/ensurepip/",
+        "lib/python3.13/idlelib/",
+        "lib/python3.13/lib2to3/",
+        "lib/python3.13/tkinter/",
+        "lib/python3.13/turtledemo/",
+        "lib/python3.13/pydoc_data/",
+        "lib/python3.13/curses/",
+        "lib/python3.13/xmlrpc/",
+        "lib/python3.13/wsgiref/",
+        "lib/python3.13/dbm/",
+        "lib/python3.13/lib-dynload/_tkinter",
+        "lib/python3.13/lib-dynload/_curses",
+        "lib/python3.13/lib-dynload/readline",
+        "lib/python3.13/lib-dynload/_dbm",
+        "lib/python3.13/lib-dynload/_gdbm"
+      ],
+      "pruneExact": [
+        "lib/python3.13/pydoc.py",
+        "lib/python3.13/doctest.py",
+        "lib/python3.13/pdb.py",
+        "lib/python3.13/mailbox.py",
+        "lib/python3.13/turtle.py"
+      ],
+      "runtimeComponents": [
+        {
+          "name": "cpython",
+          "version": "3.13.18",
+          "purl": "pkg:generic/cpython@3.13.18?arch=amd64&os=darwin",
+          "license": "PSF-2.0",
+          "files": ["bin/python3", "bin/python3.13", "lib/libpython3.13.dylib"]
+        },
+        {
+          "name": "openssl",
+          "version": "3.5.10",
+          "purl": "pkg:generic/openssl@3.5.10?arch=amd64&os=darwin",
+          "license": "Apache-2.0",
+          "files": ["lib/libpython3.13.dylib"]
+        },
+        {
+          "name": "sqlite",
+          "version": "3.55.0",
+          "purl": "pkg:generic/sqlite@3.55.0?arch=amd64&os=darwin",
+          "license": "blessing",
+          "files": ["lib/python3.13/lib-dynload/_sqlite3.cpython-313-darwin.so"]
+        },
+        {
+          "name": "libffi",
+          "version": "3.4",
+          "purl": "pkg:generic/libffi@3.4?arch=amd64&os=darwin",
+          "license": "MIT",
+          "files": ["lib/python3.13/lib-dynload/_ctypes.cpython-313-darwin.so"]
+        },
+        {
+          "name": "expat",
+          "version": "2.11.0",
+          "purl": "pkg:generic/expat@2.11.0?arch=amd64&os=darwin",
+          "license": "MIT",
+          "files": ["lib/python3.13/lib-dynload/pyexpat.cpython-313-darwin.so"]
+        },
+        {
+          "name": "zlib",
+          "version": "1.4",
+          "purl": "pkg:generic/zlib@1.4?arch=amd64&os=darwin",
+          "license": "Zlib",
+          "files": ["lib/python3.13/lib-dynload/zlib.cpython-313-darwin.so"]
+        },
+        {
+          "name": "bzip2",
+          "version": "1.0.8",
+          "purl": "pkg:generic/bzip2@1.0.8?arch=amd64&os=darwin",
+          "license": "bzip2-1.0.6",
+          "files": ["lib/python3.13/lib-dynload/_bz2.cpython-313-darwin.so"]
+        },
+        {
+          "name": "xz-lzma",
+          "version": "5.8.5",
+          "purl": "pkg:generic/xz@5.8.5?arch=amd64&os=darwin",
+          "license": "0BSD",
+          "files": ["lib/python3.13/lib-dynload/_lzma.cpython-313-darwin.so"]
+        },
+        {
+          "name": "mpdecimal",
+          "version": "4.0.0",
+          "purl": "pkg:generic/mpdecimal@4.0.0?arch=amd64&os=darwin",
+          "license": "BSD-2-Clause",
+          "files": ["lib/python3.13/lib-dynload/_decimal.cpython-313-darwin.so"]
+        }
+      ]
+    },
+    "linux-x64": {
+      "platform": "linux",
+      "architecture": "x64",
+      "runtimeName": "python-build-standalone-linux-x64",
+      "pythonVersion": "3.13.18",
+      "archiveFilename": "cpython-3.13.18+20261211-x86_64-unknown-linux-gnu-install_only.tar.gz",
+      "archiveFormat": "tar.gz",
+      "archivePrefix": "python/",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-x86_64-unknown-linux-gnu-install_only.tar.gz",
+      "sha256": "edb354775570823a7f1e9beb417e53fa74463e194540178808eb6392bce02277",
+      "sizeBytes": 67602770,
+      "stdlibDir": "lib/python3.13",
+      "prunePrefixes": [
+        "include/",
+        "share/",
+        "lib/itcl",
+        "lib/tcl",
+        "lib/tk",
+        "lib/pkgconfig/",
+        "lib/libtcl",
+        "lib/libtk",
+        "lib/libncurses",
+        "bin/idle",
+        "bin/pip",
+        "bin/pydoc",
+        "bin/python3-config",
+        "bin/python3.13-config",
+        "lib/python3.13/site-packages/",
+        "lib/python3.13/test/",
+        "lib/python3.13/ensurepip/",
+        "lib/python3.13/idlelib/",
+        "lib/python3.13/lib2to3/",
+        "lib/python3.13/tkinter/",
+        "lib/python3.13/turtledemo/",
+        "lib/python3.13/pydoc_data/",
+        "lib/python3.13/curses/",
+        "lib/python3.13/xmlrpc/",
+        "lib/python3.13/wsgiref/",
+        "lib/python3.13/dbm/",
+        "lib/python3.13/lib-dynload/_tkinter",
+        "lib/python3.13/lib-dynload/_curses",
+        "lib/python3.13/lib-dynload/readline",
+        "lib/python3.13/lib-dynload/_dbm",
+        "lib/python3.13/lib-dynload/_gdbm"
+      ],
+      "pruneExact": [
+        "lib/python3.13/pydoc.py",
+        "lib/python3.13/doctest.py",
+        "lib/python3.13/pdb.py",
+        "lib/python3.13/mailbox.py",
+        "lib/python3.13/turtle.py"
+      ],
+      "runtimeComponents": [
+        {
+          "name": "cpython",
+          "version": "3.13.18",
+          "purl": "pkg:generic/cpython@3.13.18?arch=amd64&os=linux",
+          "license": "PSF-2.0",
+          "files": ["bin/python3", "bin/python3.13", "lib/libpython3.13.so", "lib/libpython3.13.so.1.0"]
+        },
+        {
+          "name": "openssl",
+          "version": "3.5.10",
+          "purl": "pkg:generic/openssl@3.5.10?arch=amd64&os=linux",
+          "license": "Apache-2.0",
+          "files": ["lib/libpython3.13.so.1.0"]
+        },
+        {
+          "name": "sqlite",
+          "version": "3.55.0",
+          "purl": "pkg:generic/sqlite@3.55.0?arch=amd64&os=linux",
+          "license": "blessing",
+          "files": ["lib/python3.13/lib-dynload/_sqlite3.cpython-313-x86_64-linux-gnu.so"]
+        },
+        {
+          "name": "libffi",
+          "version": "3.4",
+          "purl": "pkg:generic/libffi@3.4?arch=amd64&os=linux",
+          "license": "MIT",
+          "files": ["lib/python3.13/lib-dynload/_ctypes.cpython-313-x86_64-linux-gnu.so"]
+        },
+        {
+          "name": "expat",
+          "version": "2.11.0",
+          "purl": "pkg:generic/expat@2.11.0?arch=amd64&os=linux",
+          "license": "MIT",
+          "files": ["lib/python3.13/lib-dynload/pyexpat.cpython-313-x86_64-linux-gnu.so"]
+        },
+        {
+          "name": "zlib",
+          "version": "1.4",
+          "purl": "pkg:generic/zlib@1.4?arch=amd64&os=linux",
+          "license": "Zlib",
+          "files": ["lib/python3.13/lib-dynload/zlib.cpython-313-x86_64-linux-gnu.so"]
+        },
+        {
+          "name": "bzip2",
+          "version": "1.0.8",
+          "purl": "pkg:generic/bzip2@1.0.8?arch=amd64&os=linux",
+          "license": "bzip2-1.0.6",
+          "files": ["lib/python3.13/lib-dynload/_bz2.cpython-313-x86_64-linux-gnu.so"]
+        },
+        {
+          "name": "xz-lzma",
+          "version": "5.8.5",
+          "purl": "pkg:generic/xz@5.8.5?arch=amd64&os=linux",
+          "license": "0BSD",
+          "files": ["lib/python3.13/lib-dynload/_lzma.cpython-313-x86_64-linux-gnu.so"]
+        },
+        {
+          "name": "mpdecimal",
+          "version": "4.0.0",
+          "purl": "pkg:generic/mpdecimal@4.0.0?arch=amd64&os=linux",
+          "license": "BSD-2-Clause",
+          "files": ["lib/python3.13/lib-dynload/_decimal.cpython-313-x86_64-linux-gnu.so"]
+        }
+      ]
+    },
+    "linux-arm64": {
+      "platform": "linux",
+      "architecture": "arm64",
+      "runtimeName": "python-build-standalone-linux-arm64",
+      "pythonVersion": "3.13.18",
+      "archiveFilename": "cpython-3.13.18+20261211-aarch64-unknown-linux-gnu-install_only.tar.gz",
+      "archiveFormat": "tar.gz",
+      "archivePrefix": "python/",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-aarch64-unknown-linux-gnu-install_only.tar.gz",
+      "sha256": "59aac76a6fee75a5f3cfc02176f345cd1b92c2efface53d172c44844cb698d7a",
+      "sizeBytes": 52551263,
+      "stdlibDir": "lib/python3.13",
+      "prunePrefixes": [
+        "include/",
+        "share/",
+        "lib/itcl",
+        "lib/tcl",
+        "lib/tk",
+        "lib/pkgconfig/",
+        "lib/libtcl",
+        "lib/libtk",
+        "lib/libncurses",
+        "bin/idle",
+        "bin/pip",
+        "bin/pydoc",
+        "bin/python3-config",
+        "bin/python3.13-config",
+        "lib/python3.13/site-packages/",
+        "lib/python3.13/test/",
+        "lib/python3.13/ensurepip/",
+        "lib/python3.13/idlelib/",
+        "lib/python3.13/lib2to3/",
+        "lib/python3.13/tkinter/",
+        "lib/python3.13/turtledemo/",
+        "lib/python3.13/pydoc_data/",
+        "lib/python3.13/curses/",
+        "lib/python3.13/xmlrpc/",
+        "lib/python3.13/wsgiref/",
+        "lib/python3.13/dbm/",
+        "lib/python3.13/lib-dynload/_tkinter",
+        "lib/python3.13/lib-dynload/_curses",
+        "lib/python3.13/lib-dynload/readline",
+        "lib/python3.13/lib-dynload/_dbm",
+        "lib/python3.13/lib-dynload/_gdbm"
+      ],
+      "pruneExact": [
+        "lib/python3.13/pydoc.py",
+        "lib/python3.13/doctest.py",
+        "lib/python3.13/pdb.py",
+        "lib/python3.13/mailbox.py",
+        "lib/python3.13/turtle.py"
+      ],
+      "runtimeComponents": [
+        {
+          "name": "cpython",
+          "version": "3.13.18",
+          "purl": "pkg:generic/cpython@3.13.18?arch=arm64&os=linux",
+          "license": "PSF-2.0",
+          "files": ["bin/python3", "bin/python3.13", "lib/libpython3.13.so", "lib/libpython3.13.so.1.0"]
+        },
+        {
+          "name": "openssl",
+          "version": "3.5.10",
+          "purl": "pkg:generic/openssl@3.5.10?arch=arm64&os=linux",
+          "license": "Apache-2.0",
+          "files": ["lib/libpython3.13.so.1.0"]
+        },
+        {
+          "name": "sqlite",
+          "version": "3.55.0",
+          "purl": "pkg:generic/sqlite@3.55.0?arch=arm64&os=linux",
+          "license": "blessing",
+          "files": ["lib/python3.13/lib-dynload/_sqlite3.cpython-313-aarch64-linux-gnu.so"]
+        },
+        {
+          "name": "libffi",
+          "version": "3.4",
+          "purl": "pkg:generic/libffi@3.4?arch=arm64&os=linux",
+          "license": "MIT",
+          "files": ["lib/python3.13/lib-dynload/_ctypes.cpython-313-aarch64-linux-gnu.so"]
+        },
+        {
+          "name": "expat",
+          "version": "2.11.0",
+          "purl": "pkg:generic/expat@2.11.0?arch=arm64&os=linux",
+          "license": "MIT",
+          "files": ["lib/python3.13/lib-dynload/pyexpat.cpython-313-aarch64-linux-gnu.so"]
+        },
+        {
+          "name": "zlib",
+          "version": "1.4",
+          "purl": "pkg:generic/zlib@1.4?arch=arm64&os=linux",
+          "license": "Zlib",
+          "files": ["lib/python3.13/lib-dynload/zlib.cpython-313-aarch64-linux-gnu.so"]
+        },
+        {
+          "name": "bzip2",
+          "version": "1.0.8",
+          "purl": "pkg:generic/bzip2@1.0.8?arch=arm64&os=linux",
+          "license": "bzip2-1.0.6",
+          "files": ["lib/python3.13/lib-dynload/_bz2.cpython-313-aarch64-linux-gnu.so"]
+        },
+        {
+          "name": "xz-lzma",
+          "version": "5.8.5",
+          "purl": "pkg:generic/xz@5.8.5?arch=arm64&os=linux",
+          "license": "0BSD",
+          "files": ["lib/python3.13/lib-dynload/_lzma.cpython-313-aarch64-linux-gnu.so"]
+        },
+        {
+          "name": "mpdecimal",
+          "version": "4.0.0",
+          "purl": "pkg:generic/mpdecimal@4.0.0?arch=arm64&os=linux",
+          "license": "BSD-2-Clause",
+          "files": ["lib/python3.13/lib-dynload/_decimal.cpython-313-aarch64-linux-gnu.so"]
+        }
+      ]
     }
   }
 }

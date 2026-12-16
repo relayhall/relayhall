@@ -47,27 +47,32 @@
  * timeline are the reader's own state: a poll never writes them. Only the
  * reader changing the filter or the toggle starts again from the first page.
  */
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, ChevronDown, ChevronRight, HelpCircle, Laptop, Radio, Search, UserRound, X } from 'lucide-react';
 import { Button } from '../components/Button';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { CoreSurfacePlaceholder } from '../components/CoreSurfacePlaceholder';
 import { formatDateTime } from '../utils/dateFormat';
+import { authenticatedFetch } from '../utils/auth';
 import {
+  CHANNEL_BINDING_SOURCE_LABELS,
   MCP_ACTION_LOG_PRODUCT,
   MCP_PRESENCE_NOTE,
   PRESENCE_LABELS,
   SESSIONS_WHOSE_PARAM,
   SESSIONS_WINDOW_DAYS,
   SESSION_STATE_HINTS,
+  SESSION_STATE_LABELS,
+  TASK_LINK_SOURCE_LABELS,
   TELEMETRY_POLL_MS,
   adapterHealthTone,
   describeActionOutcome,
   describeAdapterHealth,
   describeShortSession,
   fetchPresence,
+  recoverSourceUsage,
   fetchSession,
   fetchSessions,
   fetchSessionsCounts,
@@ -76,13 +81,20 @@ import {
   formatDuration,
   parseWhoseParam,
   reporterName,
+  revokeSessionChannelLink,
+  sessionHasVerifiedCrossChannelLink,
+  sessionIsUnmatched,
   shortSessionRef,
   collapsePresenceByConnector,
   statedEffort,
   statedEfforts,
   useDocumentVisible,
+  type SessionLinkageFilter,
+  type TelemetryChannelBindingSource,
+  type TelemetryConnectedSession,
   type TelemetryConnectorTile,
   type TelemetryPresenceRow,
+  type TelemetryReportedUsage,
   type TelemetrySessionAction,
   type TelemetrySessionRow,
   type TelemetryWhose,
@@ -188,6 +200,171 @@ function groupConnectorTiles(
     .map(([key, bucket]) => ({ key, ...bucket }));
 }
 
+const USAGE_METRICS = [
+  ['inputTokens', 'Input tokens'], ['outputTokens', 'Output tokens'],
+  ['cachedReadTokens', 'Cache read tokens'], ['cachedWriteTokens', 'Cache write tokens'],
+  ['reasoningTokens', 'Reasoning tokens'], ['toolTokens', 'Tool tokens'],
+  ['totalTokens', 'Input + output'], ['allTokens', 'All tokens'],
+] as const;
+
+function UsageValue({ value }: { value: number | null | undefined }) {
+  return typeof value === 'number' ? <>{formatCount(value)}</> : (
+    <><span aria-hidden="true">—</span><span className="sr-only">Not reported</span></>
+  );
+}
+
+function usageIsPartial(usage: TelemetryReportedUsage, events: number): boolean {
+  return usage.observedEvents !== events || usage.tokenEvents < usage.observedEvents || hasIncompleteTokenFields(usage);
+}
+
+function allTokenConventionUnknown(usage?: TelemetryReportedUsage, legacyUnknown?: number | null): boolean {
+  return (usage?.allTokensUnknownConventionEvents ?? 0) > 0
+    || (usage?.allTokensUnknownConvention ?? 0) > 0 || (legacyUnknown ?? 0) > 0;
+}
+
+function ReportedTotal({ value, subtotal = false, conventionUnknown = false }: {
+  value: number | null | undefined;
+  subtotal?: boolean;
+  conventionUnknown?: boolean;
+}) {
+  if (conventionUnknown) return <span className="telemetry-usage-coverage">Counting convention unknown</span>;
+  return <>
+    <UsageValue value={value} />
+    {subtotal && typeof value === 'number' && <small className="telemetry-usage-coverage">Reported subtotal</small>}
+  </>;
+}
+
+function displayedModels(usage?: TelemetryReportedUsage, retained: string[] = []) {
+  const models = [...new Set([...retained, ...(usage?.models ?? [])])];
+  const requested = [...new Set(usage?.requestedModels ?? [])].filter((model) => !models.includes(model));
+  const limit = 64;
+  return {
+    models: models.slice(0, limit),
+    requested: requested.slice(0, Math.max(0, limit - models.length)),
+    truncated: usage?.modelsTruncated || models.length + requested.length > limit,
+  };
+}
+
+function sessionTokens(session: TelemetrySessionRow, key: 'totalTokens' | 'allTokens'): number | null {
+  const usage = session.reportedUsage;
+  const previous = session[key];
+  // Older boards and rollups without retained evidence conflate missing with zero.
+  if ((!usage || usage.observedEvents < session.eventCount) && typeof previous === 'number' && previous > 0) return previous;
+  return usage?.[key] ?? null;
+}
+
+function UsageCoverage({ usage, events }: { usage: TelemetryReportedUsage; events: number }) {
+  return <span>
+    {formatCount(usage.tokenEvents)} of {formatCount(usage.observedEvents)} events reported tokens
+    {usage.observedEvents < events && ` · Usage evidence retained for ${formatCount(usage.observedEvents)} of ${formatCount(events)} activity events`}
+    {usage.observedEvents > events && ` · Activity lists ${formatCount(events)} events. Usage comes from a newer read.`}
+  </span>;
+}
+
+function hasIncompleteTokenFields(usage: TelemetryReportedUsage): boolean {
+  return typeof usage.completeBaseTokenEvents === 'number' && usage.completeBaseTokenEvents < usage.tokenEvents;
+}
+
+function formatModelCallDuration(ms: number): string {
+  const rounded = Math.max(0, Math.round(ms));
+  if (rounded < 10_000) return `${formatCount(rounded)} ms`;
+  if (rounded < 60_000) return `${(rounded / 1000).toFixed(1)} s`;
+  const totalSeconds = Math.round(rounded / 1000);
+  const days = Math.floor(totalSeconds / 86_400);
+  const hours = Math.floor((totalSeconds % 86_400) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0) parts.push(`${hours}h`);
+  if (minutes > 0) parts.push(`${minutes}m`);
+  if (seconds > 0 || parts.length === 0) parts.push(`${seconds}s`);
+  return parts.join(' ');
+}
+
+function ReportedUsageDetails({
+  usage, events, product, models: retainedModels = [], primarySession,
+}: {
+  usage?: TelemetryReportedUsage; events: number; product: string; models?: string[];
+  primarySession?: TelemetrySessionRow;
+}) {
+  const { models, requested, truncated } = displayedModels(usage, retainedModels);
+  const timing = usage?.modelCallDurationMs;
+  const partial = usage ? usageIsPartial(usage, events) : false;
+  const metrics = USAGE_METRICS.flatMap(([key, label]) => {
+    if (usage && (usage.tokenEvents > 0 || typeof timing === 'number')) {
+      return [{
+        key, label, value: usage[key], subtotal: partial && (key === 'totalTokens' || key === 'allTokens'),
+        conventionUnknown: key === 'allTokens' && allTokenConventionUnknown(usage),
+      }];
+    }
+    // The primary session read zero-fills missing counters. Carry only positive
+    // subtotals and explicit convention evidence from this exact session.
+    if (usage || !primarySession || (key !== 'inputTokens' && key !== 'outputTokens'
+      && key !== 'totalTokens' && key !== 'allTokens')) return [];
+    const value = primarySession[key] ?? null;
+    const conventionUnknown = key === 'allTokens' && allTokenConventionUnknown(undefined, primarySession.allTokensUnknownConvention);
+    return (typeof value === 'number' && value > 0) || conventionUnknown
+      ? [{ key, label, value, subtotal: true, conventionUnknown }]
+      : [];
+  });
+  return (
+    <div className="telemetry-reported-usage">
+      {models.length > 0 && (
+        <div className="telemetry-models-group">
+          <strong>Reported models</strong>
+          <ul className="telemetry-model-chips" aria-label="Reported models">
+            {models.map((model) => (
+              <li key={model} className="telemetry-model-chip">{model}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {requested.length > 0 && (
+        <div className="telemetry-models-group">
+          <strong>Requested models</strong>
+          <ul className="telemetry-model-chips" aria-label="Requested models">
+            {requested.map((model) => (
+              <li key={model} className="telemetry-model-chip">{model}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {truncated && <p>Additional model labels omitted.</p>}
+      {usage ? <p><UsageCoverage usage={usage} events={events} /></p> : <p>Token coverage is unavailable.</p>}
+      {(metrics.length > 0 || typeof timing === 'number') && (
+        <dl>
+          {metrics.map(({ key, label, value, subtotal, conventionUnknown }) => (
+            <div key={key}>
+              <dt>{label}</dt>
+              <dd><ReportedTotal value={value} subtotal={subtotal} conventionUnknown={conventionUnknown} /></dd>
+            </div>
+          ))}
+          {typeof timing === 'number' && (
+            <div>
+              <dt>Reported model-call time</dt>
+              <dd title={`${formatCount(Math.round(timing))} ms`}>{formatModelCallDuration(timing)}</dd>
+            </div>
+          )}
+        </dl>
+      )}
+      {product === MCP_ACTION_LOG_PRODUCT && (usage?.tokenEvents ?? 0) === 0
+        ? <p>{MCP_PRESENCE_NOTE}</p>
+        : usage && usage.tokenEvents === 0 && (usage.observedEvents > 0 ? (
+          <>
+            <p>No token measurements were reported in the available events.</p>
+            <p>Check the runtime reporter and adapter health if you expect model or token data.</p>
+          </>
+        ) : <p>No retained events were available for token coverage.</p>)}
+      {usage && usage.tokenEvents > 0 && (
+        <p>{hasIncompleteTokenFields(usage) ? 'Some token events omitted input or output. These counts are partial. '
+          : partial ? 'Token coverage is partial. ' : ''}Counts cover reported fields only. Cache and reasoning counts can overlap other counters. {allTokenConventionUnknown(usage)
+          ? 'All tokens is unavailable because one or more cache-counting conventions are unknown. Input + output is shown separately.' : ''}</p>
+      )}
+    </div>
+  );
+}
+
 const PresenceChip: React.FC<{
   tile: TelemetryConnectorTile;
   selected: boolean;
@@ -229,6 +406,19 @@ const PresenceChip: React.FC<{
             <Laptop size={16} aria-hidden="true" />
             <span>{deviceLabel}</span>
           </span>
+          {tile.multipleHostnames && (
+            <span
+              className="telemetry-chip telemetry-chip--degraded"
+              title={`Multiple hosts reported: ${(tile.reportedHostnames ?? []).join(', ')}`}
+            >
+              Multiple hosts ({formatCount(tile.reportedHostnames?.length ?? 2)})
+            </span>
+          )}
+          {tile.verifiedDevice && (
+            <span className="telemetry-source-readiness" data-testid={`session-device-readiness-${tile.connectorId}`}>
+              {tile.verifiedDevice.bindingState} · {tile.verifiedDevice.launchReadiness}
+            </span>
+          )}
         </div>
         <ul className="telemetry-source-channels" aria-label={`Reporting channels for ${name}`}>
           {tile.channels.map((ch) => (
@@ -238,6 +428,11 @@ const PresenceChip: React.FC<{
             >
               <ConnectorIcon product={ch.sourceProduct} size={16} decorative />
               <span>{channelChipLabel(ch.sourceProduct)}</span>
+              {ch.reportedUsage && (allTokenConventionUnknown(ch.reportedUsage)
+                ? <span>· All tokens unavailable</span>
+                : typeof ch.reportedUsage.allTokens === 'number' && (
+                  <span>· {formatCount(ch.reportedUsage.allTokens)} {usageIsPartial(ch.reportedUsage, ch.eventCount) ? 'all-token subtotal' : 'all tokens'}</span>
+                ))}
             </li>
           ))}
         </ul>
@@ -246,12 +441,104 @@ const PresenceChip: React.FC<{
   );
 };
 
+interface ChannelUsageRecovery {
+  count: number;
+  result: { usage: TelemetryReportedUsage; anchor: string } | null;
+}
+
+const SOURCE_USAGE_AUTO_PAGE_LIMIT = 60;
+
+function SourceUsageSections({
+  connectorId, whose, channels, sourceUsageContext,
+}: {
+  connectorId: string;
+  whose: TelemetryWhose;
+  channels: TelemetryConnectorTile['channels'];
+  sourceUsageContext?: string;
+}) {
+  const [recovery, setRecovery] = useState<Record<string, ChannelUsageRecovery>>({});
+  const [running, setRunning] = useState<string | null>(null);
+  const pending = useRef<AbortController | null>(null);
+  const remainingPages = useRef(SOURCE_USAGE_AUTO_PAGE_LIMIT);
+  useEffect(() => () => {
+    pending.current?.abort();
+    pending.current = null;
+  }, []);
+
+  const recover = useCallback(async (sourceProduct: string, automatic = false) => {
+    if (!sourceUsageContext || pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setRunning(sourceProduct);
+    const update = (value: ChannelUsageRecovery) => {
+      if (pending.current === controller && !controller.signal.aborted) {
+        setRecovery((current) => ({ ...current, [sourceProduct]: value }));
+      }
+    };
+    update({ count: 0, result: null });
+    try {
+      const result = await recoverSourceUsage(
+        { connectorId, sourceProduct, whose, sourceUsageContext },
+        controller.signal,
+        (count) => update({ count, result: null }),
+        () => !automatic || remainingPages.current-- > 0,
+      );
+      update({ count: 0, result });
+    } catch {
+      update({ count: 0, result: null });
+    } finally {
+      if (pending.current === controller) {
+        pending.current = null;
+        setRunning(null);
+      }
+    }
+  }, [connectorId, sourceUsageContext, whose]);
+
+  const next = channels.find((channel) => channel.sourceProduct !== MCP_ACTION_LOG_PRODUCT
+    && !channel.reportedUsage && !recovery[channel.sourceProduct])?.sourceProduct;
+  useEffect(() => {
+    if (!running && next && remainingPages.current > 0) void recover(next, true);
+  }, [next, recover, running]);
+
+  return channels.map((channel) => {
+    const product = channel.sourceProduct;
+    const label = channelChipLabel(product);
+    const loaded = recovery[product]?.result;
+    const usage = channel.reportedUsage ?? loaded?.usage;
+    return (
+      <section key={product} aria-label={`${label} reported usage`}>
+        <h5>{label}</h5>
+        {!channel.reportedUsage && loaded && (
+          <p className="telemetry-note">
+            Seven-day usage through <Instant value={loaded.anchor} />. Retained events were read in batches.
+            {' '}Concurrent reporting or retention can affect these totals.
+          </p>
+        )}
+        {running === product && !usage ? (
+          <p role="status">Loading seven-day usage…{recovery[product]?.count > 0 ? ` ${formatCount(recovery[product].count)} events checked.` : ''}</p>
+        ) : (
+          <ReportedUsageDetails usage={usage} events={channel.reportedUsage ? channel.eventCount : usage?.observedEvents ?? channel.eventCount}
+            product={product} />
+        )}
+        {!usage && running !== product && product !== MCP_ACTION_LOG_PRODUCT && (
+          <Button variant="secondary" size="compact" disabled={!sourceUsageContext || running !== null}
+            ariaLabel={`Retry usage for ${label}`} onClick={() => { void recover(product); }}>
+            Retry usage
+          </Button>
+        )}
+      </section>
+    );
+  });
+}
+
 const ReportingSourceDetails: React.FC<{
   tile: TelemetryConnectorTile;
+  whose: TelemetryWhose;
+  sourceUsageContext?: string;
   activeProduct: string;
   onSelectChannel: (product: string) => void;
   onClear: () => void;
-}> = ({ tile, activeProduct, onSelectChannel, onClear }) => {
+}> = ({ tile, whose, sourceUsageContext, activeProduct, onSelectChannel, onClear }) => {
   const name = reporterName(tile);
   const activeCount = tile.activeSessionCount;
   const deviceLabel = formatDeviceLabel(tile) ?? 'Not reported';
@@ -280,6 +567,13 @@ const ReportingSourceDetails: React.FC<{
       <dl className="telemetry-source-details-grid">
         <div><dt>Status</dt><dd>{PRESENCE_LABELS[tile.state]}</dd></div>
         <div><dt>Device</dt><dd>{deviceLabel}{tile.deviceSource === 'manual' ? ' (custom)' : ''}</dd></div>
+        {tile.verifiedDevice && (
+          <>
+            <div><dt>Device binding</dt><dd>{tile.verifiedDevice.bindingState}{tile.verifiedDevice.visibleDeviceLabel ? ` (${tile.verifiedDevice.visibleDeviceLabel})` : ''} · Org: {tile.verifiedDevice.organizationKey}</dd></div>
+            <div><dt>Reporting freshness</dt><dd>{tile.verifiedDevice.reportingFreshness} · Availability: {tile.verifiedDevice.availability}</dd></div>
+            <div><dt>Launch readiness</dt><dd>{tile.verifiedDevice.launchReadiness}{tile.verifiedDevice.launchBlockers.length > 0 ? ` (${tile.verifiedDevice.launchBlockers.join(', ')})` : ''}</dd></div>
+          </>
+        )}
         <div><dt>Active sessions</dt><dd>{formatCount(activeCount)}</dd></div>
         <div><dt>Sessions (7d)</dt><dd>{formatCount(tile.sessionCount)}</dd></div>
         <div><dt>Events (7d)</dt><dd>{formatCount(tile.eventCount)}</dd></div>
@@ -321,6 +615,13 @@ const ReportingSourceDetails: React.FC<{
           </div>
         </div>
       )}
+      <div className="telemetry-channel-usage">
+        <h4>Reported usage · Last {SESSIONS_WINDOW_DAYS} days</h4>
+        <p className="telemetry-note">Includes short sessions and events without a session.</p>
+        <SourceUsageSections key={JSON.stringify([whose, tile.connectorId, activeProduct, sourceUsageContext])} connectorId={tile.connectorId}
+          whose={whose} sourceUsageContext={sourceUsageContext}
+          channels={tile.channels.filter((channel) => !activeProduct || channel.sourceProduct === activeProduct)} />
+      </div>
       {tile.multipleHostnames && (
         <p className="telemetry-source-frame" role="status">
           Multiple hosts reported for this Connector ({(tile.reportedHostnames ?? []).join(', ')}). Consider separate Connectors per machine.
@@ -412,9 +713,184 @@ const SessionActions: React.FC<{
   </section>
 );
 
-const SessionTimeline: React.FC<{ session: TelemetrySessionRow }> = ({ session }) => {
+type SessionTimelineProps = { session: TelemetrySessionRow; onReady?: () => void };
+
+/**
+ * Whether an element currently overflows its own block size. A bounded region
+ * that scrolls needs a tab stop for keyboard readers; one that fits does not.
+ */
+function useOverflowsBlock(element: HTMLElement | null): boolean {
+  const [overflows, setOverflows] = useState(false);
+  useLayoutEffect(() => {
+    if (!element) {
+      setOverflows(false);
+      return undefined;
+    }
+    const update = () => setOverflows(element.scrollHeight > element.clientHeight + 1);
+    update();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    for (const child of Array.from(element.children)) observer.observe(child);
+    return () => observer.disconnect();
+  }, [element]);
+  return overflows;
+}
+
+
+const SessionLinkageDetails: React.FC<{ session: TelemetrySessionRow }> = ({ session }) => {
+  const queryClient = useQueryClient();
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+
+  const linkDetails = session.linkDetails ?? [];
+  const connected = session.connectedSessions ?? [];
+  const isMcp = session.sourceProduct === MCP_ACTION_LOG_PRODUCT;
+  const unmatched = sessionIsUnmatched(session);
+
+  const handleRevoke = async (linkId: string) => {
+    setRevokingId(linkId);
+    setRevokeError(null);
+    try {
+      await revokeSessionChannelLink(linkId);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['telemetry-session'] }),
+        queryClient.invalidateQueries({ queryKey: ['telemetry-sessions'] }),
+      ]);
+    } catch (err) {
+      setRevokeError(err instanceof Error ? err.message : 'Failed to revoke link');
+    } finally {
+      setRevokingId(null);
+    }
+  };
+
+  return (
+    <section className="telemetry-cross-channel-panel" aria-label="Cross-channel verification and task provenance">
+      <h3>Cross-channel linkage &amp; Task provenance</h3>
+      {linkDetails.length > 0 && (
+        <div className="telemetry-cross-channel-block">
+          <h4>Direct Task links ({formatCount(linkDetails.length)})</h4>
+          <ul className="telemetry-cross-channel-list">
+            {linkDetails.map((detail) => (
+              <li key={detail.taskId}>
+                <Link className="telemetry-mono" to={`/tasks/${encodeURIComponent(detail.taskId)}`}>
+                  {detail.taskId.slice(0, 8)}
+                </Link>
+                <span className="telemetry-linkage-badge">
+                  {TASK_LINK_SOURCE_LABELS[detail.linkSource] ?? detail.linkSource}
+                </span>
+                <span className="telemetry-note">
+                  {' '}First: <Instant value={detail.firstLinkedAt} /> · Last: <Instant value={detail.lastLinkedAt} />
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {connected.length > 0 ? (
+        <div className="telemetry-cross-channel-block">
+          <h4>Verified connected sessions ({formatCount(connected.length)})</h4>
+          {revokeError && <p className="telemetry-inline-status telemetry-inline-status--error" role="alert">{revokeError}</p>}
+          <ul className="telemetry-cross-channel-list">
+            {connected.map((peer: TelemetryConnectedSession) => (
+              <li key={peer.linkId} className="telemetry-connected-peer-item">
+                <div className="telemetry-connected-peer-head">
+                  <ConnectorIcon product={peer.sourceProduct} size={16} decorative />
+                  <strong>{channelChipLabel(peer.sourceProduct)}</strong>
+                  <Link
+                    className="telemetry-mono"
+                    to={`?connectorId=${encodeURIComponent(peer.connectorId)}&sourceProduct=${encodeURIComponent(peer.sourceProduct)}&sessionRef=${encodeURIComponent(peer.sessionRef)}`}
+                  >
+                    {shortSessionRef(peer.sessionRef)}
+                  </Link>
+                  <span className="telemetry-linkage-badge telemetry-linkage-badge--verified">
+                    {CHANNEL_BINDING_SOURCE_LABELS[peer.bindingSource as TelemetryChannelBindingSource] ?? peer.bindingSource}
+                  </span>
+                  {peer.state && (
+                    <span className={`telemetry-chip telemetry-chip--${peer.state}`}>
+                      {SESSION_STATE_LABELS[peer.state]}
+                    </span>
+                  )}
+                  <Button
+                    variant="secondary"
+                    size="compact"
+                    disabled={revokingId === peer.linkId}
+                    onClick={() => { void handleRevoke(peer.linkId); }}
+                  >
+                    {revokingId === peer.linkId ? 'Revoking…' : 'Revoke link'}
+                  </Button>
+                </div>
+                <div className="telemetry-connected-peer-meta">
+                  {peer.allTokens !== null ? (
+                    <span>
+                      Reported usage: {formatCount(peer.allTokens)} all tokens
+                      {peer.models.length > 0 ? ` · Models: ${peer.models.join(', ')}` : ''}
+                    </span>
+                  ) : (
+                    <span>{peer.sourceProduct === MCP_ACTION_LOG_PRODUCT ? 'Board MCP activity channel' : 'Usage totals not reported on peer'}</span>
+                  )}
+                  {peer.linkedTasks.length > 0 && (
+                    <span>
+                      {' · Tasks on peer: '}
+                      {peer.linkedTasks.map((tid, idx) => (
+                        <React.Fragment key={tid}>
+                          {idx > 0 ? ', ' : ''}
+                          <Link className="telemetry-mono" to={`/tasks/${encodeURIComponent(tid)}`}>{tid.slice(0, 8)}</Link>
+                        </React.Fragment>
+                      ))}
+                    </span>
+                  )}
+                </div>
+                {peer.sharedTaskCount > 1 && (
+                  <p className="telemetry-note">
+                    Non-attribution note: this peer pair spans {formatCount(peer.sharedTaskCount)} Tasks. Full session
+                    tokens are kept separate and are never split or assigned exclusively to each Task, nor merged into
+                    billable attribution or Stats totals.
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <div className="telemetry-unmatched-guidance" data-testid="session-unmatched-guidance">
+          <p className="telemetry-unmatched-title">
+            <span className="telemetry-linkage-badge telemetry-linkage-badge--unmatched">Unmatched</span>
+            {' '}
+            {unmatched
+              ? isMcp
+                ? 'This Board MCP session has no verified native usage link.'
+                : 'This native runtime session has no verified Board Task or MCP link.'
+              : 'Task attribution is present on telemetry 1.2 without a linked Board MCP session.'}
+          </p>
+          <p className="telemetry-note">
+            Timestamp overlap, display name, common connector, model, or user alone never creates a match — concurrent,
+            imported, restarted, or forked sessions remain separate without cryptographic proof.
+          </p>
+          <p className="telemetry-note">
+            <strong>Next step:</strong>{' '}
+            {isMcp
+              ? 'Have the launcher bind its new native session with the prospective bootstrap attestation token from POST /api/principals/me/brief via POST /api/telemetry/session-links under the same Account, Organization, and Connector.'
+              : 'Pass authorized correlation.task_ids on rh.ai.telemetry/1.2 envelopes, or bind a newly started session to its active MCP bootstrap via POST /api/telemetry/session-links.'}
+          </p>
+        </div>
+      )}
+    </section>
+  );
+};
+
+const SessionTimeline: React.FC<SessionTimelineProps> = ({ session, onReady }) => {
   const { sessionRef, connectorId, sourceProduct } = session;
   const documentVisible = useDocumentVisible();
+  // On short or narrow screens, start with the summary heading and leave the
+  // measurements behind the native disclosure. The reader can always toggle it.
+  const [showUsageInitially] = useState(() => !window.matchMedia?.('(max-width: 620px), (max-height: 680px)').matches);
+  // Inside a Sessions row the usage body is height-bounded so it can never take
+  // the event pane's reserved space (review R1); it scrolls on its own instead.
+  const [usageBody, setUsageBody] = useState<HTMLElement | null>(null);
+  const usageScrolls = useOverflowsBlock(usageBody);
+  const revealed = useRef(false);
   const query = useQuery({
     // The cache key is the TRIPLE, for the same reason the route is: two
     // Connectors reporting one product and one source-side session id share a
@@ -426,6 +902,12 @@ const SessionTimeline: React.FC<{ session: TelemetrySessionRow }> = ({ session }
     refetchIntervalInBackground: false,
   });
 
+  useEffect(() => {
+    if (query.isPending || revealed.current || !onReady) return;
+    revealed.current = true;
+    onReady();
+  }, [query.isPending, onReady]);
+
   if (query.isPending) return <p className="telemetry-inline-status">Loading the timeline…</p>;
   if (query.isError) {
     return (
@@ -435,6 +917,27 @@ const SessionTimeline: React.FC<{ session: TelemetrySessionRow }> = ({ session }
     );
   }
   const detail = query.data;
+  const usage = detail && (
+    <section
+      aria-label="Session reported usage"
+      {...(onReady ? {
+        ref: setUsageBody,
+        className: 'telemetry-session-usage-body',
+        'data-scroll-table-preserve-scroll': '',
+        tabIndex: usageScrolls ? 0 : undefined,
+      } : {})}
+    >
+      {!onReady && <h3>Reported usage · Retained session</h3>}
+      <ReportedUsageDetails usage={detail.session.reportedUsage} events={detail.session.eventCount}
+        product={sourceProduct} models={detail.session.models} primarySession={detail.session} />
+    </section>
+  );
+  const usageDetails = onReady && usage ? (
+    <details className="telemetry-session-usage" open={showUsageInitially}>
+      <summary>Reported usage · Retained session</summary>
+      {usage}
+    </details>
+  ) : usage;
   const actionLog = sourceProduct === MCP_ACTION_LOG_PRODUCT && detail ? (
     <SessionActions
       sessionRef={sessionRef}
@@ -442,62 +945,74 @@ const SessionTimeline: React.FC<{ session: TelemetrySessionRow }> = ({ session }
       truncated={detail.actionsTruncated === true}
     />
   ) : null;
+  const linkageDetails = <SessionLinkageDetails session={detail?.session ?? session} />;
   if (!detail || detail.events.length === 0) {
     return (
       <>
-        <p className="telemetry-inline-status">This session reported no events inside the window.</p>
+        {usageDetails}
+        <p className="telemetry-inline-status">This session reported no events.</p>
         {actionLog}
+        {linkageDetails}
       </>
     );
   }
 
   return (
     <>
-      <table className="telemetry-table telemetry-table--timeline">
-        <caption className="sr-only">
-          Tier-0 event timeline for session {shortSessionRef(sessionRef)}
-        </caption>
-        <thead>
-          <tr>
-            <th scope="col">Observed</th>
-            <th scope="col">Kind</th>
-            <th scope="col">Phase</th>
-            <th scope="col">Model</th>
-            <th scope="col">Effort</th>
-            <th scope="col">Outcome</th>
-            <th scope="col" className="telemetry-numeric">In</th>
-            <th scope="col" className="telemetry-numeric">Out</th>
-            <th scope="col" className="telemetry-numeric">Duration</th>
-          </tr>
-        </thead>
-        <tbody>
-          {detail.events.map((event) => (
-            <tr key={event.eventId}>
-              <td><Instant value={event.observedAt} /></td>
-              <td>{event.kind}</td>
-              <td>{event.phase ?? '—'}</td>
-              <td>{event.modelResolved ?? '—'}</td>
-              <td>{statedEffort(event.reasoningEffort) ?? '—'}</td>
-              <td>{event.errorType ?? event.outcomeStatus ?? '—'}</td>
-              <td className="telemetry-numeric">
-                {event.inputTokens === null ? '—' : formatCount(event.inputTokens)}
-              </td>
-              <td className="telemetry-numeric">
-                {event.outputTokens === null ? '—' : formatCount(event.outputTokens)}
-              </td>
-              <td className="telemetry-numeric">
-                {event.durationMs === null ? '—' : `${formatCount(Math.round(event.durationMs))} ms`}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <div className="telemetry-timeline-content">
+        {usageDetails}
+        <div className="telemetry-usage-timeline" data-scroll-table-preserve-scroll tabIndex={0} role="region" aria-label="Session event timeline">
+          <table className="telemetry-table telemetry-table--timeline">
+            <caption className="sr-only">
+              Tier-0 event timeline for session {shortSessionRef(sessionRef)}
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">Observed</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Phase</th>
+                <th scope="col">Model</th>
+                <th scope="col">Effort</th>
+                <th scope="col">Outcome</th>
+                {USAGE_METRICS.map(([key, label]) => <th key={key} scope="col" className="telemetry-numeric">{label}</th>)}
+                <th scope="col" className="telemetry-numeric">Event duration</th>
+              </tr>
+            </thead>
+            <tbody>
+              {detail.events.map((event) => (
+                <tr key={event.eventId}>
+                  <td><Instant value={event.observedAt} /></td>
+                  <td>{event.kind}</td>
+                  <td>{event.phase ?? '—'}</td>
+                  <td>{event.modelResolved ?? (event.modelRequested ? `${event.modelRequested} (requested)` : '—')}</td>
+                  <td>{statedEffort(event.reasoningEffort) ?? '—'}</td>
+                  <td>{event.errorType ?? event.outcomeStatus ?? '—'}</td>
+                  {USAGE_METRICS.map(([key]) => (
+                    <td key={key} className="telemetry-numeric">
+                      <ReportedTotal value={event[key]}
+                        subtotal={(key === 'totalTokens' || key === 'allTokens') && (event.inputTokens == null || event.outputTokens == null)}
+                        conventionUnknown={key === 'allTokens' && (event.allTokensConventionUnknown === true || (event.allTokensUnknownConvention ?? 0) > 0)} />
+                    </td>
+                  ))}
+                  <td
+                    className="telemetry-numeric"
+                    title={event.durationMs === null ? undefined : `${formatCount(Math.round(event.durationMs))} ms`}
+                  >
+                    {event.durationMs === null ? '—' : formatModelCallDuration(event.durationMs)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
       {detail.truncated && (
         <p className="telemetry-inline-status">
           Showing the most recent events only — this session has more than the timeline limit.
         </p>
       )}
       {actionLog}
+      {linkageDetails}
     </>
   );
 };
@@ -546,15 +1061,41 @@ const WHOSE_OPTIONS: Array<{ value: TelemetryWhose; label: string }> = [
 
 const SessionRow: React.FC<{ session: TelemetrySessionRow }> = ({ session }) => {
   const [open, setOpen] = useState(false);
+  const rowRef = useRef<HTMLTableRowElement>(null);
+  const detailsRef = useRef<HTMLDivElement>(null);
+  const revealDetails = useCallback(() => {
+    const row = rowRef.current;
+    const details = detailsRef.current;
+    const frame = row?.closest<HTMLElement>('.scroll-table-viewport, .table-expand-dialog-body');
+    if (!row || !details || !frame || !row.contains(document.activeElement)) return;
+    const frameBox = frame.getBoundingClientRect();
+    const topPadding = Number.parseFloat(getComputedStyle(frame).scrollPaddingBlockStart) || 0;
+    const visibleTop = Math.max(0, frameBox.top + frame.clientTop + topPadding);
+    const visibleBottom = Math.min(window.innerHeight, frameBox.top + frame.clientTop + frame.clientHeight);
+    const context = details.firstElementChild ?? details;
+    const rowBox = row.getBoundingClientRect();
+    // A delayed request must not scroll back to a row the reader has left.
+    if (rowBox.bottom <= visibleTop || rowBox.top >= visibleBottom) return;
+    if (rowBox.top >= visibleTop && context.getBoundingClientRect().bottom <= visibleBottom) return;
+    const scrollLeft = frame.scrollLeft;
+    row.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' });
+    frame.scrollLeft = scrollLeft;
+  }, []);
   // The DOM id carries the whole key too: two rows sharing a pseudonym would
   // otherwise emit duplicate ids, which is both an axe violation and an
   // `aria-controls` that points at the wrong panel.
   const panelId = `telemetry-timeline-${session.connectorId}-${session.sourceProduct}-${session.sessionRef}`;
   const splitEffort = splitsEffortSuffix(session.sourceProduct, session.efforts);
   const linkedTasks = session.linkedTasks ?? [];
+  const linkDetailsByTask = new Map((session.linkDetails ?? []).map((d) => [d.taskId, d]));
+  const connectedSessions = session.connectedSessions ?? [];
+  const unmatched = sessionIsUnmatched(session);
+  const usage = session.reportedUsage;
+  const { models, requested, truncated: modelsTruncated } = displayedModels(usage, session.models);
+  const subtotal = !usage || usageIsPartial(usage, session.eventCount);
   return (
     <>
-      <tr>
+      <tr ref={rowRef}>
         {/* The row's name (card 3e6f46b8): a reader hears it on every cell. */}
         <th scope="row" className="telemetry-session-ref">
           <button
@@ -562,7 +1103,10 @@ const SessionRow: React.FC<{ session: TelemetrySessionRow }> = ({ session }) => 
             className="telemetry-disclosure"
             aria-expanded={open}
             aria-controls={panelId}
-            onClick={() => setOpen((was) => !was)}
+            onClick={(event) => {
+              if (!open) event.currentTarget.focus({ preventScroll: true });
+              setOpen(!open);
+            }}
           >
             {open ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronRight size={16} aria-hidden="true" />}
             <span className="telemetry-mono">{shortSessionRef(session.sessionRef)}</span>
@@ -576,43 +1120,75 @@ const SessionRow: React.FC<{ session: TelemetrySessionRow }> = ({ session }) => 
         </td>
         <td><Instant value={session.lastSeenAt} /></td>
         <td className="telemetry-session-models">
-          {session.models.length > 0 ? (
+          {models.length > 0 || requested.length > 0 ? (
             <OverflowList
               id={`${panelId}-models`}
               label="models"
               visible={1}
-              items={session.models.map((model) => <ModelChip key={model} name={model} splitEffort={splitEffort} />)}
+              items={[
+                ...models.map((model) => <ModelChip key={model} name={model} splitEffort={splitEffort} />),
+                ...requested.map((model) => <span key={model}>{model} (requested)</span>),
+              ]}
             />
           ) : session.sourceProduct === MCP_ACTION_LOG_PRODUCT ? <BoardCallsMarker /> : '—'}
+          {modelsTruncated && <small className="telemetry-usage-coverage">Additional model labels omitted</small>}
         </td>
         <td className="telemetry-numeric">
           {formatDuration(Date.parse(session.lastSeenAt) - Date.parse(session.startedAt))}
         </td>
         <td className="telemetry-numeric">{formatCount(session.eventCount)}</td>
-        <td className="telemetry-numeric">{formatCount(session.totalTokens)}</td>
         <td className="telemetry-numeric">
-          {typeof session.allTokens === 'number' ? formatCount(session.allTokens) : '—'}
+          <ReportedTotal value={sessionTokens(session, 'totalTokens')} subtotal={subtotal} />
+        </td>
+        <td className="telemetry-numeric">
+          <ReportedTotal value={sessionTokens(session, 'allTokens')} subtotal={subtotal}
+            conventionUnknown={allTokenConventionUnknown(usage, !usage || usage.observedEvents < session.eventCount ? session.allTokensUnknownConvention : null)} />
+          {usage && subtotal && <small className="telemetry-usage-coverage"><UsageCoverage usage={usage} events={session.eventCount} /></small>}
         </td>
         <td><Instant value={session.startedAt} /></td>
         <td><span className="telemetry-session-effort">{statedEfforts(session.efforts).join(', ') || '—'}</span></td>
         <td className="telemetry-session-linked">
-          {linkedTasks.length > 0 ? (
-            <OverflowList
-              id={`${panelId}-tasks`}
-              label="linked Tasks"
-              visible={3}
-              items={linkedTasks.map((taskId) => (
-                <Link key={taskId} className="telemetry-mono" to={`/tasks/${encodeURIComponent(taskId)}`} aria-label={`Open Task ${taskId}`}>
-                  {taskId.slice(0, 8)}
-                </Link>
-              ))}
-            />
-          ) : '—'}
+          <div className="telemetry-session-linkage-cell">
+            {linkedTasks.length > 0 ? (
+              <OverflowList
+                id={`${panelId}-tasks`}
+                label="linked Tasks"
+                visible={3}
+                items={linkedTasks.map((taskId) => {
+                  const detail = linkDetailsByTask.get(taskId);
+                  const provenance = detail ? TASK_LINK_SOURCE_LABELS[detail.linkSource] : null;
+                  return (
+                    <span key={taskId} className="telemetry-linked-task-chip">
+                      <Link className="telemetry-mono" to={`/tasks/${encodeURIComponent(taskId)}`} aria-label={`Open Task ${taskId}`}>
+                        {taskId.slice(0, 8)}
+                      </Link>
+                      {provenance && <span className="telemetry-linkage-provenance">{provenance}</span>}
+                    </span>
+                  );
+                })}
+              />
+            ) : !unmatched && connectedSessions.length === 0 ? '—' : null}
+            {connectedSessions.length > 0 ? (
+              <div className="telemetry-row-peer-links">
+                {connectedSessions.map((peer) => (
+                  <span key={peer.linkId} className="telemetry-linkage-badge telemetry-linkage-badge--verified">
+                    {`Verified: ${channelChipLabel(peer.sourceProduct)} ${shortSessionRef(peer.sessionRef)}${peer.sharedTaskCount > 1 ? ` · shared ${formatCount(peer.sharedTaskCount)} Tasks` : ''}`}
+                  </span>
+                ))}
+              </div>
+            ) : unmatched ? (
+              <span className="telemetry-linkage-badge telemetry-linkage-badge--unmatched">Unmatched</span>
+            ) : null}
+          </div>
         </td>
       </tr>
       {open && (
         <tr id={panelId} className="telemetry-timeline-row">
-          <td colSpan={SESSION_COLUMNS.length}><SessionTimeline session={session} /></td>
+          <td colSpan={SESSION_COLUMNS.length}>
+            <div ref={detailsRef} className="telemetry-session-context" data-scroll-table-full-width>
+              <SessionTimeline session={session} onReady={revealDetails} />
+            </div>
+          </td>
         </tr>
       )}
     </>
@@ -627,7 +1203,7 @@ const SessionRow: React.FC<{ session: TelemetrySessionRow }> = ({ session }) => 
 const SESSION_COLUMNS: ReadonlyArray<{ label: string; numeric?: boolean }> = [
   { label: 'Session' }, { label: 'State' }, { label: 'Product' }, { label: 'Reporter' }, { label: 'Last seen' },
   { label: 'Models' }, { label: 'Duration', numeric: true }, { label: 'Events', numeric: true },
-  { label: 'Tokens', numeric: true }, { label: 'All tokens', numeric: true }, { label: 'Started' }, { label: 'Effort' },
+  { label: 'Input + output', numeric: true }, { label: 'All tokens', numeric: true }, { label: 'Started' }, { label: 'Effort' },
   { label: 'Linked Tasks' },
 ];
 
@@ -773,6 +1349,8 @@ function sessionMatchesSearch(session: TelemetrySessionRow, query: string): bool
     session.sessionRef,
     session.lastPhase ?? '',
     ...session.models,
+    ...(session.reportedUsage?.models ?? []),
+    ...(session.reportedUsage?.requestedModels ?? []),
   ];
   return fields.some((value) => value.toLowerCase().includes(query));
 }
@@ -800,6 +1378,7 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
   const [sortBy, setSortBy] = useState<SourceSortBy>('activity');
   const [groupBy, setGroupBy] = useState<SourceGroupBy>('none');
   const [includeShort, setIncludeShort] = useState(false);
+  const [linkageFilter, setLinkageFilter] = useState<SessionLinkageFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [keyOpen, setKeyOpen] = useState(false);
   const keyButtonRef = useRef<HTMLButtonElement>(null);
@@ -836,20 +1415,52 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
   // names keeps its name in the select.
   const knownNames = useRef(new Map<string, string>());
   const presenceQuery = useQuery({
-    queryKey: ['telemetry-presence', whose],
-    queryFn: () => fetchPresence({ whose }),
+    queryKey: ['telemetry-presence', whose, 'reportedUsage'],
+    queryFn: () => fetchPresence({ whose, includeUsage: true }),
     refetchInterval: pollInterval,
     refetchIntervalInBackground: false,
     // Switching whose keeps the previous sources on screen while the other
     // set loads, so the switch (and its focus) never unmounts under the reader.
     placeholderData: keepPreviousData,
   });
+  const deviceInventoryQuery = useQuery({
+    queryKey: ['connector-device-inventory', whose],
+    queryFn: async () => {
+      try {
+        const scopeParam = whose === 'all' ? 'registry' : 'own';
+        const res = await authenticatedFetch(`${import.meta.env.VITE_API_BASE_URL || '/api'}/connectors/device-inventory?scope=${scopeParam}&includeDraft=true`);
+        if (!res.ok) return new Map<string, NonNullable<TelemetryConnectorTile['verifiedDevice']>>();
+        const json = await res.json();
+        const items = Array.isArray(json?.items) ? json.items : [];
+        return new Map<string, NonNullable<TelemetryConnectorTile['verifiedDevice']>>(
+          items.map((item: any) => [
+            String(item.connectorPrincipalId),
+            {
+              deviceId: item.deviceId ?? null,
+              bindingState: String(item.bindingState ?? 'unknown'),
+              availability: String(item.availability ?? 'unknown'),
+              reportingFreshness: String(item.reportingFreshness ?? 'never_contacted'),
+              launchReadiness: String(item.launchReadiness ?? 'not_ready'),
+              launchBlockers: Array.isArray(item.launchBlockers) ? item.launchBlockers.map(String) : [],
+              visibleDeviceLabel: item.visibleDeviceLabel ?? null,
+              organizationKey: String(item.organizationKey ?? 'default'),
+            },
+          ]),
+        );
+      } catch {
+        return new Map<string, NonNullable<TelemetryConnectorTile['verifiedDevice']>>();
+      }
+    },
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
   // Refresh ONLY page 1 (offset === 0) on the poll interval, pausing when tab is hidden.
   const page1Query = useQuery({
-    queryKey: ['telemetry-sessions', whose, connectorId, sourceProduct, includeShort, 'page1'],
+    queryKey: ['telemetry-sessions', whose, connectorId, sourceProduct, includeShort, 'page1', 'reportedUsage'],
     queryFn: () => fetchSessions({
       whose,
       offset: 0,
+      includeUsage: true,
       includeShort,
       connectorId: connectorId || undefined,
       sourceProduct: sourceProduct || undefined,
@@ -874,9 +1485,10 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
   });
   // Pages 2+ (cursor preferred, offset fallback) load on demand via "Load more" and are never re-polled in the background.
   const extraPagesQuery = useInfiniteQuery({
-    queryKey: ['telemetry-sessions', whose, connectorId, sourceProduct, includeShort, 'extra', extraStartParam],
+    queryKey: ['telemetry-sessions', whose, connectorId, sourceProduct, includeShort, 'extra', extraStartParam, 'reportedUsage'],
     queryFn: ({ pageParam }) => fetchSessions({
       ...('cursor' in pageParam ? { cursor: pageParam.cursor } : { offset: pageParam.offset }),
+      includeUsage: true,
       whose,
       includeShort,
       connectorId: connectorId || undefined,
@@ -895,7 +1507,12 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
 
   const loading = presenceQuery.isPending || page1Query.isPending;
   const error = (presenceQuery.error ?? page1Query.error ?? extraPagesQuery.error ?? countsQuery.error) as Error | undefined;
-  const sources = presenceQuery.data?.sources ?? [];
+  const hasCurrentPresence = !presenceQuery.isPlaceholderData && !presenceQuery.isError;
+  const sourceUsageContext = hasCurrentPresence ? presenceQuery.data?.sourceUsageContext : undefined;
+  const presenceSources = presenceQuery.data?.sources ?? [];
+  const sources = hasCurrentPresence ? presenceSources : presenceSources.map((source) => ({
+    ...source, reportedUsage: undefined,
+  }));
   for (const source of sources) knownNames.current.set(source.connectorId, reporterName(source));
   const extraPages = extraStartParam !== null ? (extraPagesQuery.data?.pages ?? []) : [];
   const pages = page1Query.data ? [page1Query.data, ...extraPages] : [];
@@ -920,7 +1537,10 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
     return true;
   });
   const trimmedSearch = searchQuery.trim().toLowerCase();
-  const activeFilterCount = (connectorId !== '' ? 1 : 0) + (sourceProduct !== '' ? 1 : 0) + (trimmedSearch !== '' ? 1 : 0);
+  const activeFilterCount = (connectorId !== '' ? 1 : 0)
+    + (sourceProduct !== '' ? 1 : 0)
+    + (linkageFilter !== 'all' ? 1 : 0)
+    + (trimmedSearch !== '' ? 1 : 0);
   const filtered = activeFilterCount > 0;
   const showToggle = shortCount > 0 || includeShort;
   // Card 89796bca: the board says whether this reader can widen (only root),
@@ -932,6 +1552,7 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
     setConnectorId('');
     setSourceProduct('');
     setSelectedConnectorId(null);
+    setLinkageFilter('all');
     setSearchQuery('');
     setExtraStartParam(null);
   };
@@ -951,7 +1572,10 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
   const showSessions = total > 0 || shortCount > 0 || filtered || includeShort || canWiden;
   const hasData = sources.length > 0 || showSessions;
   const choices = filterChoices(sources, connectorId, sourceProduct, knownNames.current);
-  const allTiles = collapsePresenceByConnector(sources);
+  const allTiles = collapsePresenceByConnector(sources).map((tile) => {
+    const vd = deviceInventoryQuery.data?.get(tile.connectorId) ?? null;
+    return vd ? { ...tile, verifiedDevice: vd } : tile;
+  });
   const channelCounts = new Map<string, number>();
   for (const tile of allTiles) {
     for (const ch of tile.channels) {
@@ -964,9 +1588,18 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
   ));
   const sortedTiles = sortConnectorTiles(visibleTiles, sortBy);
   const sourceGroups = groupConnectorTiles(sortedTiles, groupBy);
-  const visibleSessions = trimmedSearch
-    ? sessions.filter((session) => sessionMatchesSearch(session, trimmedSearch))
-    : sessions;
+  const visibleSessions = sessions.filter((session) => {
+    if (trimmedSearch && !sessionMatchesSearch(session, trimmedSearch)) return false;
+    if (linkageFilter === 'verified') return sessionHasVerifiedCrossChannelLink(session);
+    if (linkageFilter === 'unmatched') return sessionIsUnmatched(session);
+    return true;
+  });
+  const channelSessionCounts = new Map<string, number>();
+  for (const session of visibleSessions) {
+    channelSessionCounts.set(session.sourceProduct, (channelSessionCounts.get(session.sourceProduct) ?? 0) + 1);
+  }
+  const verifiedCrossChannelCount = visibleSessions.filter(sessionHasVerifiedCrossChannelLink).length;
+  const unmatchedSessionCount = visibleSessions.filter(sessionIsUnmatched).length;
   const selectedTile = selectedConnectorId
     ? allTiles.find((tile) => tile.connectorId === selectedConnectorId) ?? null
     : null;
@@ -1109,6 +1742,19 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
                     {choices.reporters.map((reporter) => (
                       <option key={reporter.id} value={reporter.id}>{reporter.name}</option>
                     ))}
+                  </select>
+                </div>
+                <div className="telemetry-toolbar-select">
+                  <label className="sr-only" htmlFor="telemetry-filter-linkage">Linkage</label>
+                  <select
+                    id="telemetry-filter-linkage"
+                    className="form-select"
+                    value={linkageFilter}
+                    onChange={(event) => setLinkageFilter(event.target.value as SessionLinkageFilter)}
+                  >
+                    <option value="all">Linkage: All</option>
+                    <option value="verified">Linkage: Verified peers</option>
+                    <option value="unmatched">Linkage: Unmatched</option>
                   </select>
                 </div>
                 {sources.length > 0 && (
@@ -1295,6 +1941,8 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
               {selectedTile && (
                 <ReportingSourceDetails
                   tile={selectedTile}
+                  whose={presenceQuery.data?.whose ?? whose}
+                  sourceUsageContext={sourceUsageContext}
                   activeProduct={sourceProduct}
                   onSelectChannel={(nextProduct) => {
                     setSourceProduct(nextProduct);
@@ -1318,6 +1966,19 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
               aria-busy={page1Query.isPlaceholderData}
             >
               <h2 id="telemetry-sessions-heading">Sessions</h2>
+              <p className="telemetry-note">
+                Last {days}. Token counts cover reported fields only. A dash means unavailable.
+                {visibleSessions.length > 0 && (
+                  <>
+                    {' '}Per-channel rows:{' '}
+                    {[...channelSessionCounts.entries()]
+                      .sort(([a], [b]) => a.localeCompare(b))
+                      .map(([product, count]) => `${channelChipLabel(product)}: ${formatCount(count)}`)
+                      .join(', ')}
+                    {` · Verified cross-channel: ${formatCount(verifiedCrossChannelCount)} · Unmatched: ${formatCount(unmatchedSessionCount)}.`}
+                  </>
+                )}
+              </p>
 
               {visibleSessions.length > 0 ? (
                 <>
@@ -1347,8 +2008,8 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
               )}
               {visibleSessions.length === 0 && (
                 <p className="telemetry-inline-status">
-                  {sessions.length > 0 && trimmedSearch
-                    ? `No loaded sessions match “${searchQuery.trim()}”.`
+                  {sessions.length > 0 && (trimmedSearch || linkageFilter !== 'all')
+                    ? `No loaded sessions match the active filters${trimmedSearch ? ` (“${searchQuery.trim()}”)` : ''}.`
                     : hiddenCount > 0
                       ? `Every session ${connectorId || sourceProduct ? 'that matches this reporter and product ' : ''}in the last ${days} is short. `
                         + `Use “${shortLabel}” to list ${hiddenCount === 1 ? 'it' : 'them'}.`

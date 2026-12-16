@@ -68,8 +68,9 @@ const { principalService } = require('../services/PrincipalService');
 const { loginSessionService, SESSION_COOKIE_NAME } = require('../services/LoginSessionService');
 const mcpRoutes = require('../mcp/httpRoute').default;
 const { MCP_ROUTE_PATH } = require('../mcp/httpRoute');
-const { resetTelemetryRollupModeCache } = require('../services/TelemetryProjectionService');
-const { resetPollCacheForTests, pollCacheCounters } = require('../middleware/pollCache');
+const { resetTelemetryRollupModeCache, telemetryProjectionService } = require('../services/TelemetryProjectionService');
+const { applyTelemetryPolicy } = require('../services/TelemetryPolicyEngine');
+const { resetPollCacheForTests, pollCacheCounters, bumpPollCacheGenerations } = require('../middleware/pollCache');
 
 jest.setTimeout(300_000);
 
@@ -203,15 +204,21 @@ function pseudonym(): string {
   return `rhp_${crypto.randomBytes(27).toString('base64url').slice(0, 27)}`;
 }
 
-async function insertEvent(opts: { accountId: string; connectorId: string; sessionRef: string; agentId?: string | null }): Promise<void> {
+async function insertEvent(opts: {
+  accountId: string; connectorId: string; sessionRef: string | null; agentId?: string | null;
+  inputTokens?: number | null; outputTokens?: number; product?: string; observedAt?: string;
+}): Promise<void> {
   const eventId = crypto.randomUUID();
+  const product = opts.product ?? PRODUCT;
   const payload = {
-    source: { adapter: `${PRODUCT}-adapter`, adapter_version: '1.0.0', mechanism: 'push', support_level: 'tested', last_verified: '2026-12-01' },
-    model: { provider: 'anthropic', resolved: 'claude-opus-5' },
-    usage: { input_tokens: 100, output_tokens: 10, cost: { amount: 0.5, currency: 'USD', basis: 'estimated' } },
+    source: { adapter: `${product}-adapter`, adapter_version: '1.0.0', mechanism: 'push', support_level: 'tested', last_verified: '2026-12-01' },
+    ...(opts.inputTokens === null ? {} : {
+      model: { provider: 'anthropic', resolved: 'claude-opus-5' },
+      usage: { input_tokens: opts.inputTokens ?? 100, output_tokens: opts.outputTokens ?? 10, cost: { amount: 0.5, currency: 'USD', basis: 'estimated' } },
+    }),
   };
   const text = JSON.stringify(payload);
-  const observedAt = new Date(Date.now() - 60_000).toISOString();
+  const observedAt = opts.observedAt ?? new Date(Date.now() - 60_000).toISOString();
   await pool.query(
     `INSERT INTO session_events (
        event_id, idempotency_key, schema_version, policy_tier,
@@ -221,10 +228,10 @@ async function insertEvent(opts: { accountId: string; connectorId: string; sessi
      ) VALUES (
        $1::uuid, $2, 'rh.ai.telemetry/1.1', 0,
        $5, 'inst-1', 'gen-1', $9, 'tier0-v1',
-       $3, $4, $10, $5, $6, 'model_call', $7::timestamptz, $7::timestamptz, $1::text, $8::jsonb
+       $3, $4, $10, $5, $6, $11, $7::timestamptz, $7::timestamptz, $1::text, $8::jsonb
      )`,
-    [eventId, `${opts.connectorId}:${eventId}`, opts.accountId, opts.connectorId, PRODUCT, opts.sessionRef, observedAt, text,
-      crypto.createHash('sha256').update(text).digest('hex'), opts.agentId ?? null],
+    [eventId, `${opts.connectorId}:${eventId}`, opts.accountId, opts.connectorId, product, opts.sessionRef, observedAt, text,
+      crypto.createHash('sha256').update(text).digest('hex'), opts.agentId ?? null, product === 'mcp' ? 'tool_call' : 'model_call'],
   );
 }
 
@@ -673,4 +680,335 @@ describe('D: GET /telemetry/presence resolves device from pairing, active creden
     expect(claudeRow?.activeSessionCount).toBeGreaterThanOrEqual(1);
     expect(mcpRow?.activeSessionCount).toBe(1);
   });
+});
+
+test('warms opt-in usage, then isolates a moved Connector and a revoked credential', async () => {
+  process.env.RELAYHALL_POLL_CACHE_TTL_MS = '5000';
+  resetPollCacheForTests();
+  try {
+    const connector = await connectorOf('usage cache fixture', A_ID);
+    const caller = await credentialFor('usage cache credential', A_ID, connector.principalId, READ_SCOPES);
+    const ref = pseudonym();
+    const query = `/telemetry/sessions?${q('mine', `connectorId=${connector.principalId}&includeUsage=true`)}`;
+    await insertEvent({ accountId: A_ID, connectorId: connector.principalId, sessionRef: ref, inputTokens: 101 });
+
+    const warmed = await call(caller, query);
+    const hit = await call(caller, query);
+    expect(warmed.status).toBe(200);
+    expect(warmed.json.sessions[0].reportedUsage.inputTokens).toBe(101);
+    expect(hit.text).toBe(warmed.text);
+    expect(pollCacheCounters('telemetry-sessions').hit).toBe(1);
+
+    await pool.query('UPDATE principals SET parent_principal_id = $1 WHERE id = $2', [B_ID, connector.principalId]);
+    principalService.invalidatePrincipals([connector.principalId]);
+    await insertEvent({ accountId: B_ID, connectorId: connector.principalId, sessionRef: ref, inputTokens: 707 });
+    bumpPollCacheGenerations(['board', 'telemetry']);
+
+    const moved = await call(caller, query);
+    expect(moved.status).toBe(200);
+    expect(moved.json.sessions[0].reportedUsage.inputTokens).toBe(707);
+    expect((await call(A_SESSION, query)).json.sessions[0].reportedUsage.inputTokens).toBe(101);
+    expect((await call(caller, query)).text).toBe(moved.text);
+    expect(pollCacheCounters('telemetry-sessions').hit).toBe(2);
+
+    // Keep the warm cache in place to prove authentication prevents replay.
+    expect(await principalService.revokeCredentialById(caller.credentialId, 'synthetic fixture', SYSTEM_ACTOR)).toBe(true);
+    const revoked = await call(caller, query);
+    expect(revoked.status).toBe(401);
+    expect(revoked.json.sessions).toBeUndefined();
+    expect(pollCacheCounters('telemetry-sessions').hit).toBe(2);
+
+    // New admitted reads preserve activity when the optional read is shed.
+    const shed = jest.spyOn(telemetryProjectionService, 'reportedUsage').mockResolvedValueOnce(null);
+    try {
+      const answer = await call(B_SESSION, query);
+      expect(answer.status).toBe(200);
+      expect(answer.json.sessions[0].eventCount).toBe(1);
+      expect(answer.json.sessions[0].reportedUsage).toBeUndefined();
+    } finally { shed.mockRestore(); }
+  } finally {
+    delete process.env.RELAYHALL_POLL_CACHE_TTL_MS;
+    resetPollCacheForTests();
+  }
+});
+
+test('scoped source usage keeps real zero, missing coverage and authorization across cursor reuse', async () => {
+  const connector = await connectorOf('selected source fixture', A_ID);
+  const connectorId = connector.principalId;
+  const caller = await credentialFor('selected source credential', A_ID, connectorId, READ_SCOPES);
+  const second = await credentialFor('other selected source credential', A_ID, connectorId, READ_SCOPES);
+  const base = '/telemetry/presence?includeUsage=true';
+  const selected = `${base}&usageConnectorId=${connectorId}&usageSourceProduct=${PRODUCT}`;
+  await insertEvent({ accountId: A_ID, connectorId, sessionRef: null, inputTokens: 0, outputTokens: 0 });
+  await insertEvent({
+    accountId: A_ID, connectorId, sessionRef: pseudonym(), inputTokens: 999,
+    observedAt: new Date(Date.now() - 8 * 86_400_000).toISOString(),
+  });
+  await insertEvent({ accountId: A_ID, connectorId, sessionRef: pseudonym(), product: 'mcp', inputTokens: null });
+  await insertEvent({ accountId: A_ID, connectorId: A1.principalId, sessionRef: null, inputTokens: 999 });
+
+  const mine = await call(caller, selected);
+  expect(mine.status).toBe(200);
+  expect(mine.json.sources).toBeUndefined();
+  const baseMine = await call(caller, base);
+  expect(baseMine.json.sourceUsageContext).toMatch(/^[a-f0-9]{64}$/);
+  expect(mine.json.sourceUsageContext).toBe(baseMine.json.sourceUsageContext);
+  expect((await call(caller, base)).json.sourceUsageContext).toBe(baseMine.json.sourceUsageContext);
+  expect((await call(second, base)).json.sourceUsageContext).not.toBe(baseMine.json.sourceUsageContext);
+  expect((await call(caller, '/telemetry/presence')).json.sourceUsageContext).toBeUndefined();
+  expect(mine.json.sourceUsage).toEqual(expect.objectContaining({
+    connectorId, sourceProduct: PRODUCT, nextBefore: null,
+    reportedUsage: expect.objectContaining({ observedEvents: 1, tokenEvents: 1, totalTokens: 0, inputTokens: 0 }),
+  }));
+  const withoutNative = await call(caller, `${base}&usageConnectorId=${connectorId}&usageSourceProduct=mcp`);
+  expect(withoutNative.json.sourceUsage.reportedUsage).toEqual(expect.objectContaining({
+    observedEvents: 1, tokenEvents: 0, totalTokens: null, inputTokens: null, models: [],
+  }));
+  expect((await call(B_SESSION, selected)).json.sourceUsage).toBeUndefined();
+  expect((await call(B_SESSION, selected.replace(connectorId, crypto.randomUUID()))).json.sourceUsage).toBeUndefined();
+  const malformed = await call(caller, `${base}&usageBefore=not-a-time`);
+  expect(malformed.status).toBe(400);
+  expect(malformed.json.sources).toBeUndefined();
+
+  const { anchor, scopeTag } = mine.json.sourceUsage;
+  const before = new Date(Date.parse(anchor) - 1000).toISOString().replace('Z', '000Z');
+  const continuation = `&usageAnchor=${anchor}&usageBefore=${before}&usageScope=${scopeTag}`;
+  expect((await call(caller, selected + continuation)).json.sourceUsage.reportedUsage.inputTokens).toBe(0);
+  expect((await call(caller, selected.replace(`usageSourceProduct=${PRODUCT}`, 'usageSourceProduct=mcp') + continuation))
+    .json.sourceUsage).toBeUndefined();
+
+  await pool.query('UPDATE principals SET parent_principal_id = $1 WHERE id = $2', [B_ID, connectorId]);
+  principalService.invalidatePrincipals([connectorId]);
+  await insertEvent({ accountId: B_ID, connectorId, sessionRef: null, inputTokens: 707 });
+  expect((await call(caller, selected + continuation)).json.sourceUsage).toBeUndefined();
+  const moved = await call(caller, selected);
+  expect(moved.json.sourceUsage.reportedUsage.inputTokens).toBe(707);
+  expect(moved.json.sourceUsageContext).not.toBe(baseMine.json.sourceUsageContext);
+  expect((await call(caller, base)).json.sourceUsageContext).toBe(moved.json.sourceUsageContext);
+  expect((await call(A_SESSION, selected)).json.sourceUsage.reportedUsage.inputTokens).toBe(0);
+  expect(await principalService.revokeCredentialById(caller.credentialId, 'synthetic fixture', SYSTEM_ACTOR)).toBe(true);
+  expect((await call(caller, selected)).status).toBe(401);
+});
+
+describe('2884af02: end-to-end trace of token subsets, effort, dual timings, unavailable fields, and mixed-connector MCP control', () => {
+  test.each([['rollups off', 'off'], ['rollups on', 'on']])(
+    'traces OpenAI cache-in-input, Anthropic cache-additive, reasoning subsets, effort, timing, and MCP-only control (%s)',
+    async (_label, mode) => {
+      process.env.RELAYHALL_TELEMETRY_ROLLUPS = mode;
+      resetTelemetryRollupModeCache();
+      resetPollCacheForTests();
+
+      const mixed = await connectorOf(`mixed-trace-${mode}`, A_ID);
+      const reader = await credentialFor(`mixed-trace-read-${mode}`, A_ID, mixed.principalId, READ_SCOPES);
+
+      const storeThroughTier0 = async (envelope: Record<string, unknown>, observedAtIso: string) => {
+        const observedAt = new Date(observedAtIso);
+        const policy = applyTelemetryPolicy(0, envelope, { observedAt });
+        const raw = JSON.stringify(policy.record);
+        const eventId = crypto.randomUUID();
+        await pool.query(
+          `INSERT INTO session_events (
+             event_id, idempotency_key, schema_version, policy_tier,
+             source, source_instance, stream_generation, payload_hash, redaction_policy_version,
+             account_id, connector_id, agent_id, source_product, session_ref,
+             event_kind, observed_at, source_occurred_at, source_event_id, payload
+           ) VALUES (
+             $1::uuid, $2, $3, 0,
+             $4, 'inst-trace', 'gen-trace', $5, $6,
+             $7, $8, NULL, $9, $10, $11, $12::timestamptz, $12::timestamptz, $13, $14::jsonb
+           )`,
+          [
+            eventId,
+            `${mixed.principalId}:${eventId}`,
+            envelope.schema_version,
+            (envelope.source as { adapter: string }).adapter,
+            crypto.createHash('sha256').update(raw).digest('hex'),
+            policy.policyVersion,
+            A_ID,
+            mixed.principalId,
+            (envelope.source as { product: string }).product,
+            policy.sessionRef,
+            policy.eventKind,
+            observedAtIso,
+            envelope.event_id,
+            raw,
+          ],
+        );
+        return policy;
+      };
+
+      const nowMs = Date.now();
+      const isoAgo = (minutes: number) => new Date(nowMs - minutes * 60_000).toISOString();
+      const codexSid = `trace-codex-${mode}-${tag()}`;
+      const claudeSid = `trace-claude-${mode}-${tag()}`;
+      const mcpSid = `trace-mcp-${mode}-${tag()}`;
+
+      // 1. OpenAI/Codex native session: cached_read (400) is inside input (1000); reasoning (120) is inside output (300).
+      //    Second lifecycle event omits usage, reasoning_effort, and timing.duration_ms -> unavailable.
+      const codexCall = await storeThroughTier0({
+        schema_version: 'rh.ai.telemetry/1.1',
+        event_id: `codex-call-${tag()}`,
+        kind: 'model_call',
+        phase: 'running',
+        source: { product: 'codex', adapter: 'codex-otlp', mechanism: 'push' },
+        correlation: { session_id: codexSid },
+        model: { provider: 'openai', resolved: 'gpt-5-codex', reasoning_effort: 'high' },
+        usage: { input_tokens: 1000, output_tokens: 300, cached_read_tokens: 400, reasoning_tokens: 120 },
+        timing: { duration_ms: 1450 },
+      }, isoAgo(15));
+      await storeThroughTier0({
+        schema_version: 'rh.ai.telemetry/1.1',
+        event_id: `codex-end-${tag()}`,
+        kind: 'session',
+        phase: 'completed',
+        source: { product: 'codex', adapter: 'codex-otlp', mechanism: 'push' },
+        correlation: { session_id: codexSid },
+        model: { provider: 'openai', resolved: 'gpt-5-codex' },
+      }, isoAgo(1));
+
+      // 2. Anthropic/Claude-Code native session on the SAME mixed connector: cached_read (1500) + cached_write (250)
+      //    are additive to input (500) + output (200); reasoning (80) is not double-counted on top.
+      const claudeCall = await storeThroughTier0({
+        schema_version: 'rh.ai.telemetry/1.1',
+        event_id: `claude-call-${tag()}`,
+        kind: 'model_call',
+        phase: 'completed',
+        source: { product: 'claude-code', adapter: 'claude-code-otlp', mechanism: 'push' },
+        correlation: { session_id: claudeSid },
+        model: { provider: 'anthropic', resolved: 'claude-sonnet-5', reasoning_effort: 'medium' },
+        usage: { input_tokens: 500, output_tokens: 200, cached_read_tokens: 1500, cached_write_tokens: 250, reasoning_tokens: 80 },
+        timing: { duration_ms: 920 },
+      }, isoAgo(8));
+
+      // 3. MCP-only control session on the SAME mixed connector: 0 token events -> unavailable (null), never numeric zero.
+      const mcpEvt1 = await storeThroughTier0({
+        schema_version: 'rh.ai.telemetry/1.1',
+        event_id: `mcp-s1-${tag()}`,
+        kind: 'session',
+        phase: 'running',
+        source: { product: 'mcp', adapter: 'relayhall-mcp', mechanism: 'push' },
+        correlation: { session_id: mcpSid },
+      }, isoAgo(5));
+      await storeThroughTier0({
+        schema_version: 'rh.ai.telemetry/1.1',
+        event_id: `mcp-s2-${tag()}`,
+        kind: 'session',
+        phase: 'completed',
+        source: { product: 'mcp', adapter: 'relayhall-mcp', mechanism: 'push' },
+        correlation: { session_id: mcpSid },
+      }, isoAgo(1));
+
+      const codexRef = codexCall.sessionRef!;
+      const claudeRef = claudeCall.sessionRef!;
+      const mcpRef = mcpEvt1.sessionRef!;
+
+      const list = await call(reader, `/telemetry/sessions?connectorId=${mixed.principalId}&includeShort=true&includeUsage=true`);
+      expect(list.status).toBe(200);
+      const codexRow = list.json.sessions.find((s: any) => s.sessionRef === codexRef);
+      const claudeRow = list.json.sessions.find((s: any) => s.sessionRef === claudeRef);
+      const mcpRow = list.json.sessions.find((s: any) => s.sessionRef === mcpRef);
+
+      expect(codexRow).toMatchObject({
+        models: ['gpt-5-codex'],
+        efforts: ['high'],
+        eventCount: 2,
+        totalTokens: 1300,
+        allTokens: 1300,
+        allTokensUnknownConvention: 0,
+        reportedUsage: expect.objectContaining({
+          observedEvents: 2,
+          tokenEvents: 1,
+          completeBaseTokenEvents: 1,
+          inputTokens: 1000,
+          outputTokens: 300,
+          cachedReadTokens: 400,
+          cachedWriteTokens: null,
+          reasoningTokens: 120,
+          toolTokens: null,
+          totalTokens: 1300,
+          allTokens: 1300,
+          allTokensUnknownConvention: 0,
+          modelCallDurationMs: 1450,
+          models: ['gpt-5-codex'],
+        }),
+      });
+      // Elapsed session wall-clock duration (14m = 840_000ms) stays distinct from measured inference time (1450ms).
+      expect(Date.parse(codexRow.lastSeenAt) - Date.parse(codexRow.startedAt)).toBe(14 * 60_000);
+
+      expect(claudeRow).toMatchObject({
+        models: ['claude-sonnet-5'],
+        efforts: ['medium'],
+        totalTokens: 700,
+        allTokens: 2450,
+        reportedUsage: expect.objectContaining({
+          observedEvents: 1,
+          tokenEvents: 1,
+          inputTokens: 500,
+          outputTokens: 200,
+          cachedReadTokens: 1500,
+          cachedWriteTokens: 250,
+          reasoningTokens: 80,
+          toolTokens: null,
+          totalTokens: 700,
+          allTokens: 2450,
+          modelCallDurationMs: 920,
+        }),
+      });
+
+      expect(mcpRow).toMatchObject({
+        models: [],
+        efforts: [],
+        eventCount: 2,
+        reportedUsage: expect.objectContaining({
+          observedEvents: 2,
+          tokenEvents: 0,
+          inputTokens: null,
+          outputTokens: null,
+          cachedReadTokens: null,
+          cachedWriteTokens: null,
+          reasoningTokens: null,
+          toolTokens: null,
+          totalTokens: null,
+          allTokens: null,
+          modelCallDurationMs: null,
+          models: [],
+        }),
+      });
+
+      const codexDetail = await call(reader, `/telemetry/sessions/${codexRef}?connectorId=${mixed.principalId}&sourceProduct=codex`);
+      expect(codexDetail.status).toBe(200);
+      expect(codexDetail.json.session.efforts).toEqual(['high']);
+      expect(codexDetail.json.session.reportedUsage).toMatchObject({
+        inputTokens: 1000, outputTokens: 300, cachedReadTokens: 400, cachedWriteTokens: null,
+        reasoningTokens: 120, toolTokens: null, totalTokens: 1300, allTokens: 1300, modelCallDurationMs: 1450,
+      });
+      // Newest event (session end) disappears cleanly: null tokens, null durationMs, null reasoningEffort.
+      expect(codexDetail.json.events[0]).toMatchObject({
+        kind: 'session', modelResolved: 'gpt-5-codex', reasoningEffort: null, durationMs: null,
+        inputTokens: null, outputTokens: null, cachedReadTokens: null, cachedWriteTokens: null,
+        reasoningTokens: null, toolTokens: null, totalTokens: null, allTokens: null,
+      });
+      // Inference event (model_call) carries all reported subsets + inference time without double counting.
+      expect(codexDetail.json.events[1]).toMatchObject({
+        kind: 'model_call', modelResolved: 'gpt-5-codex', reasoningEffort: 'high', durationMs: 1450,
+        inputTokens: 1000, outputTokens: 300, cachedReadTokens: 400, cachedWriteTokens: null,
+        reasoningTokens: 120, toolTokens: null, totalTokens: 1300, allTokens: 1300,
+      });
+
+      const presence = await call(reader, '/telemetry/presence?includeUsage=true');
+      expect(presence.status).toBe(200);
+      const mixedPresence = (presence.json.sources ?? []).filter((s: any) => s.connectorId === mixed.principalId);
+      expect(mixedPresence.find((s: any) => s.sourceProduct === 'codex')?.reportedUsage).toMatchObject({
+        inputTokens: 1000, outputTokens: 300, cachedReadTokens: 400, reasoningTokens: 120,
+        totalTokens: 1300, allTokens: 1300, modelCallDurationMs: 1450,
+      });
+      expect(mixedPresence.find((s: any) => s.sourceProduct === 'claude-code')?.reportedUsage).toMatchObject({
+        inputTokens: 500, outputTokens: 200, cachedReadTokens: 1500, cachedWriteTokens: 250, reasoningTokens: 80,
+        totalTokens: 700, allTokens: 2450, modelCallDurationMs: 920,
+      });
+      expect(mixedPresence.find((s: any) => s.sourceProduct === 'mcp')?.reportedUsage).toMatchObject({
+        tokenEvents: 0, inputTokens: null, outputTokens: null, totalTokens: null, allTokens: null, modelCallDurationMs: null,
+      });
+    },
+  );
 });

@@ -418,6 +418,10 @@ export const RULES: ScopeRule[] = [
   { pattern: /^\/object-access\/[^/]+\/[^/]+$/, methods: ['GET'], scope: 'authenticated' },
   { pattern: /^\/object-access\/[^/]+\/[^/]+\/(preview|grants(?:\/[^/]+)?)$/, methods: ['POST', 'PATCH', 'DELETE'], scope: 'authenticated' },
   { pattern: /^\/principals\/me\/connectors\/[^/]+$/, methods: ['PATCH'], scope: 'authenticated' },
+  // RELAYHAL-44: own-connector advisory device settings (routes/principals.ts:1189);
+  // handler + OwnConnectorsService enforce stored login session of the owning Account.
+  { pattern: /^\/principals\/me\/connectors\/[^/]+\/device$/, methods: ['PATCH'], scope: 'authenticated' },
+  { pattern: /^\/principals\/me\/connectors\/[^/]+\/alerts$/, methods: ['PATCH'], scope: 'authenticated' },
   { pattern: /^\/principals\/me\/connectors\/[^/]+\/credentials$/, methods: ['POST'], scope: 'authenticated' },
   { pattern: /^\/principals\/me\/connectors\/[^/]+\/retire$/, methods: ['POST'], scope: 'authenticated' },
   // F7-QUOTA S2 (design v1.1 sections 4 and 6): a principal's limits. Any
@@ -615,6 +619,14 @@ export const RULES: ScopeRule[] = [
   // item beyond what the caller reads is kind and id only, so the ceiling is
   // the list's own. Exact, like its neighbours.
   { pattern: /^\/notifications\/actions\/owner$/, methods: ['GET'], scope: 'tasks:read' },
+  { pattern: /^\/notifications\/actions\/verify-buckets$/, methods: ['GET'], scope: 'tasks:read' },
+  // Card 68396ce9: Action Queue Reconciliation & per-project opt-in rollout preview (read-only reads under tasks:read; policy/snapshot mutations under projects:write + human session).
+  { pattern: /^\/notifications\/actions\/reconcile(\/snapshots)?$/, methods: ['GET'], scope: 'tasks:read' },
+  { pattern: /^\/notifications\/actions\/reconcile\/snapshots$/, methods: ['POST'], scope: 'projects:write' },
+  { pattern: /^\/notifications\/actions\/reconcile\/projects\/[^/]+\/(preview|policy|audit)$/, methods: ['GET'], scope: 'tasks:read' },
+  { pattern: /^\/notifications\/actions\/reconcile\/projects\/[^/]+\/verify$/, methods: ['POST'], scope: 'projects:write' },
+  { pattern: /^\/notifications\/actions\/reconcile\/projects\/[^/]+\/policy$/, methods: ['PUT'], scope: 'projects:write' },
+  { pattern: /^\/notifications\/actions\/reconcile\/projects\/[^/]+\/rollback$/, methods: ['POST'], scope: 'projects:write' },
   // Card e8abb985 OL-3 (design v0.2 section 5): the queue of drifted holders
   // over every Connector. Read only. Its ceiling is the Task family's
   // read, as the Action Center's; each other holder kind needs its own scope
@@ -682,6 +694,8 @@ export const RULES: ScopeRule[] = [
   // owner of the Project; on a Group-owned Project only root or an
   // administrator. Listed before the family rows: the first match wins.
   { pattern: /^\/projects\/[^/]+\/default-verifier$/, methods: ['PUT'], scope: 'authenticated' },
+  { pattern: /^\/projects\/[^/]+\/default-worker(\/|$)/, methods: ['GET'], scope: 'projects:read' },
+  { pattern: /^\/projects\/[^/]+\/default-worker$/, methods: ['PUT'], scope: 'authenticated' },
   { pattern: /^\/projects\/[^/]+\/default-shepherd$/, methods: ['GET'], scope: 'projects:read' },
   { pattern: /^\/projects\/[^/]+\/default-shepherd$/, methods: ['PUT'], scope: 'authenticated' },
   { pattern: /^\/projects\/[^/]+\/default-role-profiles(\/|$)/, methods: ['GET'], scope: 'projects:read' },
@@ -699,6 +713,8 @@ export const RULES: ScopeRule[] = [
   // listed before the family write rule because it is a POST that must not
   // require phases:write.
   { pattern: /^\/phases\/[^/]+\/default-verifier$/, methods: ['PUT'], scope: 'authenticated' },
+  { pattern: /^\/phases\/[^/]+\/default-worker(\/|$)/, methods: ['GET'], scope: 'phases:read' },
+  { pattern: /^\/phases\/[^/]+\/default-worker$/, methods: ['PUT'], scope: 'authenticated' },
   { pattern: /^\/phases\/[^/]+\/default-shepherd$/, methods: ['GET'], scope: 'phases:read' },
   { pattern: /^\/phases\/[^/]+\/default-shepherd$/, methods: ['PUT'], scope: 'authenticated' },
   { pattern: /^\/phases\/[^/]+\/default-role-profiles(\/|$)/, methods: ['GET'], scope: 'phases:read' },
@@ -854,12 +870,28 @@ export const RULES: ScopeRule[] = [
   { pattern: /^\/knowledge-source-statistics$/, methods: ['GET'], scope: 'services:read' },
   // KV-S8: Second Brain content and digestion statistics per source.
   { pattern: /^\/knowledge-source-content-statistics\/[^/]+$/, methods: ['GET'], scope: 'services:read' },
+  // Task 778bb8e5 (BOARD-ADMISSION-DESIGN-v2.md): Board-to-RelayBrain v2 publication pilot.
+  { pattern: /^\/board-publication\/status$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/board-publication\/contract$/, methods: ['POST'], scope: 'services:read' },
+  { pattern: /^\/board-publication\/decisions\/[^/]+\/[^/]+$/, methods: ['POST'], scope: 'services:read' },
+  { pattern: /^\/board-publication\/(reconcile|acks)$/, methods: ['POST'], scope: 'services:read' },
+  { pattern: /^\/board-publication\/broker\/get$/, methods: ['POST'], scope: 'knowledge-contents:read' },
+  { pattern: /^\/board-publication\/deployments\/[^/]+\/processing-items$/, methods: ['GET'], scope: 'authenticated' },
+  { pattern: /^\/board-publication\/deployments\/[^/]+$/, methods: ['PUT'], scope: 'authenticated' },
+  { pattern: /^\/board-publication\/deployments\/[^/]+\/rollback$/, methods: ['POST'], scope: 'authenticated' },
   // Stats & Analytics v2 S1/S4 (card 529a9c61, design v0.2 section 7): the
   // readable stats subjects, work metrics and subject comparison. services:read
   // like the telemetry aggregate reads they extend; the handler decides the audience (estate or own).
   { pattern: /^\/stats\/subjects$/, methods: ['GET'], scope: 'services:read' },
   { pattern: /^\/stats\/work$/, methods: ['GET'], scope: 'services:read' },
   { pattern: /^\/stats\/compare$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/stats\/usage-cost$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/stats\/pricing\/catalogue$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/stats\/pricing\/events\/[^/]+\/history$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/stats\/pricing\/recalculations$/, methods: ['GET'], scope: 'services:admin' },
+  { pattern: /^\/stats\/pricing\/(entries|fx|preview|recalculate)$/, methods: ['POST'], scope: 'services:admin' },
+  { pattern: /^\/stats\/pricing\/entries\/[^/]+\/versions$/, methods: ['POST'], scope: 'services:admin' },
+  { pattern: /^\/stats\/pricing\/settings$/, methods: ['PATCH'], scope: 'services:admin' },
   // Repository map, slice RM-1 (design section 3.2, owner ruling E538, R10):
   // the `/knowledge-repositories` family is the ONLY one that names the
   // `knowledge-repositories:*` scopes. Reads are `:read` (the handler then
@@ -1071,6 +1103,8 @@ export const RULES: ScopeRule[] = [
   { pattern: /^\/telemetry\/sessions$/, methods: ['GET'], scope: 'services:read' },
   { pattern: /^\/telemetry\/sessions\/counts$/, methods: ['GET'], scope: 'services:read' },
   { pattern: /^\/telemetry\/sessions\/[^/]+$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/telemetry\/session-links$/, methods: ['POST'], scope: 'telemetry:write' },
+  { pattern: /^\/telemetry\/session-links\/[^/]+\/revoke$/, methods: ['POST'], scope: 'services:write' },
   { pattern: /^\/telemetry\/stats$/, methods: ['GET'], scope: 'services:read' },
   { pattern: /^\/telemetry\/stats\/series$/, methods: ['GET'], scope: 'services:read' },
   // Telemetry design v3 section 3.3 item 3 (E961, TQ4 A): adapter and collector
@@ -1091,6 +1125,16 @@ export const RULES: ScopeRule[] = [
   { pattern: /^\/connectors\/setup$/, methods: ['GET'], scope: 'services:read' },
   { pattern: /^\/connectors\/client-state$/, methods: ['POST'], scope: 'telemetry:write' },
   { pattern: /^\/connectors\/[^/]+\/client-state$/, methods: ['GET'], scope: 'services:read' },
+  // Task e40a192e: verified connector device bindings, inventory, lifecycle & fail-closed test delivery.
+  { pattern: /^\/connectors\/device-inventory$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/connectors\/device-bindings\/contact$/, methods: ['POST'], scope: 'telemetry:write' },
+  { pattern: /^\/connectors\/[^/]+\/device-(binding|receipts)$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/connectors\/[^/]+\/device-bindings\/(pair|test-event)$/, methods: ['POST'], scope: 'authenticated' },
+  { pattern: /^\/connectors\/[^/]+\/device-bindings\/[^/]+\/(confirm|move|repair|rotate|retire|lost)$/, methods: ['POST'], scope: 'authenticated' },
+  { pattern: /^\/connectors\/[^/]+\/device-bindings\/[^/]+\/alias$/, methods: ['PATCH'], scope: 'authenticated' },
+  { pattern: /^\/connectors\/health-notices\/dismissals$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/connectors\/health-notices\/dismissals$/, methods: ['PUT'], scope: 'authenticated' },
+  { pattern: /^\/connectors\/health-notices\/dismissals\/[^/]+\/[^/]+$/, methods: ['DELETE'], scope: 'authenticated' },
 
   // F8 Messaging Gateway Core/Plugin Border (E743, E944)
   { pattern: /^\/gateway\/verify$/, methods: ['POST'], scope: 'services:invoke' },

@@ -156,6 +156,18 @@ export interface BoardSearchCoverageCompartment {
   coverageRatio?: number | null;
 }
 
+export interface BoardPublicationStatus {
+  enabled: boolean;
+  state: 'off' | 'unavailable' | 'active';
+  contractTaskId: string;
+  designReportId: string;
+  lastSuccessfulSyncAt: string | null;
+  pendingChanges: number | null;
+  exclusionReasons: string[];
+  lastError: string | null;
+  nextStep: string;
+}
+
 export interface BoardOverviewStats {
   available: true;
   kpis: {
@@ -178,6 +190,7 @@ export interface BoardOverviewStats {
     indexes?: Array<{ name: string; table: string; valid: boolean }>;
     overallCoverageRatio?: number | null;
   };
+  boardPublication?: BoardPublicationStatus;
   growth: KnowledgeGrowthSeries;
 }
 
@@ -283,6 +296,8 @@ export interface NativeEstateStats {
     casObjects: number;
     casBytes: number;
   };
+  graphPredicateVersion?: string;
+  connectivityFilterSupported?: boolean;
   growth?: KnowledgeGrowthSeries;
 }
 
@@ -296,6 +311,8 @@ export interface OwnReadableStats {
   /** null when the source reports a note-type breakdown (`byNoteType`) instead of compartment tiers. */
   byTier: Partial<Record<'shared' | 'public' | 'groups' | 'projects' | 'personal' | 'sources' | 'repositories' | 'other', number>> | null;
   byNoteType?: Record<string, number>;
+  graphPredicateVersion?: string;
+  connectivityFilterSupported?: boolean;
   growth?: KnowledgeGrowthSeries;
 }
 
@@ -659,37 +676,126 @@ export function detectImportEvents(
   return events;
 }
 
-export interface OrphanNoteEntry {
+export interface UnlinkedReasonBreakdown {
+  standalone?: number;
+  unresolvedReferences?: number;
+  unavailableTargets?: number;
+  unlinkedImports?: number;
+}
+
+export interface UnlinkedItemEntry {
   handle: string;
   title: string;
   category: string;
+  compartmentId?: string;
   compartmentLabel: string;
+  recordKind: 'note' | 'document';
+  noteType?: string;
+  createdAt?: string;
   snippet?: string;
 }
 
-export async function loadOrphanNotes(
-  sourceId: string,
-): Promise<{ ok: true; notes: OrphanNoteEntry[]; truncated: boolean } | { ok: false; message: string }> {
+export type UnlinkedItemsOutcome =
+  | {
+    ok: true;
+    notes: UnlinkedItemEntry[];
+    truncated: boolean;
+    after?: string;
+    totalCount?: number;
+    notesCount?: number;
+    documentsCount?: number;
+    graphPredicateVersion?: string;
+    reasonBreakdown?: UnlinkedReasonBreakdown;
+    partial: boolean;
+    partialReasons: string[];
+  }
+  | {
+    ok: false;
+    code: 'not_supported' | 'not_available_yet' | 'cursor_limit' | 'refused' | 'unavailable' | 'failed';
+    message: string;
+  };
+
+export async function loadUnlinkedItems(params: {
+  sourceId: string;
+  compartment?: string;
+  type?: string;
+  order?: 'title' | 'path';
+  after?: string;
+}): Promise<UnlinkedItemsOutcome> {
   try {
-    const qs = new URLSearchParams({ sourceId, type: 'orphan', order: 'title' });
+    const qs = new URLSearchParams({
+      sourceId: params.sourceId,
+      connectivity: 'unlinked',
+      order: params.order ?? 'title',
+    });
+    if (params.compartment) qs.set('compartment', params.compartment);
+    if (params.type) qs.set('type', params.type);
+    if (params.after) qs.set('after', params.after);
+
     const response = await authenticatedFetch(`${API}/knowledge-notes?${qs.toString()}`);
-    if (!response.ok) {
-      return { ok: false, message: 'Could not load orphan notes for this knowledge source.' };
+    let body: Record<string, unknown> | null = null;
+    try {
+      const parsed = await response.json();
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        body = parsed as Record<string, unknown>;
+      }
+    } catch {
+      body = null;
     }
-    const body = (await response.json()) as Record<string, unknown> | null;
-    if (!body || body.ok === false || body.status === 'refused') {
-      return {
-        ok: false,
-        message: 'Orphan note filtering is not supported on this source; use Browse or Graph to inspect unlinked notes.',
-      };
+
+    const refusalCode = typeof body?.code === 'string'
+      ? body.code
+      : typeof body?.refused === 'string'
+        ? body.refused
+        : '';
+
+    if (!response.ok || !body || body.ok === false || body.status === 'refused') {
+      if (refusalCode === 'not_supported') {
+        return {
+          ok: false,
+          code: 'not_supported',
+          message: 'Server-filtered unlinked listing (connectivity=unlinked) is not declared by this source version yet. Your reader-scoped unlinked count still reflects the graph predicate.',
+        };
+      }
+      if (refusalCode === 'not_available_yet') {
+        return {
+          ok: false,
+          code: 'not_available_yet',
+          message: 'The link index for this knowledge source is still updating.',
+        };
+      }
+      if (refusalCode === 'cursor_limit') {
+        return {
+          ok: false,
+          code: 'cursor_limit',
+          message: 'Reached the pagination cap for this walk. Narrow by project or type to inspect further items.',
+        };
+      }
+      if (refusalCode === 'source_unavailable' || refusalCode === 'source_timed_out' || response.status === 503 || response.status === 504) {
+        return {
+          ok: false,
+          code: 'unavailable',
+          message: 'This knowledge source is currently unavailable.',
+        };
+      }
+      if (refusalCode === 'refused' || refusalCode === 'not_authorized' || response.status === 403) {
+        return {
+          ok: false,
+          code: 'refused',
+          message: 'You are not authorized to list unlinked items from this source.',
+        };
+      }
+      return { ok: false, code: 'failed', message: 'Could not load unlinked items for this knowledge source.' };
     }
+
     const rawNotes = Array.isArray(body.notes) ? body.notes : [];
-    const notes: OrphanNoteEntry[] = rawNotes
+    const notes: UnlinkedItemEntry[] = rawNotes
       .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
       .map((item) => {
         const comp = item.compartment && typeof item.compartment === 'object'
           ? (item.compartment as Record<string, unknown>)
           : null;
+        const compartmentId = typeof comp?.id === 'string' ? comp.id : undefined;
         const compartmentLabel = typeof comp?.label === 'string'
           ? comp.label
           : typeof comp?.name === 'string'
@@ -697,18 +803,77 @@ export async function loadOrphanNotes(
             : typeof comp?.kind === 'string'
               ? comp.kind
               : 'workspace';
+        const category = String(item.category ?? 'note');
+        const noteType = typeof item.noteType === 'string' ? item.noteType : undefined;
+        const recordKind: 'note' | 'document' = item.recordKind === 'document'
+          || category.startsWith('relaybrain:document')
+          || noteType === 'document'
+          ? 'document'
+          : 'note';
         return {
           handle: String(item.handle ?? ''),
-          title: String(item.title ?? 'Untitled note'),
-          category: String(item.category ?? 'note'),
+          title: String(item.title ?? 'Untitled item'),
+          category,
+          ...(compartmentId ? { compartmentId } : {}),
           compartmentLabel,
+          recordKind,
+          ...(noteType ? { noteType } : {}),
+          ...(typeof item.createdAt === 'string' ? { createdAt: item.createdAt } : {}),
           ...(typeof item.snippet === 'string' && item.snippet ? { snippet: item.snippet } : {}),
         };
       })
       .filter((n) => n.handle.length > 0);
-    return { ok: true, notes, truncated: body.truncated === true };
+
+    const retrieval = body.retrieval && typeof body.retrieval === 'object'
+      ? (body.retrieval as Record<string, unknown>)
+      : null;
+    const partial = retrieval?.status === 'partial';
+    const partialReasons = Array.isArray(retrieval?.reasons)
+      ? retrieval.reasons.filter((r): r is string => typeof r === 'string')
+      : [];
+
+    const reasonBreakdown = body.reasonBreakdown && typeof body.reasonBreakdown === 'object' && !Array.isArray(body.reasonBreakdown)
+      ? (body.reasonBreakdown as UnlinkedReasonBreakdown)
+      : undefined;
+
+    return {
+      ok: true,
+      notes,
+      truncated: body.truncated === true,
+      ...(typeof body.after === 'string' && body.after ? { after: body.after } : {}),
+      ...(typeof body.totalCount === 'number' ? { totalCount: body.totalCount } : {}),
+      ...(typeof body.notesCount === 'number' ? { notesCount: body.notesCount } : {}),
+      ...(typeof body.documentsCount === 'number' ? { documentsCount: body.documentsCount } : {}),
+      ...(typeof body.graphPredicateVersion === 'string' ? { graphPredicateVersion: body.graphPredicateVersion } : {}),
+      ...(reasonBreakdown ? { reasonBreakdown } : {}),
+      partial,
+      partialReasons,
+    };
   } catch {
-    return { ok: false, message: 'Unable to reach the server to load orphan notes.' };
+    return { ok: false, code: 'unavailable', message: 'Unable to reach the server to load unlinked items.' };
+  }
+}
+
+export async function loadOwnContentStatistics(
+  sourceId: string,
+): Promise<{ ok: true; readable: OwnReadableStats | null; indexComplete: boolean } | { ok: false }> {
+  try {
+    const response = await authenticatedFetch(
+      `${API}/knowledge-source-content-statistics/${encodeURIComponent(sourceId)}?audience=own`,
+    );
+    if (!response.ok) return { ok: false };
+    const body = (await response.json()) as Record<string, unknown> | null;
+    if (!body || body.supported !== true || body.audience !== 'own') return { ok: false };
+    const indexComplete = body.indexComplete === true;
+    const rawReadable = indexComplete && body.readable && typeof body.readable === 'object'
+      ? (body.readable as OwnReadableStats)
+      : null;
+    const readable = rawReadable && rawReadable.growth
+      ? { ...rawReadable, growth: normalizeGrowthSeries(rawReadable.growth) }
+      : rawReadable;
+    return { ok: true, readable, indexComplete };
+  } catch {
+    return { ok: false };
   }
 }
 

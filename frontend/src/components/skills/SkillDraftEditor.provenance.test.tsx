@@ -15,12 +15,15 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, expect, test, vi } from 'vitest';
+import axe from 'axe-core';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import { authenticatedFetch } from '../../utils/auth';
 import type { Skill, SkillVersion } from '../../types/skill';
 import { SkillDraftEditor } from './SkillDraftEditor';
 
 vi.mock('../../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
+vi.setConfig({ testTimeout: 30_000 });
+
 const fetchMock = vi.mocked(authenticatedFetch);
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
@@ -146,4 +149,155 @@ test('with the session kind unresolved every option stays and the server refusal
   expect(await screen.findByText(refusal, { exact: false })).toBeInTheDocument();
   expect(writes[0].body.provenance).toBe('agent-drafted');
   expect(onSaved).not.toHaveBeenCalled();
+});
+
+describe('RELAYHAL-50 Skill draft validation failure is visible where the user is', () => {
+  test('scrolls to and focuses the aria-live error, shows an inline failure summary next to Save, repeats on consecutive failures, shows no success state, and passes axe', async () => {
+    const validationMsg = 'SKILL.md frontmatter requires a non-empty description';
+    serve('human', () => json({ success: false, code: 'INVALID_SKILL_VALUE', error: validationMsg, message: validationMsg }, 400));
+    const onSaved = vi.fn();
+    const { user, view } = openNewDraft(onSaved);
+
+    const scrollSpy = vi.fn();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      const saveBtn = screen.getByRole('button', { name: 'Save immutable draft' });
+      await user.click(saveBtn);
+
+      const alertEl = await screen.findByTestId('skill-draft-error');
+      expect(alertEl).toHaveAttribute('role', 'alert');
+      expect(alertEl.parentElement).toHaveAttribute('aria-live', 'assertive');
+      expect(alertEl.parentElement).toHaveAttribute('aria-atomic', 'true');
+      expect(alertEl).toHaveTextContent(validationMsg);
+      expect(alertEl).toHaveFocus();
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+
+      const inlineStatus = screen.getByTestId('skill-draft-save-status');
+      expect(inlineStatus).toHaveAttribute('aria-live', 'polite');
+      expect(inlineStatus).toHaveTextContent(/Draft not saved/);
+      expect(saveBtn).toHaveAccessibleDescription(expect.stringContaining('Draft not saved'));
+      expect(onSaved).not.toHaveBeenCalled();
+
+      // Clicking Save a second time with the same error still brings attention back to the error.
+      await user.click(saveBtn);
+      await waitFor(() => expect(scrollSpy).toHaveBeenCalledTimes(2));
+      expect(await screen.findByTestId('skill-draft-error')).toHaveFocus();
+      expect(onSaved).not.toHaveBeenCalled();
+
+      const axeRes = await axe.run(view.container, { rules: { 'color-contrast': { enabled: false } } });
+      expect(axeRes.violations).toEqual([]);
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+  });
+
+  test('client-side validation failure (invalid JSON config) also scrolls to and focuses the error without calling fetch or onSaved', async () => {
+    const writes = serve('human');
+    const onSaved = vi.fn();
+    const { user } = openNewDraft(onSaved);
+
+    const scrollSpy = vi.fn();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      const configBox = screen.getByLabelText('Config (JSON)');
+      await user.clear(configBox);
+      await user.type(configBox, '{{not-json');
+      await user.click(screen.getByRole('button', { name: 'Save immutable draft' }));
+
+      const alertEl = await screen.findByTestId('skill-draft-error');
+      expect(alertEl).toHaveTextContent('Config must be valid JSON');
+      expect(alertEl).toHaveFocus();
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(configBox).toHaveAttribute('aria-invalid', 'true');
+      expect(configBox).toHaveAccessibleDescription('Config must be valid JSON');
+      expect(screen.getByTestId('skill-draft-save-status')).toHaveTextContent(/Draft not saved/);
+      expect(writes).toHaveLength(0);
+      expect(onSaved).not.toHaveBeenCalled();
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+  });
+
+  test('companion filename with spaces shows an inline field error beside the file input, suppresses success/onSaved on 422, and saves cleanly once fixed', async () => {
+    const writes: Writes = [];
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method || 'GET';
+      if (url.endsWith('/principals/me')) {
+        return json({ success: true, principal: { id: 'me', handle: 'ada', kind: 'human', status: 'active' }, scopes: ['root'] });
+      }
+      if (method === 'POST' && url.endsWith(`/skills/${SKILL_ID}/blobs`)) {
+        return json({ success: true, blob: { sha256: 'e'.repeat(64), byteSize: 18, mime: 'text/markdown' } }, 201);
+      }
+      if (method === 'PUT' && url.endsWith(`/skills/${SKILL_ID}`)) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        writes.push({ url, method, headers: init?.headers as Record<string, string>, body });
+        const files = Array.isArray(body.files) ? (body.files as Array<{ path: string }>) : [];
+        if (files.some((f) => /\s/.test(f.path))) {
+          return json({
+            success: false,
+            code: 'INVALID_SKILL_FILE_PATH',
+            error: 'Each path segment must match [A-Za-z0-9._-]+ and cannot be . or ..',
+            message: 'Each path segment must match [A-Za-z0-9._-]+ and cannot be . or ..',
+            details: { field: 'path' },
+          }, 422);
+        }
+        return json({ success: true, skill }, 201);
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    });
+
+    const onSaved = vi.fn();
+    const { user, view } = openNewDraft(onSaved);
+
+    const fileInput = screen.getByLabelText('Choose files to attach') as HTMLInputElement;
+    await user.upload(fileInput, new File(['# Guide\nhello\n'], 'my guide.md', { type: 'text/markdown' }));
+
+    const pathInput = await screen.findByLabelText('Companion file path 1') as HTMLInputElement;
+    expect(pathInput.value).toBe('my guide.md');
+    expect(pathInput).toHaveAttribute('aria-invalid', 'true');
+    const inlineFileError = screen.getByTestId('skill-file-path-error');
+    expect(inlineFileError).toHaveTextContent(/cannot contain spaces/i);
+    expect(pathInput).toHaveAccessibleDescription(/cannot contain spaces/i);
+
+    const scrollSpy = vi.fn();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      const saveBtn = screen.getByRole('button', { name: 'Save immutable draft' });
+      await user.click(saveBtn);
+
+      const alertEl = await screen.findByTestId('skill-draft-error');
+      expect(alertEl).toHaveTextContent('Each path segment must match [A-Za-z0-9._-]+ and cannot be . or ..');
+      expect(alertEl).toHaveFocus();
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('skill-draft-save-status')).toHaveTextContent(/Draft not saved/);
+      expect(screen.getByTestId('skill-file-path-error')).toHaveTextContent(/cannot contain spaces/i);
+      expect(pathInput).toHaveAttribute('aria-invalid', 'true');
+      expect(onSaved).not.toHaveBeenCalled();
+      expect(screen.queryByText(/saved successfully|immutable draft saved/i)).not.toBeInTheDocument();
+
+      const axeRes = await axe.run(view.container, { rules: { 'color-contrast': { enabled: false } } });
+      expect(axeRes.violations).toEqual([]);
+
+      await user.clear(pathInput);
+      await user.type(pathInput, 'my-guide.md');
+      expect(pathInput.value).toBe('my-guide.md');
+      expect(pathInput).not.toHaveAttribute('aria-invalid', 'true');
+      expect(screen.queryByTestId('skill-file-path-error')).not.toBeInTheDocument();
+
+      await user.click(saveBtn);
+      await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+      expect(writes).toHaveLength(2);
+      expect(writes[1].body.files).toEqual([
+        { path: 'my-guide.md', sha256: 'e'.repeat(64), executable: false },
+      ]);
+      expect(screen.queryByTestId('skill-draft-error')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('skill-draft-save-status')).not.toBeInTheDocument();
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+  });
 });

@@ -16,6 +16,8 @@ import os
 from pathlib import Path
 import subprocess
 
+from drill_copy import disposable_checkout
+
 ROOT = Path(__file__).resolve().parents[1]
 BE = 'backend/src/utils/taskWriteFields.ts'
 PG = 'backend/src/utils/dueAtResolver.ts'
@@ -85,12 +87,19 @@ def main():
  parser.add_argument('--output',default=os.environ.get('RELAYHALL_FEATA_DRILL_OUT',str(ROOT/'tmp/feata-red-proofs')))
  parser.add_argument('--only',help='Run one named mutation after its green baseline')
  parser.add_argument('--from-mutation',help='Resume at a named mutation after fresh baselines')
+ parser.add_argument('--describe',action='store_true',help='Verify anchors without running tests')
  args=parser.parse_args()
  selected=[m for m in MUTATIONS if (args.suite=='all' or (m[1]=='backend')==(args.suite=='backend')) and (not args.only or m[0]==args.only)]
  if args.from_mutation:
   start=next(i for i,m in enumerate(selected) if m[0]==args.from_mutation)
   selected=selected[start:]
  if not selected: raise RuntimeError('No mutations selected')
+ for name,_group,_selector,changes in selected:
+  for rel,old,_new in changes:
+   if (ROOT/rel).read_text().count(old)!=1:raise RuntimeError(name+': anchor is not unique in '+rel)
+ if args.describe:
+  print(json.dumps([{'name':name,'group':group,'files':[rel for rel,_,_ in changes]} for name,group,_,changes in selected],indent=2))
+  return
  out=Path(args.output).resolve();out.mkdir(parents=True,exist_ok=True)
  paths={rel for m in selected for rel,_,_ in m[3]}
  originals={rel:(ROOT/rel).read_bytes() for rel in paths}
@@ -125,12 +134,12 @@ def main():
   except Exception as error:
    print(f'could not print the {label} output: {error!r}')
   print(f'---- end of {label} output ----',flush=True)
- def run(label,group,selector=None):
+ def run(work_root,label,group,selector=None):
   result_file=out/(label+'.json')
   if result_file.exists():result_file.unlink()
   print(f'{label}: starting',flush=True)
   with (out/(label+'.log')).open('wb') as log:
-   process=subprocess.run(command(group,result_file,selector),cwd=ROOT/('backend' if group=='backend' else 'frontend'),
+   process=subprocess.run(command(group,result_file,selector),cwd=work_root/('backend' if group=='backend' else 'frontend'),
                           env=env,stdout=log,stderr=subprocess.STDOUT,timeout=RUN_TIMEOUT_SECONDS)
   if not result_file.exists():
    explain(label,process.returncode)
@@ -142,33 +151,32 @@ def main():
   names=sorted(a['fullName'] for f in result['testResults'] for a in f.get('assertionResults',[]) if a['status']=='failed')
   passed=sum(a['status']=='passed' for f in result['testResults'] for a in f.get('assertionResults',[]))
   return process.returncode,names,passed
- try:
+ need_fe = any(m[1] != 'backend' for m in selected)
+ with disposable_checkout(ROOT, include_frontend=need_fe) as work:
   for group in sorted({m[1] for m in selected}):
-   code,names,passed=run('baseline-'+group,group)
+   code,names,passed=run(work,'baseline-'+group,group)
    if code or names or not passed:
     explain('baseline-'+group,code)
     raise RuntimeError(group+': baseline is not green')
    print(f'{group}: baseline {passed} passed',flush=True)
   for name,group,selector,changes in selected:
-   for rel,data in originals.items():
-    if (ROOT/rel).read_bytes()!=data:raise RuntimeError('Source changed outside mutation boundary: '+rel)
+   copy_originals={rel:(work/rel).read_bytes() for rel in paths}
    try:
     for rel,old,new in changes:
-     path=ROOT/rel;s=path.read_text()
-     if s.count(old)!=1:raise RuntimeError(name+': anchor is not unique in '+rel)
-     path.write_text(s.replace(old,new))
-    code,names,passed=run(name,group,selector)
+     path=work/rel;src=path.read_text()
+     if src.count(old)!=1:raise RuntimeError(name+': anchor is not unique in '+rel)
+     path.write_text(src.replace(old,new))
+    code,names,passed=run(work,name,group,selector)
    finally:
-    for rel,data in originals.items():(ROOT/rel).write_bytes(data)
+    for rel,data in copy_originals.items():(work/rel).write_bytes(data)
    if code==0 or not names:raise RuntimeError(name+': mutation reddened no assertion')
    receipt={'mutation':name,'group':group,'selector':selector,'failed':names,'passed':passed}
    receipts.append(receipt)
    (out/'SUMMARY.json').write_text(json.dumps({'sourceSha256':fingerprint,'mutations':receipts},indent=2))
    print(f'{name}: {len(names)} red assertions, {passed} passed',flush=True)
-  print(f'DRILL OK: {len(receipts)} individually applied mutations; original source bytes restored',flush=True)
- finally:
-  for rel,data in originals.items():
-   if (ROOT/rel).read_bytes()!=data:raise RuntimeError('Source restoration failed: '+rel)
+ for rel,data in originals.items():
+  if (ROOT/rel).read_bytes()!=data:raise RuntimeError('Source changed during disposable copy drill: '+rel)
+ print(f'DRILL OK: {len(receipts)} individually applied mutations in disposable copy; source unchanged',flush=True)
 
 if __name__=='__main__':
  try:

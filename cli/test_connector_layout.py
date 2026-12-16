@@ -16,32 +16,89 @@ import relayhall_connector_antigravity as antigravity_module
 import relayhall_connector_collector as collector_module
 import relayhall_connector_custody as custody_module
 import relayhall_connector_identity as identity_module
+import base64
+import hashlib
 import relayhall_connector_layout as layout_module
+import relayhall_connector_signing as signing_module
 from connector_testkit import HANDLE, StubBoard, make_runtime, output, run_verb
 
+
+def _encode_point(pt) -> bytes:
+    x, y, z, _ = pt
+    inv_z = pow(z, signing_module._P - 2, signing_module._P)
+    x_aff = (x * inv_z) % signing_module._P
+    y_aff = (y * inv_z) % signing_module._P
+    return (y_aff | ((x_aff & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed25519_keypair(seed_bytes: bytes):
+    h = hashlib.sha512(seed_bytes).digest()
+    a_bytes = bytearray(h[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 63
+    a_bytes[31] |= 64
+    a = int.from_bytes(a_bytes, "little")
+    return seed_bytes, _encode_point(signing_module._scalar_mult(a, signing_module._B))
+
+
+def _sign_manifest_envelope(seed: bytes, pub: bytes, manifest_dict: dict, *, key_id: str = "test-pub-v1") -> bytes:
+    h = hashlib.sha512(seed).digest()
+    a_bytes = bytearray(h[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 63
+    a_bytes[31] |= 64
+    a = int.from_bytes(a_bytes, "little")
+    prefix = h[32:]
+    message = signing_module.canonical_manifest_bytes(manifest_dict)
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % signing_module._L
+    r_enc = _encode_point(signing_module._scalar_mult(r, signing_module._B))
+    k = int.from_bytes(hashlib.sha512(r_enc + pub + message).digest(), "little") % signing_module._L
+    s = (r + k * a) % signing_module._L
+    sig = r_enc + s.to_bytes(32, "little")
+    env = {
+        "schemaVersion": signing_module.MANIFEST_SIG_SCHEMA,
+        "signerKind": "publisher",
+        "keyId": key_id,
+        "algorithm": "Ed25519",
+        "publicKeyFingerprint": signing_module.key_fingerprint(pub),
+        "signatureBase64": base64.b64encode(sig).decode("ascii"),
+    }
+    return (json.dumps(env, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
 OTHER_TOKEN = "rh_live_cd34ef56ab12.OtherS3cretValueThatMustNeverLeak"
+
+
+def _write_fixed_zip_entries(zf: zipfile.ZipFile, entries: list[tuple[str, bytes]]) -> None:
+    for name, content in entries:
+        info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        zf.writestr(info, content)
 
 
 def _make_synthetic_embed_zip(dest: Path):
     stdlib_buf = io.BytesIO()
     with zipfile.ZipFile(stdlib_buf, "w", compression=zipfile.ZIP_DEFLATED) as stdz:
-        stdz.writestr("json/__init__.pyc", b"stub-json")
-        stdz.writestr("encodings/__init__.pyc", b"stub-encodings")
+        _write_fixed_zip_entries(stdz, [
+            ("json/__init__.pyc", b"stub-json"),
+            ("encodings/__init__.pyc", b"stub-encodings"),
+        ])
     embed_buf = io.BytesIO()
     with zipfile.ZipFile(embed_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("python.exe", b"MZ-python-stub")
-        zf.writestr("pythonw.exe", b"MZ-pythonw-stub")
-        zf.writestr("python313.dll", b"MZ-dll-stub")
-        zf.writestr("python313._pth", b"python313.zip\r\n.\r\n")
-        zf.writestr("python313.zip", stdlib_buf.getvalue())
-        zf.writestr("LICENSE.txt", b"PSF License Version 2\n")
+        _write_fixed_zip_entries(zf, [
+            ("python.exe", b"MZ-python-stub"),
+            ("pythonw.exe", b"MZ-pythonw-stub"),
+            ("python313.dll", b"MZ-dll-stub"),
+            ("python313._pth", b"python313.zip\r\n.\r\n"),
+            ("python313.zip", stdlib_buf.getvalue()),
+            ("LICENSE.txt", b"PSF License Version 2\n"),
+        ])
     raw = embed_buf.getvalue()
     dest.write_bytes(raw)
     import hashlib
     return raw, hashlib.sha256(raw).hexdigest(), len(raw)
 
 
-def _build_test_bundle(tmp_path, version="1.2.3", name_tag="b1"):
+def _build_test_bundle(tmp_path, version="1.2.3", name_tag="b1", commit="a" * 40):
     repo_copy = tmp_path / f"repo-{name_tag}"
     (repo_copy / "cli").mkdir(parents=True)
     (repo_copy / "backend").mkdir(parents=True)
@@ -60,6 +117,21 @@ def _build_test_bundle(tmp_path, version="1.2.3", name_tag="b1"):
     pins["platforms"]["windows-x64"]["sizeBytes"] = size
     pins_path.write_text(json.dumps(pins, indent=2), encoding="utf-8")
 
+    pub_seed, pub_raw = _ed25519_keypair(b"\x42" * 32)
+    (repo_copy / "cli" / signing_module.PUBLISHER_KEY_FILE).write_text(
+        json.dumps(
+            {
+                "schemaVersion": "rh.connector-publisher-key/1",
+                "keyId": "test-pub-v1",
+                "algorithm": "Ed25519",
+                "publicKeyBase64": base64.b64encode(signing_module._SPKI_ED25519_PREFIX + pub_raw).decode("ascii"),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
     spec = importlib.util.spec_from_file_location(f"builder_{name_tag}", str(BUILDER_PATH))
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
@@ -68,7 +140,7 @@ def _build_test_bundle(tmp_path, version="1.2.3", name_tag="b1"):
         root=repo_copy,
         platform_key="windows-x64",
         version=version,
-        commit="a" * 40,
+        commit=commit,
         cache_dir=None,
         offline_zip=embed_zip,
         out_dir=out_dir,
@@ -78,6 +150,10 @@ def _build_test_bundle(tmp_path, version="1.2.3", name_tag="b1"):
     bundle_dir = tmp_path / f"unpacked-{name_tag}"
     with zipfile.ZipFile(summary["archivePath"], "r") as zf:
         zf.extractall(bundle_dir)
+    manifest_obj = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+    (bundle_dir / "manifest.json.sig").write_bytes(
+        _sign_manifest_envelope(pub_seed, pub_raw, manifest_obj, key_id="test-pub-v1")
+    )
     return bundle_dir, summary
 
 
@@ -288,3 +364,57 @@ def test_tampered_staged_bundle_refused_and_legacy_install_migrates(tmp_path):
         ]) == 1
         assert "sha256 mismatch" in rt_bad.stderr.getvalue() or "size mismatch" in rt_bad.stderr.getvalue()
         assert not (tmp_path / "client-bad").exists()
+
+
+def test_same_source_digest_upgrade_refreshes_manifest_sig_and_version(tmp_path):
+    import subprocess
+    import sys
+
+    b277, sum_277 = _build_test_bundle(tmp_path, version="1.0.0-beta.277", name_tag="b277", commit="a" * 40)
+    b278, sum_278 = _build_test_bundle(tmp_path, version="1.0.0-beta.278", name_tag="b278", commit="b" * 40)
+    assert sum_277["sourceDigest"] == sum_278["sourceDigest"]
+
+    client_root = tmp_path / "client-same-digest"
+    board_url = "https://board-same-digest.example"
+    inst_fp = "dddddddddddddddd4444444444444444"
+
+    info_277 = layout_module.stage_and_install_bundle(
+        client_root,
+        board_url,
+        b277,
+        instance_key=inst_fp,
+        trust_root="publisher",
+        platform_name="linux",
+        now_iso="2026-12-15T18:00:00+00:00",
+    )
+    current_dir = Path(info_277["currentDir"])
+    assert identity_module.client_identity(current_dir / "relayhall-connector.pyz")["version"] == "1.0.0-beta.277"
+
+    info_278 = layout_module.stage_and_install_bundle(
+        client_root,
+        board_url,
+        b278,
+        instance_key=inst_fp,
+        trust_root="publisher",
+        platform_name="linux",
+        now_iso="2026-12-15T20:00:00+00:00",
+    )
+    assert info_278["sourceDigest"] == sum_277["sourceDigest"]
+    refreshed = layout_module.verify_staged_bundle(current_dir)
+    assert refreshed["version"] == "1.0.0-beta.278"
+    assert refreshed["commit"] == "b" * 40
+    assert (current_dir / "manifest.json.sig").read_bytes() == (b278 / "manifest.json.sig").read_bytes()
+    assert identity_module.client_identity(current_dir / "relayhall-connector.pyz")["version"] == "1.0.0-beta.278"
+
+    ver_proc = subprocess.run(
+        [sys.executable, str(current_dir / "relayhall-connector.pyz"), "--version"],
+        capture_output=True, text=True, check=True,
+    )
+    assert ver_proc.stdout.strip() == "relayhall 1.0.0-beta.278"
+
+    board_meta = json.loads((Path(info_278["boardDir"]) / "board.json").read_text(encoding="utf-8"))
+    assert board_meta["installedVersion"] == "1.0.0-beta.278"
+    assert board_meta["previousVersion"] == "1.0.0-beta.277"
+    assert board_meta["previousSourceDigest"] == sum_277["sourceDigest"]
+    assert board_meta["installHistory"][-1]["version"] == "1.0.0-beta.277"
+    assert board_meta["installHistory"][-1]["sourceDigest"] == sum_277["sourceDigest"]

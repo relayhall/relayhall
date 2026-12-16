@@ -121,7 +121,7 @@ export default function TaskAccessVehicle({ taskId }: { taskId: string }) {
       </p>
       {links.length === 0 ? (
         <p className="access-vehicle-hint">
-          The assignee already reaches this Task without any grant of its own.
+          The worker already reaches this Task without any grant of its own.
         </p>
       ) : (
         <ul className="access-vehicle-list">

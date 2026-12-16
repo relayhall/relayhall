@@ -8,7 +8,16 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Archive, ArchiveRestore, Brain, Eye, Layers, LayoutGrid, Map as MapIcon, MoreHorizontal, Plus, Search, type LucideIcon } from 'lucide-react';
 import { Task, TaskPriority, TaskStatus, SubtaskStatus, SubtaskTransitionDetails } from '../types/task';
 import { TaskColumn } from '../components/tasks/TaskColumn';
-import { FilterBar, TaskFilters } from '../components/tasks/FilterBar';
+import { FilterBar, TaskFilters, type TaskGroupBy, type TaskSortDirection, type TaskSortField } from '../components/tasks/FilterBar';
+import {
+  DEFAULT_TASK_GROUP_BY,
+  DEFAULT_TASK_SORT_BY,
+  DEFAULT_TASK_SORT_DIR,
+  TASK_GROUP_BYS,
+  TASK_SORT_DIRS,
+  TASK_SORT_FIELDS,
+  sortTasks,
+} from '../components/tasks/taskBoardArrangement';
 import {
   describeClearedPhases,
   reconcilePhaseFilter,
@@ -143,9 +152,18 @@ const loadFiltersFromStorage = (urlTag?: string | null): TaskFilters => {
       // choice can still apply (a handle still in the directory, a "Mine"
       // with a signed-in principal) is decided once identity has loaded: see
       // the restored-Assignee effect in TasksPage.
-      const { mine, owner, unassigned, verifierUnusable, ...persisted } = JSON.parse(stored) || {};
+      const { mine, owner, unassigned, verifierUnusable, sortBy, sortDir, groupBy, ...persisted } = JSON.parse(stored) || {};
       const restoredMine = mine === true;
       const restoredOwner = !restoredMine && typeof owner === 'string' && owner ? owner : null;
+      const restoredSortBy = typeof sortBy === 'string' && (TASK_SORT_FIELDS as readonly string[]).includes(sortBy)
+        ? (sortBy as TaskSortField)
+        : undefined;
+      const restoredSortDir = typeof sortDir === 'string' && (TASK_SORT_DIRS as readonly string[]).includes(sortDir)
+        ? (sortDir as TaskSortDirection)
+        : undefined;
+      const restoredGroupBy = typeof groupBy === 'string' && (TASK_GROUP_BYS as readonly string[]).includes(groupBy)
+        ? (groupBy as TaskGroupBy)
+        : undefined;
       return {
         ...EMPTY_FILTERS,
         ...persisted,
@@ -153,6 +171,9 @@ const loadFiltersFromStorage = (urlTag?: string | null): TaskFilters => {
         owner: restoredOwner,
         unassigned: !restoredMine && !restoredOwner && unassigned === true,
         verifierUnusable: verifierUnusable === true,
+        ...(restoredSortBy ? { sortBy: restoredSortBy } : {}),
+        ...(restoredSortDir ? { sortDir: restoredSortDir } : {}),
+        ...(restoredGroupBy ? { groupBy: restoredGroupBy } : {}),
       };
     }
   } catch (error) {
@@ -179,6 +200,18 @@ export const parseFiltersFromParams = (
   const tags = parseListParam(params, 'tags');
   const legacyTag = params.get('tag');
   if (legacyTag && !tags.includes(legacyTag)) tags.push(legacyTag);
+  const rawSortBy = params.get('sort');
+  const rawSortDir = params.get('dir');
+  const rawGroupBy = params.get('group');
+  const sortBy = rawSortBy && (TASK_SORT_FIELDS as readonly string[]).includes(rawSortBy)
+    ? (rawSortBy as TaskSortField)
+    : undefined;
+  const sortDir = rawSortDir && (TASK_SORT_DIRS as readonly string[]).includes(rawSortDir)
+    ? (rawSortDir as TaskSortDirection)
+    : undefined;
+  const groupBy = rawGroupBy && (TASK_GROUP_BYS as readonly string[]).includes(rawGroupBy)
+    ? (rawGroupBy as TaskGroupBy)
+    : undefined;
   const filters: TaskFilters = {
     searchQuery: params.get('q') ?? '',
     priorities: parseListParam(params, 'priorities')
@@ -192,11 +225,15 @@ export const parseFiltersFromParams = (
     owner: params.get('assignee') || null,
     unassigned: params.get('unassigned') === 'true',
     verifierUnusable: params.get('verifierUnusable') === 'true',
+    ...(sortBy ? { sortBy } : {}),
+    ...(sortDir ? { sortDir } : {}),
+    ...(groupBy ? { groupBy } : {}),
   };
   const hasAny = Boolean(
     filters.searchQuery || filters.priorities.length || filters.tags.length
     || filters.projects.length || filters.phases.length || filters.statuses.length
     || filters.mine || filters.owner || filters.unassigned || filters.verifierUnusable
+    || filters.sortBy || filters.sortDir || filters.groupBy
   );
   return { filters, hasAny };
 };
@@ -272,7 +309,7 @@ export const TasksPage: React.FC = () => {
     const initial = fromUrl.hasAny ? fromUrl.filters : loadFiltersFromStorage(searchParams.get('tag'));
     return !!(initial.searchQuery || initial.priorities.length || initial.tags.length || initial.projects.length
       || initial.phases.length || initial.statuses.length || initial.mine || initial.owner || initial.unassigned
-      || initial.verifierUnusable);
+      || initial.verifierUnusable || initial.sortBy || initial.sortDir || initial.groupBy);
   });
   const [filterOptions, setFilterOptions] = useState<FilterOptions>({ tags: [], projects: [] });
   // The Phases the filter bar offers and the Project directory that scopes
@@ -309,10 +346,12 @@ export const TasksPage: React.FC = () => {
     unavailable: principalsUnavailable, failed: principalsFailed,
   } = usePrincipals();
   const { me: myPrincipal, loading: myPrincipalLoading, failed: myPrincipalFailed } = useMyPrincipal();
-  // Only humans and services can meaningfully be Assignees; per-spawn agent
-  // principals are one-per-task and would swamp the picker.
+  // Include humans, connectors, and active agents so restored worker choices resolve cleanly.
   const ownerHandles = useMemo(
-    () => principals.filter(p => p.kind !== 'agent').map(p => p.handle).sort(),
+    () => principals
+      .filter(p => p.kind !== 'agent' || p.status === 'active')
+      .map(p => p.handle)
+      .sort(),
     [principals]
   );
 
@@ -410,6 +449,10 @@ export const TasksPage: React.FC = () => {
     (filters.unassigned ? 1 : 0) +
     (filters.verifierUnusable ? 1 : 0);
 
+  const effectiveSortBy = filters.sortBy ?? DEFAULT_TASK_SORT_BY;
+  const effectiveSortDir = filters.sortDir ?? DEFAULT_TASK_SORT_DIR;
+  const effectiveGroupBy = filters.groupBy ?? DEFAULT_TASK_GROUP_BY;
+
   const boardQueryKey = useMemo(() => JSON.stringify({
     showArchived,
     searchQuery: filters.searchQuery,
@@ -422,8 +465,11 @@ export const TasksPage: React.FC = () => {
     owner: filters.owner,
     unassigned: filters.unassigned,
     verifierUnusable: filters.verifierUnusable,
+    sortBy: effectiveSortBy,
+    sortDir: effectiveSortDir,
   }), [showArchived, filters.searchQuery, filters.priorities, filters.tags, filters.projects,
-       filters.phases, filters.statuses, filters.mine, filters.owner, filters.unassigned, filters.verifierUnusable]);
+       filters.phases, filters.statuses, filters.mine, filters.owner, filters.unassigned, filters.verifierUnusable,
+       effectiveSortBy, effectiveSortDir]);
 
   // A changed scope invalidates rows immediately, before the fetching effect.
   // Keep the filter shell mounted; only a response for this generation can
@@ -480,6 +526,10 @@ export const TasksPage: React.FC = () => {
     if (filters.unassigned) params.set('unassigned', 'true');
     // Card 41e24358: server-side, decided by the usable-Verifier predicate.
     if (filters.verifierUnusable) params.set('verifierUnusable', 'true');
+    if (effectiveSortBy !== DEFAULT_TASK_SORT_BY || effectiveSortDir !== DEFAULT_TASK_SORT_DIR) {
+      params.set('sortBy', effectiveSortBy);
+      params.set('sortDir', effectiveSortDir);
+    }
 
     statuses.forEach((status) => {
       const offset = offsetOverrides?.[status] ?? 0;
@@ -555,6 +605,10 @@ export const TasksPage: React.FC = () => {
     if (filters.unassigned) params.set('unassigned', 'true');
     // Card 41e24358: server-side, decided by the usable-Verifier predicate.
     if (filters.verifierUnusable) params.set('verifierUnusable', 'true');
+    if (effectiveSortBy !== DEFAULT_TASK_SORT_BY || effectiveSortDir !== DEFAULT_TASK_SORT_DIR) {
+      params.set('sortBy', effectiveSortBy);
+      params.set('sortDir', effectiveSortDir);
+    }
 
     try {
       const response = await authenticatedFetch(`${API_BASE_URL}/tasks/board?${params.toString()}`);
@@ -876,6 +930,9 @@ export const TasksPage: React.FC = () => {
       writeParam('mine', filters.mine ? 'true' : '');
       writeParam('unassigned', filters.unassigned ? 'true' : '');
       writeParam('verifierUnusable', filters.verifierUnusable ? 'true' : '');
+      writeParam('sort', (filters.sortBy && (filters.sortBy !== DEFAULT_TASK_SORT_BY || filters.sortDir !== DEFAULT_TASK_SORT_DIR)) ? filters.sortBy : '');
+      writeParam('dir', (filters.sortDir && (filters.sortBy !== DEFAULT_TASK_SORT_BY || filters.sortDir !== DEFAULT_TASK_SORT_DIR)) ? filters.sortDir : '');
+      writeParam('group', filters.groupBy && filters.groupBy !== DEFAULT_TASK_GROUP_BY ? filters.groupBy : '');
       writeParam('archived', showArchived ? 'true' : '');
       prev.delete('tag');
       return prev;
@@ -1378,7 +1435,7 @@ export const TasksPage: React.FC = () => {
     if (filters.phases.length) parts.push(`${filters.phases.length} phase filter${filters.phases.length === 1 ? '' : 's'}`);
     if (filters.statuses.length) parts.push(`states ${filters.statuses.join(', ')}`);
     if (filters.mine) parts.push('mine (you, your Connectors and Agents)');
-    if (filters.owner) parts.push(`assignee ${filters.owner}`);
+    if (filters.owner) parts.push(`worker ${filters.owner}`);
     if (filters.unassigned) parts.push('unassigned');
     if (filters.verifierUnusable) parts.push('without a usable Verifier');
     return parts.length ? `Filtered view: ${parts.join(' · ')}` : 'No filters active — every completed task on the board.';
@@ -1398,6 +1455,10 @@ export const TasksPage: React.FC = () => {
     if (filters.unassigned) params.set('unassigned', 'true');
     // Card 41e24358: server-side, decided by the usable-Verifier predicate.
     if (filters.verifierUnusable) params.set('verifierUnusable', 'true');
+    if (effectiveSortBy !== DEFAULT_TASK_SORT_BY || effectiveSortDir !== DEFAULT_TASK_SORT_DIR) {
+      params.set('sortBy', effectiveSortBy);
+      params.set('sortDir', effectiveSortDir);
+    }
     return params.toString();
   }, [filters]);
 
@@ -1885,6 +1946,7 @@ export const TasksPage: React.FC = () => {
                   availableTags={filterOptions.tags}
                   availableProjects={filterOptions.projects}
                   availableOwners={ownerHandles}
+                  availablePrincipals={principals}
                   canFilterMine={Boolean(myPrincipal)}
                   availablePhases={phaseCatalog.phases ?? NO_PHASE_OPTIONS}
                   phaseProjects={phaseCatalog.projects}
@@ -1993,7 +2055,10 @@ export const TasksPage: React.FC = () => {
                     key={column}
                     status={column as any}
                     title={COLUMN_LABELS[column]}
-                    tasks={boardData[column].items}
+                    tasks={sortTasks(boardData[column].items, effectiveSortBy, effectiveSortDir)}
+                    groupBy={effectiveGroupBy}
+                    phases={phaseCatalog.phases}
+                    phaseProjects={phaseCatalog.projects}
                     agentWrites={agentWrites}
                     sessionActivity={sessionActivity}
                     total={boardData[column].total}

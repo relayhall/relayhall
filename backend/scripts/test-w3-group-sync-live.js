@@ -366,7 +366,7 @@ async function main() {
     const handle = "w3-parity-" + RUN;
     const account = await principalService.createPrincipal({
       handle, kind: "human", role: "user", displayName: "W3 parity",
-    } as never, ACTOR as never);
+    } as never);
     const principalId = (account as any).id ?? (account as any).principalId;
     await accountPasswordService.set(principalId, "w3-parity-password-long-enough", ACTOR as never);
 
@@ -529,7 +529,7 @@ async function main() {
       await groupService.update(String(plain.rows[0].id), { identityProviderId: provider.id }, ACTOR as never);
     } catch (e: any) { bindingRefusal = String(e?.code ?? e?.message ?? e); }
     check("a half-set directory binding is refused (both columns or neither)",
-      bindingRefusal === "INVALID_GROUP_BINDING", bindingRefusal);
+      bindingRefusal === "DIRECTORY_BINDING_MANAGED", bindingRefusal);
   }
 
   console.log(JSON.stringify(out, null, 2));

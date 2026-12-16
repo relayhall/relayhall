@@ -2257,6 +2257,45 @@ export class ServiceRegistry {
                   metadata = jsonb_set(metadata, '{revoke_reason}', to_jsonb('connector retired (A17.2)'::text))
             WHERE principal_id = $1 AND revoked_at IS NULL`,
           [result.rows[0].principal_id]);
+        await client.query(
+          `UPDATE connector_pairing_reservations
+              SET state = 'cancelled',
+                  cancelled_at = COALESCE(cancelled_at, NOW()),
+                  cancel_reason = COALESCE(cancel_reason, 'connector_retired')
+            WHERE connector_principal_id = $1
+              AND state IN ('pending', 'awaiting_approval')`,
+          [result.rows[0].principal_id]);
+        const retiredBindings = await client.query(
+          `UPDATE connector_device_bindings
+              SET binding_state = 'retired',
+                  revoked_at = COALESCE(revoked_at, NOW()),
+                  revoked_reason = COALESCE(revoked_reason, 'connector_retired'),
+                  updated_at = NOW()
+            WHERE connector_principal_id = $1
+              AND binding_state <> 'retired'
+          RETURNING device_id`,
+          [result.rows[0].principal_id]);
+        const affectedDeviceIds = Array.from(new Set(
+          retiredBindings.rows.map((r: any) => r.device_id).filter(Boolean).map(String),
+        ));
+        if (affectedDeviceIds.length > 0) {
+          await client.query(
+            `UPDATE connector_devices d
+                SET retired_at = COALESCE(d.retired_at, NOW()),
+                    availability = 'offline',
+                    updated_at = NOW()
+              WHERE d.id = ANY($1::uuid[])
+                AND NOT EXISTS (
+                  SELECT 1 FROM connector_device_bindings b
+                   WHERE b.device_id = d.id
+                     AND b.binding_state IN ('confirmed', 'pending_confirmation', 'stale', 'conflicting')
+                     AND b.revoked_at IS NULL
+                )`,
+            [affectedDeviceIds]);
+        }
+        await client.query(
+          `DELETE FROM connector_health_notice_dismissals WHERE connector_principal_id = $1`,
+          [result.rows[0].principal_id]);
         principalService.invalidatePrincipals([String(result.rows[0].principal_id)]);
       }
       if (!options.dryRun) {

@@ -28,18 +28,27 @@ Quoted verbatim from the governing strategy, so this page cannot soften them:
 | Return a Report | yes | yes | yes |
 | Woken by the board | yes — work delivery to a registered Connector | no — a human drives it | yes — work delivery to a registered Connector |
 | Shell of its own | yes | no | the automation's own runtime |
-| **Available today** | **yes** | **yes — the OAuth 2.1 authorization server is released: authorization_code + urn:ietf:params:oauth:grant-type:token-exchange grant, S256 PKCE required, client identity by Client ID Metadata Document** | **yes** |
+| **Available today** | **yes — board surfaces & packs ship; local connector/ring supports Claude Code, Codex CLI, and Hermes CLI across Windows, macOS, and Linux** | **yes — the OAuth 2.1 authorization server is released: authorization_code + urn:ietf:params:oauth:grant-type:token-exchange grant, S256 PKCE required, client identity by Client ID Metadata Document** | **yes — signed webhook/poll delivery + contract + Python reference example** |
 
 ## What makes each row true
 
-**Tier A.** All four capabilities are board surfaces that ship today:
+**Tier A.** All four board-side capabilities ship today:
 `relayhall_brief_compile` with `session: true` bootstraps and is refused-until-called
-for everything that changes state; `relayhall_task_claim` and the Lease verbs
-carry the claim half; `relayhall_report_create` carries the return half; and
-"runner-wakeable" is per-assignee work delivery, dispatched from the assignee's
-own registry entry in `webhook` or `poll` mode. A reference runner ships as a
-separate companion repository — satellites live in their own repositories, and
-core ships a small set of them as worked examples.
+for everything that changes state; `relayhall_task_claim` (`POST /tasks/:id/claim`)
+carries the claim half (while `POST /tasks/orchestration/:id/claim` lease verbs remain scoped to `hermes` and `openclaw`); `relayhall_report_create` and
+`POST /tasks/:id/finish` carry the return half; and "runner-wakeable" is
+per-assignee work delivery, dispatched from the assignee's own registry entry
+in `webhook` or `poll` mode (plus the wake socket for connected harnesses).
+In this version, the bundled local `relayhall connector` installer, token custody,
+service registration, and ring launcher support **Claude Code, Codex CLI, and
+Hermes CLI across Windows, macOS (`darwin-arm64`, `darwin-x64`), and Linux
+(`linux-x64`, `linux-arm64`)** (and interactive notifications/telemetry for VS
+Code and Antigravity). Gemini CLI has no local installer or ring daemon and
+connects via manual settings or an external runner built against
+[workflow-runner-contract.md](workflow-runner-contract.md).
+Core ships a worked stdlib reference runner in
+[`examples/semaphore-runner/`](../examples/semaphore-runner/README.md), while
+production satellite runners live in their own repositories.
 
 The bootstrap pack for each of the three named clients ships in this repository:
 [CLAUDE.md](../CLAUDE.md), [AGENTS.md](../AGENTS.md) and
@@ -77,14 +86,18 @@ outrank, or outlive, the human behind it.
 See [oauth.md](oauth.md) for the endpoints, the client metadata document shape
 and the outbound-fetch policy.
 
-**Tier C.** A webhook automation registers as a Connector like any other
-assignee. Deliveries are ID-only and signed (HMAC-SHA256 over the exact
+**Tier C.** A webhook or poll workflow runner (Semaphore, Ansible, Temporal,
+n8n, Windmill, or custom automation) registers as a Connector like any other
+Assignee. Deliveries are ID-only and signed (HMAC-SHA256 over the exact
 transmitted bytes), at-least-once and in cursor order; the receiver treats the
 cursor as its idempotency key and reconciles a dropped delivery by pulling the
-feed from that cursor. The doorbell is a hint; the feed is the truth. A poll
-mode exists for automations that cannot be reached inbound. See
-[services.md](services.md) for registration and
-[mcp.md](mcp.md) for the tool surface.
+feed from that cursor (`GET /events?cursor=...`). The doorbell is a hint; the
+feed is the truth. RelayHall does not bundle or execute third-party workflow
+engines directly — operators run their own adapter against
+[workflow-runner-contract.md](workflow-runner-contract.md) (worked example:
+[`examples/semaphore-runner/`](../examples/semaphore-runner/README.md)). See
+[services.md](services.md) for registration and [mcp.md](mcp.md) for the tool
+surface.
 
 ## One connector per harness
 
@@ -102,13 +115,13 @@ of its own), whichever way it reaches the board. It has two:
 | The local connector (Windows) | `relayhall connector install --harness antigravity` writes one stdio server entry, `relayhall`, into `~/.gemini/config/mcp_config.json` (the file Antigravity reads its MCP servers from), and `relayhall connection-skill install --harness antigravity` writes the connection skill into `~/.gemini/antigravity/skills` | the connector's OS custody; Antigravity holds none |
 
 Antigravity starting a local stdio MCP server from that file has been seen on a
-working Windows install; macOS and Linux stay unverified, as for every harness.
+working install; Gemini CLI and unsupported OSes stay unverified.
 The token, the scopes, the descriptor and the install line are
 described in [connector-onboarding.md](connector-onboarding.md#one-connector-per-harness),
-and the local `relayhall connector` (Windows in this version: token custody, the
-client's stdio MCP entry, the sign-in task, and the usage-quota collector for
-Claude Code and Codex, which runs a harness binary only after it passes
-publisher trust) in
+and the local `relayhall connector` (token custody, the client's stdio MCP
+entry, the background service/sign-in registration, and the usage-quota /
+session collector for Claude Code, Codex, Antigravity, and Hermes, which runs
+a harness binary only after it passes publisher trust) in
 [connector-onboarding.md](connector-onboarding.md#the-local-connector).
 
 ## Where to run each setup step
@@ -119,16 +132,15 @@ Which blocks you get depends on the client and the computer:
 
 | Client and computer | Path | You do | The agent or the installer does |
 | --- | --- | --- | --- |
-| Claude Code, Codex, VS Code or Antigravity on Windows, when the board serves a signed Windows client and **Confirm each new device** is on | Agent-first (pairing) | Paste the setup prompt into the agent's chat on that computer. When the page shows **Confirm this device**, check that its three words match the ones the installer printed, then click **Approve** | Downloads and checks the client, stops and asks you if that computer already has a connector for this harness and board, installs the connector (the token in Windows protected storage, the agent's MCP entry, a sign-in task, telemetry), then runs `relayhall connector check` and opens its board session |
-| The same harnesses on Windows, otherwise | Manual: the installer, in a terminal | Run the install line in a terminal on that computer, not in the agent's chat. Paste the token, shown once, only at the installer's hidden prompt. Then paste the bootstrap prompt into the agent's chat | The same install; the token passes through your clipboard once |
-| The same harnesses on macOS or Linux | Manual: the client's settings | Put the token in the client's settings or environment with the block for that client, then paste the bootstrap prompt into the agent's chat | Nothing is installed: the installer keeps tokens only in Windows protected storage in this version |
-| Gemini CLI, or any other MCP client (the Generic MCP client template) | Manual: the client's settings | As above | Nothing is installed: there is no installer for it |
+| Claude Code, Codex, VS Code, Antigravity, or Hermes on Windows, macOS, or Linux, when the board serves a signed client for that platform and **Confirm each new device** is on | Agent-first (pairing) | Paste the setup prompt into the agent's chat on that computer. When the page shows **Confirm this device**, check that its three words match the ones the installer printed, then click **Approve** | Downloads and checks the client, stops and asks if that computer already has a connector for this harness and board, installs the connector (OS custody: Windows protected storage, macOS Keychain, or Linux Secret Service / `$XDG_DATA_HOME/relayhall/connector` fail-closed `0600` file; MCP entry; background service: `schtasks`, `launchd`, or `systemd --user` under `~/.config/systemd/user/`; telemetry), then runs `relayhall connector check` |
+| The same harnesses on Windows, macOS, or Linux, otherwise | Manual: the installer, in a terminal | Run the install line in a terminal on that computer, not in the agent's chat. Paste the token, shown once, only at the installer's hidden prompt. Then paste the bootstrap prompt into the agent's chat | The same install; the token passes through your clipboard once |
+| Gemini CLI, or any other MCP client (the Generic MCP client template) | Manual: the client's settings | Put the token in the client's settings or environment with the block for that client, then paste the bootstrap prompt into the agent's chat | Nothing is installed: there is no installer for it |
 | A script, a CI job or a server (the API script template) | Manual: your CI or server secret store | Store the token as a secret for the job, never in a repository | Nothing is installed; the connection is pinned to the REST API, so the MCP bootstrap prompt does not apply |
 
-On macOS and Linux the wizard does not offer the agent-first path, even when
-the board serves a signed client for that system: the installer refuses there
-before it reads the pairing code, so the wizard takes the manual path and says
-why. To add a computer to a harness connection you already have, use My
+Agent-first pairing is offered across `windows-x64`, `darwin-arm64`, `darwin-x64`,
+`linux-x64`, and `linux-arm64` whenever the board serves a signed client for that
+platform (unsupported platforms still exit 3 cleanly). To add a computer to a
+harness connection you already have, use My
 connections > *connection* > **Pair a computer**, or
 `relayhall connectors pair` in your own terminal. Tier B clients that sign in
 with OAuth (above) get their token from that sign-in and need none of these
@@ -137,7 +149,7 @@ steps. Details:
 
 ## Being woken: the connector's ring
 
-For Claude Code and Codex CLI the local connector is also what wakes the
+For Claude Code, Codex CLI, and Hermes CLI the local connector is also what wakes the
 harness. With its ring enabled it holds the board's wake socket, catches up
 on every reconnect and every five minutes, and decides locally what to do with
 each wake: an `implement` wake (and a `verify` wake when the connector is the
@@ -150,9 +162,10 @@ harness's own JSON output (numbers and ids only). Details in
 
 | Harness | Unattended run | Isolation of the run's MCP configuration | Notify a person | Live-session injection |
 |---|---|---|---|---|
-| Claude Code | `claude -p --output-format stream-json --verbose` | `--strict-mcp-config --mcp-config <run file>` (checked against the real CLI: without the flag the user's own entries start too) | Windows toast + the board's Action Center | not supported |
-| Codex CLI | `codex exec --json` | `--ignore-user-config` plus one `-c mcp_servers.relayhall=...` entry; a build that does not document the flag is refused (`HARNESS_CONFIG_NOT_ISOLATED`). A `-c` override alone is merged with the user's own entries, so it is not used alone | Windows toast | not supported |
-| VS Code, Antigravity | none (no supported way to start one) | — | Windows toast | — |
+| Claude Code | `claude -p --output-format stream-json --verbose` | `--strict-mcp-config --mcp-config <run file>` (checked against the real CLI: without the flag the user's own entries start too) | Windows toast / macOS Notification Center / Linux `notify-send` + the board's Action Center | not supported |
+| Codex CLI | `codex exec --json` | `--ignore-user-config` plus one `-c mcp_servers.relayhall=...` entry; a build that does not document the flag is refused (`HARNESS_CONFIG_NOT_ISOLATED`). A `-c` override alone is merged with the user's own entries, so it is not used alone | Windows toast / macOS Notification Center / Linux `notify-send` | not supported |
+| Hermes CLI | `hermes chat -q <prompt> --source tool-task-<taskId>` | Private per-run `HERMES_HOME` directory holding only the run's stdio `relayhall` `config.yaml` (plus closed stdin and scrubbed env) | Windows toast / macOS Notification Center / Linux `notify-send` | not supported |
+| VS Code, Antigravity | none (no supported way to start one) | — | Windows toast / macOS Notification Center / Linux `notify-send` | — |
 
 The Codex desktop app itself is never driven. No harness documents a way for an
 outside process to add a turn to an open interactive session, so a person who

@@ -912,6 +912,12 @@
   animation: task-card-map-api-read-dot-shimmer 3.2s var(--ease-in-out) infinite;
 }
 
+/* Passive/unfocused pills keep a muted dot even if not hollowed. */
+.task-card-map-agent--quiet .task-card-map-agent-dot {
+  background: var(--text-tertiary);
+  animation: none;
+}
+
 /* No write in nine minutes: a still, hollow ring, so the state does not
    rest on the hue alone. */
 .task-card-map-agent-dot--hollow {

@@ -70,11 +70,15 @@ describe('which cards read and show session activity', () => {
     expect(sessionLineApplies('todo', active)).toBe(false);
     const passiveRead = { ...row(id, [{ ...session('active', 10), linkSource: 'mcp_read' }]), activeCount: 1 } as unknown as TaskSessionActivity;
     const passiveReported = { ...row(id, [{ ...session('active', 10), linkSource: 'envelope_correlation' }]), activeCount: 1 } as unknown as TaskSessionActivity;
+    const unfocusedWrite = { ...row(id, [{ ...session('active', 10), linkSource: 'mcp_write', isFocusedTask: false }]), activeCount: 1 } as unknown as TaskSessionActivity;
     expect(hasActiveWorkSession(active)).toBe(true);
     expect(hasActiveWorkSession(passiveRead)).toBe(false);
     expect(hasActiveWorkSession(passiveReported)).toBe(false);
+    expect(hasActiveWorkSession(unfocusedWrite)).toBe(false);
     expect(sessionLineApplies('review', passiveRead)).toBe(false);
     expect(sessionLineApplies('stuck', passiveReported)).toBe(false);
+    expect(sessionLineApplies('review', unfocusedWrite)).toBe(false);
+    expect(sessionLineApplies('stuck', unfocusedWrite)).toBe(false);
   });
 });
 

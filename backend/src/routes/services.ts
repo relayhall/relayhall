@@ -24,6 +24,7 @@ import {
   serviceRegistry,
   ServiceRegistryError,
 } from '../services/ServiceRegistry';
+import { connectorDeviceBindingService } from '../services/ConnectorDeviceBindingService';
 import { auditActorFromRequest } from '../utils/auditActor';
 import { boardEndpointFor, composeOnboardingPack } from '../utils/onboardingPack';
 import { principalService, CredentialPolicyError } from '../services/PrincipalService';
@@ -376,6 +377,49 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
       listedServices,
       (service) => ({ type: 'service', id: service.id }),
     );
+    const connectorIds = services
+      .filter((s) => s.kind === 'connector' || s.kind === 'gateway')
+      .map((s) => s.id);
+    if (connectorIds.length > 0) {
+      try {
+        const authReq = req as AuthRequest;
+        const viewerAccountId = authReq.principal?.kind === 'human' && !authReq.principal.parentPrincipalId
+          ? authReq.principal.id
+          : (authReq.principal?.parentPrincipalId ?? authReq.principal?.id ?? null);
+        const inv = await connectorDeviceBindingService.listInventory({
+          viewerAccountId,
+          serviceIds: connectorIds,
+          includeDraft: true,
+          includeRetired: includeRetiredRaw === 'true',
+        });
+        const byServiceId = new Map(inv.items.filter((i) => i.serviceId).map((i) => [i.serviceId!, i]));
+        for (const svc of services as Array<Record<string, any>>) {
+          const entry = byServiceId.get(String(svc.id));
+          if (entry) {
+            svc.organizationKey = entry.organizationKey;
+            svc.deviceBinding = {
+              bindingId: entry.bindingId,
+              deviceId: entry.deviceId,
+              bindingState: entry.bindingState,
+              visibleDeviceLabel: entry.visibleDeviceLabel,
+              displayAlias: entry.displayAlias,
+              availability: entry.availability,
+              reportingFreshness: entry.reportingFreshness,
+              launchReadiness: entry.launchReadiness,
+              launchBlockers: entry.launchBlockers,
+              clientVersion: entry.clientVersion,
+              enabledCapabilities: entry.enabledCapabilities,
+              lastContactAt: entry.lastContactAt,
+              lastReportAt: entry.lastReportAt,
+              isUnboundLiveRegistration: entry.isUnboundLiveRegistration,
+              isViewerOwner: entry.isViewerOwner,
+            };
+          }
+        }
+      } catch {
+        // Optional enrichment: keep /services resilient in unit mocks without 246 schema.
+      }
+    }
     res.json({ success: true, services });
   } catch (e) {
     if (sendServiceError(res, e)) return;

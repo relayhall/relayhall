@@ -406,4 +406,83 @@ describe('AccessManagerPage', () => {
     expect(await screen.findByText(/the creating principal is disabled/)).toBeInTheDocument();
     expect(screen.getByText('Suspended standing warrant')).toBeInTheDocument();
   });
+
+  test('warrant registry Origin filter switches between All, Auto, and Manual warrants and shows empty state', async () => {
+    useMyPrincipal.mockReturnValue({ me: { id: 'p1', role: 'orchestrator' }, scopes: ['root'], loading: false });
+    usePrincipals.mockReturnValue({ principals: [] });
+    seedRoutes();
+    routes.set('/warrants', {
+      success: true,
+      warrants: [
+        {
+          id: 'abababab-abab-4aba-8aba-abababababab',
+          name: 'Manual standing warrant',
+          description: '',
+          holderPrincipalId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          status: 'active',
+          autoManaged: false,
+          ceilingProfileName: 'Reporter',
+          ceilingProfileVersionNumber: 1,
+          ceilingRules: null,
+          ceilingScopes: ['tasks:read'],
+          expiresAt: null,
+          transportPin: 'any',
+          maxConcurrent: 2,
+          maxTotal: null,
+          mintedTotal: 0,
+          liveMinted: 0,
+          anchors: [{ anchorType: 'task', anchorId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }],
+        },
+        {
+          id: 'cdcdcdcd-cdcd-4cdc-8cdc-cdcdcdcdcdcd',
+          name: 'Auto task implementer warrant',
+          description: '',
+          holderPrincipalId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          status: 'active',
+          autoManaged: true,
+          autoRole: 'implementer',
+          autoTaskId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+          ceilingProfileName: 'Auto task implementer',
+          ceilingProfileVersionNumber: 1,
+          ceilingRules: null,
+          ceilingScopes: ['tasks:read', 'tasks:write'],
+          expiresAt: null,
+          transportPin: 'any',
+          maxConcurrent: 1,
+          maxTotal: null,
+          mintedTotal: 0,
+          liveMinted: 0,
+          anchors: [{ anchorType: 'task', anchorId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }],
+        },
+      ],
+    });
+    renderPage();
+    expect(await screen.findByText('Manual standing warrant')).toBeInTheDocument();
+    expect(screen.getByText('Auto task implementer warrant')).toBeInTheDocument();
+    const filter = screen.getByLabelText('Filter warrants by origin');
+    expect(filter).toHaveValue('all');
+    expect(screen.getAllByRole('button', { name: 'Edit' })).toHaveLength(1);
+
+    await userEvent.selectOptions(filter, 'auto');
+    expect(screen.queryByText('Manual standing warrant')).toBeNull();
+    expect(screen.getByText('Auto task implementer warrant')).toBeInTheDocument();
+
+    await userEvent.selectOptions(filter, 'manual');
+    expect(screen.getByText('Manual standing warrant')).toBeInTheDocument();
+    expect(screen.queryByText('Auto task implementer warrant')).toBeNull();
+
+    await userEvent.selectOptions(filter, 'all');
+    expect(screen.getByText('Manual standing warrant')).toBeInTheDocument();
+    expect(screen.getByText('Auto task implementer warrant')).toBeInTheDocument();
+  });
+
+  test('warrant registry Origin filter shows empty filtered notice when no auto warrants match', async () => {
+    useMyPrincipal.mockReturnValue({ me: { id: 'p1', role: 'orchestrator' }, scopes: ['root'], loading: false });
+    usePrincipals.mockReturnValue({ principals: [] });
+    seedRoutes();
+    renderPage();
+    expect(await screen.findByText('Suspended standing warrant')).toBeInTheDocument();
+    await userEvent.selectOptions(screen.getByLabelText('Filter warrants by origin'), 'auto');
+    expect(await screen.findByText('No auto warrants.')).toBeInTheDocument();
+  });
 });

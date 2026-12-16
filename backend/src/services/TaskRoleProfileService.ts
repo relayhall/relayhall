@@ -25,7 +25,9 @@ import { feedEventService } from './FeedEventService';
 import type { AuditActor } from './AuditService';
 import {
   ConnectorNotSelectableError,
+  callerRootAccount,
   connectorSelectabilityService,
+  resolveConnectorService,
   serviceIdForPrincipal,
   type RoleNamingBasis,
 } from './ConnectorSelectabilityService';
@@ -44,7 +46,7 @@ export interface DefaultRoleProfileUnitWarning {
 export const TASK_PROFILE_ROLES = ['implementer', 'shepherd', 'verifier'] as const;
 export type TaskProfileRole = (typeof TASK_PROFILE_ROLES)[number];
 
-export const DEFAULT_SCOPE_PROFILE_ROLES = ['shepherd', 'verifier'] as const;
+export const DEFAULT_SCOPE_PROFILE_ROLES = ['implementer', 'shepherd', 'verifier'] as const;
 export type DefaultScopeProfileRole = (typeof DEFAULT_SCOPE_PROFILE_ROLES)[number];
 
 export const UNIT_REF_PATTERN = /^[a-z0-9][a-z0-9._:-]{0,127}$/;
@@ -159,6 +161,40 @@ export function normalizeModelValue(value: unknown, field = 'model'): string | n
   return trimmed;
 }
 
+/**
+ * Verify invoke authority on a target Connector Service for role profile assignment.
+ * Preserves explicit `service` `invoke` grants (and `root`/admin via
+ * `authorizationRepository.authorizedIds`), and also admits the human owner of
+ * that Connector (whose `callerRootAccount` matches `svc.ownerRootId` when no
+ * delegation link narrows `objects` away from `'parent'`) because `services`
+ * declares no SQL `owner` column in `AuthorizationRepository` and Connector
+ * registration mints no `service:invoke` grant row.
+ */
+export async function actorCanInvokeConnectorService(
+  client: Queryable,
+  actor: AuthorizationActor,
+  serviceId: string,
+): Promise<boolean> {
+  const allowed = await authorizationRepository.authorizedIds(actor, 'service', [serviceId], 'invoke');
+  if (allowed.has(serviceId)) return true;
+  const links = actor.delegation?.links;
+  if (Array.isArray(links) && links.length > 0) {
+    const allParentObjects = links.every((link) => link.ownExpression?.objects === 'parent');
+    if (!allParentObjects) return false;
+  }
+  const [svc, callerRoot] = await Promise.all([
+    resolveConnectorService(client, { serviceId }),
+    callerRootAccount(client, actor),
+  ]);
+  return Boolean(
+    svc
+    && svc.ownerRootKind === 'human'
+    && callerRoot?.rootKind === 'human'
+    && Boolean(svc.ownerRootId)
+    && svc.ownerRootId === callerRoot.rootId,
+  );
+}
+
 export async function validateRoleProfileInput(
   client: Queryable,
   role: TaskProfileRole,
@@ -267,8 +303,8 @@ export async function validateRoleProfileInput(
       throw e;
     }
     if (actor) {
-      const allowed = await authorizationRepository.authorizedIds(actor, 'service', [normalized.serviceId], 'invoke');
-      if (!allowed.has(normalized.serviceId)) {
+      const canInvoke = await actorCanInvokeConnectorService(client, actor, normalized.serviceId);
+      if (!canInvoke) {
         throw fault(403, 'SERVICE_INVOKE_REQUIRED', `Using connector '${normalized.serviceId}' requires services:invoke`, `${fieldPrefix}.serviceId`);
       }
     }
@@ -773,8 +809,8 @@ export class TaskRoleProfileService {
           const cls = await classifyExecutionActor(client, namingInfo.actor);
           const selEnforced = await connectorSelectabilitySettingsService.isEnforced(client);
           if (selEnforced || cls.isMintedAgent || cls.isAutomationConnector) {
-            const allowedInvoke = await authorizationRepository.authorizedIds(namingInfo.actor, 'service', [effectiveServiceId], 'invoke');
-            if (!allowedInvoke.has(effectiveServiceId)) {
+            const canInvoke = await actorCanInvokeConnectorService(client, namingInfo.actor, effectiveServiceId);
+            if (!canInvoke) {
               throw fault(403, 'SERVICE_INVOKE_REQUIRED', `Using connector '${effectiveServiceId}' requires invoke authority on that Connector`, `roleProfiles.${profile.role}.unitRef`);
             }
           }
@@ -1095,6 +1131,17 @@ export class TaskRoleProfileService {
         }
       }
     }
+    const { autoTaskRoleWarrantService } = require('./AutoTaskRoleWarrantService') as typeof import('./AutoTaskRoleWarrantService');
+    await autoTaskRoleWarrantService.syncTaskRoleWarrants(
+      client,
+      taskId,
+      namingInfo?.auditActor ?? {
+        principalId: actorPrincipalId ?? null,
+        handle: namingInfo?.actor?.handle ?? 'system',
+        authMethod: (namingInfo?.authMethod as any) ?? 'system',
+      },
+      { roles: [profile.role] },
+    );
     return mapTaskProfileRow(res.rows[0]);
   }
 
@@ -1361,7 +1408,11 @@ export class TaskRoleProfileService {
     let effectiveSvcId = profile.serviceId;
     let effectiveDescVer = profile.descriptorVersion;
     if (!effectiveSvcId) {
-      const col = role === 'shepherd' ? 'default_shepherd_principal_id' : 'default_verifier_principal_id';
+      const col = role === 'implementer'
+        ? 'default_worker_principal_id'
+        : role === 'shepherd'
+          ? 'default_shepherd_principal_id'
+          : 'default_verifier_principal_id';
       const holderRes = scopeType === 'project'
         ? await client.query(`SELECT ${col}::text AS p FROM projects WHERE id = $1`, [scopeId])
         : await client.query(
@@ -1612,8 +1663,25 @@ export class TaskRoleProfileService {
       // §18 row 5: Defaults inherited at create are copied ONLY where the role holder's
       // Connector accepts them; what is not copied is reported in create's warnings and on
       // the timeline; the create is never refused for it.
-      const holderPrincipalId = role === 'shepherd' ? taskMetaRow?.shepherd_principal_id : taskMetaRow?.verifier_principal_id;
-      const holderConn = await resolveHolderConnector(client, holderPrincipalId ? String(holderPrincipalId) : null);
+      const holderPrincipalId = role === 'implementer'
+        ? null
+        : (role === 'shepherd' ? taskMetaRow?.shepherd_principal_id : taskMetaRow?.verifier_principal_id);
+      const holderConn = role === 'implementer' && taskMetaRow?.execution_service_id
+        ? await (async () => {
+          const desc = await loadPinnedDescriptor(
+            client,
+            String(taskMetaRow.execution_service_id),
+            taskMetaRow.execution_descriptor_version ?? null,
+          );
+          return desc
+            ? {
+              serviceId: String(taskMetaRow.execution_service_id),
+              descriptorVersion: Number(taskMetaRow.execution_descriptor_version ?? 1),
+              descriptor: desc,
+            }
+            : null;
+        })()
+        : await resolveHolderConnector(client, holderPrincipalId ? String(holderPrincipalId) : null);
       const targetSvcId = holderConn?.serviceId ?? (row.service_id ? String(row.service_id) : null);
       const targetDesc = holderConn
         ? holderConn.descriptor
@@ -1773,6 +1841,92 @@ export class TaskRoleProfileService {
       resolveOne('verifier'),
     ]);
     return { implementer, shepherd, verifier };
+  }
+
+  /**
+   * Sync or clear the inherited `scope_default_role_profiles` (`role = 'implementer'`)
+   * row when a Project or Phase's `default_worker_principal_id` changes.
+   * Switching to Human, Group, or Unassigned auto-clears stale Connector fields;
+   * switching Connector -> Connector reconciles descriptor/model/effort/options.
+   */
+  async syncScopeDefaultImplementerProfileOnWorkerChange(
+    client: PoolClient,
+    input: {
+      scopeType: 'project' | 'phase';
+      scopeId: string;
+      workerKind: string | null;
+      workerServiceId: string | null;
+      updatedByPrincipalId: string | null;
+    },
+  ): Promise<void> {
+    const { scopeType, scopeId, workerKind, workerServiceId, updatedByPrincipalId } = input;
+    const curImplRes = await client.query(
+      `SELECT service_id, descriptor_version, unit_ref, unit_inputs, options, parameters, model, effort, personality_id
+         FROM scope_default_role_profiles
+        WHERE scope_type = $1 AND scope_id = $2 AND role = 'implementer'`,
+      [scopeType, scopeId],
+    );
+    const curImpl = curImplRes.rows[0];
+    if (!curImpl) return;
+    if (!workerServiceId || workerKind === 'human' || workerKind === 'group') {
+      if (curImpl.personality_id) {
+        await client.query(
+          `UPDATE scope_default_role_profiles
+              SET service_id = NULL, descriptor_version = NULL, unit_ref = NULL, unit_inputs = '{}'::jsonb,
+                  options = '{}'::jsonb, parameters = '{}'::jsonb, model = NULL, effort = NULL,
+                  updated_by_principal_id = $3, updated_at = NOW()
+            WHERE scope_type = $1 AND scope_id = $2 AND role = 'implementer'`,
+          [scopeType, scopeId, updatedByPrincipalId],
+        );
+      } else {
+        await client.query(
+          `DELETE FROM scope_default_role_profiles
+            WHERE scope_type = $1 AND scope_id = $2 AND role = 'implementer'`,
+          [scopeType, scopeId],
+        );
+      }
+      return;
+    }
+    const nextSvcMeta = (await client.query(
+      `SELECT s.current_descriptor_version, d.descriptor
+         FROM services s
+         LEFT JOIN service_descriptor_versions d ON d.service_id = s.id AND d.version = s.current_descriptor_version
+        WHERE s.id = $1::uuid`,
+      [workerServiceId],
+    )).rows[0];
+    const rec = reconcileOnConnectorChange({
+      role: 'implementer',
+      newDescriptor: nextSvcMeta?.descriptor ?? null,
+      oldState: {
+        model: curImpl.model ? String(curImpl.model) : null,
+        effort: curImpl.effort ? String(curImpl.effort) : null,
+        personalityId: curImpl.personality_id ? String(curImpl.personality_id) : null,
+        unitRef: curImpl.unit_ref ? String(curImpl.unit_ref) : null,
+        unitInputs: (curImpl.unit_inputs && typeof curImpl.unit_inputs === 'object' ? curImpl.unit_inputs : {}) as Record<string, unknown>,
+        options: (curImpl.options && typeof curImpl.options === 'object' ? curImpl.options : {}) as Record<string, unknown>,
+        parameters: (curImpl.parameters && typeof curImpl.parameters === 'object' ? curImpl.parameters : null) as Record<string, unknown> | null,
+      },
+    });
+    await client.query(
+      `UPDATE scope_default_role_profiles
+          SET service_id = $3, descriptor_version = $4, unit_ref = $5, unit_inputs = $6::jsonb,
+              options = $7::jsonb, parameters = $8::jsonb, model = $9, effort = $10,
+              updated_by_principal_id = $11, updated_at = NOW()
+        WHERE scope_type = $1 AND scope_id = $2 AND role = 'implementer'`,
+      [
+        scopeType,
+        scopeId,
+        workerServiceId,
+        nextSvcMeta?.current_descriptor_version ?? null,
+        rec.unitRef,
+        JSON.stringify(rec.unitInputs ?? {}),
+        JSON.stringify(rec.options ?? {}),
+        JSON.stringify(rec.parameters ?? {}),
+        rec.model,
+        rec.effort,
+        updatedByPrincipalId,
+      ],
+    );
   }
 }
 

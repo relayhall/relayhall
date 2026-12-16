@@ -9,6 +9,7 @@
  * Advisory only (§7.1): reported versions and component states never grant or
  * widen identity, grants, or route authority.
  */
+import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
 import { RequestFaultError } from '../utils/httpErrors';
 import { feedEventService } from './FeedEventService';
@@ -155,6 +156,72 @@ function optSha256(value: unknown, field: string): string | null {
     throw new RequestFaultError(400, 'INVALID_CLIENT_STATE', `Field '${field}' must be 64 lowercase hex characters`);
   }
   return s;
+}
+
+export interface ConnectorSetupRow {
+  id: string;
+  status: string;
+  telemetry_tier: 'none' | 'presence' | 'full';
+  decision_wake_enabled: boolean;
+  descriptor: Record<string, unknown> | null;
+}
+
+const CONNECTOR_SETUP_QUERY = `SELECT s.id, s.status, s.telemetry_tier, s.decision_wake_enabled, d.descriptor
+   FROM services s
+   LEFT JOIN service_descriptor_versions d
+     ON d.service_id = s.id AND d.version = s.current_descriptor_version
+  WHERE s.principal_id = $1 AND s.kind = 'connector'
+  ORDER BY s.created_at DESC
+  LIMIT 1`;
+
+export function buildConnectorSetupResponse(principalId: string, svc?: ConnectorSetupRow): ConnectorSetupResponse {
+  const descriptorTelemetry = (svc?.descriptor && typeof svc.descriptor === 'object' && !Array.isArray(svc.descriptor))
+    ? (svc.descriptor as Record<string, unknown>).telemetry as Record<string, unknown> | undefined
+    : undefined;
+  const rawTier = typeof descriptorTelemetry?.tier === 'string'
+    ? descriptorTelemetry.tier
+    : (svc?.telemetry_tier ?? 'full');
+  const telemetryTier: 'none' | 'presence' | 'full' =
+    rawTier === 'none' || rawTier === 'presence' || rawTier === 'full' ? rawTier : 'full';
+  const rawProducts = Array.isArray(descriptorTelemetry?.products)
+    ? descriptorTelemetry.products.filter((p): p is string => typeof p === 'string' && p.length > 0 && p.length <= 64)
+    : [];
+
+  const reportingDefaults = REPORTING_DEFAULTS[telemetryTier];
+  return {
+    schemaVersion: CONNECTOR_SETUP_SCHEMA,
+    connectorPrincipalId: principalId,
+    serviceId: svc?.id ?? null,
+    status: svc?.status ?? null,
+    telemetryTier,
+    decisionWakeEnabled: Boolean(svc?.decision_wake_enabled),
+    ...(svc?.status === 'published' && reportingDefaults.allowed && rawProducts.includes('vscode') && (rawTier === 'presence' || rawTier === 'full')
+      ? { telemetrySetup: {
+        transport: 'loopback', signal: 'metrics', temporality: 'delta',
+        requiresConsent: true, command: 'relayhall connector telemetry on',
+      } as const }
+      : {}),
+    reporting: {
+      ...reportingDefaults,
+      products: rawProducts,
+    },
+    wake: {
+      supported: true,
+      defaultAction: 'notify',
+      unattendedRunsDefault: false,
+    },
+    hooks: {
+      claudeSessionStart: true,
+    },
+  };
+}
+
+export async function readTelemetrySetupForConnector(
+  queryable: { query: PoolClient['query'] },
+  principalId: string,
+): Promise<ConnectorSetupResponse['telemetrySetup'] | undefined> {
+  const res = await queryable.query<ConnectorSetupRow>(CONNECTOR_SETUP_QUERY, [principalId]);
+  return buildConnectorSetupResponse(principalId, res?.rows?.[0]).telemetrySetup;
 }
 
 export class ConnectorClientStateService {
@@ -541,62 +608,8 @@ export class ConnectorClientStateService {
     if (principal.kind !== 'service') {
       throw new RequestFaultError(403, 'CONNECTOR_PRINCIPAL_REQUIRED', 'Only a connector principal may read its own setup config');
     }
-    const res = await pool.query<{
-      id: string;
-      status: string;
-      telemetry_tier: 'none' | 'presence' | 'full';
-      decision_wake_enabled: boolean;
-      descriptor: Record<string, unknown> | null;
-    }>(
-      `SELECT s.id, s.status, s.telemetry_tier, s.decision_wake_enabled, d.descriptor
-       FROM services s
-       LEFT JOIN service_descriptor_versions d
-         ON d.service_id = s.id AND d.version = s.current_descriptor_version
-       WHERE s.principal_id = $1 AND s.kind = 'connector'
-       ORDER BY s.created_at DESC
-       LIMIT 1`,
-      [principal.id],
-    );
-    const svc = res.rows[0];
-    const descriptorTelemetry = (svc?.descriptor && typeof svc.descriptor === 'object' && !Array.isArray(svc.descriptor))
-      ? (svc.descriptor as Record<string, unknown>).telemetry as Record<string, unknown> | undefined
-      : undefined;
-    const rawTier = typeof descriptorTelemetry?.tier === 'string'
-      ? descriptorTelemetry.tier
-      : (svc?.telemetry_tier ?? 'full');
-    const telemetryTier: 'none' | 'presence' | 'full' =
-      rawTier === 'none' || rawTier === 'presence' || rawTier === 'full' ? rawTier : 'full';
-    const rawProducts = Array.isArray(descriptorTelemetry?.products)
-      ? descriptorTelemetry.products.filter((p): p is string => typeof p === 'string' && p.length > 0 && p.length <= 64)
-      : [];
-
-    const reportingDefaults = REPORTING_DEFAULTS[telemetryTier];
-    return {
-      schemaVersion: CONNECTOR_SETUP_SCHEMA,
-      connectorPrincipalId: principal.id,
-      serviceId: svc?.id ?? null,
-      status: svc?.status ?? null,
-      telemetryTier,
-      decisionWakeEnabled: Boolean(svc?.decision_wake_enabled),
-      ...(svc?.status === 'published' && reportingDefaults.allowed && rawProducts.includes('vscode') && (rawTier === 'presence' || rawTier === 'full')
-        ? { telemetrySetup: {
-          transport: 'loopback', signal: 'metrics', temporality: 'delta',
-          requiresConsent: true, command: 'relayhall connector telemetry on',
-        } as const }
-        : {}),
-      reporting: {
-        ...reportingDefaults,
-        products: rawProducts,
-      },
-      wake: {
-        supported: true,
-        defaultAction: 'notify',
-        unattendedRunsDefault: false,
-      },
-      hooks: {
-        claudeSessionStart: true,
-      },
-    };
+    const res = await pool.query<ConnectorSetupRow>(CONNECTOR_SETUP_QUERY, [principal.id]);
+    return buildConnectorSetupResponse(principal.id, res?.rows?.[0]);
   }
 }
 

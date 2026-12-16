@@ -252,6 +252,7 @@ const APPROVED_CLASSES = new Set([
   // status, field names, and fixed sentences across Blueprint routes and services;
   // never raw caught driver errors or secrets.
   'BlueprintError',
+  'BoardPublicationError',
 ]);
 
 /** Calls whose return value is safe even though a caught value went in:
@@ -295,6 +296,12 @@ const APPROVED_RESPONSE_HELPERS = new Set([
   // StepUpError, or CredentialPolicyError with developer-authored messages;
   // returns false otherwise so unknown faults ride logCaughtFailure + sendApiError 500.
   'sendPairingError',
+  // Task e40a192e: forwards only instanceof-guarded ConnectorDeviceBindingError
+  // with developer-authored status/code/message/field; returns false otherwise.
+  'sendDeviceBindingError',
+  // Task 1f50a257: forwards only instanceof-guarded ConnectorHealthNoticeError
+  // with developer-authored status/code/message/field; returns false otherwise.
+  'sendHealthNoticeError',
   // Card 529a9c61 (Stats & Analytics v2): routes/telemetry.ts's projection
   // failure sender, the former serveProjection catch body moved unchanged so
   // the aggregate reads share it. It forwards only instanceof-guarded telemetry
@@ -302,6 +309,7 @@ const APPROVED_RESPONSE_HELPERS = new Set([
   // and the generic 500 envelope with its opaque errorId.
   'sendProjectionFailure',
   'handleStatsRouteError',
+  'sendBoardPublicationError',
   // Exact PZ001-only helpers send fixed 409 envelopes; neither copies caught text.
   'sendFlatReviewContention', 'sendReviewEvidenceBusy',
   // RH-LENSES-a (card 74e02a05): forwards ONLY typed DirectoryCarriageError

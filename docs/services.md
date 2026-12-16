@@ -4,9 +4,9 @@ A **Service** is a registered external system. A **Connector** is a *kind of
 Service* — one that pulls and executes work (a Claude Code runner, an n8n
 instance, a Semaphore host). A shared browser, an artifact store or a RAG
 endpoint are Services that are not Connectors. One registry, one table; the
-`kind` field carries the distinction. A **Tool** is one callable operation a
-Service exposes — descriptors *declare* Tools today; the Tool surface that
-binds to those declarations is not built yet.
+`kind` field carries the distinction. A **Tool** is either a built-in board
+operation or a runnable `unit` declared by a Connector descriptor; see
+[tools.md](tools.md) for the Tools contract, area audiences, and unit-dispatch switches.
 
 RelayHall stays connector-agnostic: a registered Service declares its own
 selectable execution options in a **capability descriptor**, and the board
@@ -28,8 +28,10 @@ A descriptor is a versioned JSON contract:
 - **`secretReference`** entries never carry secret material. They declare
   `allowedReferences`: the *names* of credentials the connector resolves on
   its own side. The board stores and pins names; secret bytes never reach it.
-- **`tools`** — declared exposed Tools (name + description). Registry data
-  today; the Tool surface that binds to it is not built yet.
+- **`units`** — runnable unit declarations (`unitRef`, `kind`, `title`, `roles`,
+  `inputs`, optional `area`) surfaced under [tools.md](tools.md) when a Connector's
+  unit-dispatch switch is enabled. Legacy **`tools`** declarations (name +
+  description) remain read-only metadata (`listed_not_runnable`).
 - **`discovery.optionsEndpoint`** and **`health.endpoint`** — declared seats
   for option discovery and health probing. Nothing calls these URLs yet: at
   v1 the descriptor version itself is the option source (a connector

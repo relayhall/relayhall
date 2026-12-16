@@ -107,7 +107,7 @@ describe('Affected assignments panel', () => {
     await userEvent.click(show);
     const first = await screen.findByRole('link', { name: 'Write the release notes' });
     expect(first).toHaveAttribute('href', `/tasks?task=${TASK1}`);
-    expect(screen.getByText(/Assignee · holds gpt-legacy · pinned v3 · automatic runs held/)).toBeInTheDocument();
+    expect(screen.getByText(/Worker · holds gpt-legacy · pinned v3 · automatic runs held/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Show more' }));
     expect(await screen.findByRole('link', { name: 'Port the importer' })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Write the release notes' })).toBeInTheDocument();

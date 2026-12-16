@@ -136,7 +136,7 @@ describe('a stored Assignee choice is judged only once identity has loaded', () 
 
     await answerWhoami(ME);
     await answerDirectory([ME, ALICE]);
-    expect((screen.getByLabelText('Filter by Assignee') as HTMLSelectElement).value).toBe('alice');
+    expect(screen.getByRole('button', { name: /Filter by worker/i })).toHaveTextContent('alice');
     expect(lastBoardQuery().get('owner')).toBe('alice');
     expect(stored().owner).toBe('alice');
   });
@@ -150,7 +150,7 @@ describe('a stored Assignee choice is judged only once identity has loaded', () 
     expect(stored().owner).toBe('departed');
 
     await answerDirectory([ME, ALICE]);
-    expect((screen.getByLabelText('Filter by Assignee') as HTMLSelectElement).value).toBe('');
+    expect(screen.getByRole('button', { name: /Filter by worker/i })).toHaveTextContent('Any worker');
     expect(lastBoardQuery().get('owner')).toBeNull();
     expect(stored().owner).toBeNull();
     expect(stored().projects).toEqual(['Storefront']);

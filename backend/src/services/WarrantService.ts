@@ -76,6 +76,22 @@ export function warrantIdleGraceMs(): number {
   return hours * 60 * 60 * 1000;
 }
 import { scopesForRole } from '../utils/identityScopes';
+import { shepherdWarrantScopeSql, verifierWarrantScopeSql } from '../utils/verificationGuardSql';
+
+export interface WarrantListFilters {
+  q?: string;
+  connectorPrincipalId?: string;
+  serviceId?: string;
+  accountPrincipalId?: string;
+  role?: 'implementer' | 'shepherd' | 'verifier';
+  taskId?: string;
+  phaseId?: string;
+  projectId?: string;
+  status?: string;
+  activeOnly?: boolean;
+  includeAutoManaged?: boolean;
+  limit?: number;
+}
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ADMINISTRATOR_ROLES = new Set(['admin', 'orchestrator']);
@@ -138,6 +154,10 @@ export interface WarrantAnchorInput {
   anchorId: string;
 }
 
+function getAutoTaskRoleWarrantService() {
+  return (require('./AutoTaskRoleWarrantService') as typeof import('./AutoTaskRoleWarrantService')).autoTaskRoleWarrantService;
+}
+
 export interface WarrantRecord {
   id: string;
   name: string;
@@ -145,6 +165,9 @@ export interface WarrantRecord {
   holderPrincipalId: string;
   createdByPrincipalId: string | null;
   status: 'active' | 'suspended' | 'revoked' | 'expired';
+  autoManaged: boolean;
+  autoTaskId: string | null;
+  autoRole: 'implementer' | 'shepherd' | 'verifier' | null;
   ceilingProfileVersionId: string | null;
   ceilingProfileId: string | null;
   ceilingProfileName: string | null;
@@ -180,6 +203,9 @@ function mapWarrant(row: any, anchors: any[], liveMinted: number): WarrantRecord
     holderPrincipalId: String(row.holder_principal_id),
     createdByPrincipalId: row.created_by_principal_id ? String(row.created_by_principal_id) : null,
     status: row.status,
+    autoManaged: row.auto_managed === true,
+    autoTaskId: row.auto_task_id ? String(row.auto_task_id) : null,
+    autoRole: row.auto_role ? String(row.auto_role) as ('implementer' | 'shepherd' | 'verifier') : null,
     ceilingProfileVersionId: row.ceiling_profile_version_id ? String(row.ceiling_profile_version_id) : null,
     ceilingProfileId: row.ceiling_profile_id ? String(row.ceiling_profile_id) : null,
     ceilingProfileName: row.ceiling_profile_name ? String(row.ceiling_profile_name) : null,
@@ -249,20 +275,139 @@ export class WarrantService {
    * session sees only warrants whose HOLDER lies in its own subtree
    * (itself included). Concealment is the caller's route concern; the
    * filter here simply never returns foreign rows. */
-  async list(viewer: { principalId: string; isRoot: boolean }): Promise<WarrantRecord[]> {
-    const result = viewer.isRoot
-      ? await pool.query(`${WARRANT_SELECT} ORDER BY w.created_at DESC`)
-      : await pool.query(
-        `${WARRANT_SELECT}
-          WHERE w.holder_principal_id IN (
-            WITH RECURSIVE subtree AS (
-              SELECT id FROM principals WHERE id = $1
-              UNION ALL
-              SELECT p.id FROM principals p JOIN subtree s ON p.parent_principal_id = s.id
-            ) SELECT id FROM subtree)
-          ORDER BY w.created_at DESC`,
-        [viewer.principalId],
+  async list(viewer: { principalId: string; isRoot: boolean }, filters: WarrantListFilters = {}): Promise<WarrantRecord[]> {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    const addParam = (val: unknown): string => {
+      params.push(val);
+      return `$${params.length}`;
+    };
+
+    if (!viewer.isRoot) {
+      const vp = addParam(viewer.principalId);
+      conditions.push(`w.holder_principal_id IN (
+        WITH RECURSIVE subtree AS (
+          SELECT id FROM principals WHERE id = ${vp}::uuid
+          UNION ALL
+          SELECT p.id FROM principals p JOIN subtree s ON p.parent_principal_id = s.id
+        ) SELECT id FROM subtree)`);
+    }
+
+    let resolvedConnectorPid: string | null = filters.connectorPrincipalId ? filters.connectorPrincipalId.toLowerCase() : null;
+    if (filters.serviceId) {
+      const svcRes = await pool.query(
+        `SELECT principal_id::text AS principal_id
+           FROM services
+          WHERE (id::text = $1 OR slug = $1) AND kind IN ('connector', 'gateway')
+          LIMIT 1`,
+        [filters.serviceId.trim()],
       );
+      const svcPid = svcRes.rows[0]?.principal_id ? String(svcRes.rows[0].principal_id).toLowerCase() : null;
+      if (!svcPid) return [];
+      if (resolvedConnectorPid && resolvedConnectorPid !== svcPid) return [];
+      resolvedConnectorPid = svcPid;
+    }
+
+    if (resolvedConnectorPid) {
+      const cp = addParam(resolvedConnectorPid);
+      if (filters.role === 'shepherd' || filters.role === 'verifier') {
+        conditions.push(`w.holder_principal_id = ${cp}::uuid`);
+      } else {
+        conditions.push(`(
+          w.holder_principal_id = ${cp}::uuid
+          OR EXISTS (
+            SELECT 1
+              FROM principals cp_child
+              JOIN principals cp_acct ON cp_acct.id = cp_child.parent_principal_id
+             WHERE cp_child.id = ${cp}::uuid
+               AND cp_acct.id = w.holder_principal_id
+               AND cp_acct.kind = 'service'
+               AND cp_acct.parent_principal_id IS NULL
+          )
+        )`);
+      }
+    }
+
+    if (filters.accountPrincipalId) {
+      const ap = addParam(filters.accountPrincipalId.toLowerCase());
+      conditions.push(`(
+        w.holder_principal_id = ${ap}::uuid
+        OR EXISTS (
+          SELECT 1 FROM principals hp
+           WHERE hp.id = w.holder_principal_id
+             AND hp.parent_principal_id = ${ap}::uuid
+        )
+      )`);
+    }
+
+    if (filters.role === 'shepherd') {
+      conditions.push(`(${shepherdWarrantScopeSql('w')})`);
+    } else if (filters.role === 'verifier') {
+      conditions.push(`(${verifierWarrantScopeSql('w')})`);
+    }
+
+    const hasNarrowFilter = Boolean(
+      filters.role
+      || filters.connectorPrincipalId
+      || filters.serviceId
+      || filters.accountPrincipalId,
+    );
+    const includeAutoManaged = filters.includeAutoManaged !== undefined
+      ? filters.includeAutoManaged
+      : !hasNarrowFilter;
+    if (!includeAutoManaged) {
+      conditions.push(`COALESCE(w.auto_managed, FALSE) = FALSE`);
+    }
+
+    if (filters.taskId) {
+      const tp = addParam(filters.taskId.toLowerCase());
+      conditions.push(`EXISTS (
+        SELECT 1 FROM warrant_anchors wa
+         WHERE wa.warrant_id = w.id
+           AND (
+             (wa.anchor_type = 'task' AND wa.anchor_id = ${tp}::uuid)
+             OR (wa.anchor_type = 'phase' AND wa.anchor_id IN (SELECT t.phase_id FROM tasks t WHERE t.id = ${tp}::uuid AND t.phase_id IS NOT NULL))
+             OR (wa.anchor_type = 'project' AND wa.anchor_id IN (SELECT t.project_id FROM tasks t WHERE t.id = ${tp}::uuid AND t.project_id IS NOT NULL))
+           )
+      )`);
+    } else if (filters.phaseId) {
+      const php = addParam(filters.phaseId.toLowerCase());
+      conditions.push(`EXISTS (
+        SELECT 1 FROM warrant_anchors wa
+         WHERE wa.warrant_id = w.id
+           AND (
+             (wa.anchor_type = 'phase' AND wa.anchor_id = ${php}::uuid)
+             OR (wa.anchor_type = 'project' AND wa.anchor_id IN (SELECT ph.project_id FROM phases ph WHERE ph.id = ${php}::uuid))
+           )
+      )`);
+    } else if (filters.projectId) {
+      const prp = addParam(filters.projectId.toLowerCase());
+      conditions.push(`EXISTS (
+        SELECT 1 FROM warrant_anchors wa
+         WHERE wa.warrant_id = w.id
+           AND wa.anchor_type = 'project'
+           AND wa.anchor_id = ${prp}::uuid
+      )`);
+    }
+
+    if (filters.activeOnly || filters.status === 'active') {
+      conditions.push(`w.status = 'active' AND (w.expires_at IS NULL OR w.expires_at > NOW())`);
+    } else if (filters.status) {
+      const sp = addParam(filters.status);
+      conditions.push(`w.status = ${sp}`);
+    }
+
+    if (filters.q && filters.q.trim().length > 0) {
+      const escaped = filters.q.trim().replace(/[\\%_]/g, (m) => `\\${m}`);
+      const qp = addParam(`%${escaped}%`);
+      conditions.push(`(w.name ILIKE ${qp} ESCAPE '\\' OR COALESCE(w.description, '') ILIKE ${qp} ESCAPE '\\' OR w.id::text ILIKE ${qp} ESCAPE '\\')`);
+    }
+
+    const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
+    const limitClause = filters.limit !== undefined
+      ? ` LIMIT ${addParam(Math.min(Math.max(Math.trunc(filters.limit), 1), 200))}`
+      : '';
+    const result = await pool.query(`${WARRANT_SELECT}${whereClause} ORDER BY w.created_at DESC${limitClause}`, params);
     const records: WarrantRecord[] = [];
     for (const row of result.rows) {
       const anchors = await pool.query('SELECT anchor_type, anchor_id FROM warrant_anchors WHERE warrant_id = $1 ORDER BY anchor_type, anchor_id', [row.id]);
@@ -608,6 +753,7 @@ export class WarrantService {
           ...(creator.auditMetadata ?? {}),
         },
       }, client);
+      await getAutoTaskRoleWarrantService().revokeSupersededAutoWarrantsForWarrant(client, warrantId, actor);
       if (!transactionClient) await client.query('COMMIT');
       if (transactionClient) {
         const row = (await client.query(WARRANT_SELECT + ' WHERE w.id=$1', [warrantId])).rows[0];
@@ -740,7 +886,7 @@ export class WarrantService {
     const client = options.transactionClient ?? await pool.connect();
     try {
       if (own) await client.query('BEGIN');
-      const row = await client.query('SELECT status FROM warrants WHERE id = $1 FOR UPDATE', [warrantId]);
+      const row = await client.query('SELECT status, auto_managed, auto_task_id::text AS auto_task_id FROM warrants WHERE id = $1 FOR UPDATE', [warrantId]);
       if (row.rows.length === 0) throw err(404, 'WARRANT_NOT_FOUND', 'No such warrant');
       if (row.rows[0].status === 'revoked') {
         if (own) await client.query('ROLLBACK');
@@ -751,6 +897,15 @@ export class WarrantService {
         `UPDATE warrants SET status = 'revoked', revoked_at = NOW(), updated_at = NOW() WHERE id = $1`,
         [warrantId],
       );
+      if (row.rows[0].auto_managed === true) {
+        await getAutoTaskRoleWarrantService().cleanupRevokedAutoWarrantAgents(
+          client,
+          warrantId,
+          row.rows[0].auto_task_id ? String(row.rows[0].auto_task_id) : null,
+          reason ?? 'manual warrant revocation',
+          actor,
+        );
+      }
       // R4: proceeding auto-unassigns — which also silences those tasks'
       // doorbells (ccd53781 R2). In-flight work finishes on its
       // task-bounded credentials; force-release stays the hard stop.
@@ -837,6 +992,22 @@ export class WarrantService {
     const creator = await queryable.query('SELECT status, role, kind, parent_principal_id FROM principals WHERE id = $1', [creatorId]);
     if (creator.rows.length === 0) return 'the creating principal resolves to no row';
     if (creator.rows[0].status !== 'active') return `the creating principal is ${creator.rows[0].status}`;
+    if (warrantRow.auto_managed === true) {
+      if (!warrantRow.auto_task_id) return 'auto-managed warrant records no target task';
+      const tRes = await queryable.query(
+        `SELECT status, verification_none FROM tasks WHERE id = $1`,
+        [warrantRow.auto_task_id],
+      );
+      const t = tRes.rows[0];
+      if (!t) return 'auto-managed target task no longer exists';
+      if (['completed', 'archived'].includes(String(t.status))) {
+        return 'auto-managed target task is terminal';
+      }
+      if (warrantRow.auto_role === 'verifier' && t.verification_none === true) {
+        return 'target task has verification disabled';
+      }
+      return null;
+    }
     if (ADMINISTRATOR_ROLES.has(String(creator.rows[0].role || '').toLowerCase())) return null;
     const ceilingRules = warrantRow.ceiling_profile_version_id
       ? await this.rulesOfVersion(String(warrantRow.ceiling_profile_version_id))
@@ -1022,26 +1193,60 @@ export class WarrantService {
    * Account (exercised through its live Connectors), live, containing the
    * task. Used by auto-select and by the named-warrant validation.
    */
-  private async candidateWarrantIds(actingPrincipalId: string, taskId: string): Promise<string[]> {
+  private async candidateWarrantIds(
+    actingPrincipalId: string,
+    taskId: string,
+    role?: 'implementer' | 'verifier' | 'shepherd',
+  ): Promise<string[]> {
     const result = await pool.query(
       `SELECT w.id FROM warrants w
         WHERE w.status = 'active'
           AND (w.expires_at IS NULL OR w.expires_at > NOW())
-          AND (w.holder_principal_id = $1
-               OR w.holder_principal_id IN (
-                 SELECT p.parent_principal_id FROM principals p
-                  WHERE p.id = $1 AND p.parent_principal_id IS NOT NULL
-                    AND EXISTS (SELECT 1 FROM principals acct
-                                 WHERE acct.id = p.parent_principal_id
-                                   AND acct.kind = 'service' AND acct.parent_principal_id IS NULL)))
-        ORDER BY w.created_at ASC`,
+          AND (
+            w.holder_principal_id = $1
+            OR (COALESCE(w.auto_managed, FALSE) = FALSE AND w.holder_principal_id IN (
+              SELECT p.parent_principal_id FROM principals p
+               WHERE p.id = $1 AND p.parent_principal_id IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM principals acct
+                              WHERE acct.id = p.parent_principal_id
+                                AND acct.kind = 'service' AND acct.parent_principal_id IS NULL)))
+          )
+        ORDER BY COALESCE(w.auto_managed, FALSE) ASC, w.created_at ASC`,
       [actingPrincipalId],
     );
-    const contained: string[] = [];
-    for (const row of result.rows) {
-      if (await this.anchorsContainTask(pool, String(row.id), taskId)) contained.push(String(row.id));
+    const ids = result.rows.map((r: any) => String(r.id)).filter(Boolean);
+    const autoMeta = new Map<string, { autoRole: string | null; autoTaskId: string | null }>();
+    if (ids.length > 0) {
+      const metaRes = await pool.query(
+        `SELECT id, auto_role, auto_task_id::text AS auto_task_id
+           FROM warrants
+          WHERE id = ANY($1::uuid[]) AND auto_managed = TRUE`,
+        [ids],
+      ).catch(() => ({ rows: [] as any[] }));
+      for (const m of metaRes.rows) {
+        if (m?.id) {
+          autoMeta.set(String(m.id), {
+            autoRole: m.auto_role ? String(m.auto_role) : null,
+            autoTaskId: m.auto_task_id ? String(m.auto_task_id) : null,
+          });
+        }
+      }
     }
-    return contained;
+    const manualContained: string[] = [];
+    const autoContained: string[] = [];
+    for (const row of result.rows) {
+      const id = String(row.id);
+      const meta = autoMeta.get(id);
+      if (meta) {
+        if (String(meta.autoTaskId ?? '').toLowerCase() !== taskId.toLowerCase()) continue;
+        if (role && meta.autoRole && meta.autoRole !== role) continue;
+      }
+      if (await this.anchorsContainTask(pool, id, taskId)) {
+        if (meta) autoContained.push(id);
+        else manualContained.push(id);
+      }
+    }
+    return manualContained.length > 0 ? manualContained : autoContained;
   }
 
   /**
@@ -1092,7 +1297,7 @@ export class WarrantService {
       }
       warrantId = roleNamedWarrantId;
     } else if (!warrantId) {
-      const candidates = await this.candidateWarrantIds(input.actingPrincipalId, input.targetTaskId);
+      const candidates = await this.candidateWarrantIds(input.actingPrincipalId, input.targetTaskId, lookupRole);
       if (candidates.length === 0) {
         throw err(409, 'NO_CONTAINING_WARRANT', 'no live warrant of this holder contains the target task (§6.3)');
       }

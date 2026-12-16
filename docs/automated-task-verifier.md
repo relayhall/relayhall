@@ -93,7 +93,7 @@ explicit disposition contract (`current_pass`, `current_failure`,
   superseding report and whose `metadata.supersedesReportId` names the older
   one. **Recording the link is a verify act** (owner ruling E762): only the
   task's Verifier, or the account owner or its Main, may record it; an
-  identity that implements or executes the task (the claimant or Assignee, the
+  identity that implements or executes the task (the claimant or Worker, the
   executing Service, a finisher, an implementer Agent and their delegation
   chains) is refused, as is any other caller, administrators included. The
   point stage refuses a caller without the `verify` act (`403 FORBIDDEN`) and

@@ -125,9 +125,14 @@ describeLive('K8s multi-replica PG LISTEN/NOTIFY /ws fan-out & migration lock se
   // principals this suite minted, which keeps the per-id branch deterministic.
   const suitePrincipalIds = new Set<string>();
   const unfilteredCandidateCounts: number[] = [];
+  const missingSuitePrincipalSets: string[][] = [];
   const suiteScopedPreDeleteCandidates = async (client: unknown) => {
     const rows: Array<{ id: string }> = await queryDefaultPreDeleteCandidates(client);
     unfilteredCandidateCounts.push(rows.length);
+    const rowIds = new Set(rows.map((row) => row.id));
+    missingSuitePrincipalSets.push(
+      Array.from(suitePrincipalIds).filter((id) => !rowIds.has(id)),
+    );
     return rows.filter((row) => suitePrincipalIds.has(row.id));
   };
 
@@ -468,9 +473,10 @@ describeLive('K8s multi-replica PG LISTEN/NOTIFY /ws fan-out & migration lock se
       10_000,
       'Alice cross-pod task.deleted frame',
     );
-    // The real candidate query ran for this delete and saw at least the suite's own principals.
+    // The real candidate query ran for this delete and saw every principal minted by this suite.
     expect(unfilteredCandidateCounts.length).toBeGreaterThanOrEqual(1);
     expect(Math.min(...unfilteredCandidateCounts)).toBeGreaterThanOrEqual(suitePrincipalIds.size);
+    expect(missingSuitePrincipalSets).toEqual(unfilteredCandidateCounts.map(() => []));
 
     // 5. project.authority_changed on Pod A -> Pod B delivers to Alice (prior owner) only.
     await projectOwnershipService.change(

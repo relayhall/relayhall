@@ -677,8 +677,8 @@ export function KnowledgeVaultGraphTab({
     if (activeId) onSourceChange?.(activeId);
   }, [activeId, onSourceChange]);
 
-  // Reset galaxy state when source or grouping changes.
-  useEffect(() => {
+  /** Drop every expansion, selection, focus and camera change, back to the bare Stage 1 hubs. */
+  const clearGalaxyWorkspace = useCallback(() => {
     abortAllInFlightRequests();
     physicsRef.current?.stop();
     mocNotesCacheRef.current.clear();
@@ -707,7 +707,43 @@ export function KnowledgeVaultGraphTab({
     setBusyAction(null);
     setDrilldownAnnouncement('');
     setCamera({ x: 0, y: 0, scale: 1 });
-  }, [abortAllInFlightRequests, activeId, group]);
+  }, [abortAllInFlightRequests]);
+
+  // Reset galaxy state when source or grouping changes.
+  useEffect(() => {
+    clearGalaxyWorkspace();
+  }, [clearGalaxyWorkspace, activeId, group]);
+
+  // RELAYHAL-55: "Reset view" returns to the view the tab opened with: the
+  // Stage 1 hub overview on the canvas, default zoom and pan, default sort,
+  // space kind, search and layer filters. The source stays as chosen.
+  const initialGroupKind: OverviewGroupKind = isOverviewGroup(initialGroup) ? initialGroup : 'compartment';
+  const [viewResetAnnouncement, setViewResetAnnouncement] = useState('');
+  const viewResetAnnounceTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (viewResetAnnounceTimerRef.current !== null) window.clearTimeout(viewResetAnnounceTimerRef.current);
+  }, []);
+  const resetToInitialView = useCallback(() => {
+    clearGalaxyWorkspace();
+    setGroup(initialGroupKind);
+    setViewMode('canvas');
+    setSearchQuery('');
+    setServerClusterQuery('');
+    setClusterOrder('count_desc');
+    setClusterKind('all');
+    setLayerFilters(createDefaultMapLayerFilters());
+    setPhysicsArmedLayout(null);
+    setFocusedTarget(null);
+    // Fit the hubs once the overview settles (zooming out only, never past 100 %).
+    autoFitRef.current = true;
+    // Clear first so a second Reset in a row is announced again.
+    setViewResetAnnouncement('');
+    if (viewResetAnnounceTimerRef.current !== null) window.clearTimeout(viewResetAnnounceTimerRef.current);
+    viewResetAnnounceTimerRef.current = window.setTimeout(() => {
+      viewResetAnnounceTimerRef.current = null;
+      setViewResetAnnouncement('Graph view reset to the hub overview with default zoom and filters.');
+    }, 60);
+  }, [clearGalaxyWorkspace, initialGroupKind]);
 
   // Debounced server-side Stage 1 hub search when source exceeds 60 clusters or a server filter is active.
   useEffect(() => {
@@ -4266,7 +4302,24 @@ export function KnowledgeVaultGraphTab({
             onChange={setLayerFilters}
             showClusterLayer
           />
+
+          <Button
+            variant="secondary"
+            size="compact"
+            icon={<RotateCcw size={16} aria-hidden="true" />}
+            onClick={resetToInitialView}
+            dataTestId="kv-galaxy-reset-view"
+            ariaDescribedBy="kv-galaxy-reset-view-hint"
+          >
+            Reset view
+          </Button>
+          <span id="kv-galaxy-reset-view-hint" className="sr-only">
+            Returns to the hub overview with default zoom, pan, sort and filters.
+          </span>
         </div>
+        <p className="sr-only" aria-live="polite" data-testid="kv-galaxy-reset-view-status">
+          {viewResetAnnouncement}
+        </p>
       </header>
 
       {overviewState.status === 'loading' && (

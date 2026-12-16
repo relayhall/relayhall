@@ -492,6 +492,13 @@ export function pointAuthorizationTarget(method: string, mountedPath: string, bo
   // `read` (an unreadable Task is concealed as not-found) and the handler
   // decides link and unlink standing, as native-reviews does.
   else if (type === 'task' && (tail[0] === 'report-links' || tail[0] === 'content-confirm')) action = 'read';
+  else if (type === 'task' && (tail[0] === 'review-controls' || tail[0] === 'stuck-escalations' || tail[0] === 'review-limit' || tail[0] === 'resume')) action = 'read';
+  else if (type === 'task' && upperMethod === 'GET' && tail.length === 1 && tail[0] === 'shepherd-recovery') action = 'read';
+  else if (type === 'task' && upperMethod === 'POST' && tail.length === 2 && tail[0] === 'shepherd-recovery' && (tail[1] === 'ack' || tail[1] === 'attempts')) action = 'shepherd';
+  else if (type === 'task' && upperMethod === 'POST' && tail.length === 2 && tail[0] === 'shepherd-recovery' && tail[1] === 'progress') action = 'verify';
+  else if (type === 'task' && tail[0] === 'verify-dispatch' && upperMethod === 'GET' && tail.length === 1) action = 'read';
+  else if (type === 'task' && tail[0] === 'verify-dispatch' && upperMethod === 'POST' && tail.length === 3 && (tail[2] === 'ack' || tail[2] === 'verdict' || tail[2] === 'reconcile')) action = 'verify';
+  else if (type === 'task' && tail[0] === 'verify-dispatch') action = 'write';
   else if (type === 'service' && (tail[0] === 'selectability' || tail[0] === 'automation-mark')) action = 'read';
   // Runner identity A-7: the handler decides the Connector, its owner or an administrator.
   else if (type === 'service' && tail.length === 1 && tail[0] === 'invoker-disclosure') action = 'read';
@@ -512,6 +519,8 @@ export function pointAuthorizationTarget(method: string, mountedPath: string, bo
   else if ((type === 'project' || type === 'phase') && upperMethod === 'PUT'
     && ((tail.length === 1 && (tail[0] === 'default-verifier' || tail[0] === 'default-shepherd'))
       || (tail.length === 2 && tail[0] === 'default-role-profiles'))) action = 'write';
+  else if ((type === 'project' || type === 'phase') && upperMethod === 'PUT'
+    && tail.length === 1 && tail[0] === 'default-worker') action = 'write';
   else if (type === 'project' && upperMethod === 'POST'
     && tail.length === 2 && tail[0] === 'charter' && tail[1] === 'approve') action = 'write';
   // Card c3853d59 (E832): the Phase reorder proves Project READ here, so an
@@ -555,6 +564,7 @@ export function pointAuthorizationTarget(method: string, mountedPath: string, bo
     (upperMethod === 'PATCH' && segments.length === 2 && isShepherdTaskPatch(body))
     || (upperMethod === 'POST' && tail.length === 1 && (tail[0] === 'arm' || tail[0] === 'park'))
     || (upperMethod === 'POST' && tail.length === 1 && tail[0] === 'stream' && isGuidanceStreamBody(body))
+    || (upperMethod === 'POST' && tail.length === 2 && tail[0] === 'shepherd-recovery' && tail[1] === 'progress')
   );
   return { type, identifier: decodeURIComponent(identifier), action,
     ...(hasShepherdAlternative ? { alternativeAction: 'shepherd' as const } : {}) };

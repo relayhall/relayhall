@@ -254,6 +254,8 @@ def bare_test_commands(run: str) -> list[str]:
         command = _ASSIGN.sub('', _LEAD.sub('', segment))
         if 'ci-run-all.py' in command:
             continue
+        if re.match(r'^(?:npx\s+)?jest\b', command) and re.search(r'(?:^|\s)--listTests(?:\s|$)', segment):
+            continue
         if TEST_COMMAND.match(command):
             found.extend([command] * (2 if depth else 1))
     return found
@@ -539,21 +541,53 @@ def _load_verdict_reader(root: pathlib.Path):
     return module.steps_of
 
 
+JEST_OR_NODE_TEST = re.compile(
+    r'^(?:npm\s+(?:test\b|run\s+test(?::\S+|\b))|npx\s+jest\b|jest\b|node\s+--test\b)')
+
+
+def _load_package_scripts(root: pathlib.Path) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    for area in ('.', 'backend', 'frontend'):
+        pkg = root / area / 'package.json'
+        if pkg.exists():
+            try:
+                out[area] = json.loads(pkg.read_text(encoding='utf-8')).get('scripts') or {}
+            except ValueError:
+                out[area] = {}
+    return out
+
+
+def _requires_run_all_wrapper(command: str, step_wd: str, pkg_scripts: dict[str, dict[str, str]]) -> bool:
+    if not JEST_OR_NODE_TEST.match(command):
+        return False
+    m = re.match(r'^npm\s+run\s+([\w:.-]+)', command)
+    if m and step_wd in pkg_scripts:
+        body = pkg_scripts[step_wd].get(m.group(1), '')
+        return 'vitest' not in body and bool(re.search(r'\b(jest|node\s+--test)\b', body))
+    if re.match(r'^npm\s+test\b', command) and step_wd in pkg_scripts:
+        body = pkg_scripts[step_wd].get('test', '')
+        return 'vitest' not in body and bool(re.search(r'\b(jest|node\s+--test)\b', body))
+    return True
+
+
 def check_gate_continuation(root: pathlib.Path, documents: dict) -> list[str]:
     """Rule 12: a red gate step never hides the gates after it, and still fails its job."""
     if not (root / GATE_CENSUS).exists():
         return []
-    tiers = [tier for tier in (FULL_TIER, DRILL_TIER) if tier in documents]
+    tiers = [tier for tier in (FAST_TIER, FULL_TIER, DRILL_TIER) if tier in documents]
     if not tiers:
         return []
     if not (root / VERDICT_SCRIPT).exists():
         return [f'GATE CONTINUATION: {VERDICT_SCRIPT} is missing, so no job can name its red steps']
     reader = _load_verdict_reader(root)
+    pkg_scripts = _load_package_scripts(root)
     problems: list[str] = []
     for tier in tiers:
         text = next((root / d / tier).read_text(encoding='utf-8')
                     for d in WORKFLOW_DIRS if (root / d / tier).exists())
         for job_name, job in (documents[tier].get('jobs') or {}).items():
+            if tier == FAST_TIER and job_name == 'changes':
+                continue
             job = job or {}
             where = f'GATE CONTINUATION: {tier} job {job_name!r}'
             steps = [step for step in (job.get('steps') or []) if isinstance(step, dict)]
@@ -591,7 +625,10 @@ def check_gate_continuation(root: pathlib.Path, documents: dict) -> list[str]:
                         f'{gate_condition(setup)!r} - without it the first red gate stops the job, and '
                         'without every setup outcome a gate runs on a broken setup')
                 if kind == 'gate' and isinstance(step.get('run'), str):
+                    job_wd = ((job.get('defaults') or {}).get('run') or {}).get('working-directory', '.')
+                    step_wd = step.get('working-directory', job_wd)
                     bare = bare_test_commands(step['run'])
+                    unwrapped_jest = [c for c in bare if _requires_run_all_wrapper(c, step_wd, pkg_scripts)]
                     if 'ci-run-all.py' in step['run'] and bare:
                         problems.append(
                             f'MULTI-COMMAND GATE: {tier} job {job_name!r} step {named!r} calls '
@@ -602,6 +639,11 @@ def check_gate_continuation(root: pathlib.Path, documents: dict) -> list[str]:
                             f'MULTI-COMMAND GATE: {tier} job {job_name!r} step {named!r} runs {len(bare)} test '
                             f'commands bare ({bare[0]!r}, ...); under `bash -e` it STOPS AT FIRST red one and the '
                             f'rest never run. Pass them to `python3 ../{RUN_ALL_SCRIPT}`, one argument each')
+                    elif unwrapped_jest:
+                        problems.append(
+                            f'UNWRAPPED JEST/NODE_TEST GATE: {tier} job {job_name!r} step {named!r} runs '
+                            f'{unwrapped_jest[0]!r} directly without {RUN_ALL_SCRIPT}; wrap every jest and '
+                            f'node --test gate step through `python3 ../{RUN_ALL_SCRIPT}` for uniform zero-test checking')
                     if 'ci-run-all.py' in step['run'] and not (root / RUN_ALL_SCRIPT).exists():
                         problems.append(
                             f'MULTI-COMMAND GATE: {tier} job {job_name!r} step {named!r} calls '

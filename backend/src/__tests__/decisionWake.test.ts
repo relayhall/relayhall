@@ -187,8 +187,8 @@ describe('ConnectorWakeService protocol 3 decision wake unit contract', () => {
               readable: false, waitingOn: 'account', waitedSeconds: 1,
             },
           ],
-          counts: { decision: 2, verify: 0, stuck: 0, skill: 0, adjust: 0, total: 2, unseen: 2 },
-          capped: { decision: false, verify: false, stuck: false, skill: false, adjust: false },
+          counts: { decision: 2, verify: 0, stuck: 0, skill: 0, adjust: 0, credential_expiry: 0, connector_stale: 0, total: 2, unseen: 2 },
+          capped: { decision: false, verify: false, stuck: false, skill: false, adjust: false, credential_expiry: false, connector_stale: false },
           asOf: '2026-11-27T00:00:01.000Z',
         }),
       },
@@ -273,8 +273,8 @@ describe('ConnectorWakeService protocol 3 decision wake unit contract', () => {
         href: `/notifications?tab=approvals&approval=${id}`, detail: {},
         readable: false, waitingOn: 'account' as const, waitedSeconds: 1,
       })),
-      counts: { decision: 200, verify: 0, stuck: 0, skill: 0, adjust: 0, total: 200, unseen: 200 },
-      capped: { decision: true, verify: false, stuck: false, skill: false, adjust: false },
+      counts: { decision: 200, verify: 0, stuck: 0, skill: 0, adjust: 0, credential_expiry: 0, connector_stale: 0, total: 200, unseen: 200 },
+      capped: { decision: true, verify: false, stuck: false, skill: false, adjust: false, credential_expiry: false, connector_stale: false },
       asOf: '2026-11-27T00:00:01.000Z',
     }));
     const service = new ConnectorWakeService(pool, { ...DEFAULT_WAKE_CONFIG, intervalMs: 50 }, {

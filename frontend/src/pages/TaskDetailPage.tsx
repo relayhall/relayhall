@@ -15,13 +15,12 @@ import { OpenInAccessMapLink, useAccessMapLinkAllowed } from '../components/acce
 import { TaskTextSectionEditor as EditableSection } from '../components/tasks/TaskTextSectionEditor';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertOctagon, AlertTriangle, ChevronLeft, Copy, FileText, GitFork, Info, Lock, Maximize2, Minimize2, MoreHorizontal, PanelRight, PauseCircle, RotateCcw, Share2, Undo2, UserCheck, Zap } from 'lucide-react';
+import { AlertOctagon, AlertTriangle, ChevronLeft, Copy, FileText, GitFork, Info, Lock, MoreHorizontal, PanelRight, PauseCircle, RotateCcw, Share2, Undo2, UserCheck, Zap } from 'lucide-react';
 import { Link, Navigate, useHref, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { DueAtResolution, SubtaskStatus, SubtaskTransitionDetails, Task, TaskDueAtWrite, TaskPriority, TaskStatus, TaskWritePayload } from '../types/task';
 import { TaskRoleProfilesSection, type TaskRoleProfilesSectionProps } from '../components/tasks/TaskRoleProfilesSection';
 import { CREATED_PARKED_TEXT } from '../components/tasks/RoleNeedsAdjustmentNotice';
 import { formatExecutionWriteNotice } from '../components/tasks/roleProfiles';
-import TaskAccessVehicle from '../components/tasks/TaskAccessVehicle';
 import { authenticatedFetch } from '../utils/auth';
 import { TaskSuccessCriteria } from '../components/tasks/TaskSuccessCriteria';
 import { TaskDependenciesField, TaskDependentsList } from '../components/tasks/TaskDependenciesField';
@@ -44,9 +43,12 @@ import { SubtaskList } from '../components/tasks/SubtaskList';
 import { subtaskStatusOf } from '../components/tasks/SubtaskProgressBar';
 import { NativeReviewPanel, ReviewEvidenceBreakdown, latestTaskReviewDecision, supersessionControlTaskId, useNativeReviews } from '../components/tasks/NativeReviewPanel';
 import { NativeExecutionPanel } from '../components/tasks/NativeExecutionPanel';
+import { TaskReviewControlsPanel, reviewAttemptsText, runRetriesText, shepherdRecoveryText, useTaskReviewControls } from '../components/tasks/TaskReviewControlsPanel';
+import { VerifyDispatchPanel } from '../components/tasks/VerifyDispatchPanel';
 import { TaskTimeline } from '../components/tasks/TaskTimeline';
 import { PrincipalName, principalDisplayLabel, usePrincipalDirectory, type DirectoryPrincipal } from '../components/principals/principalDirectory';
-import { IdentityPicker } from '../components/principals/IdentityPicker';
+import { RoleExecutorPicker, type RoleExecutorResolution } from '../components/tasks/RoleExecutorPicker';
+import { useConnectors } from '../hooks/useConnectorOptions';
 import { VerifierReviewBanner } from '../components/tasks/VerifierReviewBanner';
 import { VerificationNoneBadge, verificationModeLabel } from '../components/tasks/VerificationNoneBadge';
 import { useMyPrincipal } from '../hooks/usePrincipals';
@@ -61,6 +63,8 @@ import './TaskDetailPage.css';
 import { dueTone, formatDateTime, formatDateTimeLong, formatInstantUtc, formatRelativeDue } from '../utils/dateFormat';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
+/** Task 1f225c9f: a Verifier return (request changes) must say what to fix. */
+const RETURN_FEEDBACK_MIN_LENGTH = 12;
 // The pattern lives in utils/uuid (design SK-S2); re-exported for this page's importers.
 import { FULL_UUID_PATTERN } from '../utils/uuid';
 export { FULL_UUID_PATTERN };
@@ -77,15 +81,15 @@ const UNKNOWN_ARM_ACCESS = 'Task permissions are unavailable. Refresh to check a
 // refused claim answers in details.reason and records on the audit row.
 const CLAIM_ACCESS_REASONS: Record<string, string> = {
   ...ARM_ACCESS_REASONS,
-  TASK_ALREADY_ASSIGNED: "Another principal is this Task's Assignee.",
-  INDEPENDENT_VERIFIER: "You are this Task's Verifier, and a Verifier cannot also be its Assignee.",
+  TASK_ALREADY_ASSIGNED: "Another principal is this Task's Worker.",
+  INDEPENDENT_VERIFIER: "You are this Task's Verifier, and a Verifier cannot also be its Worker.",
   TASK_NOT_ARMED: 'Arm this Task before claiming it.',
   TASK_BLOCKED: 'This Task can be claimed when every dependency is completed.',
 };
 const UNKNOWN_CLAIM_ACCESS = 'Claim permissions are unavailable. Refresh to check access.';
-const CLAIMED_NOTICE = "You are now this Task's Assignee.";
+const CLAIMED_NOTICE = "You are now this Task's Worker.";
 const CLAIMED_NEXT_STEP = ' Set Status to In progress to start work and save progress Reports.';
-const ALREADY_ASSIGNEE_NOTICE = "You are already this Task's Assignee.";
+const ALREADY_ASSIGNEE_NOTICE = "You are already this Task's Worker.";
 
 /**
  * Card 3fc32dd1: the one supported dashboard path to a progress Report, read
@@ -97,11 +101,11 @@ const ALREADY_ASSIGNEE_NOTICE = "You are already this Task's Assignee.";
 export function reportPathGuidance(task: Task): string | null {
   if (!['ideas', 'todo', 'stuck'].includes(task.status)) return null;
   const reason = task.reportMaintenanceAccess?.reason;
-  if (reason === 'TASK_REPORT_FROZEN') return "You are this Task's Assignee. Set Status to In progress to save a progress Report.";
+  if (reason === 'TASK_REPORT_FROZEN') return "You are this Task's Worker. Set Status to In progress to save a progress Report.";
   if (reason !== 'TASK_CLAIMANT_REQUIRED') return null;
   const claim = task.lifecycleAccess?.claim;
-  if (claim?.allowed) return "Progress Reports are saved by this Task's Assignee while it is In progress: Claim Task, then set Status to In progress.";
-  if (claim?.reason === 'TASK_NOT_ARMED') return "Progress Reports are saved by this Task's Assignee while it is In progress: Arm this Task, Claim Task, then set Status to In progress.";
+  if (claim?.allowed) return "Progress Reports are saved by this Task's Worker while it is In progress: Claim Task, then set Status to In progress.";
+  if (claim?.reason === 'TASK_NOT_ARMED') return "Progress Reports are saved by this Task's Worker while it is In progress: Arm this Task, Claim Task, then set Status to In progress.";
   return null;
 }
 
@@ -514,12 +518,16 @@ function TaskRegionNavigation({ route }: { route: string }) {
 }
 
 function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { task: Task; update: (updates: TaskWritePayload, onSuccess?: () => void) => void; onEditingChange: (editing: boolean) => void; dueRefusal: string | null; onDueEdited: () => void }) {
-  type RailEditor = 'project' | 'phase' | 'tags' | 'due' | 'shepherd' | 'verifier' | 'links';
+  type RailEditor = 'project' | 'phase' | 'tags' | 'due' | 'worker' | 'shepherd' | 'verifier' | 'links';
   type ProjectOption = { id: string; name: string };
   type DependencyTask = { id: string; title: string; status?: TaskStatus };
   const [activeEditor, setActiveEditor] = useState<RailEditor | null>(null);
+  const [workerDraft, setWorkerDraft] = useState('');
+  const [workerResolution, setWorkerResolution] = useState<RoleExecutorResolution | null>(null);
   const [shepherdDraft, setShepherdDraft] = useState('');
+  const [shepherdResolution, setShepherdResolution] = useState<RoleExecutorResolution | null>(null);
   const [verifierDraft, setVerifierDraft] = useState('');
+  const [verifierResolution, setVerifierResolution] = useState<RoleExecutorResolution | null>(null);
   const [rolesError, setRolesError] = useState('');
   const [rolesNotice, setRolesNotice] = useState('');
   const [linksDraft, setLinksDraft] = useState<Array<{ type: string; title: string; url: string }>>([]);
@@ -529,7 +537,8 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
   const { directory } = usePrincipalDirectory();
   // Card 41e24358: "Set Verifier" on the Review banner for those the roles
   // route admits - the Task's Shepherd or an administrator (the server decides).
-  const { scopes: myScopes } = useMyPrincipal();
+  const { me: viewerPrincipal, scopes: myScopes } = useMyPrincipal();
+  const { connectors } = useConnectors();
   const [uploadSources, setUploadSources] = useState<KnowledgeSource[]>([]);
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
   const [linkDialogOpen, setLinkDialogOpen] = useState(false);
@@ -568,11 +577,21 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
   // asked of the roles door's own checks; no role, scope or Task identity is
   // read here to guess. An absent hint disables both controls. Clearing the
   // Verifier needs the Shepherd change's standing, so it follows `shepherd`.
+  const canEditWorker = task.roleEditAccess?.implementer?.allowed === true;
   const canEditShepherd = task.roleEditAccess?.shepherd?.allowed === true;
   const canAssignRoles = task.roleEditAccess?.verifier?.allowed === true;
   const canClearVerifier = canEditShepherd;
+  const workerEditDisabled = !canEditWorker;
   const shepherdEditDisabled = !canEditShepherd;
   const verifierEditDisabled = !canAssignRoles;
+  const workerDisabledReason =
+    task.roleEditAccess?.implementer?.reason === 'TASK_TERMINAL'
+      ? 'Worker cannot be changed on a completed or archived task.'
+      : task.roleEditAccess?.implementer?.reason === 'ACTIVE_CLAIM_CONFLICT'
+        ? 'Release or park the active claim before changing Worker.'
+        : task.roleEditAccess?.implementer?.reason === 'ACTIVE_LEASE_CONFLICT'
+          ? 'Wait for the active run lease to finish before changing Worker.'
+          : 'Only the Task owner or an administrator may change the Worker.';
   const shepherdDisabledReason = 'Only the Task owner or an administrator may change the Shepherd.';
   const verifierDisabledReason = 'Only the Task owner, Shepherd, or an administrator may change the Verifier.';
   const allPrincipals: DirectoryPrincipal[] = Array.from(directory?.values() ?? []);
@@ -590,15 +609,28 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
   const endRolesEditor = () => { setRolesError(''); endEditor(); };
   // Role assignment goes over the DEDICATED server-owned surface (§8): the
   // generic PATCH rejects these fields; authorization failures map cleanly.
-  const saveRoles = async (body: { shepherdPrincipalId?: string | null; verifierPrincipalId?: string | null }) => {
+  const saveRoles = async (body: {
+    implementerPrincipalId?: string | null;
+    shepherdPrincipalId?: string | null;
+    verifierPrincipalId?: string | null;
+    verificationNone?: boolean;
+    roleProfiles?: Record<string, Record<string, unknown> | null>;
+  }) => {
     setRolesError('');
     setRolesNotice('');
     try {
       const response = await authenticatedFetch(`${API_BASE_URL}/tasks/${task.id}/roles`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const data = await response.json().catch(() => ({}));
+      if (response.status === 202 && data.pendingApproval) {
+        setRolesNotice(`Approval requested (${data.pendingApproval.approvalId}) to use this Connector.`);
+        queryClient.invalidateQueries({ queryKey: ['task-detail'] });
+        endEditor();
+        return;
+      }
       if (!response.ok || data.success === false) {
         const rawMsg = typeof data.message === 'string' ? data.message : typeof data.error === 'string' ? data.error : '';
-        if (response.status === 403 || data.code === 'OWNER_OR_ADMIN_REQUIRED' || /not authorized/i.test(rawMsg)) {
+        const isGenericUnauthorized = !data.code && /not authorized/i.test(rawMsg);
+        if (data.code === 'OWNER_OR_ADMIN_REQUIRED' || isGenericUnauthorized || (response.status === 403 && !data.code && !rawMsg)) {
           setRolesError('Only the Task owner, Shepherd, or an administrator may change this role.');
           return;
         }
@@ -730,38 +762,138 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
       executionOptions,
       principals: allPrincipals,
       onSaveExecution: patch => update(patch as unknown as TaskWritePayload),
-      externalEditing: activeEditor === 'shepherd' || activeEditor === 'verifier',
-      assigneeIdentity: (
-        <div className="task-role-identity-row">
-          <span className="task-role-identity-value">
-            {(task.assigneePrincipalId ?? task.ownerPrincipalId)
-              ? <PrincipalName id={(task.assigneePrincipalId ?? task.ownerPrincipalId)!} directory={directory} />
-              : task.intendedAssigneePrincipalId
-                ? <>Intended: <PrincipalName id={task.intendedAssigneePrincipalId} directory={directory} /></>
-                : task.executionProfile?.serviceId
-                  ? 'Connector assigned'
-                  : 'Anyone who may take it'}
-          </span>
-        </div>
-      ),
-      assigneePermission: <TaskAccessVehicle taskId={task.id} />,
+      externalEditing: activeEditor === 'worker' || activeEditor === 'shepherd' || activeEditor === 'verifier',
+      assigneeIdentity: (() => {
+        const currentWorkerPrincipalId =
+          task.ownerPrincipalId
+          ?? task.assigneePrincipalId
+          ?? task.intendedAssigneePrincipalId
+          ?? (task.executionProfile?.serviceId
+            ? connectors.find(c => c.id === task.executionProfile?.serviceId)?.principalId ?? ''
+            : '')
+          ?? '';
+        const workerConnectorName = task.executionProfile?.serviceId
+          ? connectors.find(c => c.id === task.executionProfile?.serviceId)?.name ?? null
+          : null;
+        return activeEditor === 'worker' ? (
+          <div className="task-detail-field-editor">
+            <label className="sr-only" htmlFor="task-detail-worker-editor">Worker</label>
+            <RoleExecutorPicker
+              id="task-detail-worker-editor"
+              value={workerDraft}
+              onChange={(nextId, res) => {
+                setWorkerDraft(nextId);
+                setWorkerResolution(res);
+              }}
+              principals={activePrincipals}
+              connectors={connectors}
+              viewerPrincipal={viewerPrincipal as DirectoryPrincipal | null}
+              allowGroups
+              leadingOptions={[{ value: '', label: 'Anyone who may take it' }]}
+              trailingOptions={legacyAgentTrailingOption(currentWorkerPrincipalId)}
+            />
+            <div className="task-detail-editor-actions">
+              <Button
+                variant="secondary"
+                size="compact"
+                onClick={() => {
+                  const nextConn = workerResolution?.kind === 'connector' ? workerResolution.connector : null;
+                  const payload: Parameters<typeof saveRoles>[0] = {
+                    implementerPrincipalId: workerDraft || null,
+                    ...(nextConn && workerDraft !== currentWorkerPrincipalId
+                      ? {
+                          roleProfiles: {
+                            implementer: {
+                              serviceId: nextConn.id,
+                              ...(typeof nextConn.currentDescriptorVersion === 'number'
+                                ? { descriptorVersion: nextConn.currentDescriptorVersion }
+                                : {}),
+                              options: {},
+                            },
+                          },
+                        }
+                      : {}),
+                  };
+                  void saveRoles(payload);
+                }}
+              >
+                Save Worker
+              </Button>
+              <Button variant="secondary" size="compact" onClick={endRolesEditor}>Cancel Worker</Button>
+            </div>
+            {rolesError ? <p className="task-detail-inline-error" role="alert">{rolesError}</p> : null}
+          </div>
+        ) : (
+          <>
+            <EditableFrame
+              label="Worker"
+              disabled={workerEditDisabled}
+              disabledReason={workerDisabledReason}
+              onEdit={() => {
+                setWorkerDraft(currentWorkerPrincipalId);
+                setWorkerResolution(null);
+                setRolesError('');
+                beginEditor('worker');
+              }}
+            >
+              <span>
+                {(task.ownerPrincipalId ?? task.assigneePrincipalId ?? task.intendedAssigneePrincipalId)
+                  ? <PrincipalName id={(task.ownerPrincipalId ?? task.assigneePrincipalId ?? task.intendedAssigneePrincipalId)!} directory={directory} />
+                  : workerConnectorName
+                    ? workerConnectorName
+                    : 'Anyone who may take it'}
+              </span>
+            </EditableFrame>
+            {workerEditDisabled ? <p className="task-detail-hint">{workerDisabledReason}</p> : null}
+          </>
+        );
+      })(),
       shepherdIdentity: activeEditor === 'shepherd' ? (
         <div className="task-detail-field-editor">
           <label className="sr-only" htmlFor="task-detail-shepherd-editor">Shepherd</label>
-          <IdentityPicker
+          <RoleExecutorPicker
             id="task-detail-shepherd-editor"
             value={shepherdDraft}
-            onChange={setShepherdDraft}
+            onChange={(nextId, res) => {
+              setShepherdDraft(nextId);
+              setShepherdResolution(res);
+            }}
+            principals={activePrincipals}
+            connectors={connectors}
+            viewerPrincipal={viewerPrincipal as DirectoryPrincipal | null}
+            allowGroups={false}
             leadingOptions={[{ value: '', label: 'Unassigned' }]}
-            candidates={activePrincipals}
-            context={allPrincipals}
             trailingOptions={legacyAgentTrailingOption(task.shepherdPrincipalId)}
-            labelFor={principal => principalDisplayLabel(principal, principal.id)}
           />
           <div className="task-detail-editor-actions">
-            <Button variant="secondary" size="compact" onClick={() => saveRoles({ shepherdPrincipalId: shepherdDraft || null })}>Save Shepherd</Button>
+            <Button
+              variant="secondary"
+              size="compact"
+              onClick={() => {
+                const nextConn = shepherdResolution?.kind === 'connector' ? shepherdResolution.connector : null;
+                void saveRoles({
+                  shepherdPrincipalId: shepherdDraft || null,
+                  ...(nextConn && shepherdDraft !== task.shepherdPrincipalId
+                    ? {
+                        roleProfiles: {
+                          shepherd: {
+                            serviceId: nextConn.id,
+                            ...(typeof nextConn.currentDescriptorVersion === 'number'
+                              ? { descriptorVersion: nextConn.currentDescriptorVersion }
+                              : {}),
+                            options: {},
+                          },
+                        },
+                      }
+                    : {}),
+                });
+              }}
+            >
+              Save Shepherd
+            </Button>
             <Button variant="secondary" size="compact" onClick={endRolesEditor}>Cancel Shepherd</Button>
           </div>
+          {rolesError ? <p className="task-detail-inline-error" role="alert">{rolesError}</p> : null}
         </div>
       ) : (
         <>
@@ -769,7 +901,7 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
             label="Shepherd"
             disabled={shepherdEditDisabled}
             disabledReason={shepherdDisabledReason}
-            onEdit={() => { setShepherdDraft(task.shepherdPrincipalId || ''); setRolesError(''); beginEditor('shepherd'); }}
+            onEdit={() => { setShepherdDraft(task.shepherdPrincipalId || ''); setShepherdResolution(null); setRolesError(''); beginEditor('shepherd'); }}
           >
             <span>{task.shepherdPrincipalId ? <PrincipalName id={task.shepherdPrincipalId} directory={directory} /> : 'Unassigned'}</span>
           </EditableFrame>
@@ -781,18 +913,57 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
           {activeEditor === 'verifier' ? (
             <div className="task-detail-field-editor">
               <label className="sr-only" htmlFor="task-detail-verifier-editor">Verifier</label>
-              <IdentityPicker
+              <RoleExecutorPicker
                 id="task-detail-verifier-editor"
                 value={verifierDraft}
-                onChange={setVerifierDraft}
-                leadingOptions={canClearVerifier || !task.verifierPrincipalId ? [{ value: '', label: 'Unassigned' }] : []}
-                candidates={activePrincipals}
-                context={allPrincipals}
+                onChange={(nextId, res) => {
+                  setVerifierDraft(nextId);
+                  setVerifierResolution(res);
+                }}
+                principals={activePrincipals}
+                connectors={connectors}
+                viewerPrincipal={viewerPrincipal as DirectoryPrincipal | null}
+                allowGroups={false}
+                leadingOptions={[
+                  ...(canClearVerifier || !task.verifierPrincipalId ? [{ value: '', label: 'Unassigned' }] : []),
+                  { value: '__none__', label: 'No verification' },
+                ]}
                 trailingOptions={legacyAgentTrailingOption(task.verifierPrincipalId)}
-                labelFor={principal => principalDisplayLabel(principal, principal.id)}
               />
               <div className="task-detail-editor-actions">
-                <Button variant="secondary" size="compact" onClick={() => saveRoles({ verifierPrincipalId: verifierDraft || null })}>Save Verifier</Button>
+                <Button
+                  variant="secondary"
+                  size="compact"
+                  onClick={() => {
+                    if (verifierDraft === '__none__') {
+                      void saveRoles({ verificationNone: true });
+                      return;
+                    }
+                    if (!verifierDraft && task.verificationNone === true) {
+                      void saveRoles({ verificationNone: false });
+                      return;
+                    }
+                    const nextConn = verifierResolution?.kind === 'connector' ? verifierResolution.connector : null;
+                    void saveRoles({
+                      verifierPrincipalId: verifierDraft || null,
+                      ...(nextConn && verifierDraft !== task.verifierPrincipalId
+                        ? {
+                            roleProfiles: {
+                              verifier: {
+                                serviceId: nextConn.id,
+                                ...(typeof nextConn.currentDescriptorVersion === 'number'
+                                  ? { descriptorVersion: nextConn.currentDescriptorVersion }
+                                  : {}),
+                                options: {},
+                              },
+                            },
+                          }
+                        : {}),
+                    });
+                  }}
+                >
+                  Save Verifier
+                </Button>
                 <Button variant="secondary" size="compact" onClick={endRolesEditor}>Cancel Verifier</Button>
               </div>
             </div>
@@ -802,7 +973,12 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
                 label="Verifier"
                 disabled={verifierEditDisabled}
                 disabledReason={verifierDisabledReason}
-                onEdit={() => { setVerifierDraft(task.verifierPrincipalId || ''); setRolesError(''); beginEditor('verifier'); }}
+                onEdit={() => {
+                  setVerifierDraft(task.verificationNone ? '__none__' : (task.verifierPrincipalId || ''));
+                  setVerifierResolution(null);
+                  setRolesError('');
+                  beginEditor('verifier');
+                }}
               >
                 <span>
                   {task.verifierPrincipalId
@@ -815,12 +991,12 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
               {verifierEditDisabled ? <p className="task-detail-hint">{verifierDisabledReason}</p> : null}
             </>
           )}
-          {rolesError ? <p className="task-detail-inline-error" role="alert">{rolesError}</p> : null}
+          {rolesError && (activeEditor === 'verifier' || !activeEditor) ? <p className="task-detail-inline-error" role="alert">{rolesError}</p> : null}
           {rolesNotice ? <p className="task-detail-read-only" role="status">{rolesNotice}</p> : null}
           <VerifierReviewBanner
             task={task}
             verifierName={task.verifierPrincipalId ? principalDisplayLabel(directory?.get(task.verifierPrincipalId), task.verifierPrincipalId) : null}
-            onSetVerifier={canAssignRoles ? () => { setVerifierDraft(task.verifierPrincipalId || ''); setRolesError(''); beginEditor('verifier'); } : undefined}
+            onSetVerifier={canAssignRoles ? () => { setVerifierDraft(task.verificationNone ? '__none__' : (task.verifierPrincipalId || '')); setVerifierResolution(null); setRolesError(''); beginEditor('verifier'); } : undefined}
           />
         </>
       ),
@@ -1538,6 +1714,9 @@ function ContentRegion({ task, updatedElsewhere, onEditingChange, saveTask, refr
   const parsed = parseTaskDetailSections(task.description || '');
   const nativeReviewsQuery = useNativeReviews(task.id);
   const latestDecision = latestTaskReviewDecision(task.reviewHistory, nativeReviewsQuery.data);
+  // Task 1f225c9f: review attempts and run retries are separate quantities; the
+  // review-controls read is authoritative, the Task fields are the fallback.
+  const reviewControls = useTaskReviewControls(task.id).data;
 
   const [subtaskDraft, setSubtaskDraft] = useState('');
   const [subtaskEditError, setSubtaskEditError] = useState('');
@@ -1596,14 +1775,21 @@ function ContentRegion({ task, updatedElsewhere, onEditingChange, saveTask, refr
     // a readable list; then the review state grouped as one labelled block.
     'verifier-settings': <section className="task-detail-content-section task-detail-verifier-settings" aria-labelledby="task-detail-verifier-heading"><div className="task-detail-section-heading"><h2 id="task-detail-verifier-heading">Verifier settings</h2></div>
       {task.verificationNone === true ? <p className="task-detail-advisory" role="note">Verification: none. No Verifier reviews this Task; success criteria are kept for the record.</p> : null}
-      <TaskSuccessCriteria task={task} onSaved={refreshTask} />
+      <TaskSuccessCriteria
+        task={task}
+        defaultCriteria={reviewControls?.criteria ? { usingDefaultCriteria: reviewControls.criteria.usingDefaultCriteria, items: reviewControls.criteria.items } : undefined}
+        onSaved={refreshTask}
+      />
       <div className="task-detail-verifier-block">
         <h3 className="task-detail-verifier-subheading">Review state</h3>
         <dl className="task-detail-verifier-facts">
           <div><dt>Latest decision</dt><dd>{nativeReviewsQuery.isPending ? 'Checking native verification…' : nativeReviewsQuery.isError ? 'Unavailable; native verification could not be read' : latestDecision}</dd></div>
-          <div><dt>Review attempts</dt><dd>{task.attemptCount ?? 0} / {task.maxRetries ?? 3}</dd></div>
-          <div><dt>Run retries</dt><dd>{task.runAttemptCount ?? 0} / {task.maxRunRetries ?? 3}</dd></div>
+          <div><dt>Review attempts</dt><dd>{reviewControls ? reviewAttemptsText(reviewControls.review) : `${task.attemptCount ?? 0} / ${task.maxRetries ?? 3}`}</dd></div>
+          <div><dt>Run retries</dt><dd>{reviewControls ? runRetriesText(reviewControls.runRetries) : `${task.runAttemptCount ?? 0} / ${task.maxRunRetries ?? 3}`}</dd></div>
+          {reviewControls?.shepherdRecovery ? <div><dt>Shepherd recovery</dt><dd>{shepherdRecoveryText(reviewControls.shepherdRecovery)}</dd></div> : null}
         </dl>
+        <TaskReviewControlsPanel taskId={task.id} onChanged={refreshTask} showCounts={false} />
+        <VerifyDispatchPanel taskId={task.id} subtasks={task.subtasks?.map((st: any, idx: number) => ({ id: Number(st.id ?? idx + 1), index: idx, title: String(st.text ?? st.title ?? ''), status: String(st.status ?? 'empty') }))} onChanged={refreshTask} />
         <ReviewEvidenceBreakdown reviewHistory={task.reviewHistory} taskId={supersessionControlTaskId(task)} />
         <Link replace className="task-detail-inline-link" to={{ search: '?filter=handover', hash: '#task-detail-timeline' }} onClick={onViewReviewEvents}>View review events in Timeline</Link>
       </div></section>,
@@ -1994,7 +2180,10 @@ function TaskDetailHeaderControls({
   const { open: contextOpen, toggle: toggleContext } = usePreviewDisclosure();
   const canOpenAccessMap = useAccessMapLinkAllowed();
   const taskWork = useTaskWork(task);
-  const headerNotices = useHeaderNotices(task, baseNotices);
+  const effectiveNotices = taskWork.work.kind === 'working' && task.possiblyStalledReason !== 'lease_expired'
+    ? baseNotices.filter((n) => n.key !== 'stalled')
+    : baseNotices;
+  const headerNotices = useHeaderNotices(task, effectiveNotices);
 
   const labelTipsBubble = useLabelTips(controlsEl);
 
@@ -2674,6 +2863,7 @@ export function TaskDetailPage() {
   const workRef = useRef<HTMLDivElement>(null);
   const detailsHeaderRef = useRef<HTMLDivElement>(null);
   const workHeaderRef = useRef<HTMLDivElement>(null);
+  const timelineHeaderRef = useRef<HTMLDivElement>(null);
   const detailsExpandRef = useRef<HTMLButtonElement>(null);
   const workExpandRef = useRef<HTMLButtonElement>(null);
   const timelineExpandRef = useRef<HTMLButtonElement>(null);
@@ -2681,9 +2871,10 @@ export function TaskDetailPage() {
   const toggleExpanded = useCallback((panel: 'details' | 'work' | 'timeline') => {
     setExpandedPanel(current => (current === panel ? null : panel));
   }, []);
-  const panelsMounted = taskQuery.data ? taskId : null;
+  const panelsMounted = taskQuery.data ? `${taskId}:${expandedPanel ?? 'split'}` : null;
   const detailsSection = useCurrentSection(railRef, '.task-detail-rail-group > h3', detailsHeaderRef, panelsMounted);
   const workSection = useCurrentSection(workRef, '.task-detail-content-section h2', workHeaderRef, panelsMounted);
+  const timelineSection = useCurrentSection(timelinePanelRef, '.task-timeline-day h3', timelineHeaderRef, panelsMounted);
 
   if (!validTaskId) return <Navigate to={`/tasks?focus=${encodeURIComponent(taskId)}`} replace />;
   if (taskQuery.isLoading) return <div className="task-detail-skeleton" role="status" aria-label="Loading Task details"><span className="sr-only">Loading Task details…</span><div aria-hidden="true" /><div aria-hidden="true" /><div aria-hidden="true" /></div>;
@@ -2846,7 +3037,7 @@ export function TaskDetailPage() {
             onSubmit={async event => {
               event.preventDefault();
               const trimmed = returnFeedbackDraft.trim();
-              if (!trimmed) return;
+              if (trimmed.length < RETURN_FEEDBACK_MIN_LENGTH) return;
               await updateMutation.mutateAsync({ status: returnTargetStatus, feedback: trimmed });
               setReturnFeedbackDraft('');
               setReturnFormOpen(false);
@@ -2866,12 +3057,18 @@ export function TaskDetailPage() {
                 value={returnFeedbackDraft}
                 onChange={event => setReturnFeedbackDraft(event.target.value)}
                 placeholder="Explain what needs fixing before the Task is accepted"
+                aria-describedby="task-verifier-return-feedback-hint"
                 required
               />
             </label>
+            <p id="task-verifier-return-feedback-hint" className="task-detail-verifier-return-hint">
+              {returnFeedbackDraft.trim().length >= RETURN_FEEDBACK_MIN_LENGTH
+                ? 'Feedback is ready to send.'
+                : `Requesting changes needs feedback of at least ${RETURN_FEEDBACK_MIN_LENGTH} characters (${returnFeedbackDraft.trim().length} so far).`}
+            </p>
             <div className="task-detail-verifier-return-actions">
               <Button type="button" variant="secondary" size="compact" onClick={() => setReturnFormOpen(false)}>Cancel</Button>
-              <Button type="submit" size="compact" disabled={updateMutation.isPending || !returnFeedbackDraft.trim()}>Return Task</Button>
+              <Button type="submit" size="compact" disabled={updateMutation.isPending || returnFeedbackDraft.trim().length < RETURN_FEEDBACK_MIN_LENGTH}>Return Task</Button>
             </div>
           </form>
         ) : null}
@@ -2992,16 +3189,7 @@ export function TaskDetailPage() {
             storeTimelineWidth(currentTimelineWidth);
           }}
         />
-        <aside ref={timelinePanelRef} id="task-detail-timeline" tabIndex={0} className="task-detail-timeline" aria-labelledby="task-detail-timeline-heading" onKeyDown={event => handleColumnExpandEscape(event, expandedPanel === 'timeline', restoreExpanded, timelineExpandRef)}><div id="task-detail-panel-timeline"><div className="task-detail-timeline-title"><h2 id="task-detail-timeline-heading">Timeline</h2><IconButton
-          ref={timelineExpandRef}
-          className="task-detail-timeline-expand"
-          variant="ghost"
-          ariaLabel={expandedPanel === 'timeline' ? 'Restore Timeline width' : 'Expand Timeline to full width'}
-          ariaPressed={expandedPanel === 'timeline'}
-          ariaControls="task-detail-timeline"
-          icon={expandedPanel === 'timeline' ? <Minimize2 size={16} aria-hidden="true" /> : <Maximize2 size={16} aria-hidden="true" />}
-          onClick={() => toggleExpanded('timeline')}
-        /></div><TimelineRegion task={task} /></div></aside>
+        <aside ref={timelinePanelRef} id="task-detail-timeline" tabIndex={0} className="task-detail-timeline" aria-labelledby="task-detail-timeline-heading" onKeyDown={event => handleColumnExpandEscape(event, expandedPanel === 'timeline', restoreExpanded, timelineExpandRef)}><div id="task-detail-panel-timeline"><TaskDetailColumnHeader headingId="task-detail-timeline-heading" heading="Timeline" current={timelineSection} expanded={expandedPanel === 'timeline'} onToggle={() => toggleExpanded('timeline')} headerRef={timelineHeaderRef} controlsId="task-detail-timeline" buttonRef={timelineExpandRef} headerClassName="task-detail-timeline-title" buttonClassName="task-detail-timeline-expand" /><TimelineRegion task={task} /></div></aside>
       </div>
     </div>
     </ContextPreview>

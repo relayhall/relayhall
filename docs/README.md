@@ -21,7 +21,8 @@ Index of the documentation in this directory. Start with the main [README](../RE
 - [Task orchestration](task-orchestration.md) — task lifecycle, review flow, Verifier heartbeat
 - [Automated task Verifier](automated-task-verifier.md) — deterministic review preflight
 - [Task execution options](task-execution-options.md) — execution option reference
-- [skills.md](skills.md) — the Skills registry: instruction entries served to agents, and how Skills differ from Phase-2 Tools
+- [skills.md](skills.md) — the Skills catalog: instruction entries served to agents, and how Skills differ from Tools
+- [tools.md](tools.md) — Tools: built-in MCP operations, Connector units, area audiences, sharing, unit-dispatch switches, and Skill links
 - [charter.md](charter.md) — the Charter: a project's authority index, included in every compiled Brief
 - [approvals.md](approvals.md) — Approval rules, 24-hour collect windows, step-up confirmation, and edit lifetimes
 - [connectors.md](connectors.md) — Connector selectability, automation marks, object access caps, transport pins, CLI handoff, and invoker disclosure
@@ -35,6 +36,7 @@ Index of the documentation in this directory. Start with the main [README](../RE
 - [RelayHall doctor usage](relayhall-doctor-usage.md) — `relayhall doctor` CLI
 - [MCP server](mcp.md) — authenticated personality and principal MCP verbs
 - [harness-support.md](harness-support.md) — the A/B/C support tiers: what each class of client can do today
+- [workflow-runner-contract.md](workflow-runner-contract.md) — Tier-C Runner Connector contract for Semaphore, Ansible, Temporal, n8n, and Windmill ([reference example](../examples/semaphore-runner/README.md))
 - [oauth.md](oauth.md) — the OAuth 2.1 authorization server: the Tier-B front door, Client ID Metadata Documents, and what an access token actually is
 - [Principals](principals.md) — clean-install identity provenance and lifecycle
 - [sso-group-admission.md](sso-group-admission.md) — group-only OIDC login admission, zero-leak onboarding, offboarding, and login-session revocation

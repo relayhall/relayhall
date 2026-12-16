@@ -284,6 +284,15 @@ def _live_credential(connector, chosen_id):
     return live[0] if live else None
 
 
+SUPPORTED_PAIR_PLATFORMS = (
+    "windows-x64",
+    "darwin-arm64",
+    "darwin-x64",
+    "linux-x64",
+    "linux-arm64",
+)
+
+
 def run_pair(args, transport, api_url, harnesses, harness_scopes):
     connector_id = exact_uuid(args.connector_id, "connector")
     from_credential = exact_uuid(args.from_credential, "--from-credential") if getattr(args, "from_credential", None) else None
@@ -293,10 +302,10 @@ def run_pair(args, transport, api_url, harnesses, harness_scopes):
     platform = (getattr(args, "platform", None) or "windows-x64").strip()
     if not SAFE["platform"].fullmatch(platform):
         fail("--platform is a client platform name such as windows-x64.", 2)
-    if not platform.startswith("windows"):
+    if platform not in SUPPORTED_PAIR_PLATFORMS:
         fail(
-            f"The connector installer cannot keep a token on {platform} yet (Windows DPAPI only); "
-            "nothing was reserved. Set the computer up by hand with a one-time token instead.",
+            f"Unsupported client platform {platform!r}; supported platforms: {', '.join(SUPPORTED_PAIR_PLATFORMS)}. "
+            "Nothing was reserved.",
             5,
         )
     origin = checked_board(args.board) if getattr(args, "board", None) else board_origin(api_url)
@@ -520,7 +529,7 @@ def register(connectors_sub, harness_names):
                     "approve` in your own terminal, after checking its three words.")
     p_pair.add_argument("connector_id", help="Connector principal UUID (exact; see `relayhall connectors list`)")
     p_pair.add_argument("--harness", required=True, choices=sorted(harness_names), help="The agent on that computer")
-    p_pair.add_argument("--platform", default="windows-x64", help="That computer's client platform (default windows-x64; agent-first pairing currently requires Windows DPAPI)")
+    p_pair.add_argument("--platform", default="windows-x64", help="That computer's client platform (windows-x64, darwin-arm64, darwin-x64, linux-x64, linux-arm64; default windows-x64)")
     p_pair.add_argument("--from-credential", dest="from_credential",
                         help="The live credential whose scopes the new computer starts from (when there are several)")
     p_pair.add_argument("--scopes", help="Comma-separated scopes from the harness set, cut to the connection's credential and your session (default: the connection's own)")

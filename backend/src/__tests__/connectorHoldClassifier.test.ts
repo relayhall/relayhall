@@ -105,6 +105,7 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   "POST /telemetry/otlp/v1/traces",
   "POST /telemetry/quotas",
   "POST /telemetry/service-metrics",
+  "POST /telemetry/session-links",
   "POST /tools/builtins/:builtinName/skills/:skillId",
   "POST /tools/connectors",
   "POST /tools/connectors/:serviceId/disable",
@@ -114,9 +115,25 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   // LC-L3 (E1324 §3.2): login-session acts (administrator or owning human Account session); a held bearer is refused in-handler
   "DELETE /connectors/:id/pairing",
   "DELETE /connectors/:id/pairing/:reservationId",
+  // Task 1f50a257: connector health notice dismissals require an owning human login session (held bearers are refused HUMAN_SESSION_REQUIRED)
+  "DELETE /connectors/health-notices/dismissals/:connectorPrincipalId/:category",
   "POST /connectors/:id/pairing",
   "POST /connectors/:id/pairing/:reservationId/approve",
   "POST /connectors/:id/pairing/:reservationId/deny",
+  // Task e40a192e: verified connector device bindings — login-session-only via requireOwnerStoredSession (a held bearer is refused in-handler)
+  "PATCH /connectors/:id/device-bindings/:bindingId/alias",
+  "POST /connectors/:id/device-bindings/:bindingId/confirm",
+  "POST /connectors/:id/device-bindings/:bindingId/lost",
+  "POST /connectors/:id/device-bindings/:bindingId/move",
+  "POST /connectors/:id/device-bindings/:bindingId/repair",
+  "POST /connectors/:id/device-bindings/:bindingId/retire",
+  "POST /connectors/:id/device-bindings/:bindingId/rotate",
+  "POST /connectors/:id/device-bindings/pair",
+  "POST /connectors/:id/device-bindings/test-event",
+  // Task 778bb8e5: administrator login-session-only + step-up deployment config (a held caller is a bearer, refused there).
+  "PUT /board-publication/deployments/:deploymentId",
+  // Task 1f50a257: connector health notice dismissals require an owning human login session (held bearers are refused HUMAN_SESSION_REQUIRED)
+  "PUT /connectors/health-notices/dismissals",
   "PUT /connectors/pairing/policy",
   "DELETE /groups/:id/grants/:grantId",
   "DELETE /groups/:id/knowledge-writers/:accountId",
@@ -130,6 +147,10 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   "PATCH /credentials/:id",
   "PATCH /object-access/:objectType/:objectId/grants/:grantId",
   "PATCH /principals/me/connectors/:id",
+  // RELAYHAL-44: scope is `authenticated` and the handler refuses every bearer OWNER_SESSION_REQUIRED
+  "PATCH /principals/me/connectors/:id/device",
+  // F6 Alerts (card 125fbef7): scope is `authenticated` and the handler refuses every bearer OWNER_SESSION_REQUIRED
+  "PATCH /principals/me/connectors/:id/alerts",
   "PATCH /warrants/:id",
   "POST /approvals/:id/approve",
   "POST /approvals/:id/deny",
@@ -142,6 +163,15 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   "POST /approvals/requests/preview-bulk",
   // Runner identity S2 (A-3): read-only signature and live-status verification for an existing pull statement.
   "POST /assertions/invoker/introspect",
+  // Task 778bb8e5: Board publication pilot reconcile/ack (services:read) and broker point get (knowledge-contents:read); signed capability-gated.
+  "POST /board-publication/acks",
+  "POST /board-publication/broker/get",
+  // Task 778bb8e5: Board publication capability & point decision (services:read; POST for V-32 BREACH safety, signed token answers).
+  "POST /board-publication/contract",
+  "POST /board-publication/decisions/:kind/:id",
+  // Task 778bb8e5: administrator login-session-only + step-up rollback (a held caller is a bearer, refused there).
+  "POST /board-publication/deployments/:deploymentId/rollback",
+  "POST /board-publication/reconcile",
   "POST /connector-holds/:id/release",
   "POST /connector-holds/batch-clear",
   "POST /connector-holds/batch-set",
@@ -196,6 +226,7 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   "PUT /phases/:id/default-role-profiles/:role",
   "PUT /phases/:id/default-shepherd",
   "PUT /phases/:id/default-verifier",
+  "PUT /phases/:id/default-worker",
   "PUT /plugin-admin/:name/policy",
   "PUT /plugin-admin/:name/settings",
   "PUT /plugin-host/:name/choice",
@@ -207,6 +238,7 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   "PUT /projects/:id/default-role-profiles/:role",
   "PUT /projects/:id/default-shepherd",
   "PUT /projects/:id/default-verifier",
+  "PUT /projects/:id/default-worker",
   "PUT /services/:id/automation-mark",
   // Runner identity A-7 (subtask 2087613): scope `authenticated`; the route refuses every bearer (X16).
   "PUT /services/:id/invoker-disclosure",

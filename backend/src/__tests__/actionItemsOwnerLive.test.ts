@@ -441,6 +441,9 @@ describe('(1) the person\'s own Connector and the Agent under it', () => {
       decision: kind('decision'), verify: kind('verify'), stuck: kind('stuck'), skill: kind('skill'),
       // Card e8abb985 OL-3: the Action Center's fifth kind, counted like the others.
       adjust: kind('adjust'),
+      // Card 125fbef7 F6 Alerts: credential_expiry and connector_stale kinds.
+      credential_expiry: kind('credential_expiry'),
+      connector_stale: kind('connector_stale'),
       total: answer.json.items.length, unseen: answer.json.items.filter((item: any) => !item.seen).length,
     });
   });
@@ -587,7 +590,8 @@ describe('(3) a title only where the caller can read the object', () => {
       expect([item.readable, item.reasons, item.object.type, item.object.id]).toEqual([true, ['hold'], 'approval', H_X]);
       expect(`${who.label} opens the hold: ${(await call(who, 'GET', `/connector-holds/${H_X}`)).status}`)
         .toBe(`${who.label} opens the hold: 200`);
-      expect((await call(who, 'GET', `/approvals/${H_X}`)).status).not.toBe(200);
+      const missingApproval = await call(who, 'GET', `/approvals/${H_X}`);
+      expect([missingApproval.status, missingApproval.json?.code]).toEqual([404, 'APPROVAL_NOT_FOUND']);
     }
     // Another person's session neither lists it nor opens it.
     expect(byKey((await owner(Q)).json.items, key)).toBeUndefined();
@@ -606,7 +610,12 @@ describe('(3) a title only where the caller can read the object', () => {
       const item = need((await owner(who)).json.items, `skill:${SKILL_VERSION}`);
       expect(concealedShape(item)).toEqual(CONCEALED);
       expect([item.object.type, item.object.id]).toEqual(['skill', SKILL]);
-      expect((await call(who, 'GET', `/skills/${SKILL}`)).status).not.toBe(200);
+      const skillPoint = await call(who, 'GET', `/skills/${SKILL}`);
+      if (who === P_SKILLS_READ) {
+        expect([skillPoint.status, skillPoint.json?.code]).toEqual([404, 'SKILL_NOT_FOUND']);
+      } else {
+        expect([skillPoint.status, skillPoint.json?.code, skillPoint.json?.details?.requiredScopes]).toEqual([403, 'FORBIDDEN', ['skills:read']]);
+      }
     }
     const reads = need((await owner(P_SKILLS)).json.items, `skill:${SKILL_VERSION}`);
     expect((await call(P_SKILLS, 'GET', `/skills/${SKILL}`)).status).toBe(200);
@@ -620,7 +629,8 @@ describe('(3) a title only where the caller can read the object', () => {
     expect(withProjects.readable).toBe(true);
     expect(withProjects.project).toEqual({ id: PROJECT_PV, name: PROJECT_NAME });
     expect((await call(P_PROJECTS, 'GET', `/projects/${PROJECT_PV}`)).status).toBe(200);
-    expect((await call(P_CONN, 'GET', `/projects/${PROJECT_PV}`)).status).not.toBe(200);
+    const projectDenied = await call(P_CONN, 'GET', `/projects/${PROJECT_PV}`);
+    expect([projectDenied.status, projectDenied.json?.code, projectDenied.json?.details?.requiredScopes]).toEqual([403, 'FORBIDDEN', ['projects:read']]);
   });
 
   it('never widens: for every caller, an item is readable exactly when its object reads at its own point route', async () => {

@@ -753,7 +753,7 @@ function defaultLabelForPath(path: BlueprintPath): string {
     maxRetries: 'Max retries',
     shepherd: 'Shepherd',
     verifier: 'Verifier',
-    intendedAssignee: 'Assignee',
+    intendedAssignee: 'Worker',
     decider: 'Decider',
     decisionPrompt: 'Decision prompt',
     label: 'Label',

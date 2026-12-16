@@ -4,7 +4,7 @@ import { isShepherdRouteAct, isVerifierRouteAct, type RouteAct } from '../utils/
 import { accessProfileService, renderAuthoritySeam, type SelectorForm } from './AccessProfileService';
 import { grantService } from './GrantService';
 import type { GrantResourceType, GrantVerb } from './GrantService';
-import { GROUP_OWNABLE_TYPES, groupOwnerCondition, groupOwnerCteGroupIdsSql, groupOwnerTierFor } from '../utils/groupOwnerCondition';
+import { GROUP_OWNABLE_TYPES, groupOwnerCondition, groupOwnerCteGroupIdsSql, groupOwnerTierFor, intendedAssigneeGroupMemberCondition } from '../utils/groupOwnerCondition';
 import type { AssumedGroupMembership } from '../utils/liveStewardCondition';
 import type { SimulationAssumption } from '../utils/simulationAssumption';
 import { activeHumanPrincipalSql, activeObjectRoleCondition, activeObjectRoleObjectIdsSql, activeObjectRoleTargetsCondition, allowedRolesForAction, inheritedRolesForAction, isObjectAccessType, isObjectRoleSharingEnabled } from '../utils/objectRoleCondition';
@@ -1093,6 +1093,7 @@ export class AuthorizationService {
       if (!shepherdOnlyTaskAct) {
         if ((action === 'read' || action === 'claim') && !chain && resource.intendedAssignee && resource.owner) {
           addArm('intended-assignee', `(${resource.intendedAssignee} = ${principalParam()!} AND ${resource.owner} IS NULL)`);
+          addArm('intended-assignee', `(${resource.owner} IS NULL AND ${intendedAssigneeGroupMemberCondition(resource.intendedAssignee, principalParam()!)})`);
         }
       }
       if (action === 'read' || action === 'shepherd' || action === 'release') {
@@ -1209,13 +1210,14 @@ export class AuthorizationService {
       // serves, so it scanned every Task once per guarded Report. Same three
       // links, same existential meaning: a NULL source Task, an empty array or
       // a missing Task joins nothing.
-      const taskLinkFrom = `(SELECT ${rptAlias}.source_task_id AS task_id UNION ALL SELECT rpt_ti.task_id FROM unnest(COALESCE(${rptAlias}.task_ids, ARRAY[]::uuid[])) AS rpt_ti(task_id) UNION ALL SELECT rpt_tr.task_id FROM task_references rpt_tr WHERE rpt_tr.kind = 'report' AND rpt_tr.target_id = ${resource.id} AND rpt_tr.unlinked_at IS NULL) rpt_link JOIN tasks rpt_t ON rpt_t.id = rpt_link.task_id`;
+      const taskLinkFrom = `(SELECT ${rptAlias}.source_task_id AS task_id WHERE ${rptAlias}.source_task_id IS NOT NULL UNION SELECT rpt_ti.task_id FROM unnest(COALESCE(${rptAlias}.task_ids, ARRAY[]::uuid[])) AS rpt_ti(task_id) UNION SELECT rpt_tr.task_id FROM task_references rpt_tr WHERE rpt_tr.kind = 'report' AND rpt_tr.target_id = ${resource.id} AND rpt_tr.unlinked_at IS NULL) rpt_link`;
+      const taskRestrictedJoin = `FROM tasks rpt_t LEFT JOIN phases rpt_t_ph ON rpt_t_ph.id = rpt_t.phase_id LEFT JOIN projects rpt_t_p ON rpt_t_p.id = rpt_t.project_id WHERE rpt_t.id = rpt_link.task_id AND (rpt_t.restricted_access OR COALESCE(rpt_t_ph.restricted_access, FALSE))`;
       if (taskReadDecision.sql === 'FALSE') {
-        return ` AND NOT EXISTS (SELECT 1 FROM ${taskLinkFrom} LEFT JOIN phases rpt_t_ph ON rpt_t_ph.id = rpt_t.phase_id LEFT JOIN projects rpt_t_p ON rpt_t_p.id = rpt_t.project_id WHERE (rpt_t.restricted_access OR COALESCE(rpt_t_ph.restricted_access, FALSE)))`;
+        return ` AND NOT EXISTS (SELECT 1 FROM ${taskLinkFrom} WHERE EXISTS (SELECT 1 ${taskRestrictedJoin}))`;
       }
       if (taskReadDecision.sql !== 'TRUE') {
         params.push(...taskReadDecision.params);
-        return ` AND NOT EXISTS (SELECT 1 FROM ${taskLinkFrom} LEFT JOIN phases rpt_t_ph ON rpt_t_ph.id = rpt_t.phase_id LEFT JOIN projects rpt_t_p ON rpt_t_p.id = rpt_t.project_id WHERE (rpt_t.restricted_access OR COALESCE(rpt_t_ph.restricted_access, FALSE)) AND NOT COALESCE((${taskReadDecision.sql}), FALSE))`;
+        return ` AND NOT EXISTS (SELECT 1 FROM ${taskLinkFrom} WHERE EXISTS (SELECT 1 ${taskRestrictedJoin} AND NOT COALESCE((${taskReadDecision.sql}), FALSE)))`;
       }
       return '';
     };
@@ -1369,7 +1371,16 @@ export class AuthorizationService {
             ...(assumeGrant ? { assumeGrant } : {}),
           })
           : grantService.activeGrantCondition(paramOffset + params.length, { excludeVehicleRole: true });
-        const grantSql = renderAuthoritySeam(seam.sql, resource.id, resource.project);
+        const renderedGrantSql = renderAuthoritySeam(seam.sql, resource.id, resource.project);
+        // [2086752] Separating exact `g.resource_id = <col>` from typed wildcard
+        // `g.resource_id IS NULL` into `(EXISTS exact OR EXISTS wildcard)` inside the
+        // predicate lets PostgreSQL evaluate exact probes via `ix_grants_resource` and
+        // fold the wildcard check into a 1-time InitPlan, avoiding 5000x full-type scans
+        // while keeping `GrantService.activeGrantCondition`'s single `EXISTS` shape intact.
+        const combinedResourceClause = `AND (g.resource_id = ${resource.id} OR (g.resource_id IS NULL AND g.resource_type <> 'surface')) `;
+        const grantSql = renderedGrantSql.includes(combinedResourceClause)
+          ? `(${renderedGrantSql.replace(combinedResourceClause, `AND g.resource_id = ${resource.id} `)} OR ${renderedGrantSql.replace(combinedResourceClause, `AND (g.resource_id IS NULL AND g.resource_type <> 'surface') `)})`
+          : renderedGrantSql;
         parts.push(grantSql); coreBasis.set(grantSql, 'grant');
         params.push(...seam.bind(principalId, resource.type, verb));
         const profileSeam = assumed

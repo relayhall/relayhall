@@ -1,13 +1,15 @@
 import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
-import { CheckCheck, Loader2, RefreshCw } from 'lucide-react';
+import { Link, useLocation } from 'react-router-dom';
+import { CheckCheck, Layers, Loader2, RefreshCw } from 'lucide-react';
+import { ActionQueueReconciliationPanel } from './ActionQueueReconciliationPanel';
+import { ConnectorHealthNotice } from '../connections/ConnectorHealthNotice';
 import { Button } from '../Button';
 import { usePolledResource } from '../../utils/polledResource';
 import { formatDateTime } from '../../utils/dateFormat';
 import { ActionIcon } from './NotificationIcon';
 import {
   ACTION_GROUPS, actionHref, actionItems, actionReason, actionSubject, itemsOfKind, markActionsSeen, needYourAction,
-  unseenLabel, waitedFor,
+  unseenLabel, waitedFor, workBucketOf, type WorkTriageBucket,
   type ActionItem,
 } from './notifications';
 import './ActionList.css';
@@ -71,9 +73,13 @@ export const ActionRow: React.FC<{
  * so all three show the same items at the same moment.
  */
 export const ActionList: React.FC = () => {
+  const location = useLocation();
+  const initialReconcileOpen = new URLSearchParams(location.search).get('reconcile') === '1';
+  const [reconcileOpen, setReconcileOpen] = useState(initialReconcileOpen);
   const actions = usePolledResource(actionItems);
   const [marking, setMarking] = useState(false);
   const [markFailed, setMarkFailed] = useState(false);
+  const [bucketFilter, setBucketFilter] = useState<'all' | WorkTriageBucket>('all');
   const mark = async (request: { keys: string[] } | { all: true }) => {
     setMarking(true);
     setMarkFailed(false);
@@ -111,13 +117,37 @@ export const ActionList: React.FC = () => {
             Mark all seen
           </Button>
         )}
+        <Button
+          variant="secondary"
+          size="compact"
+          icon={<Layers size={16} />}
+          onClick={() => setReconcileOpen((prev) => !prev)}
+        >
+          {reconcileOpen ? 'Hide reconciliation' : 'Reconcile backlog & rollout'}
+        </Button>
       </div>
+      {reconcileOpen && <ActionQueueReconciliationPanel />}
+      <ConnectorHealthNotice variant="action-center" />
       <p className="action-list-note" role="status" aria-live="polite">
         {actions.status === 'ready'
           ? `${needYourAction(actions.value)}${unseenLabel(actions.value) ? `, ${unseenLabel(actions.value)}` : ''}. `
           : ''}
         An item leaves this list when it is resolved. Marking it seen keeps it here and takes it off the bell.
       </p>
+      {actions.status === 'ready' && actions.value.items.length > 0 && (() => {
+        const allItems = actions.value.items;
+        const pendingCount = allItems.filter(i => workBucketOf(i) === 'agent_pending').length;
+        const workingCount = allItems.filter(i => workBucketOf(i) === 'agent_working').length;
+        const humanCount = allItems.filter(i => workBucketOf(i) === 'human_required').length;
+        return (
+          <div className="action-list-buckets" role="group" aria-label="Owner triage buckets" data-testid="action-list-buckets">
+            <Button variant={bucketFilter === 'all' ? 'primary' : 'secondary'} size="compact" onClick={() => setBucketFilter('all')}>All open ({allItems.length})</Button>
+            <Button variant={bucketFilter === 'agent_pending' ? 'primary' : 'secondary'} size="compact" onClick={() => setBucketFilter('agent_pending')}>Agent pending ({pendingCount})</Button>
+            <Button variant={bucketFilter === 'agent_working' ? 'primary' : 'secondary'} size="compact" onClick={() => setBucketFilter('agent_working')}>Agent working ({workingCount})</Button>
+            <Button variant={bucketFilter === 'human_required' ? 'primary' : 'secondary'} size="compact" onClick={() => setBucketFilter('human_required')}>Human required ({humanCount})</Button>
+          </div>
+        );
+      })()}
       {markFailed && (
         <p className="notifications-page-failed" role="alert">Couldn&rsquo;t mark it seen. Try again.</p>
       )}
@@ -138,7 +168,7 @@ export const ActionList: React.FC = () => {
         </p>
       )}
       {actions.status === 'ready' && ACTION_GROUPS.map(({ kind, heading }) => {
-        const items = itemsOfKind(actions.value, kind);
+        const items = itemsOfKind(actions.value, kind).filter(i => bucketFilter === 'all' || workBucketOf(i) === bucketFilter);
         if (items.length === 0) return null;
         const capped = actions.value.capped[kind];
         const headingId = `notifications-actions-${kind}`;

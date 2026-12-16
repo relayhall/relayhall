@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { ClipboardPaste, Plus, Trash2 } from 'lucide-react';
+import { ClipboardPaste, Plus, Search, Trash2, X } from 'lucide-react';
 import { Button } from '../Button';
 import { Select } from '../ui/Select';
 import {
@@ -52,9 +52,34 @@ export const CeilingRulesField: React.FC<CeilingRulesFieldProps> = ({
   const [pasteText, setPasteText] = useState('');
   const [pasteProblems, setPasteProblems] = useState<string[] | null>(null);
   const [filledNote, setFilledNote] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
 
   const usedTypes = new Set(rows.map((row) => row.resourceType));
-  const unusedType = CEILING_RESOURCE_TYPES.find((type) => !usedTypes.has(type));
+  const trimmedSearch = searchQuery.trim().toLowerCase();
+  const searchTokens = trimmedSearch ? trimmedSearch.split(/\s+/).filter(Boolean) : [];
+  const matchingUnusedTypes = searchTokens.length > 0
+    ? CEILING_RESOURCE_TYPES.filter(
+        (type) => !usedTypes.has(type) && searchTokens.some((tok) => type.toLowerCase().includes(tok)),
+      )
+    : [];
+  const matchingVerbs = searchTokens.length > 0
+    ? CEILING_VERBS.filter((verb) => searchTokens.some((tok) => verb.toLowerCase().includes(tok)))
+    : [];
+  const unusedType = matchingUnusedTypes[0] ?? CEILING_RESOURCE_TYPES.find((type) => !usedTypes.has(type));
+  const visibleEntries = rows
+    .map((row, index) => ({ row, index }))
+    .filter(({ row }) => {
+      if (searchTokens.length === 0) return true;
+      const formMeaning = (CEILING_FORM_MEANINGS[row.selectorForm as keyof typeof CEILING_FORM_MEANINGS] ?? '').toLowerCase();
+      const haystack = [
+        row.resourceType,
+        row.selectorForm,
+        row.selectorIds,
+        formMeaning,
+        ...row.verbs,
+      ].join(' ').toLowerCase();
+      return searchTokens.every((tok) => haystack.includes(tok));
+    });
 
   const update = (index: number, patch: Partial<CeilingRuleRow>) => {
     setFilledNote(null);
@@ -80,10 +105,15 @@ export const CeilingRulesField: React.FC<CeilingRulesFieldProps> = ({
     update(index, { verbs: verbs.includes(verb) ? verbs.filter((v) => v !== verb) : [...verbs, verb] });
   };
 
+  const addRowFor = (resourceType: string, initialVerbs?: string[]) => {
+    setFilledNote(null);
+    const verbs = initialVerbs && initialVerbs.length > 0 ? initialVerbs : ['read'];
+    onRowsChange([...rows, { key: nextKey(), resourceType, selectorForm: 'exact', selectorIds: '', verbs }]);
+  };
+
   const addRow = () => {
     if (!unusedType) return;
-    setFilledNote(null);
-    onRowsChange([...rows, { key: nextKey(), resourceType: unusedType, selectorForm: 'exact', selectorIds: '', verbs: ['read'] }]);
+    addRowFor(unusedType, matchingVerbs.length > 0 ? [...matchingVerbs] : undefined);
   };
 
   const removeRow = (index: number) => {
@@ -105,6 +135,7 @@ export const CeilingRulesField: React.FC<CeilingRulesFieldProps> = ({
   };
 
   const hintId = `${idPrefix}-hint`;
+  const searchId = `${idPrefix}-search`;
   const problemsId = `${idPrefix}-problems`;
   const pasteId = `${idPrefix}-paste`;
   const pasteProblemsId = `${idPrefix}-paste-problems`;
@@ -125,7 +156,63 @@ export const CeilingRulesField: React.FC<CeilingRulesFieldProps> = ({
             : 'Add a rule, or paste the rules as JSON. Leave this empty to choose a published profile instead.'}
       </p>
 
-      {rows.map((row, index) => {
+      <div className="axm-rules-search form-group">
+        <label htmlFor={searchId}>Search permissions</label>
+        <div className="axm-rules-search-row">
+          <div className="axm-rules-search-input-wrap">
+            <Search size={16} className="axm-rules-search-icon" aria-hidden="true" />
+            <input
+              id={searchId}
+              className="form-input axm-rules-search-input"
+              type="search"
+              placeholder="Search resource types, verbs, or selectors (e.g. task, service, invoke)…"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+            />
+          </div>
+          {searchQuery && (
+            <Button
+              variant="secondary"
+              size="compact"
+              icon={<X size={16} />}
+              ariaLabel="Clear permissions search"
+              onClick={() => setSearchQuery('')}
+            >
+              Clear
+            </Button>
+          )}
+        </div>
+        {trimmedSearch && (
+          <div className="axm-rules-search-meta" role="status">
+            <span className="axm-muted">
+              {rows.length > 0
+                ? `Showing ${visibleEntries.length} of ${rows.length} ${rows.length === 1 ? 'rule' : 'rules'}`
+                : `${matchingUnusedTypes.length} resource ${matchingUnusedTypes.length === 1 ? 'type' : 'types'}, ${matchingVerbs.length} ${matchingVerbs.length === 1 ? 'verb' : 'verbs'} match`}
+            </span>
+            {matchingUnusedTypes.length > 0 && (
+              <div className="axm-rules-matches">
+                {matchingUnusedTypes.map((type) => (
+                  <Button
+                    key={type}
+                    variant="secondary"
+                    size="compact"
+                    icon={<Plus size={16} />}
+                    onClick={() => addRowFor(type, matchingVerbs.length > 0 ? [...matchingVerbs] : undefined)}
+                  >
+                    {`Add ${type}`}
+                  </Button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {rows.length > 0 && visibleEntries.length === 0 && (
+        <p className="axm-muted">No ceiling rules match “{searchQuery.trim()}”.</p>
+      )}
+
+      {visibleEntries.map(({ row, index }) => {
         const n = index + 1;
         const base = `${idPrefix}-${row.key}`;
         const idsLabel = row.selectorForm === 'all-in-project' ? 'Project ids' : 'Ids';

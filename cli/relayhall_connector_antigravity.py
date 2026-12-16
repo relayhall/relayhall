@@ -42,9 +42,12 @@ import datetime
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import time
 import urllib.error
 import urllib.request
@@ -1005,3 +1008,501 @@ class AntigravityCollector(C.Collector):
             event.update(sent=False, failureCode=code_of(failure))
             if getattr(failure, "boardCode", None):
                 event["boardCode"] = failure.boardCode
+
+
+# ── unattended Antigravity CLI (`agy`) runner & isolation ─────────────────────
+
+AGY_BINARY_NAME = "agy"
+RUN_AGY_HOME_DIR = "agy-home"
+AGY_AUTH_FILENAME = "auth.json"
+AGY_MODES = ("accept-edits", "auto", "plan")
+AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:none|minimal|low|medium|high|xhigh|max)$", re.IGNORECASE)
+AGY_MCP_TOOL_PREFIX_RE = re.compile(r"^mcp__([A-Za-z0-9._-]{1,64})__")
+
+
+class AntigravityTrustError(Exception):
+    """Fail-closed binary or configuration integrity refusal for Antigravity runs."""
+
+    def __init__(self, code="UNTRUSTED_BINARY"):
+        super().__init__(code)
+        self.code = code
+
+
+def resolve_agy_binary(binary_override=None, environ=None):
+    """Resolve the documented `agy` CLI executable from policy override, PATH, or default install location."""
+    env = os.environ if environ is None else environ
+    if binary_override:
+        cand = Path(str(binary_override))
+        if not cand.is_absolute():
+            raise AntigravityTrustError("UNTRUSTED_BINARY")
+        return cand
+    found = shutil.which(AGY_BINARY_NAME, path=env.get("PATH"))
+    if found:
+        return Path(found)
+    local_app = str(env.get("LOCALAPPDATA") or "").strip()
+    if not local_app and os.name == "nt":
+        win_profile = str(env.get("USERPROFILE") or "").strip()
+        if win_profile:
+            local_app = str(Path(win_profile) / "AppData" / "Local")
+    if local_app:
+        local_root = Path(local_app)
+        win_candidates = [
+            local_root / "agy" / "bin" / "agy.exe",
+            local_root / "agy" / "bin" / "agy.cmd",
+            local_root / "Programs" / "Antigravity" / "bin" / "agy.cmd",
+            local_root / "Programs" / "Antigravity" / "bin" / "agy.exe",
+            local_root / "Microsoft" / "WinGet" / "Links" / "agy.exe",
+            local_root / "Microsoft" / "WinGet" / "Links" / "agy.cmd",
+        ]
+        winget_pkgs = local_root / "Microsoft" / "WinGet" / "Packages"
+        if winget_pkgs.is_dir():
+            for pkg_dir in sorted(winget_pkgs.glob("Google.AntigravityCLI_*"), reverse=True):
+                if pkg_dir.is_dir():
+                    win_candidates.extend((
+                        pkg_dir / "agy.exe",
+                        pkg_dir / "agy.cmd",
+                        pkg_dir / "bin" / "agy.exe",
+                        pkg_dir / "bin" / "agy.cmd",
+                    ))
+        for win_cand in win_candidates:
+            if win_cand.is_file():
+                return win_cand
+    appdata = str(env.get("APPDATA") or "").strip()
+    if appdata:
+        npm_cand = Path(appdata) / "npm" / "agy.cmd"
+        if npm_cand.is_file():
+            return npm_cand
+    home_raw = str(env.get("HOME") or env.get("USERPROFILE") or "").strip()
+    if home_raw:
+        for posix_cand in (
+            Path(home_raw) / ".local" / "bin" / AGY_BINARY_NAME,
+            Path(home_raw) / ".antigravity" / "bin" / AGY_BINARY_NAME,
+        ):
+            if posix_cand.is_file():
+                return posix_cand
+    raise AntigravityTrustError("UNTRUSTED_BINARY")
+
+
+def _hash_regular_executable(path):
+    try:
+        resolved = Path(path).resolve(strict=True)
+        st = resolved.stat()
+    except OSError:
+        raise AntigravityTrustError("UNTRUSTED_BINARY") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise AntigravityTrustError("UNTRUSTED_BINARY")
+    if os.name != "nt" and (st.st_mode & stat.S_IWOTH):
+        raise AntigravityTrustError("UNTRUSTED_BINARY")
+    if not os.access(str(resolved), os.X_OK):
+        raise AntigravityTrustError("UNTRUSTED_BINARY")
+    digest = hashlib.sha256()
+    try:
+        with resolved.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        raise AntigravityTrustError("UNTRUSTED_BINARY") from None
+    return resolved, digest.hexdigest(), st.st_size
+
+
+def verify_agy_binary(binary_path):
+    """Verify binary custody & SHA-256 digest before starting an Antigravity run."""
+    resolved, sha256_hex, size_bytes = _hash_regular_executable(binary_path)
+    return {
+        "product": PRODUCT,
+        "publisher": "google",
+        "version": "agy-cli",
+        "runBinary": str(resolved),
+        "sha256": sha256_hex,
+        "size": size_bytes,
+    }
+
+
+def recheck_agy_binary(verified):
+    """Re-verify the exact file `(sha256, size)` matches what `verify_agy_binary` recorded."""
+    if not isinstance(verified, dict) or not verified.get("runBinary"):
+        raise AntigravityTrustError("UNTRUSTED_BINARY")
+    _resolved, sha256_hex, size_bytes = _hash_regular_executable(verified["runBinary"])
+    if sha256_hex != verified.get("sha256") or size_bytes != verified.get("size"):
+        raise AntigravityTrustError("UNTRUSTED_BINARY")
+    return True
+
+
+def workspace_mcp_isolated(workdir):
+    """True when `<workdir>/.agents/mcp_config.json` introduces no ambient MCP servers."""
+    if workdir is None:
+        return True
+    ws_mcp = Path(workdir) / ".agents" / "mcp_config.json"
+    if ws_mcp.is_symlink():
+        return False
+    if not ws_mcp.exists():
+        return True
+    if not ws_mcp.is_file():
+        return False
+    try:
+        parsed = json.loads(ws_mcp.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    servers = parsed.get("mcpServers")
+    if servers is None:
+        return True
+    return isinstance(servers, dict) and len(servers) == 0
+
+
+def agy_isolates(binary, env, runner, workdir=None):
+    """Verify `agy --help` supports headless `-p/--print`, `--output-format`, and `--settings`,
+    and that `<workdir>/.agents/mcp_config.json` does not inject ambient MCP servers."""
+    if not workspace_mcp_isolated(workdir):
+        return False
+    try:
+        try:
+            code, data = runner([str(binary), "--help"], env, 30, "AGY_HELP", merge_stderr=True)
+        except TypeError:
+            code, data = runner([str(binary), "--help"], env, 30, "AGY_HELP")
+    except Exception:
+        return False
+    if code != 0:
+        return False
+    has_print = (b"-p" in data) or (b"--print" in data) or (b"--prompt" in data)
+    has_format = b"--output-format" in data
+    has_settings = b"--settings" in data
+    return has_print and has_format and has_settings
+
+
+def agy_run_env(base_env, run_folder):
+    """Build per-run isolated environment pointing HOME/USERPROFILE to `<run_folder>/agy-home`."""
+    env = dict(base_env)
+    agy_home = str(Path(run_folder) / RUN_AGY_HOME_DIR)
+    env["HOME"] = agy_home
+    env["USERPROFILE"] = agy_home
+    env["NO_COLOR"] = "1"
+    return env
+
+
+def stage_agy_auth_copy(run_folder, auth_file):
+    """Copy `auth_file` into `<run_folder>/agy-home/.gemini/auth.json` with 0700/0600 modes before spawn."""
+    src = Path(str(auth_file))
+    if not src.is_file() or src.is_symlink():
+        raise AntigravityTrustError("ANTIGRAVITY_CONFIG_UNREADABLE")
+    raw = src.read_bytes()
+    gemini_dir = Path(run_folder) / RUN_AGY_HOME_DIR / ".gemini"
+    gemini_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(gemini_dir, 0o700)
+    dst = gemini_dir / AGY_AUTH_FILENAME
+    descriptor = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(raw)
+    return dst
+
+
+def _agy_model_supports_effort(model):
+    """True when `agy --model <model>` accepts `--effort` (false for orchestrator and tier-suffixed models)."""
+    clean = str(model or "").strip().lower()
+    if not clean:
+        return True
+    if clean.startswith("gemini-pro-orchestrator"):
+        return False
+    if AGY_EFFORT_SUFFIX_RE.search(clean):
+        return False
+    return True
+
+
+def build_agy_run_invocation(
+    binary,
+    folder,
+    workdir,
+    task_id,
+    kind,
+    prompt,
+    proxy_command,
+    *,
+    model=None,
+    effort=None,
+    agy_policy=None,
+):
+    """Assemble `(argv, files)` for one isolated bounded `agy -p` subprocess."""
+    cfg = agy_policy if isinstance(agy_policy, dict) else {}
+    auth_file = cfg.get("authFile")
+    if auth_file and not Path(str(auth_file)).is_file():
+        raise AntigravityTrustError("ANTIGRAVITY_CONFIG_UNREADABLE")
+
+    agy_home = Path(folder) / RUN_AGY_HOME_DIR
+    mcp_cfg_path = agy_home / ".gemini" / "config" / "mcp_config.json"
+    home_settings_path = agy_home / ".gemini" / "antigravity-cli" / "settings.json"
+    run_settings_path = Path(folder) / "settings.json"
+
+    mcp_payload = {
+        "mcpServers": {
+            "relayhall": {
+                "command": str(proxy_command[0]),
+                "args": [str(a) for a in proxy_command[1:]],
+                "env": {},
+            }
+        }
+    }
+    is_implement = kind == "implement"
+    skip_perms = bool(cfg.get("skipPermissions", True)) if is_implement else False
+    effective_mode = str(cfg.get("mode") or "accept-edits") if is_implement else "plan"
+    if effective_mode not in AGY_MODES:
+        effective_mode = "accept-edits" if is_implement else "plan"
+
+    if is_implement:
+        allow_rules = ["mcp(relayhall/*)"]
+        tool_perm = "always-proceed" if skip_perms else "request-review"
+    elif kind == "verify":
+        allow_rules = ["mcp(relayhall/*)", "read_file(*)"]
+        tool_perm = "request-review"
+    else:
+        allow_rules = ["mcp(relayhall/*)"]
+        tool_perm = "request-review"
+
+    settings_payload = {
+        "agentMode": effective_mode,
+        "toolPermission": tool_perm,
+        "disableSlashCommands": True,
+        "notifications": False,
+        "historySize": 0,
+        "showTips": False,
+        "showFeedbackSurvey": False,
+        "permissions": {"allow": allow_rules},
+    }
+    if cfg.get("modelProvider") == "gemini":
+        settings_payload["modelProvider"] = "gemini"
+
+    mcp_text = json.dumps(mcp_payload, indent=1)
+    settings_text = json.dumps(settings_payload, indent=1)
+
+    argv = [
+        str(binary),
+        "-p", prompt,
+        "--output-format", "stream-json",
+        "--settings", str(run_settings_path),
+        "--disable-slash-commands",
+        "--mode", effective_mode,
+    ]
+    if is_implement and skip_perms:
+        argv.append("--dangerously-skip-permissions")
+    clean_model = model if isinstance(model, str) and MODEL_NAME_RE.fullmatch(model) else None
+    if clean_model:
+        argv += ["--model", clean_model]
+    clean_effort = effort if isinstance(effort, str) and effort in AGY_EFFORTS else None
+    if clean_effort and _agy_model_supports_effort(clean_model):
+        argv += ["--effort", clean_effort]
+
+    return argv, {
+        mcp_cfg_path: mcp_text,
+        home_settings_path: settings_text,
+        run_settings_path: settings_text,
+    }
+
+
+def _record_mcp_server(summary, name):
+    clean = str(name or "").strip()[:64]
+    if clean:
+        summary["mcpServers"] = sorted(set(summary.get("mcpServers") or []) | {clean})
+
+
+def summarise_agy_stream(line, summary):
+    """Fold one NDJSON stdout line from `agy --output-format stream-json` into Ring's summary."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        summary["unparsed"] = summary.get("unparsed", 0) + 1
+        return
+    if not isinstance(event, dict):
+        return
+
+    ev_kind = str(event.get("event") or event.get("type") or "")[:40]
+    counts = summary.setdefault("events", {})
+    counts[ev_kind] = counts.get(ev_kind, 0) + 1
+
+    if ev_kind == "init":
+        init_obj = event.get("init") if isinstance(event.get("init"), dict) else event
+        if summary.get("model") is None:
+            cand_model = init_obj.get("model")
+            if isinstance(cand_model, str) and MODEL_NAME_RE.fullmatch(cand_model):
+                summary["model"] = cand_model
+        servers = init_obj.get("mcp_servers")
+        if servers is None:
+            servers = init_obj.get("mcpServers")
+        if isinstance(servers, list):
+            for item in servers:
+                if isinstance(item, dict) and item.get("name"):
+                    _record_mcp_server(summary, item["name"])
+                elif isinstance(item, str) and item:
+                    _record_mcp_server(summary, item)
+        tools = init_obj.get("tools")
+        if isinstance(tools, list):
+            for tool in tools:
+                if isinstance(tool, str):
+                    m = AGY_MCP_TOOL_PREFIX_RE.match(tool)
+                    if m:
+                        _record_mcp_server(summary, m.group(1))
+    elif ev_kind == "step_update":
+        step = event.get("step_update") if isinstance(event.get("step_update"), dict) else event
+        tinfo = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+        tname = step.get("tool_name") or tinfo.get("name")
+        if tname == "call_mcp_tool":
+            params = tinfo.get("parameters")
+            if isinstance(params, dict):
+                srv = json_unquote_scalar(params.get("ServerName"))
+                if srv:
+                    _record_mcp_server(summary, srv)
+        elif isinstance(tname, str):
+            m = AGY_MCP_TOOL_PREFIX_RE.match(tname)
+            if m:
+                _record_mcp_server(summary, m.group(1))
+    elif ev_kind == "result" or ("status" in event and "usage" in event):
+        res = event.get("result") if isinstance(event.get("result"), dict) else event
+        status = str(res.get("status") or "").upper()
+        if status:
+            summary["isError"] = status != "SUCCESS"
+        text = res.get("response") if res.get("response") is not None else res.get("error")
+        if isinstance(text, str):
+            summary["resultText"] = text[:2000]
+        if summary.get("model") is None and isinstance(res.get("model"), str) and MODEL_NAME_RE.fullmatch(res["model"]):
+            summary["model"] = res["model"]
+        raw_usage = res.get("usage")
+        if isinstance(raw_usage, dict):
+            summary["usage"] = {
+                "input": _count(raw_usage.get("input_tokens")),
+                "output": _count(raw_usage.get("output_tokens")),
+                "cachedRead": next(
+                    (c for k in ("cache_read_tokens", "cached_read_tokens", "cache_read_input_tokens")
+                     if (c := _count(raw_usage.get(k))) is not None),
+                    None,
+                ),
+                "reasoning": next(
+                    (c for k in ("thinking_tokens", "reasoning_tokens")
+                     if (c := _count(raw_usage.get(k))) is not None),
+                    None,
+                ),
+            }
+
+
+def _parse_models_output(raw_bytes):
+    text = raw_bytes.decode("utf-8", errors="replace").strip() if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes or "").strip()
+    if not text:
+        return []
+    found = []
+    seen = set()
+
+    def add_model(candidate):
+        if not isinstance(candidate, str):
+            return
+        name = candidate.strip()
+        if not name or not MODEL_NAME_RE.fullmatch(name) or name in seen:
+            return
+        seen.add(name)
+        found.append(name)
+
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, list):
+        for entry in parsed:
+            if isinstance(entry, str):
+                add_model(entry)
+            elif isinstance(entry, dict):
+                add_model(entry.get("id") or entry.get("name") or entry.get("model"))
+        return found
+    if isinstance(parsed, dict):
+        items = parsed.get("models") if isinstance(parsed.get("models"), list) else parsed.get("data")
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, str):
+                    add_model(entry)
+                elif isinstance(entry, dict):
+                    add_model(entry.get("id") or entry.get("name") or entry.get("model"))
+            return found
+
+    for line in text.splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith("#"):
+            continue
+        token = clean.lstrip("-* ").split()[0].strip(",:")
+        if token.lower() in ("model", "models", "id", "name", "available", "usage:"):
+            continue
+        add_model(token)
+    return found
+
+
+def discover_agy_models(environ=None, *, binary_override=None, runner=None, include_enum_fallback=False):
+    """Query live models from `agy models --json` (or `agy models`), validated against MODEL_NAME_RE."""
+    env = os.environ if environ is None else environ
+    active_runner = runner
+    if active_runner is None:
+        from relayhall_connector_proc import run_bounded
+        active_runner = run_bounded
+    try:
+        cand = resolve_agy_binary(binary_override, env)
+        verified = verify_agy_binary(cand)
+    except AntigravityTrustError:
+        return []
+    for argv in ([str(verified["runBinary"]), "models", "--json"], [str(verified["runBinary"]), "models"]):
+        try:
+            code, data = active_runner(argv, env, 15, "AGY_MODELS")
+        except Exception:
+            continue
+        if code == 0:
+            models = _parse_models_output(data)
+            if models:
+                return models
+    if include_enum_fallback:
+        return sorted(set(MODEL_ENUM_NAMES.values()))
+    return []
+
+
+def probe_agy_health(environ, home, *, binary_override=None, runner=None, auth_file=None):
+    """Read-only diagnostic probe of Antigravity CLI (`agy`) readiness for `connector doctor`."""
+    env = os.environ if environ is None else environ
+    active_runner = runner
+    if active_runner is None:
+        from relayhall_connector_proc import run_bounded
+        active_runner = run_bounded
+    ag_home = Path(home) / ".gemini" / "antigravity"
+    mcp_cfg = Path(home) / ".gemini" / "config" / "mcp_config.json"
+    summaries_db = ag_home / "conversation_summaries.db"
+    auth_cand = Path(str(auth_file)) if auth_file else (Path(home) / ".gemini" / AGY_AUTH_FILENAME)
+    auth_exists = bool(auth_cand.is_file() and not auth_cand.is_symlink())
+    mcp_valid = False
+    if mcp_cfg.is_file() and not mcp_cfg.is_symlink():
+        try:
+            parsed_cfg = json.loads(mcp_cfg.read_text(encoding="utf-8-sig"))
+            mcp_valid = isinstance(parsed_cfg, dict) and isinstance(parsed_cfg.get("mcpServers"), dict)
+        except (OSError, ValueError):
+            mcp_valid = False
+    local_app = str(env.get("LOCALAPPDATA") or "").strip()
+    desktop_installed = bool(
+        local_app and (Path(local_app) / "Programs" / "Antigravity" / "Antigravity.exe").is_file()
+    )
+    bin_path = None
+    trusted = False
+    sha256_hex = None
+    isolates = False
+    try:
+        cand = resolve_agy_binary(binary_override, env)
+        verified = verify_agy_binary(cand)
+        bin_path = verified["runBinary"]
+        sha256_hex = verified["sha256"]
+        trusted = True
+        isolates = bool(agy_isolates(cand, env, active_runner))
+    except AntigravityTrustError:
+        pass
+    return {
+        "binaryPath": bin_path,
+        "binaryTrusted": trusted,
+        "binarySha256": sha256_hex,
+        "isolatesCliFlags": isolates,
+        "antigravityHome": str(ag_home),
+        "authFile": str(auth_cand),
+        "authExists": auth_exists,
+        "mcpConfigExists": mcp_cfg.is_file(),
+        "mcpConfigValid": mcp_valid,
+        "summariesDbExists": summaries_db.is_file(),
+        "desktopInstalled": desktop_installed,
+    }

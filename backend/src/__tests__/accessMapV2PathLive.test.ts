@@ -516,4 +516,198 @@ describe('AM2-6 Path between two elements (Live PG16)', () => {
       ),
     ).rejects.toThrow(/ACCESS_MAP_NODE_NOT_FOUND|Node not found/);
   });
+
+  it('W13A high-degree principal: traces access path fast (< 2s) without fanning out across 150+ owned reports and tasks', async () => {
+    const highAccId = makeId();
+    const highGroupId = makeId();
+    const targetProjId = makeId();
+    const targetPhaseId = makeId();
+    const targetTaskId = makeId();
+    const unrelatedProjId = makeId();
+    const ownedTaskIds: string[] = [];
+    const ownedReportIds: string[] = [];
+
+    await mintHuman(highAccId, `${PREFIX}high_degree`, 'user');
+    await pool.query(
+      `INSERT INTO principals (id, kind, handle, display_name, status, legacy_identity)
+       VALUES ($1, 'group', $2, $3, 'active', FALSE)`,
+      [highGroupId, `group:${highGroupId}`, `${PREFIX}HighDegGrp`],
+    );
+    await pool.query(
+      `INSERT INTO groups (id, name, description, created_by_principal_id)
+       VALUES ($1, $2, 'W13A high-degree group', $3)`,
+      [highGroupId, `${PREFIX}HighDegGrp`, ids.rootAdmin],
+    );
+    await pool.query(
+      `INSERT INTO group_members (group_id, account_principal_id, source) VALUES ($1, $2, 'local')`,
+      [highGroupId, highAccId],
+    );
+    await pool.query(
+      `INSERT INTO projects (id, name, status, owner_principal_id) VALUES ($1, $2, 'active', $3)`,
+      [unrelatedProjId, `${PREFIX}UnrelatedOwnedProj`, highAccId],
+    );
+    for (let i = 0; i < 40; i += 1) {
+      ownedTaskIds.push(makeId());
+    }
+    await pool.query(
+      `INSERT INTO tasks (id, title, status, visibility, project_id, account_owner_principal_id)
+       SELECT x, $2 || '_' || ordinality, 'todo', 'private', $3, $4
+       FROM unnest($1::uuid[]) WITH ORDINALITY AS t(x, ordinality)`,
+      [ownedTaskIds, `${PREFIX}OwnedTask`, unrelatedProjId, highAccId],
+    );
+    for (let i = 0; i < 160; i += 1) {
+      ownedReportIds.push(makeId());
+    }
+    await pool.query(
+      `INSERT INTO reports (id, title, content, status, visibility, project_id, account_owner_principal_id)
+       SELECT x, $2 || '_' || ordinality, 'bulk report', 'active', 'private', $3, $4
+       FROM unnest($1::uuid[]) WITH ORDINALITY AS t(x, ordinality)`,
+      [ownedReportIds, `${PREFIX}OwnedReport`, unrelatedProjId, highAccId],
+    );
+
+    await pool.query(
+      `INSERT INTO projects (id, name, status, owner_principal_id) VALUES ($1, $2, 'active', $3)`,
+      [targetProjId, `${PREFIX}TargetProj`, ids.rootAdmin],
+    );
+    await pool.query(
+      `INSERT INTO grants (id, grantee_type, grantee_id, resource_type, resource_id, verb)
+       VALUES ($1, 'group', $2, 'project', $3, 'read')`,
+      [makeId(), highGroupId, targetProjId],
+    );
+    await pool.query(
+      `INSERT INTO phases (id, name, status, project_id) VALUES ($1, $2, 'in-progress', $3)`,
+      [targetPhaseId, `${PREFIX}TargetPhase`, targetProjId],
+    );
+    await pool.query(
+      `INSERT INTO tasks (id, title, status, visibility, project_id, phase_id, account_owner_principal_id)
+       VALUES ($1, $2, 'todo', 'private', $3, $4, $5)`,
+      [targetTaskId, `${PREFIX}TargetTask`, targetProjId, targetPhaseId, ids.rootAdmin],
+    );
+
+    try {
+      const started = Date.now();
+      const res = await httpGet(
+        `${baseUrl}/access-map/path?from=${encodeURIComponent(`account:${highAccId}`)}&to=${encodeURIComponent(`task:${targetTaskId}`)}&mode=access&limit=3`,
+        { Cookie: rootCookie },
+      );
+      const elapsedMs = Date.now() - started;
+      expect(res.status).toBe(200);
+      expect(res.body.paths.length).toBeGreaterThanOrEqual(1);
+      expect(res.body.paths[0].nodes[0].id).toBe(`account:${highAccId}`);
+      expect(res.body.paths[0].nodes[res.body.paths[0].nodes.length - 1].id).toBe(`task:${targetTaskId}`);
+      expect(elapsedMs).toBeLessThan(2_000);
+    } finally {
+      await pool.query(`DELETE FROM reports WHERE id = ANY($1::uuid[])`, [ownedReportIds]);
+      await pool.query(`DELETE FROM tasks WHERE id = ANY($1::uuid[])`, [[...ownedTaskIds, targetTaskId]]);
+      await pool.query(`DELETE FROM phases WHERE id = $1`, [targetPhaseId]);
+      await pool.query(`DELETE FROM grants WHERE grantee_id = $1`, [highGroupId]);
+      await pool.query(`DELETE FROM projects WHERE id = ANY($1::uuid[])`, [[unrelatedProjId, targetProjId]]);
+      await pool.query(`DELETE FROM group_members WHERE group_id = $1`, [highGroupId]);
+      await pool.query(`DELETE FROM groups WHERE id = $1`, [highGroupId]);
+      await pool.query(`DELETE FROM principals WHERE id = ANY($1::uuid[])`, [[highAccId, highGroupId]]);
+    }
+  });
+
+  it('W13A-v2 unconnected high-degree admin -> unrelated private task returns HTTP 200 in < 1s for both mode=access and mode=relation', async () => {
+    const adminAccId = makeId();
+    const grpAId = makeId();
+    const grpBId = makeId();
+    const ownedProjIds: string[] = [];
+    const unrelatedProjId = makeId();
+    const unrelatedPhaseId = makeId();
+    const unrelatedTaskId = makeId();
+    const ownedTaskIds: string[] = [];
+    const ownedReportIds: string[] = [];
+    const grantIds: string[] = [];
+
+    await mintHuman(adminAccId, `${PREFIX}high_admin_unconn`, 'admin');
+    for (const [gId, gName] of [[grpAId, `${PREFIX}AdminGrpA`], [grpBId, `${PREFIX}AdminGrpB`]] as const) {
+      await pool.query(
+        `INSERT INTO principals (id, kind, handle, display_name, status, legacy_identity)
+         VALUES ($1, 'group', $2, $3, 'active', FALSE)`,
+        [gId, `group:${gId}`, gName],
+      );
+      await pool.query(
+        `INSERT INTO groups (id, name, description, created_by_principal_id)
+         VALUES ($1, $2, 'W13A-v2 group', $3)`,
+        [gId, gName, ids.rootAdmin],
+      );
+      await pool.query(
+        `INSERT INTO group_members (group_id, account_principal_id, source) VALUES ($1, $2, 'local')`,
+        [gId, adminAccId],
+      );
+    }
+
+    for (let i = 0; i < 20; i += 1) {
+      const pId = makeId();
+      const gId = makeId();
+      ownedProjIds.push(pId);
+      grantIds.push(gId);
+      await pool.query(
+        `INSERT INTO projects (id, name, status, owner_principal_id) VALUES ($1, $2, 'active', $3)`,
+        [pId, `${PREFIX}AdminProj_${i}`, adminAccId],
+      );
+      await pool.query(
+        `INSERT INTO grants (id, grantee_type, grantee_id, resource_type, resource_id, verb)
+         VALUES ($1, 'principal', $2, 'project', $3, 'read')`,
+        [gId, adminAccId, pId],
+      );
+    }
+    for (let i = 0; i < 40; i += 1) {
+      ownedTaskIds.push(makeId());
+    }
+    await pool.query(
+      `INSERT INTO tasks (id, title, status, visibility, project_id, account_owner_principal_id)
+       SELECT x, $2 || '_' || ordinality, 'todo', 'private', $3, $4
+       FROM unnest($1::uuid[]) WITH ORDINALITY AS t(x, ordinality)`,
+      [ownedTaskIds, `${PREFIX}AdminTask`, ownedProjIds[0], adminAccId],
+    );
+    for (let i = 0; i < 160; i += 1) {
+      ownedReportIds.push(makeId());
+    }
+    await pool.query(
+      `INSERT INTO reports (id, title, content, status, visibility, project_id, account_owner_principal_id)
+       SELECT x, $2 || '_' || ordinality, 'bulk report', 'active', 'private', $3, $4
+       FROM unnest($1::uuid[]) WITH ORDINALITY AS t(x, ordinality)`,
+      [ownedReportIds, `${PREFIX}AdminReport`, ownedProjIds[0], adminAccId],
+    );
+
+    await pool.query(
+      `INSERT INTO projects (id, name, status, owner_principal_id) VALUES ($1, $2, 'active', $3)`,
+      [unrelatedProjId, `${PREFIX}UnrelatedProj`, ids.rootAdmin],
+    );
+    await pool.query(
+      `INSERT INTO phases (id, name, status, project_id) VALUES ($1, $2, 'in-progress', $3)`,
+      [unrelatedPhaseId, `${PREFIX}UnrelatedPhase`, unrelatedProjId],
+    );
+    await pool.query(
+      `INSERT INTO tasks (id, title, status, visibility, project_id, phase_id, account_owner_principal_id)
+       VALUES ($1, $2, 'todo', 'private', $3, $4, $5)`,
+      [unrelatedTaskId, `${PREFIX}LeedsJobsLead`, unrelatedProjId, unrelatedPhaseId, ids.rootAdmin],
+    );
+
+    try {
+      for (const pathMode of ['access', 'relation'] as const) {
+        const started = Date.now();
+        const res = await httpGet(
+          `${baseUrl}/access-map/path?from=${encodeURIComponent(`account:${adminAccId}`)}&to=${encodeURIComponent(`task:${unrelatedTaskId}`)}&mode=${pathMode}&limit=3`,
+          { Cookie: rootCookie },
+        );
+        const elapsedMs = Date.now() - started;
+        expect(res.status).toBe(200);
+        expect(res.body.paths).toEqual([]);
+        expect(res.body.message).toBe('No connection you can see');
+        expect(elapsedMs).toBeLessThan(1_000);
+      }
+    } finally {
+      await pool.query(`DELETE FROM reports WHERE id = ANY($1::uuid[])`, [ownedReportIds]);
+      await pool.query(`DELETE FROM tasks WHERE id = ANY($1::uuid[])`, [[...ownedTaskIds, unrelatedTaskId]]);
+      await pool.query(`DELETE FROM phases WHERE id = $1`, [unrelatedPhaseId]);
+      await pool.query(`DELETE FROM grants WHERE id = ANY($1::uuid[])`, [grantIds]);
+      await pool.query(`DELETE FROM projects WHERE id = ANY($1::uuid[])`, [[...ownedProjIds, unrelatedProjId]]);
+      await pool.query(`DELETE FROM group_members WHERE group_id = ANY($1::uuid[])`, [[grpAId, grpBId]]);
+      await pool.query(`DELETE FROM groups WHERE id = ANY($1::uuid[])`, [[grpAId, grpBId]]);
+      await pool.query(`DELETE FROM principals WHERE id = ANY($1::uuid[])`, [[adminAccId, grpAId, grpBId]]);
+    }
+  });
 });

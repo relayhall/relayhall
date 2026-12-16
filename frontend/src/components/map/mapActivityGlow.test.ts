@@ -111,8 +111,8 @@ describe('classifyMapActivityGlow', () => {
     })).toEqual({ tier: 'none', expiresAtMs: null, label: null });
   });
 
-  test('active harness session works across ideas, todo, in-progress, review, and stuck', () => {
-    for (const status of ['ideas', 'todo', 'in-progress', 'review', 'stuck']) {
+  test('active harness session works across ideas, todo, in-progress, and stuck; review requires active verifier for working', () => {
+    for (const status of ['ideas', 'todo', 'in-progress', 'stuck']) {
       const res = classifyMapActivityGlow({
         status,
         mapSession: makeActivity([makeSession({ lastTaskActivityAt: ago(30_000) })]),
@@ -124,6 +124,27 @@ describe('classifyMapActivityGlow', () => {
         label: 'claude-code',
       });
     }
+
+    expect(classifyMapActivityGlow({
+      status: 'review',
+      mapSession: makeActivity([makeSession({ agentRole: 'verifier', lastTaskActivityAt: ago(30_000) })]),
+      nowMs: NOW,
+    })).toEqual({
+      tier: 'working',
+      expiresAtMs: NOW - 30_000 + LIVE_WORK_GLOW_MS,
+      label: 'claude-code',
+    });
+
+    // Implementer mcp_write on review falls back to Tier-2 api-write (never emerald working)
+    expect(classifyMapActivityGlow({
+      status: 'review',
+      mapSession: makeActivity([makeSession({ agentRole: 'implementer', lastTaskActivityAt: ago(30_000), lastWriteAt: ago(30_000) })]),
+      nowMs: NOW,
+    })).toEqual({
+      tier: 'api-write',
+      expiresAtMs: NOW - 30_000 + API_WRITE_GLOW_MS,
+      label: 'claude-code',
+    });
   });
 
   test('task-local silence past 5 min drops Tier-1 working even if session-wide lastSeenAt is recent', () => {
@@ -139,8 +160,27 @@ describe('classifyMapActivityGlow', () => {
     expect(res).toEqual({ tier: 'none', expiresAtMs: null, label: null });
   });
 
-  test('envelope_correlation uses lastSeenAt within 5 min for Tier-1 working', () => {
-    const res = classifyMapActivityGlow({
+  test('envelope_correlation uses task-local lastTaskActivityAt (never session-global lastSeenAt fallback) and stays none on review/todo/ideas/stuck', () => {
+    const freshInProgress = classifyMapActivityGlow({
+      status: 'in-progress',
+      mapSession: makeActivity([makeSession({
+        linkSource: 'envelope_correlation',
+        sourceProduct: 'codex',
+        lastSeenAt: ago(20_000),
+        lastTaskActivityAt: ago(20_000),
+        lastWriteAt: null,
+        isFocusedTask: true,
+      })]),
+      nowMs: NOW,
+    });
+    expect(freshInProgress).toEqual({
+      tier: 'working',
+      expiresAtMs: NOW - 20_000 + LIVE_WORK_GLOW_MS,
+      label: 'codex',
+    });
+
+    // Stale task-local activity (>5m) does NOT revive Tier-1 working or api-write via fresh global lastSeenAt
+    expect(classifyMapActivityGlow({
       status: 'in-progress',
       mapSession: makeActivity([makeSession({
         linkSource: 'envelope_correlation',
@@ -151,12 +191,24 @@ describe('classifyMapActivityGlow', () => {
         isFocusedTask: true,
       })]),
       nowMs: NOW,
-    });
-    expect(res).toEqual({
-      tier: 'working',
-      expiresAtMs: NOW - 20_000 + LIVE_WORK_GLOW_MS,
-      label: 'codex',
-    });
+    })).toEqual({ tier: 'none', expiresAtMs: null, label: null });
+
+    // Passive envelope_correlation on review, todo, ideas, stuck never glows working or api-write
+    for (const status of ['review', 'todo', 'ideas', 'stuck']) {
+      expect(classifyMapActivityGlow({
+        status,
+        mapSession: makeActivity([makeSession({
+          linkSource: 'envelope_correlation',
+          sourceProduct: 'antigravity',
+          agentRole: null,
+          lastSeenAt: ago(15_000),
+          lastTaskActivityAt: ago(15_000),
+          lastWriteAt: null,
+          isFocusedTask: true,
+        })]),
+        nowMs: NOW,
+      }), status).toEqual({ tier: 'none', expiresAtMs: null, label: null });
+    }
   });
 
   test('bare mcp connector (agentRole null) and handed-off session fall into Tier-2 api-write for 150s', () => {

@@ -49,6 +49,7 @@ import {
   TELEMETRY_PRESENCE_STATES,
   TELEMETRY_SESSION_STATES,
   TELEMETRY_TIMELINE_MAX_EVENTS,
+  REPORTED_USAGE_DEADLINE_MS,
   TelemetryProjectionService,
   ALL_TOKENS_CACHE_ADDITIVE_ADAPTERS,
   ALL_TOKENS_CACHE_IN_INPUT_TRANSLATIONS,
@@ -203,6 +204,101 @@ describe('who sees what — the scope a caller is given', () => {
 // ────────────────────────────── claim 2 ─────────────────────────────────────
 
 describe('the narrowing reaches the SQL — every statement, not a sample', () => {
+  function usagePool(query: jest.Mock, idleCount = 4, totalCount = 4) {
+    const release = jest.fn();
+    const connect = jest.fn().mockResolvedValue({ query, release });
+    return { service: new TelemetryProjectionService({ connect, idleCount, totalCount, waitingCount: 0, options: { max: 4 } } as never), release, connect };
+  }
+
+  test('reported usage scopes the exact key, preserves measured zero and flags omitted models', async () => {
+    const session = key('rhp_reported_fixture');
+    const windowStart = new Date('2026-12-05T00:00:00.000Z');
+    const models = Array.from({ length: 65 }, (_, index) => `fixture-model-${index}`);
+    const query = jest.fn().mockResolvedValueOnce({}).mockResolvedValueOnce({}).mockResolvedValueOnce({ rows: [{
+      connector_id: session.connectorId, source_product: session.sourceProduct, session_ref: session.sessionRef,
+      observed_events: '3', token_events: '1', reported_input_tokens: '0', reported_output_tokens: null,
+      reported_cached_read_tokens: '17', reported_reasoning_tokens: '6', model_call_duration_ms: '0',
+      reported_all_unknown: '0', unknown_all_convention_events: '1',
+      reported_models: models, requested_models: ['sample-requested-model'],
+    }] }).mockResolvedValueOnce({});
+    const { service, release, connect } = usagePool(query, 0, 0);
+    const result = await service.reportedUsage(OWN, [session], windowStart);
+    expect([...result!.values()]).toEqual([expect.objectContaining({
+      observedEvents: 3, tokenEvents: 1, inputTokens: 0, outputTokens: null, cachedReadTokens: 17,
+      reasoningTokens: 6, modelCallDurationMs: 0, allTokensUnknownConvention: 0, allTokensUnknownConventionEvents: 1,
+      models: models.slice(0, 64), requestedModels: ['sample-requested-model'], modelsTruncated: true,
+    })]);
+    expect(query.mock.calls.map(([sql]) => sql)).toEqual([
+      'BEGIN READ ONLY', "SET LOCAL statement_timeout = '650ms'; SET LOCAL jit = off", expect.stringContaining('e.account_id = $3'), 'COMMIT',
+    ]);
+    const [sql, params] = query.mock.calls[2];
+    expect(sql).toContain('e.observed_at >= $2');
+    expect(sql).toContain('e.session_ref = k.session_ref');
+    expect(sql).not.toContain('k.session_ref IS NULL');
+    expect(params).toEqual([
+      JSON.stringify([{ connector_id: session.connectorId, source_product: session.sourceProduct, session_ref: session.sessionRef }]),
+      windowStart, ACCOUNT,
+    ]);
+    expect(release).toHaveBeenCalledWith(false);
+    await expect(service.reportedUsage(OWN, [], windowStart)).resolves.toEqual(new Map());
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+
+  test('only complete session batches require a direct reference match', async () => {
+    const query = jest.fn().mockResolvedValue({ rows: [] });
+    const { service } = usagePool(query);
+    const first = key('rhp_first_fixture');
+    const second = key('rhp_second_fixture');
+    const pair = { connectorId: CONNECTOR, sourceProduct: PRODUCT };
+    await service.reportedUsage(ROOT, [first, second], null);
+    await service.reportedUsage(OWN, [first, pair], null);
+    await service.reportedUsage(OWN, [pair], null);
+    const [[sessions, sessionParams], [mixed, mixedParams], [source]] =
+      query.mock.calls.filter(([sql]) => sql.includes(READ_MARKER));
+    expect(sessions).toContain('e.session_ref = k.session_ref');
+    expect(sessions).not.toContain('k.session_ref IS NULL');
+    expect(sessionParams).toHaveLength(2);
+    expect(sessionParams[1]).toBeNull();
+    expect(mixed).toContain('(k.session_ref IS NULL OR e.session_ref = k.session_ref)');
+    expect(mixed).toContain('e.account_id = $3');
+    expect(mixedParams[2]).toBe(ACCOUNT);
+    expect(source).not.toContain('e.session_ref = k.session_ref');
+    expect(source).toContain('e.account_id = $3');
+  });
+
+  test('optional usage sheds at the idle bound and rolls back a cancelled statement', async () => {
+    const query = jest.fn().mockResolvedValueOnce({}).mockResolvedValueOnce({})
+      .mockRejectedValueOnce(Object.assign(new Error('fixture statement budget'), { code: '57014' }))
+      .mockResolvedValueOnce({});
+    const saturated = usagePool(query, 0);
+    await expect(saturated.service.reportedUsage(OWN, [key('rhp_reported_fixture')], null)).resolves.toBeNull();
+    expect(saturated.connect).not.toHaveBeenCalled();
+
+    const { service, release } = usagePool(query);
+    await expect(service.reportedUsage(OWN, [key('rhp_reported_fixture')], null)).resolves.toBeNull();
+    expect(query.mock.calls.at(-1)).toEqual(['ROLLBACK']);
+    expect(release.mock.calls).toEqual([[false]]);
+  });
+
+  test('optional deadline destroys a stalled connection and cannot publish late results', async () => {
+    jest.useFakeTimers();
+    try {
+      let complete!: (rows: { rows: never[] }) => void;
+      const pending = new Promise<{ rows: never[] }>((resolve) => { complete = resolve; });
+      const query = jest.fn().mockResolvedValueOnce({}).mockResolvedValueOnce({}).mockReturnValueOnce(pending);
+      const { service, release } = usagePool(query);
+      const result = service.reportedUsage(OWN, [key('rhp_reported_fixture')], null);
+      await jest.advanceTimersByTimeAsync(REPORTED_USAGE_DEADLINE_MS);
+      await expect(result).resolves.toBeNull();
+      expect(release.mock.calls).toEqual([[true]]);
+      complete({ rows: [] });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(query.mock.calls).toHaveLength(3);
+      expect(release).toHaveBeenCalledTimes(1);
+    } finally { jest.useRealTimers(); }
+  });
+
   test('rendering: root is TRUE with no parameter; an Account binds exactly one', () => {
     expect(renderTelemetryScopeSql(ROOT, 'e.account_id', 7)).toEqual({ sql: 'TRUE', params: [] });
     expect(renderTelemetryScopeSql(OWN, 'e.account_id', 7))
@@ -1043,6 +1139,7 @@ describe('S-D3: All tokens contract across every translation and connector envel
       }
       if (t.kind === 'num') { take(); return t.value; }
       if (t.kind === 'str') { take(); return t.value; }
+      if (t.kind === 'kw' && t.value === 'NULL') { take(); return null; }
       if (t.kind === 'usage') { take(); return readUsageNumber(t.field); }
       if (t.kind === 'path') { take(); return readJsonText(t.first, t.second); }
       if (t.kind === 'kw' && t.value === 'COALESCE') {
@@ -1402,7 +1499,7 @@ describe('S-D3: All tokens contract across every translation and connector envel
     const ringSource = readFileSync(
       path.join(__dirname, '..', '..', '..', 'cli', 'relayhall_connector_ring.py'), 'utf8');
     expect(ringSource).toContain('TELEMETRY_ADAPTER = "relayhall-connector-ring"');
-    expect(ringSource).toMatch(/TELEMETRY_PROVIDER\s*=\s*\{\s*"claude-code":\s*"anthropic",\s*"codex":\s*"openai"\s*\}/);
+    expect(ringSource).toMatch(/TELEMETRY_PROVIDER\s*=\s*\{\s*"claude-code":\s*"anthropic",\s*"codex":\s*"openai",\s*"hermes":\s*"hermes",\s*"antigravity":\s*"antigravity"\s*\}/);
 
     const ringAnthropic = storeNativeEnvelope({
       schema_version: 'rh.ai.telemetry/1.1',

@@ -27,6 +27,15 @@ import { delegationService, oauthChainFlagsSql, parseOwnExpression, type ChainLi
 import { stepUpService } from './StepUpService';
 import { rulesCoveredWithCoordinates, sourcesFromRules, withImpliedVerbs } from '../utils/authorityContainment';
 import { DeviceNameError, sanitizeDeviceName, sanitizeReportedHostname } from '../utils/deviceName';
+import {
+  connectorDeviceBindingService,
+  type ConnectorDeviceInventoryEntry,
+} from './ConnectorDeviceBindingService';
+import {
+  connectorAlertsService,
+  isExpiryStaleAlertsEnabled,
+  type ConnectorStaleAlertRow,
+} from './ConnectorAlertsService';
 
 export type CredentialUiState = 'live' | 'graced' | 'replaced' | 'expired' | 'revoked';
 
@@ -312,6 +321,10 @@ export interface OwnConnector {
   deviceSource?: 'manual' | 'reported' | null;
   reportedHostnames?: string[];
   multipleHostnamesDetected?: boolean;
+  verifiedDevice?: ConnectorDeviceInventoryEntry;
+  staleAlertMuted?: boolean;
+  telemetryTier?: string | null;
+  staleTelemetry?: { lastSuccessAt: string; since: string; state: 'stale' } | null;
   credentials: OwnConnectorCredential[];
   agents: OwnConnectorAgent[];
 }
@@ -420,7 +433,8 @@ export class OwnConnectorsService {
               s.id AS service_id, s.slug, s.name, s.description, s.kind AS service_kind,
               s.status AS service_status, s.runtime_mode, s.created_at AS service_created_at,
               s.revision AS service_revision, s.decision_wake_enabled, s.selectability,
-              s.automation_marked, s.automation_marked_by_principal_id, s.automation_marked_at
+              s.automation_marked, s.automation_marked_by_principal_id, s.automation_marked_at,
+              s.telemetry_tier, p.stale_alert_muted
          FROM principals p
          JOIN principals acct ON acct.id = p.parent_principal_id
          LEFT JOIN services s ON s.principal_id = p.id
@@ -603,6 +617,28 @@ export class OwnConnectorsService {
       agentsByConnector.set(key, list);
     }
 
+    let verifiedByPrincipal = new Map<string, ConnectorDeviceInventoryEntry>();
+    try {
+      const inv = await connectorDeviceBindingService.listInventory({
+        viewerAccountId: accountId,
+        accountId,
+        includeDraft: true,
+        includeRetired: true,
+      });
+      verifiedByPrincipal = new Map(inv.items.map((item) => [item.connectorPrincipalId, item]));
+    } catch {
+      // Optional enrichment: keep listForAccount resilient in stripped DB mocks.
+    }
+
+    let staleByConnector = new Map<string, ConnectorStaleAlertRow>();
+    if (isExpiryStaleAlertsEnabled() && connectorIds.length > 0) {
+      try {
+        staleByConnector = await connectorAlertsService.staleConnectorAlertMap(connectorIds, new Date(), pool);
+      } catch {
+        // Optional enrichment: keep listForAccount resilient in stripped DB mocks.
+      }
+    }
+
     return connectorRows.rows.map((row) => {
       const isRegistry = row.service_id !== null && row.service_id !== undefined;
       const serviceKind = row.service_kind ? String(row.service_kind) : (isRegistry ? 'connector' : null);
@@ -673,6 +709,22 @@ export class OwnConnectorsService {
             },
         credentials: credentialsByPrincipal.get(String(row.id)) ?? [],
         agents: agentsByConnector.get(String(row.id)) ?? [],
+        staleAlertMuted: Boolean(row.stale_alert_muted),
+        ...(row.telemetry_tier !== undefined
+          ? { telemetryTier: row.telemetry_tier ? String(row.telemetry_tier) : null }
+          : {}),
+        ...(staleByConnector.has(String(row.id).toLowerCase())
+          ? {
+              staleTelemetry: {
+                lastSuccessAt: staleByConnector.get(String(row.id).toLowerCase())!.lastSuccessAt,
+                since: staleByConnector.get(String(row.id).toLowerCase())!.since,
+                state: 'stale' as const,
+              },
+            }
+          : {}),
+        ...(verifiedByPrincipal.has(String(row.id))
+          ? { verifiedDevice: verifiedByPrincipal.get(String(row.id)) }
+          : {}),
       };
     });
   }
@@ -916,6 +968,63 @@ export class OwnConnectorsService {
       connectorId: String(connector.id),
       deviceName: updated.rows[0].device_name ? String(updated.rows[0].device_name) : null,
       shareOsHostname: Boolean(updated.rows[0].share_os_hostname),
+    };
+  }
+
+  async updateAlertSettings(
+    client: PoolClient,
+    input: {
+      connectorId: string;
+      accountPrincipalId: string;
+      staleAlertMuted?: unknown;
+      actor: AuditActor;
+    },
+  ): Promise<{ connectorId: string; staleAlertMuted: boolean }> {
+    const connRes = await client.query(
+      `SELECT id, kind, parent_principal_id, status, legacy_identity, bound_task_id, stale_alert_muted
+         FROM principals
+        WHERE id = $1
+          FOR UPDATE`,
+      [input.connectorId.toLowerCase()],
+    );
+    const connector = connRes.rows[0];
+    if (
+      !connector ||
+      connector.kind !== 'service' ||
+      connector.legacy_identity ||
+      connector.bound_task_id ||
+      String(connector.parent_principal_id ?? '').toLowerCase() !== input.accountPrincipalId.toLowerCase()
+    ) {
+      throw new ConnectorObjectCapError(404, 'CONNECTOR_NOT_FOUND', 'Connector was not found under this Account');
+    }
+    if (connector.status !== 'active') {
+      throw new ConnectorObjectCapError(409, 'CONNECTOR_NOT_ACTIVE', 'Alert settings can only be changed on an active Connector');
+    }
+    if (typeof input.staleAlertMuted !== 'boolean') {
+      throw new ConnectorObjectCapError(422, 'INVALID_ALERT_SETTINGS', 'staleAlertMuted must be a boolean', 'staleAlertMuted');
+    }
+
+    const updated = await client.query(
+      `UPDATE principals
+          SET stale_alert_muted = $2,
+              updated_at = NOW()
+        WHERE id = $1
+        RETURNING stale_alert_muted`,
+      [connector.id, input.staleAlertMuted],
+    );
+    await auditService.record({
+      action: 'connector.alerts.edit',
+      actor: input.actor,
+      resourceType: 'principal',
+      resourceId: String(connector.id),
+      metadata: {
+        accountPrincipalId: input.accountPrincipalId,
+        staleAlertMuted: Boolean(updated.rows[0].stale_alert_muted),
+      },
+    }, client);
+    return {
+      connectorId: String(connector.id),
+      staleAlertMuted: Boolean(updated.rows[0].stale_alert_muted),
     };
   }
 }

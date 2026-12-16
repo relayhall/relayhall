@@ -1,6 +1,6 @@
 {
   "name": "relayhall-backend",
-  "version": "1.0.0-beta.255",
+  "version": "1.0.0-beta.285",
   "description": "Backend API for RelayHall",
   "main": "dist/server.js",
   "scripts": {
@@ -55,7 +55,7 @@
     "test:touch-burst": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/sessionTouchBurst.test.ts",
     "test:mint-target": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/mintTargetAuthorization.test.ts",
     "test:report-link": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/reportLinkAuthorization.test.ts src/__tests__/taskReportAcceptanceLive.test.ts src/__tests__/taskReportContextLive.test.ts src/__tests__/agentReportGuardLive.test.ts src/__tests__/reportsProjectReadAmendmentLive.test.ts src/__tests__/privateReportDefaultsMigrationLive.test.ts",
-    "test:telemetry-projection": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/telemetryProjectionAuthorization.test.ts src/__tests__/telemetryRollupsLive.test.ts src/__tests__/telemetryBreakdownRollupsLive.test.ts src/__tests__/telemetryStatsSeriesLive.test.ts src/__tests__/telemetryBackfillLive.test.ts src/__tests__/perfIsolationLive.test.ts src/__tests__/statsAudienceLive.test.ts src/__tests__/workMetricRollupsLive.test.ts src/__tests__/workStatsLive.test.ts src/__tests__/telemetrySessionsWhoseLive.test.ts",
+    "test:telemetry-projection": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/telemetryProjectionAuthorization.test.ts src/__tests__/telemetryRollupsLive.test.ts src/__tests__/telemetryBreakdownRollupsLive.test.ts src/__tests__/telemetryStatsSeriesLive.test.ts src/__tests__/telemetryBackfillLive.test.ts src/__tests__/perfIsolationLive.test.ts src/__tests__/statsAudienceLive.test.ts src/__tests__/workMetricRollupsLive.test.ts src/__tests__/workStatsLive.test.ts src/__tests__/modelPricingLive.test.ts src/__tests__/telemetrySessionsWhoseLive.test.ts",
     "test:telemetry-sessions-whose": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/telemetrySessionsWhoseLive.test.ts",
     "test:telemetry-otlp": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/telemetryOtlpReceiverLive.test.ts src/__tests__/telemetryOtlpGrpcLive.test.ts",
     "test:mcp-derived-sessions": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/mcpDerivedSessionsLive.test.ts",
@@ -76,6 +76,7 @@
     "test:step-up-sso": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/stepUpSsoLive.test.ts",
     "test:cli-handoffs-schema": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/cliHandoffsMigrationLive.test.ts",
     "test:cli-handoffs": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/cliHandoffsLive.test.ts",
+    "test:cs5-drill": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/cs5NegativeControlsLive.test.ts",
     "test:connector-pairing": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/connectorPairingLive.test.ts",
     "test:step-up-grace": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/stepUpGraceLive.test.ts",
     "test:step-up-batch-credential-warrant": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/stepUpBatchCredentialWarrantLive.test.ts",
@@ -194,6 +195,15 @@
     "test:execution-units-x4": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/executionUnitsAndInputsLive.test.ts",
     "test:execution-options-x5": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/executionOptionsX5Live.test.ts",
     "test:role-permission-warrant": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/rolePermissionWarrantLive.test.ts",
+    "test:review-controls": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/reviewControls1f225c9fLive.test.ts",
+    "test:action-reconciliation": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/actionQueueReconciliationLive.test.ts",
+    "test:verify-dispatch": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/verifyDispatch89b72105Live.test.ts",
+    "test:connector-alerts": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/connectorAlerts125fbef7Live.test.ts",
+    "test:shepherd-refs": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/shepherdRecoveryTaskRefLive.test.ts",
+    "test:auto-role-warrants": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/autoTaskRoleWarrantsLive.test.ts",
+    "test:wave8-unified-roles": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/wave8UnifiedRolesLive.test.ts",
+    "test:connector-device-inventory": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/connectorDeviceInventoryLive.test.ts",
+    "test:report-link-recompute": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/reportLinkRoleRecomputeLive.test.ts",
     "test:k8s-multireplica-smoke": "jest --runInBand --forceExit --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/k8sMultiReplicaSmokeLive.test.ts"
   },
   "keywords": [

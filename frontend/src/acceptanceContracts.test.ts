@@ -194,7 +194,10 @@ describe('clean-install owner acceptance contracts', () => {
     expect(aboutSource).not.toContain('IS_PUBLIC_BUILD');
     expect(aboutSource).toContain('DOCS_URL');
     expect(aboutSource).toContain('PROBLEM_URL');
-    expect(aboutSource).toContain('BLUEPRINT_GUIDE_URL');
+    expect(aboutSource).toContain('TRAINING_VIDEOS_URL');
+    expect(buildSource).toContain('DOCS_URL = `${PRODUCT_URL}/docs/`');
+    expect(buildSource).toContain('TRAINING_VIDEOS_URL = `${PRODUCT_URL}/training/`');
+    expect(buildSource).toContain('BLUEPRINT_GUIDE_URL');
     expect(dockerfileSource).not.toContain('VITE_PUBLIC_BUILD');
     expect(composeSource).not.toContain('VITE_PUBLIC_BUILD');
     expect(nginxSource).toMatch(/location = \/release-manifest\.json[\s\S]*Cache-Control "no-store" always;[\s\S]*X-Content-Type-Options "nosniff" always;/);
@@ -414,7 +417,9 @@ describe('clean-install owner acceptance contracts', () => {
     // Re-pinned 2026-08-09 (owner ruling): the repository sync was removed.
     // Personalities are board-native — the page must offer creation and must
     // NOT offer any repository import.
-    expect(taskFormSource).toContain('Personality (optional)');
+    const roleProfileEditorSource = allSources['./components/tasks/RoleProfileEditor.tsx'] ?? '';
+    expect(taskFormSource).toContain('personality`');
+    expect(roleProfileEditorSource).toContain('No personality');
     expect(personalitiesSource).toContain('<h1>Personalities</h1>');
     expect(personalitiesSource).toContain('New personality');
     expect(personalitiesSource).not.toContain('Import repository');
@@ -510,13 +515,17 @@ describe('clean-install owner acceptance contracts', () => {
     // only — every task surface gates them on the absence of a connector
     // profile, and connector saves clear the board-native fields so a task
     // never carries two execution sources of truth.
+    const roleProfileEditorSource = allSources['./components/tasks/RoleProfileEditor.tsx'] ?? '';
+    const createRoleProfilesSource = allSources['./components/tasks/TaskCreateRoleProfiles.tsx'] ?? '';
     expect(createTaskSource).toContain("<TaskForm");
-    expect(taskFormSource).toContain("!hasConnector && (");
+    expect(createRoleProfilesSource).toContain("<RoleProfileEditor");
+    expect(roleProfileEditorSource).toContain("!hasConnector || personHeld");
     expect(taskFormSource).toContain("value.executionProfile?.serviceId");
     expect(createTaskSource).toContain("executionProfile?.serviceId ? undefined : (model || undefined)");
     const roleProfilesSource = allSources['./components/tasks/TaskRoleProfilesSection.tsx'] ?? '';
     expect(taskDetailPageSource).toContain('<TaskRoleProfilesSection');
-    expect(roleProfilesSource).toContain('<ExecutionProfileEditor');
+    expect(roleProfilesSource).toContain('<RoleProfileEditor');
+    expect(roleProfileEditorSource).toContain('<ExecutionProfileEditor');
     expect(roleProfilesSource).toContain('legacyExecutionProfile');
     // Unarchive now goes through the server-derived prior-state endpoint
     // (design 986be411 §4, owner ruling E5 — resolves 7092b73d): the old

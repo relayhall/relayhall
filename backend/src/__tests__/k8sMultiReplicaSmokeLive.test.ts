@@ -15,6 +15,7 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { Client } from 'pg';
 import { WebSocket } from 'ws';
@@ -102,6 +103,7 @@ describeLive('K8s 2-process multi-replica PG16 live smoke (LISTEN/NOTIFY + evalu
   const monitorPayloads: string[] = [];
   const openedSockets: WebSocket[] = [];
   const createdConnectorIds: string[] = [];
+  const createdBulkPrincipalIds: string[] = [];
 
   let alicePrincipal: { id: string; handle: string };
   let bobPrincipal: { id: string; handle: string };
@@ -138,6 +140,7 @@ describeLive('K8s 2-process multi-replica PG16 live smoke (LISTEN/NOTIFY + evalu
           NODE_ENV: 'test',
           DB_POOL_MAX: '10',
           RELAYHALL_REALTIME_TRANSPORT: 'postgres',
+          RELAYHALL_STRICT_SCHEMA_READINESS: 'true',
           AUTH_DEV_STUB: 'false',
           RELAYHALL_SESSIONS: 'on',
         },
@@ -344,6 +347,10 @@ describeLive('K8s 2-process multi-replica PG16 live smoke (LISTEN/NOTIFY + evalu
     if (createdConnectorIds.length > 0) {
       await pool.query('DELETE FROM session_quarantine WHERE connector_id = ANY($1::uuid[])', [createdConnectorIds]);
       await pool.query('DELETE FROM telemetry_quarantine_budget WHERE connector_id = ANY($1::uuid[])', [createdConnectorIds]);
+    }
+    if (createdBulkPrincipalIds.length > 0) {
+      await pool.query('DELETE FROM object_role_grants WHERE subject_id = ANY($1::uuid[])', [createdBulkPrincipalIds]);
+      await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [createdBulkPrincipalIds]);
     }
     await Promise.allSettled([
       replicaA?.shutdown(),
@@ -552,5 +559,246 @@ describeLive('K8s 2-process multi-replica PG16 live smoke (LISTEN/NOTIFY + evalu
     expect(acquiredCount).toBe(1);
     const emittedForConn2 = [...raceA.emittedLines, ...raceB.emittedLines].filter((line) => line.includes(connectorId2));
     expect(emittedForConn2).toHaveLength(1);
+  });
+
+  it('routes round-robin LB health/readiness drain across 2 replicas and fans out WS updates bidirectionally (eeb383da 2086703)', async () => {
+    const projectRes = await pool.query(
+      `INSERT INTO projects (name, status, visibility, owner_principal_id)
+       VALUES ($1, 'active', 'private', $2)
+       RETURNING id`,
+      [`k8s-lb-proj-${tag()}`, alicePrincipal.id],
+    );
+    const projectId = String(projectRes.rows[0].id);
+    const aliceActor = {
+      principalId: alicePrincipal.id,
+      handle: alicePrincipal.handle,
+      role: 'user',
+      authMethod: 'session' as const,
+      sessionId: aliceSessionId,
+      authorization: {
+        principalId: alicePrincipal.id,
+        handle: alicePrincipal.handle,
+        role: 'user',
+        scopes: scopesForRole('user'),
+        authenticated: true,
+        delegation: null,
+      },
+    };
+
+    // Round-robin reverse proxy (simulating K8s Service with sessionAffinity: None)
+    const ports = [replicaA.ready.port, replicaB.ready.port];
+    let rrIndex = 0;
+    const lbServer = http.createServer((req, res) => {
+      const targetPort = ports[rrIndex % ports.length];
+      rrIndex += 1;
+      const proxyReq = http.request(
+        { hostname: '127.0.0.1', port: targetPort, path: req.url, method: req.method, headers: req.headers },
+        (proxyRes) => {
+          res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+          proxyRes.pipe(res);
+        },
+      );
+      proxyReq.on('error', () => {
+        res.writeHead(502);
+        res.end();
+      });
+      req.pipe(proxyReq);
+    });
+    await new Promise<void>((resolve) => lbServer.listen(0, '127.0.0.1', resolve));
+    const lbPort = (lbServer.address() as { port: number }).port;
+
+    const getViaLb = (route: string) => new Promise<{ status: number; pod: string; body: any }>((resolve, reject) => {
+      http.get(`http://127.0.0.1:${lbPort}${route}`, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode || 0,
+            pod: String(res.headers['x-relayhall-pod'] || ''),
+            body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+          });
+        });
+      }).on('error', reject);
+    });
+
+    try {
+      const h1 = await getViaLb('/livez');
+      const h2 = await getViaLb('/livez');
+      expect(h1.status).toBe(200);
+      expect(h2.status).toBe(200);
+      expect(h1.pod).toBe(replicaA.ready.podId);
+      expect(h2.pod).toBe(replicaB.ready.podId);
+
+      const r1 = await getViaLb('/readiness');
+      const r2 = await getViaLb('/readiness');
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      expect(r1.body.ready).toBe(true);
+      expect(r2.body.ready).toBe(true);
+
+      // Drain Replica B -> /readiness flips to 503 while /livez remains 200 (safe preStop window)
+      await replicaB.call({ cmd: 'setDraining', draining: true });
+      const drainLiveA = await getViaLb('/livez');
+      const drainReadyB = await getViaLb('/readiness');
+      expect(drainLiveA.pod).toBe(replicaA.ready.podId);
+      expect(drainReadyB.pod).toBe(replicaB.ready.podId);
+      expect(drainReadyB.status).toBe(503);
+      expect(drainReadyB.body.reason).toBe('draining');
+      const liveCheckB = await new Promise<number>((resolve, reject) => {
+        http.get(`http://127.0.0.1:${replicaB.ready.port}/livez`, (res) => resolve(res.statusCode || 0)).on('error', reject);
+      });
+      expect(liveCheckB).toBe(200);
+      await replicaB.call({ cmd: 'setDraining', draining: false });
+
+      // Bidirectional fan-out: client connected on Replica A receives mutation executed on Replica B
+      const aliceOnA = await openWsClient(replicaA.ready.port, { Cookie: `${SESSION_COOKIE_NAME}=${aliceSession}` });
+      const createdOnB = await replicaB.call<{ id: string }>({
+        cmd: 'createTask',
+        input: { title: `LB BiDir ${tag()}`, status: 'todo', project: projectId },
+        actor: aliceActor,
+      });
+      await waitFor(
+        () => aliceOnA.taskFrames().some((f) => f.type === 'task.created' && f.task?.id === createdOnB.id),
+        10_000,
+        'Replica B mutation broadcast via PG NOTIFY to Replica A WS client',
+      );
+    } finally {
+      await new Promise<void>((resolve) => lbServer.close(() => resolve()));
+    }
+  });
+
+  it('proves live PG16 W135-B >100-reader scoped deletion refetch, no-Project silence, and rolling-deploy fail-closed gap (eeb383da 2086747 2086758)', async () => {
+    const frankPrincipal = await makeAccount('user', 'frank');
+    createdBulkPrincipalIds.push(frankPrincipal.id);
+    const frankSession = (await loginSessionService.mint({ principalId: frankPrincipal.id })).token;
+
+    const projectRes = await pool.query(
+      `INSERT INTO projects (name, status, visibility, owner_principal_id)
+       VALUES ($1, 'active', 'private', $2)
+       RETURNING id`,
+      [`k8s-w135b-proj-${tag()}`, alicePrincipal.id],
+    );
+    const projectId = String(projectRes.rows[0].id);
+
+    // Mint 102 active user principals with read grant on `projectId` so deleting a Task crosses >100 readers natively in PG16.
+    const bulkHandles = Array.from({ length: 102 }, (_, i) => `k8s-bulk-${i}-${tag()}`);
+    const bulkInsert = await pool.query(
+      `INSERT INTO principals (kind, handle, display_name, status, role)
+       SELECT 'human', h, h, 'active', 'user'
+         FROM unnest($1::text[]) AS h
+       RETURNING id`,
+      [bulkHandles],
+    );
+    const bulkIds = bulkInsert.rows.map((r: any) => String(r.id));
+    createdBulkPrincipalIds.push(...bulkIds);
+
+    await pool.query(
+      `INSERT INTO object_role_grants (object_type, object_id, subject_type, subject_id, role, granted_by_principal_id)
+       SELECT 'project', $1::uuid, 'account', sid, 'user', $2::uuid
+         FROM unnest($3::uuid[]) AS sid`,
+      [projectId, alicePrincipal.id, bulkIds],
+    );
+
+    const aliceActor = {
+      principalId: alicePrincipal.id,
+      handle: alicePrincipal.handle,
+      role: 'user',
+      authMethod: 'session' as const,
+      sessionId: aliceSessionId,
+      authorization: {
+        principalId: alicePrincipal.id,
+        handle: alicePrincipal.handle,
+        role: 'user',
+        scopes: scopesForRole('user'),
+        authenticated: true,
+        delegation: null,
+      },
+    };
+
+    const [aliceConn, frankConn, bobConn] = await Promise.all([
+      openWsClient(replicaB.ready.port, { Cookie: `${SESSION_COOKIE_NAME}=${aliceSession}` }),
+      openWsClient(replicaB.ready.port, { Cookie: `${SESSION_COOKIE_NAME}=${frankSession}` }),
+      openWsClient(replicaB.ready.port, { Cookie: `${SESSION_COOKIE_NAME}=${bobSession}` }),
+    ]);
+
+    // 1. Delete Task inside private Project with >100 readers on Replica A -> PG NOTIFY -> Replica B
+    const projectTask = await replicaA.call<{ id: string }>({
+      cmd: 'createTask',
+      input: { title: `W135-B Project Delete ${tag()}`, status: 'todo', project: projectId },
+      actor: aliceActor,
+    });
+    await waitFor(
+      () => aliceConn.taskFrames().some((f) => f.type === 'task.created' && f.task?.id === projectTask.id),
+      10_000,
+      'W135-B task.created on Replica B',
+    );
+    const aliceCountBeforeDelete = aliceConn.taskFrames().length;
+    const notifyCursor1 = monitorPayloads.length;
+
+    await replicaA.call({
+      cmd: 'deleteTask',
+      taskId: projectTask.id,
+      actor: aliceActor,
+    });
+
+    await waitFor(
+      () => aliceConn.taskFrames().slice(aliceCountBeforeDelete).some((f) => f.type === 'task.deleted' && f.id === undefined),
+      10_000,
+      'Alice receives id-less scoped task.deleted refetch past 100 readers',
+    );
+    await new Promise((r) => setTimeout(r, 250));
+    expect(frankConn.taskFrames()).toEqual([]);
+    expect(bobConn.taskFrames()).toEqual([]);
+
+    const deletePayloads1 = monitorPayloads.slice(notifyCursor1).map((p) => JSON.parse(p));
+    const overBudgetEnv = deletePayloads1.find((e) => e.kind === 'task.deleted' && e.principals === null);
+    expect(overBudgetEnv).toBeDefined();
+    expect(overBudgetEnv?.projectId).toBe(projectId);
+    expect(overBudgetEnv?.taskId).toBeUndefined();
+
+    // 2. Delete no-Project Task with >100 task-level readers -> emits without projectId -> 0 WS frames (E988 W135=B)
+    const soloTask = await replicaA.call<{ id: string }>({
+      cmd: 'createTask',
+      input: { title: `W135-B No-Project Delete ${tag()}`, status: 'todo' },
+      actor: aliceActor,
+    });
+    await pool.query(
+      `INSERT INTO object_role_grants (object_type, object_id, subject_type, subject_id, role, granted_by_principal_id)
+       SELECT 'task', $1::uuid, 'account', sid, 'user', $2::uuid
+         FROM unnest($3::uuid[]) AS sid`,
+      [soloTask.id, alicePrincipal.id, bulkIds],
+    );
+    await waitFor(
+      () => aliceConn.taskFrames().some((f) => f.type === 'task.created' && f.task?.id === soloTask.id),
+      10_000,
+      'no-Project task.created on Replica B',
+    );
+    const aliceBeforeSoloDelete = aliceConn.taskFrames().length;
+    await replicaA.call({
+      cmd: 'deleteTask',
+      taskId: soloTask.id,
+      actor: aliceActor,
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(aliceConn.taskFrames().slice(aliceBeforeSoloDelete)).toEqual([]);
+    expect(frankConn.taskFrames()).toEqual([]);
+    expect(bobConn.taskFrames()).toEqual([]);
+
+    // 3. Mixed-version rolling-deploy gap (subtask 2086747): older pre-W135-B pod emits over-budget
+    // task.deleted without projectId -> newer Replica B fails closed (0 refetch frames until single-version window).
+    const aliceBeforeMixed = aliceConn.taskFrames().length;
+    await replicaA.call({
+      cmd: 'publishRawEnvelope',
+      envelope: {
+        v: 1,
+        pod: 'older-pod-pre-w135b',
+        kind: 'task.deleted',
+        principals: null,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(aliceConn.taskFrames().slice(aliceBeforeMixed)).toEqual([]);
+    expect(frankConn.taskFrames()).toEqual([]);
+    expect(bobConn.taskFrames()).toEqual([]);
   });
 });

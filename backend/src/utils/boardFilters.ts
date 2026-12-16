@@ -37,6 +37,30 @@ function scalarParam(value: unknown): string | undefined | typeof INVALID {
   return INVALID;
 }
 
+export type BoardSortField = 'recent_activity' | 'time_added' | 'priority' | 'project';
+export type BoardSortDirection = 'asc' | 'desc';
+
+export interface BoardSortParams {
+  sortBy?: BoardSortField;
+  sortDir?: BoardSortDirection;
+}
+
+const VALID_SORT_FIELDS = new Set<BoardSortField>(['recent_activity', 'time_added', 'priority', 'project']);
+const VALID_SORT_DIRS = new Set<BoardSortDirection>(['asc', 'desc']);
+
+export function parseBoardSortParams(query: Record<string, unknown>): BoardSortParams {
+  const rawBy = scalarParam(query.sortBy);
+  const rawDir = scalarParam(query.sortDir);
+  const result: BoardSortParams = {};
+  if (typeof rawBy === 'string' && VALID_SORT_FIELDS.has(rawBy as BoardSortField)) {
+    result.sortBy = rawBy as BoardSortField;
+  }
+  if (typeof rawDir === 'string' && VALID_SORT_DIRS.has(rawDir as BoardSortDirection)) {
+    result.sortDir = rawDir as BoardSortDirection;
+  }
+  return result;
+}
+
 export function buildBoardOwnershipFilters(
   query: Record<string, unknown>,
   callerPrincipalId: string | null

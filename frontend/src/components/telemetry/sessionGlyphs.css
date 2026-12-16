@@ -15,6 +15,10 @@
 }
 
 .session-glyph--active { color: var(--text-success); }
+.session-glyph--elsewhere {
+  gap: var(--space-1);
+  color: var(--text-secondary);
+}
 .session-glyph--idle { color: var(--text-info); }
 .session-glyph--stale { color: var(--text-warning); }
 .session-glyph--finished { color: var(--text-tertiary); }

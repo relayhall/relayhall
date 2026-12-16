@@ -149,8 +149,17 @@ function opened(answer: unknown): unknown {
     return value;
   }));
 }
-/** A page cursor the source gives: its own last considered candidate, title first (RelayBrain's list cursor shape). */
-const SOURCE_CURSOR = '["title of n23.md","kf:knowledge/shared/n23.md"]';
+/** A source cursor uses RelayBrain's title/path shape and a marker outside the base64url alphabet. */
+const SOURCE_CURSOR_MARKER = '[notes-list-cursor-fixture]';
+const SOURCE_CURSOR_TITLE = `title of n23${SOURCE_CURSOR_MARKER}.md`;
+const SOURCE_CURSOR_REF = `kf:knowledge/shared/n23${SOURCE_CURSOR_MARKER}.md`;
+const SOURCE_CURSOR = JSON.stringify([SOURCE_CURSOR_TITLE, SOURCE_CURSOR_REF]);
+
+function expectNoSourceCursorLeak(text: string): void {
+  for (const value of [SOURCE_CURSOR_MARKER, SOURCE_CURSOR_TITLE, SOURCE_CURSOR_REF, SOURCE_CURSOR]) {
+    expect(text).not.toContain(value);
+  }
+}
 
 describe('the note list relay', () => {
   it('dials the source\'s list read with the default filter and the order, and releases every note as a sealed handle', async () => {
@@ -304,7 +313,7 @@ describe('the list cursor', () => {
 
   it('is sealed in its own domain, opaque, and sends the raw cursor only to the source', async () => {
     const after = await firstCursor();
-    expect(after).not.toContain('n23');
+    expectNoSourceCursorLeak(after);
     expect(unsealKnowledgeHandle(after, 'list')).toMatchObject({
       v: 2, s: SOURCE, dv: 3, c: '', r: '', f: DEFAULT_FILTER, fh: knowledgeFilterHash(DEFAULT_FILTER), domain: 'list', a: SOURCE_CURSOR,
       b: knowledgeNotesListBinding({ caller: ACCOUNT, order: 'title' }),
@@ -312,6 +321,12 @@ describe('the list cursor', () => {
     sourceAnswers(listPage({ notes: [] }));
     expect((await list({ after })).ok).toBe(true);
     expect(sent().body.after).toBe(SOURCE_CURSOR);
+  });
+
+  it('detects leaked fixture cursor data even inside a serialized response', () => {
+    for (const value of [SOURCE_CURSOR_MARKER, SOURCE_CURSOR_TITLE, SOURCE_CURSOR_REF, SOURCE_CURSOR]) {
+      expect(() => expectNoSourceCursorLeak(JSON.stringify({ after: value }))).toThrow();
+    }
   });
 
   it('continues nothing for another list, filter, order, type, compartment or caller; nothing is dialled', async () => {
@@ -1137,6 +1152,12 @@ describe('planes (E537): MCP and REST over the same router', () => {
   };
 
   it('the same page: MCP answers the REST body byte for byte inside the untrusted fence; no raw ref or cursor on either', async () => {
+    // Force the old false-positive substring inside a real sealed value. The
+    // parity suite's afterEach restores the existing randomness mock.
+    const cursorIv = Buffer.alloc(12, 7);
+    Buffer.from('n23A', 'base64url').copy(cursorIv, 6);
+    jest.mocked(crypto.randomBytes).mockImplementation(((size: number) =>
+      size === 12 ? cursorIv : Buffer.alloc(size, 7)) as never);
     sourceAnswers(listPage({ truncated: true, after: SOURCE_CURSOR }));
     const restAnswer = await viaRest({ sourceId: SOURCE, order: 'title' });
     sourceAnswers(listPage({ truncated: true, after: SOURCE_CURSOR }));
@@ -1144,7 +1165,12 @@ describe('planes (E537): MCP and REST over the same router', () => {
     expect(restAnswer.status).toBe(200);
     expect(mcpAnswer.isError).toBe(false);
     expect(fenced(mcpAnswer.text)).toBe(restAnswer.text);
-    for (const ref of [MOC, ROADMAP, PLAN, 'n23']) expect(mcpAnswer.text).not.toContain(ref);
+    const { after } = JSON.parse(restAnswer.text);
+    expect(after).toMatch(/^[A-Za-z0-9_-]+\.h1$/);
+    expect(after.slice(8, 11)).toBe('n23');
+    expect(unsealKnowledgeHandle(after, 'list').a).toBe(SOURCE_CURSOR);
+    expectNoSourceCursorLeak(mcpAnswer.text);
+    for (const ref of [MOC, ROADMAP, PLAN]) expect(mcpAnswer.text).not.toContain(ref);
   });
 
   it('the same concealed refusal on both planes for a source the caller cannot query and an unknown one', async () => {
@@ -1367,5 +1393,94 @@ describe('planes (E537): MCP and REST over the same router', () => {
     });
     expect([preG6a.status, JSON.parse(preG6a.text).code]).toEqual([403, 'source_protocol_error']);
     expect(dialKnowledgeSource as jest.Mock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('Task 72ed3810: server-filtered connectivity=unlinked list, mixed note/doc, cursor binding & descriptor gate', () => {
+  const NATIVE_NOTE_A = 'note/' + 'a'.repeat(32);
+  const NATIVE_DOC_B = 'doc/' + 'b'.repeat(32);
+
+  it('refuses invalid_connectivity before dialling and returns not_supported when source lacks connectivityFilter', async () => {
+    const invalidRes = await list({ connectivity: 'bogus' });
+    expect(invalidRes.ok).toBe(false);
+    if (!invalidRes.ok) expect(invalidRes.refused).toBe('invalid_connectivity');
+    expect(dialKnowledgeSource).not.toHaveBeenCalled();
+
+    // Default VAULT_NOTES has list: true but no connectivityFilter
+    const unsupportedRes = await list({ connectivity: 'unlinked' });
+    expect(unsupportedRes.ok).toBe(false);
+    if (!unsupportedRes.ok) expect(unsupportedRes.refused).toBe('not_supported');
+    expect(dialKnowledgeSource).not.toHaveBeenCalled();
+  });
+
+  it('forwards connectivity=unlinked, mixes native note/ + doc/ records, pairs totalCount + reasonBreakdown, and binds cursors', async () => {
+    currentDescriptor = v2Block({
+      categories: ['relaybrain:note-note', 'relaybrain:note-moc', 'relaybrain:document'],
+      notes: { protocol_version: 1, neighbourhood: true, links: true, list: true, backlinks: true, edges: true, connectivityFilter: true },
+    });
+    sourceAnswers({
+      protocol_version: 2,
+      status: 'list',
+      totalCount: 3,
+      notesCount: 2,
+      documentsCount: 1,
+      graphPredicateVersion: 'rb_v3',
+      reasonBreakdown: { standalone: 1, unresolvedReferences: 1, unavailableTargets: 0, unlinkedImports: 1 },
+      notes: [
+        {
+          ref: NATIVE_NOTE_A,
+          title: 'Standalone Note',
+          contentKind: 'docs',
+          category: 'relaybrain:note-note',
+          compartment: { id: SHARED, label: 'Project Alpha' },
+          recordKind: 'note',
+          noteType: 'note',
+          createdAt: '2026-12-07T10:00:00Z',
+        },
+        {
+          ref: NATIVE_DOC_B,
+          title: 'Orphan PDF',
+          contentKind: 'docs',
+          category: 'relaybrain:document',
+          compartment: { id: SHARED, label: 'Project Alpha' },
+          recordKind: 'document',
+          noteType: 'document',
+          createdAt: '2026-12-07T11:00:00Z',
+        },
+      ],
+      truncated: true,
+      after: 'cursor-page-2',
+      retrieval: { status: 'complete', reasons: [] },
+    });
+
+    const res = await list({ connectivity: 'unlinked', order: 'title' });
+    expect(res.ok).toBe(true);
+    expect(sent().body.connectivity).toBe('unlinked');
+    if (res.ok) {
+      expect(res.connectivity).toBe('unlinked');
+      expect(res.totalCount).toBe(3);
+      expect(res.notesCount).toBe(2);
+      expect(res.documentsCount).toBe(1);
+      expect(res.graphPredicateVersion).toBe('rb_v3');
+      expect(res.reasonBreakdown).toEqual({ standalone: 1, unresolvedReferences: 1, unavailableTargets: 0, unlinkedImports: 1 });
+      expect(res.notes.map((n) => [n.title, n.recordKind, n.noteType])).toEqual([
+        ['Standalone Note', 'note', 'note'],
+        ['Orphan PDF', 'document', 'document'],
+      ]);
+      expect(res.truncated).toBe(true);
+      expect(res.after).toBeTruthy();
+
+      // Replaying an unlinked cursor on connectivity=linked or connectivity=all must refuse invalid_cursor without dialling
+      (dialKnowledgeSource as jest.Mock).mockReset();
+      const replayOnAll = await list({ connectivity: 'all', order: 'title', after: res.after });
+      expect(replayOnAll.ok).toBe(false);
+      if (!replayOnAll.ok) expect(replayOnAll.refused).toBe('invalid_cursor');
+      expect(dialKnowledgeSource).not.toHaveBeenCalled();
+
+      const replayOnLinked = await list({ connectivity: 'linked', order: 'title', after: res.after });
+      expect(replayOnLinked.ok).toBe(false);
+      if (!replayOnLinked.ok) expect(replayOnLinked.refused).toBe('invalid_cursor');
+      expect(dialKnowledgeSource).not.toHaveBeenCalled();
+    }
   });
 });

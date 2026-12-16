@@ -247,6 +247,7 @@ def test_an_unsupported_harness_gets_manual_instructions_and_no_success(env, har
     assert out.startswith(f"Not installed: this installer has no local skill location for '{harness}'")
     assert "Manual setup for" in out and "bootstrap prompt" in out
     assert "https://board.example/api/mcp" in out
+    assert "HTTPS CLI directly" in out and "no MCP and no SSH required" in out
     assert "No file was written." in out
     assert "Installed" not in out
     assert snapshot(env["home"]) == {}
@@ -359,4 +360,26 @@ def test_the_renderer_still_writes_the_golden_block_the_backend_revalidates_with
     inputs = golden["inputs"]
     block = installer.render_block(inputs["alias"], inputs["origin"], inputs["credentialRef"], inputs["skill"])
     assert block == golden["block"]
+    assert "## When MCP is unavailable or blocked (HTTPS CLI fallback)" in block
+    assert "relayhall connector check" in block and "no MCP and no SSH required" in block
     assert ETAG_STEP.findall(block) == [f'"{inputs["skill"]["sha256"]}"']
+
+
+def test_board_flag_parameterizes_origin_dynamically_for_external_boards(env, monkeypatch):
+    monkeypatch.setattr(cli, "_CLI_API", None)
+    code, out, err = run(
+        "connection-skill", "install", "--harness", "antigravity",
+        "--board", "https://relaypoint.example.org",
+    )
+    assert code == 0, err
+    target = env["home"] / ".gemini" / "antigravity" / "skills" / "relayhall-connection" / "SKILL.md"
+    text = target.read_text(encoding="utf-8")
+    assert "- MCP origin: https://relaypoint.example.org/api/mcp" in text
+    assert "default-board.example.test" not in text
+    assert cli._CLI_API == "https://relaypoint.example.org/api"
+
+
+def test_manual_instructions_carry_dynamic_board_api_flag():
+    msg = installer.manual_instructions("custom-client", "relayhall", "https://relaypoint.example.org/api/mcp")
+    assert "https://relaypoint.example.org/api/mcp" in msg
+    assert "relayhall --api https://relaypoint.example.org/api whoami" in msg

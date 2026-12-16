@@ -96,12 +96,60 @@ async function concealForeign(viewer: SessionViewer, holderPrincipalId: string):
   return credentialLifecycleService.holderConcealedFrom(viewer, holderPrincipalId);
 }
 
-// GET /warrants — the registry, self-scoped.
+const WARRANT_QUERY_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const WARRANT_ROLE_FILTERS = new Set(['implementer', 'shepherd', 'verifier']);
+
+// GET /warrants — the registry, self-scoped, with optional search & role/account filters.
 router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
   const viewer = await requireSessionViewer(req, res, 'warrant');
   if (!viewer) return;
   try {
-    res.json({ success: true, warrants: await warrantService.list(viewer) });
+    const qStr = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const serviceId = typeof req.query.serviceId === 'string' && req.query.serviceId.trim() ? req.query.serviceId.trim() : undefined;
+    const status = typeof req.query.status === 'string' && req.query.status.trim() ? req.query.status.trim() : undefined;
+
+    for (const [paramName, rawVal] of [
+      ['connectorPrincipalId', req.query.connectorPrincipalId],
+      ['accountPrincipalId', req.query.accountPrincipalId],
+      ['taskId', req.query.taskId],
+      ['phaseId', req.query.phaseId],
+      ['projectId', req.query.projectId],
+    ] as const) {
+      if (rawVal !== undefined && rawVal !== '' && (typeof rawVal !== 'string' || !WARRANT_QUERY_UUID.test(rawVal))) {
+        res.status(400).json({ error: 'Bad Request', code: 'INVALID_FILTER_ID', message: `${paramName} must be a UUID` });
+        return;
+      }
+    }
+    const roleRaw = typeof req.query.role === 'string' && req.query.role.trim() ? req.query.role.trim() : undefined;
+    if (roleRaw !== undefined && !WARRANT_ROLE_FILTERS.has(roleRaw)) {
+      res.status(422).json({ error: 'Refused', code: 'INVALID_TASK_ROLE', message: 'role must be implementer, shepherd, or verifier' });
+      return;
+    }
+    const activeOnly = req.query.activeOnly === 'true' ? true : (req.query.activeOnly === 'false' ? false : undefined);
+    const includeAutoManaged = req.query.includeAutoManaged === 'true'
+      ? true
+      : (req.query.includeAutoManaged === 'false' ? false : undefined);
+    const limitRaw = typeof req.query.limit === 'string' && req.query.limit.trim() ? Number(req.query.limit) : undefined;
+    if (limitRaw !== undefined && (!Number.isFinite(limitRaw) || limitRaw < 1)) {
+      res.status(400).json({ error: 'Bad Request', code: 'INVALID_LIMIT', message: 'limit must be a positive integer' });
+      return;
+    }
+
+    const warrants = await warrantService.list(viewer, {
+      ...(qStr !== undefined ? { q: qStr } : {}),
+      ...(typeof req.query.connectorPrincipalId === 'string' && req.query.connectorPrincipalId ? { connectorPrincipalId: req.query.connectorPrincipalId } : {}),
+      ...(serviceId ? { serviceId } : {}),
+      ...(typeof req.query.accountPrincipalId === 'string' && req.query.accountPrincipalId ? { accountPrincipalId: req.query.accountPrincipalId } : {}),
+      ...(roleRaw ? { role: roleRaw as 'implementer' | 'shepherd' | 'verifier' } : {}),
+      ...(typeof req.query.taskId === 'string' && req.query.taskId ? { taskId: req.query.taskId } : {}),
+      ...(typeof req.query.phaseId === 'string' && req.query.phaseId ? { phaseId: req.query.phaseId } : {}),
+      ...(typeof req.query.projectId === 'string' && req.query.projectId ? { projectId: req.query.projectId } : {}),
+      ...(status ? { status } : {}),
+      ...(activeOnly !== undefined ? { activeOnly } : {}),
+      ...(includeAutoManaged !== undefined ? { includeAutoManaged } : {}),
+      ...(limitRaw !== undefined ? { limit: limitRaw } : {}),
+    });
+    res.json({ success: true, warrants });
   } catch (e) {
     if (sendWarrantError(res, e)) return;
     const errorId = logCaughtFailure('[Warrants API] list failed:', e);

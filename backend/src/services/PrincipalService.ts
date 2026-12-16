@@ -119,21 +119,31 @@ export const PRINCIPAL_PAGE_DEFAULT_LIMIT = 50;
 export const PRINCIPAL_PAGE_MAX_LIMIT = 200;
 /** Default directory order: kind, then handle. */
 export const PRINCIPAL_PAGE_SORT = 'kind';
-export const PRINCIPAL_PAGE_SORTS = ['kind', 'handle', 'last-seen'] as const;
+export const PRINCIPAL_PAGE_SORTS = ['kind', 'handle', 'role', 'harness', 'status', 'last-seen'] as const;
 export type PrincipalPageSort = (typeof PRINCIPAL_PAGE_SORTS)[number];
+export const PRINCIPAL_SORT_DIRS = ['asc', 'desc'] as const;
+export type PrincipalSortDir = (typeof PRINCIPAL_SORT_DIRS)[number];
 export const PRINCIPAL_PAGE_STATUSES = ['all', 'active', 'non-active'] as const;
 export type PrincipalPageStatus = (typeof PRINCIPAL_PAGE_STATUSES)[number];
 export const PRINCIPAL_QUERY_MAX_LENGTH = 200;
 const PRINCIPAL_CURSOR_PREFIX = 'pc1.';
 const PRINCIPAL_ACTIVE_TIER_SQL = "(CASE WHEN status = 'active' THEN 0 ELSE 1 END)";
+const EFFECTIVE_LAST_SEEN_SQL = 'GREATEST(principals.last_seen_at, (SELECT MAX(s.last_seen_at) FROM auth_sessions s WHERE s.principal_id = principals.id))';
 const UUID_STRING_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/** Bounded payload for any sort mode (`kind`, `handle`, `last-seen`) with active-tier bit. */
+/** Bounded payload for any sort mode with active-tier bit and optional direction. */
 const PRINCIPAL_CURSOR_MAX_LENGTH = 1024;
 
+export function defaultPrincipalSortDir(sort: PrincipalPageSort): PrincipalSortDir {
+  return sort === 'last-seen' ? 'desc' : 'asc';
+}
+
 export type PrincipalCursor =
-  | { s: 'kind'; af: 0 | 1; t: 0 | 1; k: string; h: string }
-  | { s: 'handle'; af: 0 | 1; t: 0 | 1; h: string; i: string }
-  | { s: 'last-seen'; af: 0 | 1; t: 0 | 1; ts: string | null; h: string; i: string };
+  | { s: 'kind'; d?: PrincipalSortDir; af: 0 | 1; t: 0 | 1; k: string; h: string }
+  | { s: 'handle'; d?: PrincipalSortDir; af: 0 | 1; t: 0 | 1; h: string; i: string }
+  | { s: 'role'; d?: PrincipalSortDir; af: 0 | 1; t: 0 | 1; v: string | null; h: string; i: string }
+  | { s: 'harness'; d?: PrincipalSortDir; af: 0 | 1; t: 0 | 1; v: string | null; h: string; i: string }
+  | { s: 'status'; d?: PrincipalSortDir; af: 0 | 1; t: 0 | 1; v: string; h: string; i: string }
+  | { s: 'last-seen'; d?: PrincipalSortDir; af: 0 | 1; t: 0 | 1; ts: string | null; h: string; i: string };
 
 export interface PrincipalPageRequest {
   limit: number;
@@ -142,12 +152,14 @@ export interface PrincipalPageRequest {
   q?: string;
   status?: PrincipalPageStatus;
   sort?: PrincipalPageSort;
+  sortDir?: PrincipalSortDir;
 }
 
 export interface PrincipalPagination {
   limit: number;
   offset: number;
   sort: PrincipalPageSort;
+  sortDir: PrincipalSortDir;
   returned: number;
   total: number;
   hasMore: boolean;
@@ -162,7 +174,7 @@ export interface PrincipalPage {
 /** A refused paging parameter, answered 400 INVALID_QUERY_VALUE naming the
  * field. A value, not an exception: the route never catches it. */
 export interface PrincipalPageRefusal {
-  field: 'limit' | 'offset' | 'cursor' | 'q' | 'status' | 'sort';
+  field: 'limit' | 'offset' | 'cursor' | 'q' | 'status' | 'sort' | 'sortBy' | 'sortDir';
   message: string;
 }
 
@@ -188,53 +200,157 @@ export function decodePrincipalCursor(cursor: string): PrincipalCursor | null {
   const { s, af, t, h } = record;
   if ((af !== 0 && af !== 1) || (t !== 0 && t !== 1) || (af === 0 && t !== 0)) return null;
   if (typeof h !== 'string' || h.length === 0 || h.length > 64) return null;
+  const hasDir = Object.prototype.hasOwnProperty.call(record, 'd');
+  let dir: PrincipalSortDir | undefined;
+  if (hasDir) {
+    if (typeof record.d !== 'string' || !(PRINCIPAL_SORT_DIRS as readonly string[]).includes(record.d)) return null;
+    dir = record.d as PrincipalSortDir;
+  }
   const keys = Object.keys(record);
+  const expectedKeyCount = (base: number): boolean => keys.length === base + (hasDir ? 1 : 0);
   if (s === 'kind') {
     const { k } = record;
-    if (keys.length !== 5 || typeof k !== 'string' || k.length === 0 || k.length > 16) return null;
-    return { s, af, t, k, h };
+    if (!expectedKeyCount(5) || typeof k !== 'string' || k.length === 0 || k.length > 16) return null;
+    return hasDir ? { s, d: dir, af, t, k, h } : { s, af, t, k, h };
   }
   if (s === 'handle') {
     const { i } = record;
-    if (keys.length !== 5 || typeof i !== 'string' || !UUID_STRING_RE.test(i)) return null;
-    return { s, af, t, h, i };
+    if (!expectedKeyCount(5) || typeof i !== 'string' || !UUID_STRING_RE.test(i)) return null;
+    return hasDir ? { s, d: dir, af, t, h, i } : { s, af, t, h, i };
+  }
+  if (s === 'role' || s === 'harness') {
+    const { v, i } = record;
+    if (!expectedKeyCount(6) || typeof i !== 'string' || !UUID_STRING_RE.test(i)) return null;
+    if (v !== null && (typeof v !== 'string' || v.length === 0 || v.length > 128)) return null;
+    return hasDir ? { s, d: dir, af, t, v, h, i } : { s, af, t, v, h, i };
+  }
+  if (s === 'status') {
+    const { v, i } = record;
+    if (!expectedKeyCount(6) || typeof i !== 'string' || !UUID_STRING_RE.test(i)) return null;
+    if (typeof v !== 'string' || v.length === 0 || v.length > 64) return null;
+    return hasDir ? { s, d: dir, af, t, v, h, i } : { s, af, t, v, h, i };
   }
   if (s === 'last-seen') {
     const { ts, i } = record;
-    if (keys.length !== 6 || typeof i !== 'string' || !UUID_STRING_RE.test(i)) return null;
+    if (!expectedKeyCount(6) || typeof i !== 'string' || !UUID_STRING_RE.test(i)) return null;
     if (ts !== null && (typeof ts !== 'string' || ts.length === 0 || ts.length > 64 || !Number.isFinite(Date.parse(ts)))) {
       return null;
     }
-    return { s, af, t, ts, h, i };
+    return hasDir ? { s, d: dir, af, t, ts, h, i } : { s, af, t, ts, h, i };
   }
   return null;
+}
+
+function wrapActiveTierKeyset(
+  af: 0 | 1,
+  t: 0 | 1,
+  afterWithinTier: string,
+  params: unknown[],
+): { afterSql: string; beforeSql: string } {
+  if (af === 1) {
+    params.push(t);
+    const tIdx = params.length;
+    const afterSql = `(${PRINCIPAL_ACTIVE_TIER_SQL} > $${tIdx}::int OR (${PRINCIPAL_ACTIVE_TIER_SQL} = $${tIdx}::int AND ${afterWithinTier}))`;
+    return { afterSql, beforeSql: `NOT (${afterSql})` };
+  }
+  return { afterSql: afterWithinTier, beforeSql: `NOT (${afterWithinTier})` };
+}
+
+function nullableTextKeySql(column: 'role' | 'harness'): string {
+  return `NULLIF(LOWER(TRIM(${column})), '')`;
+}
+
+function buildPrincipalOrderBySql(sort: PrincipalPageSort, dir: PrincipalSortDir, activeFirst: boolean): string {
+  let baseOrderBy: string;
+  if (sort === 'handle') {
+    baseOrderBy = dir === 'desc' ? 'LOWER(handle) DESC, handle DESC, id DESC' : 'LOWER(handle), handle, id';
+  } else if (sort === 'role' || sort === 'harness') {
+    const keyExpr = nullableTextKeySql(sort);
+    baseOrderBy = `${keyExpr} ${dir === 'desc' ? 'DESC' : 'ASC'} NULLS LAST, LOWER(handle), handle, id`;
+  } else if (sort === 'status') {
+    baseOrderBy = `LOWER(status) ${dir === 'desc' ? 'DESC' : 'ASC'}, LOWER(handle), handle, id`;
+  } else if (sort === 'last-seen') {
+    baseOrderBy = `effective_last_seen_at ${dir === 'asc' ? 'ASC' : 'DESC'} NULLS LAST, handle, id`;
+  } else {
+    baseOrderBy = dir === 'desc' ? 'kind DESC, handle ASC' : 'kind, handle';
+  }
+  return activeFirst ? `${PRINCIPAL_ACTIVE_TIER_SQL}, ${baseOrderBy}` : baseOrderBy;
+}
+
+function buildPrincipalCursor(
+  sort: PrincipalPageSort,
+  dir: PrincipalSortDir,
+  af: 0 | 1,
+  activeFirst: boolean,
+  row: Record<string, unknown>,
+): string {
+  const tier: 0 | 1 = activeFirst ? (String(row.status) === 'active' ? 0 : 1) : 0;
+  const includeDir = dir !== defaultPrincipalSortDir(sort);
+  const withDir = <T extends PrincipalCursor>(cursor: T): T => (includeDir ? { ...cursor, d: dir } : cursor);
+  const handle = String(row.handle);
+  const id = String(row.id);
+  if (sort === 'kind') {
+    return encodePrincipalCursor(withDir({ s: 'kind', af, t: tier, k: String(row.kind), h: handle }));
+  }
+  if (sort === 'handle') {
+    return encodePrincipalCursor(withDir({ s: 'handle', af, t: tier, h: handle, i: id }));
+  }
+  if (sort === 'role' || sort === 'harness') {
+    const raw = row[sort];
+    const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    return encodePrincipalCursor(withDir({ s: sort, af, t: tier, v: normalized.length > 0 ? normalized : null, h: handle, i: id }));
+  }
+  if (sort === 'status') {
+    return encodePrincipalCursor(withDir({ s: 'status', af, t: tier, v: String(row.status), h: handle, i: id }));
+  }
+  const rawSeen = row.effective_last_seen_at ?? row.last_seen_at;
+  const seenIso = typeof row.cursor_seen_at === 'string'
+    ? row.cursor_seen_at
+    : rawSeen instanceof Date
+      ? rawSeen.toISOString()
+      : typeof rawSeen === 'string'
+        ? rawSeen
+        : null;
+  return encodePrincipalCursor(withDir({ s: 'last-seen', af, t: tier, ts: seenIso, h: handle, i: id }));
 }
 
 function appendPrincipalKeysetSql(
   cursor: PrincipalCursor,
   params: unknown[],
 ): { afterSql: string; beforeSql: string } {
+  const dir = cursor.d ?? defaultPrincipalSortDir(cursor.s);
   if (cursor.s === 'kind') {
-    if (cursor.af === 1) {
-      params.push(cursor.t, cursor.k, cursor.h);
-      const tIdx = params.length - 2;
+    if (dir === 'asc') {
+      if (cursor.af === 1) {
+        params.push(cursor.t, cursor.k, cursor.h);
+        const tIdx = params.length - 2;
+        const kIdx = params.length - 1;
+        const hIdx = params.length;
+        return {
+          afterSql: `(${PRINCIPAL_ACTIVE_TIER_SQL}, kind, handle) > ($${tIdx}::int, $${kIdx}::text, $${hIdx}::text)`,
+          beforeSql: `(${PRINCIPAL_ACTIVE_TIER_SQL}, kind, handle) <= ($${tIdx}::int, $${kIdx}::text, $${hIdx}::text)`,
+        };
+      }
+      params.push(cursor.k, cursor.h);
       const kIdx = params.length - 1;
       const hIdx = params.length;
       return {
-        afterSql: `(${PRINCIPAL_ACTIVE_TIER_SQL}, kind, handle) > ($${tIdx}::int, $${kIdx}::text, $${hIdx}::text)`,
-        beforeSql: `(${PRINCIPAL_ACTIVE_TIER_SQL}, kind, handle) <= ($${tIdx}::int, $${kIdx}::text, $${hIdx}::text)`,
+        afterSql: `(kind, handle) > ($${kIdx}::text, $${hIdx}::text)`,
+        beforeSql: `(kind, handle) <= ($${kIdx}::text, $${hIdx}::text)`,
       };
     }
     params.push(cursor.k, cursor.h);
     const kIdx = params.length - 1;
     const hIdx = params.length;
-    return {
-      afterSql: `(kind, handle) > ($${kIdx}::text, $${hIdx}::text)`,
-      beforeSql: `(kind, handle) <= ($${kIdx}::text, $${hIdx}::text)`,
-    };
+    return wrapActiveTierKeyset(
+      cursor.af,
+      cursor.t,
+      `(kind < $${kIdx}::text OR (kind = $${kIdx}::text AND handle > $${hIdx}::text))`,
+      params,
+    );
   }
   if (cursor.s === 'handle') {
-    if (cursor.af === 1) {
+    if (cursor.af === 1 && dir === 'asc') {
       params.push(cursor.t, cursor.h, cursor.i);
       const tIdx = params.length - 2;
       const hIdx = params.length - 1;
@@ -244,51 +360,74 @@ function appendPrincipalKeysetSql(
         beforeSql: `(${PRINCIPAL_ACTIVE_TIER_SQL}, LOWER(handle), handle, id) <= ($${tIdx}::int, LOWER($${hIdx}::text), $${hIdx}::text, $${iIdx}::uuid)`,
       };
     }
+    const op = dir === 'desc' ? '<' : '>';
     params.push(cursor.h, cursor.i);
     const hIdx = params.length - 1;
     const iIdx = params.length;
-    return {
-      afterSql: `(LOWER(handle), handle, id) > (LOWER($${hIdx}::text), $${hIdx}::text, $${iIdx}::uuid)`,
-      beforeSql: `(LOWER(handle), handle, id) <= (LOWER($${hIdx}::text), $${hIdx}::text, $${iIdx}::uuid)`,
-    };
+    return wrapActiveTierKeyset(
+      cursor.af,
+      cursor.t,
+      `(LOWER(handle), handle, id) ${op} (LOWER($${hIdx}::text), $${hIdx}::text, $${iIdx}::uuid)`,
+      params,
+    );
   }
+  if (cursor.s === 'role' || cursor.s === 'harness') {
+    const keyExpr = nullableTextKeySql(cursor.s);
+    const op = dir === 'desc' ? '<' : '>';
+    let afterWithinTier: string;
+    if (cursor.v !== null) {
+      params.push(cursor.v, cursor.h, cursor.i);
+      const vIdx = params.length - 2;
+      const hIdx = params.length - 1;
+      const iIdx = params.length;
+      afterWithinTier = `(${keyExpr} IS NULL OR ${keyExpr} ${op} $${vIdx}::text OR (${keyExpr} = $${vIdx}::text AND (LOWER(handle), handle, id) > (LOWER($${hIdx}::text), $${hIdx}::text, $${iIdx}::uuid)))`;
+    } else {
+      params.push(cursor.h, cursor.i);
+      const hIdx = params.length - 1;
+      const iIdx = params.length;
+      afterWithinTier = `(${keyExpr} IS NULL AND (LOWER(handle), handle, id) > (LOWER($${hIdx}::text), $${hIdx}::text, $${iIdx}::uuid))`;
+    }
+    return wrapActiveTierKeyset(cursor.af, cursor.t, afterWithinTier, params);
+  }
+  if (cursor.s === 'status') {
+    const op = dir === 'desc' ? '<' : '>';
+    params.push(cursor.v, cursor.h, cursor.i);
+    const vIdx = params.length - 2;
+    const hIdx = params.length - 1;
+    const iIdx = params.length;
+    const afterWithinTier = `(LOWER(status) ${op} LOWER($${vIdx}::text) OR (LOWER(status) = LOWER($${vIdx}::text) AND (LOWER(handle), handle, id) > (LOWER($${hIdx}::text), $${hIdx}::text, $${iIdx}::uuid)))`;
+    return wrapActiveTierKeyset(cursor.af, cursor.t, afterWithinTier, params);
+  }
+  const op = dir === 'asc' ? '>' : '<';
   let afterWithinTier: string;
   if (cursor.ts !== null) {
     params.push(cursor.ts, cursor.h, cursor.i);
     const tsIdx = params.length - 2;
     const hIdx = params.length - 1;
     const iIdx = params.length;
-    afterWithinTier = `(last_seen_at IS NULL OR last_seen_at < $${tsIdx}::timestamptz OR (last_seen_at = $${tsIdx}::timestamptz AND (handle, id) > ($${hIdx}::text, $${iIdx}::uuid)))`;
+    afterWithinTier = `(effective_last_seen_at IS NULL OR effective_last_seen_at ${op} $${tsIdx}::timestamptz OR (effective_last_seen_at = $${tsIdx}::timestamptz AND (handle, id) > ($${hIdx}::text, $${iIdx}::uuid)))`;
   } else {
     params.push(cursor.h, cursor.i);
     const hIdx = params.length - 1;
     const iIdx = params.length;
-    afterWithinTier = `(last_seen_at IS NULL AND (handle, id) > ($${hIdx}::text, $${iIdx}::uuid))`;
+    afterWithinTier = `(effective_last_seen_at IS NULL AND (handle, id) > ($${hIdx}::text, $${iIdx}::uuid))`;
   }
-  const afterSql = cursor.af === 1
-    ? (() => {
-        params.push(cursor.t);
-        const tIdx = params.length;
-        return `(${PRINCIPAL_ACTIVE_TIER_SQL} > $${tIdx}::int OR (${PRINCIPAL_ACTIVE_TIER_SQL} = $${tIdx}::int AND ${afterWithinTier}))`;
-      })()
-    : afterWithinTier;
-  return {
-    afterSql,
-    beforeSql: `NOT (${afterSql})`,
-  };
+  return wrapActiveTierKeyset(cursor.af, cursor.t, afterWithinTier, params);
 }
 
 /**
- * Reads `limit`, `offset`, `cursor`, `q`, `status` and `sort` off the route's
- * query object. `page` is null when none is present: the caller keeps the
- * legacy unbounded list. A repeated parameter, an out-of-range value, a cursor
- * this list did not issue, or a cursor bound to a different sort/status is refused.
+ * Reads `limit`, `offset`, `cursor`, `q`, `status`, `sort`/`sortBy` and `sortDir`
+ * off the route's query object. `page` is null when none is present: the caller
+ * keeps the legacy unbounded list. A repeated parameter, an out-of-range value,
+ * a cursor this list did not issue, or a cursor bound to a different sort/dir/status
+ * is refused.
  */
 export function parsePrincipalPageQuery(query: Record<string, unknown>): PrincipalPageQuery {
-  const { limit, offset, cursor, q, status, sort } = query;
+  const { limit, offset, cursor, q, status, sort, sortBy, sortDir } = query;
   if (
     limit === undefined && offset === undefined && cursor === undefined
     && q === undefined && status === undefined && sort === undefined
+    && sortBy === undefined && sortDir === undefined
   ) {
     return { ok: true, page: null };
   }
@@ -326,15 +465,32 @@ export function parsePrincipalPageQuery(query: Record<string, unknown>): Princip
     }
     page.sort = sort as PrincipalPageSort;
   }
+  if (sortBy !== undefined) {
+    if (typeof sortBy !== 'string' || !(PRINCIPAL_PAGE_SORTS as readonly string[]).includes(sortBy)) {
+      return refuse('sortBy', `sortBy must be one of: ${PRINCIPAL_PAGE_SORTS.join(', ')}`);
+    }
+    if (page.sort !== undefined && page.sort !== sortBy) {
+      return refuse('sortBy', 'sort and sortBy must match when both are provided');
+    }
+    page.sort = sortBy as PrincipalPageSort;
+  }
+  if (sortDir !== undefined) {
+    if (typeof sortDir !== 'string' || !(PRINCIPAL_SORT_DIRS as readonly string[]).includes(sortDir)) {
+      return refuse('sortDir', `sortDir must be one of: ${PRINCIPAL_SORT_DIRS.join(', ')}`);
+    }
+    page.sortDir = sortDir as PrincipalSortDir;
+  }
   if (cursor !== undefined) {
     if (typeof cursor !== 'string' || cursor.length === 0) return refuse('cursor', 'cursor must be text');
     if (offset !== undefined) return refuse('offset', 'send cursor or offset, not both');
     const position = decodePrincipalCursor(cursor);
     if (!position) return refuse('cursor', 'cursor is not a cursor this list issued; pass back pagination.nextCursor exactly');
     const expectedSort: PrincipalPageSort = page.sort ?? PRINCIPAL_PAGE_SORT;
+    const expectedDir: PrincipalSortDir = page.sortDir ?? defaultPrincipalSortDir(expectedSort);
+    const cursorDir: PrincipalSortDir = position.d ?? defaultPrincipalSortDir(position.s);
     const expectedAf: 0 | 1 = page.status === 'active' || page.status === 'non-active' ? 0 : 1;
-    if (position.s !== expectedSort || position.af !== expectedAf) {
-      return refuse('cursor', 'cursor does not match the requested sort or status filter; pass the cursor for the same query');
+    if (position.s !== expectedSort || position.af !== expectedAf || cursorDir !== expectedDir) {
+      return refuse('cursor', 'cursor does not match the requested sort, sortDir or status filter; pass the cursor for the same query');
     }
     page.cursor = position;
   }
@@ -462,7 +618,9 @@ function rowToPrincipal(row: Record<string, unknown>): Principal {
     purpose: (row.purpose as string | null) ?? null,
     legacyIdentity: Boolean(row.legacy_identity),
     ownExpression: (row.own_expression as unknown) ?? null,
-    lastSeenAt: row.last_seen_at ? new Date(row.last_seen_at as string).toISOString() : null,
+    lastSeenAt: (row.effective_last_seen_at ?? row.last_seen_at)
+      ? new Date((row.effective_last_seen_at ?? row.last_seen_at) as string).toISOString()
+      : null,
     metadata: (row.metadata as Record<string, unknown>) ?? {},
   };
 }
@@ -518,7 +676,7 @@ class PrincipalService {
       return cached.principal ?? undefined;
     }
     try {
-      const result = await pool.query('SELECT * FROM principals WHERE handle = $1', [handle]);
+      const result = await pool.query(`SELECT *, ${EFFECTIVE_LAST_SEEN_SQL} AS effective_last_seen_at FROM principals WHERE handle = $1`, [handle]);
       const principal = result.rows[0] ? rowToPrincipal(result.rows[0]) : null;
       this.byHandle.set(handle, { principal, at: Date.now() });
       if (principal) this.byId.set(principal.id, { principal, at: Date.now() });
@@ -544,7 +702,7 @@ class PrincipalService {
       return { principal: cached.principal ?? undefined, degraded: false };
     }
     try {
-      const result = await pool.query('SELECT * FROM principals WHERE handle = $1', [handle]);
+      const result = await pool.query(`SELECT *, ${EFFECTIVE_LAST_SEEN_SQL} AS effective_last_seen_at FROM principals WHERE handle = $1`, [handle]);
       const principal = result.rows[0] ? rowToPrincipal(result.rows[0]) : null;
       this.byHandle.set(handle, { principal, at: Date.now() });
       if (principal) this.byId.set(principal.id, { principal, at: Date.now() });
@@ -571,7 +729,7 @@ class PrincipalService {
     if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
       return cached.principal ?? undefined;
     }
-    const result = await pool.query('SELECT * FROM principals WHERE id = $1', [id]);
+    const result = await pool.query(`SELECT *, ${EFFECTIVE_LAST_SEEN_SQL} AS effective_last_seen_at FROM principals WHERE id = $1`, [id]);
     const principal = result.rows[0] ? rowToPrincipal(result.rows[0]) : null;
     this.byId.set(id, { principal, at: Date.now() });
     if (principal) this.byHandle.set(principal.handle, { principal, at: Date.now() });
@@ -593,7 +751,7 @@ class PrincipalService {
     const params: unknown[] = [];
     const conditions = directoryConditions(includeHidden, kind, within, params);
     const result = await pool.query(
-      `SELECT * FROM principals
+      `SELECT *, ${EFFECTIVE_LAST_SEEN_SQL} AS effective_last_seen_at FROM principals
         WHERE ${conditions.join(' AND ')}
         ORDER BY ${PRINCIPAL_ACTIVE_TIER_SQL}, kind, handle`,
       params,
@@ -616,6 +774,7 @@ class PrincipalService {
     includeHidden: boolean, kind: PrincipalKind | undefined, page: PrincipalPageRequest,
   ): Promise<PrincipalPage> {
     const sort: PrincipalPageSort = page.sort ?? PRINCIPAL_PAGE_SORT;
+    const sortDir: PrincipalSortDir = page.sortDir ?? defaultPrincipalSortDir(sort);
     const activeFirst = page.status !== 'active' && page.status !== 'non-active';
     const af: 0 | 1 = activeFirst ? 1 : 0;
     const filterParams: unknown[] = [];
@@ -629,9 +788,10 @@ class PrincipalService {
 
     const params = [...filterParams];
     let keyset = '';
-    if (page.cursor && page.cursor.s === sort && page.cursor.af === af) {
+    const cursorDir = page.cursor ? (page.cursor.d ?? defaultPrincipalSortDir(page.cursor.s)) : null;
+    if (page.cursor && page.cursor.s === sort && page.cursor.af === af && cursorDir === sortDir) {
       const { afterSql } = appendPrincipalKeysetSql(page.cursor, params);
-      keyset = ` AND ${afterSql}`;
+      keyset = `WHERE ${afterSql}`;
     }
     params.push(page.limit + 1);
     let paging = `LIMIT $${params.length}`;
@@ -639,18 +799,16 @@ class PrincipalService {
       params.push(page.offset);
       paging += ` OFFSET $${params.length}`;
     }
-    const baseOrderBy = sort === 'handle'
-      ? 'LOWER(handle), handle, id'
-      : sort === 'last-seen'
-        ? 'last_seen_at DESC NULLS LAST, handle, id'
-        : 'kind, handle';
-    const orderBy = activeFirst ? `${PRINCIPAL_ACTIVE_TIER_SQL}, ${baseOrderBy}` : baseOrderBy;
+    const orderBy = buildPrincipalOrderBySql(sort, sortDir, activeFirst);
     const selectCols = sort === 'last-seen'
-      ? `*, to_char(last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_seen_at`
+      ? `*, to_char(effective_last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_seen_at`
       : '*';
     const result = await pool.query(
-      `SELECT ${selectCols} FROM principals
-        WHERE ${where}${keyset}
+      `WITH dir AS (
+        SELECT *, ${EFFECTIVE_LAST_SEEN_SQL} AS effective_last_seen_at FROM principals WHERE ${where}
+      )
+      SELECT ${selectCols} FROM dir
+        ${keyset}
         ORDER BY ${orderBy}
         ${paging}`,
       params,
@@ -658,48 +816,31 @@ class PrincipalService {
 
     const countParams = [...filterParams];
     let before = '0';
-    if (page.cursor && page.cursor.s === sort && page.cursor.af === af) {
+    if (page.cursor && page.cursor.s === sort && page.cursor.af === af && cursorDir === sortDir) {
       const { beforeSql } = appendPrincipalKeysetSql(page.cursor, countParams);
       before = `count(*) FILTER (WHERE ${beforeSql})`;
     }
     const counted = await pool.query(
-      `SELECT count(*)::int AS total, (${before})::int AS before FROM principals WHERE ${where}`,
+      `WITH dir AS (
+        SELECT *, ${EFFECTIVE_LAST_SEEN_SQL} AS effective_last_seen_at FROM principals WHERE ${where}
+      )
+      SELECT count(*)::int AS total, (${before})::int AS before FROM dir`,
       countParams,
     );
     const total = Number(counted.rows[0]?.total ?? 0);
     const rows = result.rows.slice(0, page.limit);
     const hasMore = result.rows.length > page.limit;
     const last = rows[rows.length - 1];
-    let nextCursor: string | null = null;
-    if (hasMore && last) {
-      const tier: 0 | 1 = activeFirst ? (String(last.status) === 'active' ? 0 : 1) : 0;
-      if (sort === 'kind') {
-        nextCursor = encodePrincipalCursor({
-          s: 'kind', af, t: tier, k: String(last.kind), h: String(last.handle),
-        });
-      } else if (sort === 'handle') {
-        nextCursor = encodePrincipalCursor({
-          s: 'handle', af, t: tier, h: String(last.handle), i: String(last.id),
-        });
-      } else {
-        const seenIso = typeof last.cursor_seen_at === 'string'
-          ? last.cursor_seen_at
-          : last.last_seen_at instanceof Date
-            ? last.last_seen_at.toISOString()
-            : typeof last.last_seen_at === 'string'
-              ? last.last_seen_at
-              : null;
-        nextCursor = encodePrincipalCursor({
-          s: 'last-seen', af, t: tier, ts: seenIso, h: String(last.handle), i: String(last.id),
-        });
-      }
-    }
+    const nextCursor = hasMore && last
+      ? buildPrincipalCursor(sort, sortDir, af, activeFirst, last)
+      : null;
     return {
       principals: rows.map(rowToPrincipal),
       pagination: {
         limit: page.limit,
         offset: page.cursor ? Number(counted.rows[0]?.before ?? 0) : page.offset,
         sort,
+        sortDir,
         returned: rows.length,
         total,
         hasMore,

@@ -92,6 +92,15 @@ import { logCaughtFailure } from '../utils/secretSafeLog';
 import { auditService, type AuditActor } from './AuditService';
 import { DELIVERY_MIRRORED_PATH } from '../utils/credentialAcceptance';
 
+const ROLE_DOORBELL_EVENTS = new Set([
+  'task.review_requested',
+  'subtask.review_requested',
+  'task.possibly_stalled',
+  'task.stuck',
+  'task.armable',
+  'task.guidance',
+]);
+
 export interface DeliveryWorkerConfig {
   /** Seconds between passes. */
   intervalSeconds: number;
@@ -350,6 +359,15 @@ export class WebhookDeliveryWorker {
       goSignals.map((event) => String(event.objectId)), connector.service_id,
     );
 
+    const roleCandidates = page.events.filter(
+      (event) => String(event.objectType) !== 'approval' && !event.name.startsWith('approval.')
+        && event.objectType === 'task'
+        && ROLE_DOORBELL_EVENTS.has(event.name),
+    );
+    const roleMatches = roleCandidates.length > 0
+      ? await this.roleMatchedSubset(roleCandidates, connector.principal_id)
+      : new Set<string>();
+
     // ── No causation guard on this plane, deliberately ──
     // The observation plane suppresses a subscriber's own writes so that a
     // subscriber which writes on delivery cannot drive itself. Applying the
@@ -362,8 +380,9 @@ export class WebhookDeliveryWorker {
     // single-assignee chain. The multi-party cycle §2.6.4 worries about is
     // bounded here by the per-subscriber rate window below, which is the
     // "multi-party backstop" the loop-guard convention names.
-    const deliverable: DeliverableEvent[] = goSignals
-      .filter((event) => assigned.has(String(event.objectId)))
+    const deliverable: DeliverableEvent[] = page.events
+      .filter((event) => (goSignals.includes(event) && assigned.has(String(event.objectId)))
+        || (roleCandidates.includes(event) && roleMatches.has(`${String(event.cursor)}:${String(event.objectId)}`)))
       .map((event) => ({
         cursor: event.cursor,
         name: event.name,
@@ -436,6 +455,73 @@ export class WebhookDeliveryWorker {
       [[...new Set(taskIds)], serviceId],
     );
     return new Set(result.rows.map((row: any) => String(row.id)));
+  }
+
+  /**
+   * Match role-addressed doorbells (assigned Verifier on review dispatch or
+   * assigned Shepherd on stuck/possibly_stalled/armable/guidance/subtask review)
+   * to the Connector principal's registered webhook endpoint at delivery time.
+   */
+  private async roleMatchedSubset(
+    events: Array<{ cursor: string; name: string; objectId: string; payload?: Record<string, unknown> }>,
+    connectorPrincipalId: string,
+  ): Promise<Set<string>> {
+    const matched = new Set<string>();
+    const taskIds = [...new Set(events.map((e) => String(e.objectId)))];
+    if (taskIds.length === 0) return matched;
+    let rows: Array<{
+      id: string;
+      verifier_id: string | null;
+      shepherd_id: string | null;
+      has_active_dispatch?: boolean;
+    }> = [];
+    try {
+      const res = await this.pool.query(
+        `SELECT t.id::text AS id,
+                t.verifier_principal_id::text AS verifier_id,
+                t.shepherd_principal_id::text AS shepherd_id,
+                EXISTS (
+                  SELECT 1 FROM task_verify_dispatch_requests vdr
+                   WHERE vdr.task_id = t.id
+                     AND vdr.state IN ('queued', 'acknowledged', 'running')
+                     AND vdr.dispatch_channel IN ('connector', 'codex_cli')
+                     AND vdr.verifier_principal_id = $2::uuid
+                ) AS has_active_dispatch
+           FROM tasks t
+          WHERE t.id = ANY($1::uuid[])`,
+        [taskIds, connectorPrincipalId],
+      );
+      rows = res.rows;
+    } catch {
+      const fallback = await this.pool.query(
+        `SELECT id::text AS id, verifier_principal_id::text AS verifier_id, shepherd_principal_id::text AS shepherd_id
+           FROM tasks
+          WHERE id = ANY($1::uuid[])`,
+        [taskIds],
+      );
+      rows = fallback.rows;
+    }
+    const facts = new Map<string, { verifierId: string | null; shepherdId: string | null; hasActiveDispatch: boolean }>();
+    for (const row of rows) {
+      facts.set(String(row.id), {
+        verifierId: row.verifier_id ? String(row.verifier_id) : null,
+        shepherdId: row.shepherd_id ? String(row.shepherd_id) : null,
+        hasActiveDispatch: Boolean(row.has_active_dispatch),
+      });
+    }
+    const targetId = connectorPrincipalId.toLowerCase();
+    for (const ev of events) {
+      const taskFact = facts.get(String(ev.objectId));
+      if (!taskFact) continue;
+      const isVerifier = (taskFact.verifierId?.toLowerCase() === targetId) || taskFact.hasActiveDispatch;
+      const isShepherd = taskFact.shepherdId?.toLowerCase() === targetId;
+      const key = `${String(ev.cursor)}:${String(ev.objectId)}`;
+      if (ev.name === 'task.review_requested' && isVerifier) matched.add(key);
+      else if (ev.name === 'subtask.review_requested' && (isVerifier || isShepherd)) matched.add(key);
+      else if (['task.possibly_stalled', 'task.stuck', 'task.armable'].includes(ev.name) && isShepherd) matched.add(key);
+      else if (ev.name === 'task.guidance' && isShepherd && (ev.payload?.target === 'shepherd')) matched.add(key);
+    }
+    return matched;
   }
 
   // ─────────────────────────────────────────────────────────────────────

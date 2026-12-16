@@ -53,6 +53,7 @@ HARNESSES = {
     "claude-code": ("Claude Code", "CLAUDE_CONFIG_DIR", ".claude"),
     "codex": ("Codex", "CODEX_HOME", ".codex"),
     "antigravity": ("Antigravity", None, os.path.join(".gemini", "antigravity")),
+    "hermes": ("Hermes", "HERMES_HOME", ".hermes"),
 }
 
 FRONTMATTER = (
@@ -71,7 +72,7 @@ class InstallError(Exception):
 def register(sub):
     parser = sub.add_parser(
         "connection-skill",
-        help="Install a local RelayHall connection skill for Claude Code, Codex or Antigravity",
+        help="Install a local RelayHall connection skill for Claude Code, Codex, Antigravity or Hermes",
     )
     verbs = parser.add_subparsers(dest="connection_skill_command", required=True)
     install = verbs.add_parser(
@@ -79,11 +80,13 @@ def register(sub):
         help="Write or refresh relayhall-connection/SKILL.md for one harness (never a credential)",
     )
     install.add_argument("--harness", required=True,
-                         help="claude-code, codex or antigravity; any other value prints manual instructions")
+                         help="claude-code, codex, antigravity or hermes; any other value prints manual instructions")
     install.add_argument("--alias", default=DEFAULT_ALIAS,
                          help=f"MCP server name in the harness configuration (default {DEFAULT_ALIAS})")
     install.add_argument("--origin",
-                         help="MCP endpoint URL (default: the CLI's API URL followed by /mcp)")
+                         help="MCP endpoint URL (default: derived from --board or the CLI's API URL)")
+    install.add_argument("--board",
+                         help="RelayHall board origin URL (e.g. https://your-board.example); sets MCP origin dynamically")
     install.add_argument("--credential-ref", default=DEFAULT_CREDENTIAL_REF,
                          help="Where the credential is kept, e.g. a vault item name. Never the credential.")
     install.add_argument("--skill-id", help="Registry Skill id (skips the registry lookup with the two below)")
@@ -110,6 +113,48 @@ def _refuse_secret(label, text, secrets):
     for secret in secrets:
         if secret in text:
             raise InstallError(f"{label} contains the credential this CLI is using. Nothing was written.")
+
+
+def mcp_origin_for(board_or_api_url):
+    raw = (board_or_api_url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    if raw.endswith("/mcp"):
+        return raw
+    if raw.endswith("/api"):
+        return raw + "/mcp"
+    return raw + "/api/mcp"
+
+
+def board_api_url_for(board_or_api_url):
+    raw = (board_or_api_url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    if raw.endswith("/api/mcp"):
+        return raw[:-4]
+    if raw.endswith("/mcp"):
+        return raw[:-4]
+    if raw.endswith("/api"):
+        return raw
+    return raw + "/api"
+
+
+def _installed_board_fallback(environ):
+    """Return the board origin when exactly one installed connector board exists locally."""
+    try:
+        import relayhall_connector as conn_mod
+        rt = conn_mod.Runtime(environ=environ)
+        names = conn_mod.installed_names(rt)
+        boards = set()
+        for cname in names:
+            man = conn_mod.load_manifest(rt, cname)
+            if isinstance(man, dict) and isinstance(man.get("board"), str) and man["board"].strip():
+                boards.add(man["board"].strip().rstrip("/"))
+        if len(boards) == 1:
+            return next(iter(boards))
+    except Exception:
+        pass
+    return None
 
 
 def validate_origin(origin):
@@ -190,6 +235,18 @@ def render_block(alias, origin, credential_ref, identity):
         "3. Follow the registry Skill. This file points at it and never replaces it.",
         "4. If the server is missing or refuses the credential, stop and report; never search for, paste or "
         "store a credential.",
+        "",
+        "## When MCP is unavailable or blocked (HTTPS CLI fallback)",
+        "",
+        "If MCP tools are disabled by policy or unavailable in this harness (for example, VS Code), use the "
+        "installed local `relayhall` / `relayhall.cmd` HTTPS CLI directly — no MCP and no SSH required.",
+        "1. Verify custody, identity, and session context over HTTPS: `relayhall connector check`, "
+        "`relayhall whoami`, and `relayhall session-brief`.",
+        "2. Re-read this Skill directly without MCP: "
+        f"`relayhall skill get {REGISTRY_SKILL} --full` (or `relayhall skills`).",
+        "3. Run normal workflow actions with `relayhall` (`list`, `get`, `brief`, `task-claim`, `move`, "
+        "`task-append`, `finish`, `review`, `reject`, `report`) using the stored OS keystore credential or "
+        "`RELAYHALL_TOKEN`.",
         END,
     ]
     return "\n".join(lines)
@@ -213,6 +270,8 @@ def merge(existing, block):
 
 def manual_instructions(harness, alias, origin):
     supported = ", ".join(sorted(HARNESSES))
+    api_base = board_api_url_for(origin)
+    api_hint = f" --api {api_base}" if api_base else ""
     return "\n".join([
         f"Not installed: this installer has no local skill location for {harness!r} (supported: {supported}).",
         f"Manual setup for {harness}:",
@@ -222,6 +281,10 @@ def manual_instructions(harness, alias, origin):
         f"     {REGISTRY_SKILL} Skill from the registry, so nothing needs to be stored locally.",
         "  3. If the client keeps persistent instructions, record there only the server alias and origin and",
         "     where the credential is kept. Never the credential.",
+        "  4. If MCP is disabled or unavailable in this client (for example, corporate VS Code), use the",
+        "     installed local `relayhall` / `relayhall.cmd` HTTPS CLI directly — no MCP and no SSH required:",
+        f"     `relayhall connector check`, `relayhall{api_hint} whoami`, `relayhall{api_hint} session-brief`, and",
+        f"     `relayhall{api_hint} skill get {REGISTRY_SKILL} --full`.",
         "No file was written.",
     ])
 
@@ -230,7 +293,18 @@ def install(args, api, api_url, environ=None, out=None):
     environ = os.environ if environ is None else environ
     out = sys.stdout if out is None else out
     harness = (args.harness or "").strip().lower()
-    origin_default = (api_url or "").rstrip("/") + "/mcp"
+    board_flag = getattr(args, "board", None)
+    if board_flag:
+        board_clean = validate_origin(board_flag)
+        origin_default = mcp_origin_for(board_clean)
+    else:
+        resolved_base = api_url
+        if (not args.origin and (not resolved_base or resolved_base.rstrip("/") in ("http://localhost:3001", "http://127.0.0.1:3001"))
+                and "RELAYHALL_API_URL" not in environ):
+            installed_board = _installed_board_fallback(environ)
+            if installed_board:
+                resolved_base = installed_board
+        origin_default = mcp_origin_for(resolved_base)
     alias, origin, credential_ref = validate_inputs(args.alias, args.origin or origin_default,
                                                     args.credential_ref, environ)
     if harness not in HARNESSES:

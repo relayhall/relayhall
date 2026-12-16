@@ -285,6 +285,9 @@ export const TaskCard: React.FC<TaskCardProps> = ({
     // nudge when every linked session went stale, the line's words otherwise.
     const mapWorkActiveCount = activeWorkSessionCount(displaySession);
     const mapHasWorkActive = glow.tier === 'working' && mapWorkActiveCount > 0;
+    const hasFocusedActive = displaySession
+      ? displaySession.sessions.some(session => session.state === 'active' && session.isFocusedTask !== false)
+      : false;
     const sessionClose = !displaySession || !sessionWords ? null
       : mapHasWorkActive
         ? [sessionProducts(displaySession).join(', '),
@@ -297,7 +300,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
               displaySession.totals.allTokens === null ? null : `${formatTokenSpend(displaySession.totals.allTokens)} tok`]
               .filter(Boolean).join(' · ')
             : displaySession.activeCount > 0 || glow.tier === 'api-read'
-              ? [`Referenced · ${sessionProducts(displaySession).join(', ')}`,
+              ? [`${!hasFocusedActive && glow.tier === 'none' ? 'Active elsewhere' : 'Referenced'} · ${sessionProducts(displaySession).join(', ')}`,
                 displaySession.totals.allTokens === null ? null : `${formatTokenSpend(displaySession.totals.allTokens)} tok`]
                 .filter(Boolean).join(' · ')
               : sessionWords.sentence;

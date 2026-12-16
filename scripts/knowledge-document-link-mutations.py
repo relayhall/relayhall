@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from drill_copy import disposable_checkout
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / 'backend'
 SUITE = 'src/__tests__/knowledgeDocumentAttachmentCensusLive.test.ts'
@@ -84,35 +85,37 @@ def main() -> int:
         print('ERROR: RELAYHALL_TEST_DB_URL is required', file=sys.stderr)
         return 2
 
-    for name, rel, anchor, replacement in CONTROLS:
-        path = ROOT / rel
-        original = path.read_bytes()
-        text = original.decode('utf-8')
-        report = BACKEND / f'.mut-{name}.json'
-        try:
-            path.write_bytes(text.replace(anchor, replacement, 1).encode('utf-8'))
-            proc = subprocess.run(
-                [
-                    'npx', 'jest', '--runInBand', '--testPathIgnorePatterns=/node_modules/',
-                    '--runTestsByPath', SUITE, '--json', f'--outputFile={report}',
-                ],
-                cwd=BACKEND,
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-            if proc.returncode == 0:
-                print(f'SURVIVED: {name} passed {SUITE}!', file=sys.stderr)
-                return 1
-            print(f'KILLED: {name} (jest exit {proc.returncode})')
-        finally:
-            path.write_bytes(original)
-            if report.exists():
-                report.unlink()
-            assert hashlib.sha256(path.read_bytes()).hexdigest() == hashlib.sha256(original).hexdigest()
+    with disposable_checkout(ROOT) as work:
+        work_backend = work / 'backend'
+        for name, rel, anchor, replacement in CONTROLS:
+            path = work / rel
+            original = path.read_bytes()
+            text = original.decode('utf-8')
+            report = work_backend / f'.mut-{name}.json'
+            try:
+                path.write_bytes(text.replace(anchor, replacement, 1).encode('utf-8'))
+                proc = subprocess.run(
+                    [
+                        'npx', 'jest', '--runInBand', '--testPathIgnorePatterns=/node_modules/',
+                        '--runTestsByPath', SUITE, '--json', f'--outputFile={report}',
+                    ],
+                    cwd=work_backend,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                if proc.returncode == 0:
+                    print(f'SURVIVED: {name} passed {SUITE}!', file=sys.stderr)
+                    return 1
+                print(f'KILLED: {name} (jest exit {proc.returncode})')
+            finally:
+                path.write_bytes(original)
+                if report.exists():
+                    report.unlink()
+                assert hashlib.sha256(path.read_bytes()).hexdigest() == hashlib.sha256(original).hexdigest()
 
-    print(f'All {len(CONTROLS)}/{len(CONTROLS)} mutants killed.')
-    return 0
+        print(f'All {len(CONTROLS)}/{len(CONTROLS)} mutants killed.')
+        return 0
 
 
 if __name__ == '__main__':

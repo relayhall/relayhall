@@ -24,6 +24,7 @@ import { pool as defaultPool } from '../db/connection';
 import { authorizationRepository } from './AuthorizationRepository';
 import { authorizationService, type AuthorizationActor, type AuthorizationAction } from './AuthorizationService';
 import { accessVehicleService } from './AccessVehicleService';
+import { autoTaskRoleWarrantService } from './AutoTaskRoleWarrantService';
 import { auditService, type AuditActor } from './AuditService';
 import { feedEventService } from './FeedEventService';
 import { taskAccountControl } from './AccountControlService';
@@ -332,6 +333,11 @@ export class TaskReportLinkService {
         scopes: actor.root ? ['root'] : [], authenticated: true, delegation: null,
       },
     );
+    await autoTaskRoleWarrantService.syncTaskRoleWarrants(client, task.id, {
+      principalId: actor.principalId ?? null,
+      handle: actor.handle ?? 'system',
+      authMethod: 'system',
+    });
     const reference = inserted.rows[0];
     if (recordAct) {
       await this.recordAct(client, task, actor, {
@@ -484,6 +490,11 @@ export class TaskReportLinkService {
       if (!(await this.isVerdictReport(client, task.id, id))) {
         await client.query(`UPDATE reports SET task_ids = array_remove(task_ids, $1::uuid) WHERE id = $2::uuid`, [task.id, id]);
       }
+      await autoTaskRoleWarrantService.syncTaskRoleWarrants(client, task.id, {
+        principalId: actor.principalId ?? null,
+        handle: actor.handle ?? 'system',
+        authMethod: 'system',
+      });
       await this.recordAct(client, task, actor, {
         referenceId: marked.rows[0] ? String(marked.rows[0].id) : null, reportId: id, act: 'unlink', basis: decision.basis, reason,
       });

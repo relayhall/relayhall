@@ -8,7 +8,7 @@ export interface AuthorityPreviewData {
   inventoryTruncated?: boolean;
 }
 const basisLabels: Record<string, string> = {
-  'bound-task-context': 'Assigned task context', claimant: 'Task assignee', shepherd: 'Task shepherd',
+  'bound-task-context': 'Assigned task context', claimant: 'Task worker', shepherd: 'Task shepherd',
   verifier: 'Task verifier', initiator: 'Created or initiated', 'task-evidence-reader': 'Task evidence reader',
   'assigned-connector-claim': 'Assigned connector', 'role-grant': 'Automatic role grant',
   'delegation-chain': 'Authority through parent and connector limits', 'grant-or-profile': 'Grant or access profile',

@@ -1413,9 +1413,10 @@ describe('tree censuses the round-2 review asked for', () => {
     const writers = sources()
       .filter((s) => /INSERT\s+INTO\s+access_profile_rules/i.test(s.text))
       .map((s) => s.file.slice(SRC.length + 1));
-    // Both are named, so a THIRD writer appearing later fails this line first.
+    // Every writer is named, so another writer appearing later fails this line first.
     expect(writers.sort()).toEqual([
       'services/AccessProfileService.ts',
+      'services/AutoTaskRoleWarrantService.ts',
       'services/WarrantService.ts',
     ]);
     for (const writer of writers) {

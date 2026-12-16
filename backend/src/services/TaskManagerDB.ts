@@ -3,6 +3,7 @@ import { shepherdAcknowledgeService, ShepherdAcknowledgeError } from './Shepherd
 import { isShepherdTaskPatch } from '../utils/taskRoleActShapes';
 import { assertHumanTaskArchiveAuthority } from './TaskArchiveAuthority';
 import { isBearerCredentialKind } from '../utils/administratorSession';
+import type { BoardSortDirection, BoardSortField } from '../utils/boardFilters';
 // Unforgeable, server-only operation marker: never copied from a request body.
 const RESTORE_ARCHIVE = Symbol('restore-archive');
 const ARCHIVE_COMPLETED = Symbol('archive-completed');
@@ -20,6 +21,7 @@ import { NotFoundFault, ForbiddenFault, ConflictFault, InvalidRequestFault, Proj
 import { TASK_NOTE_MAX_LENGTH, formatAttributedTaskNoteEntry } from '../utils/taskWriteFields';
 // TaskManagerDB.ts - PostgreSQL-backed task management (replacement for JSON file)
 import { EventEmitter } from 'events';
+import { randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 
 /** Bulk archive read-back shapes (card 2bc7b303, subtask 2085113). */
@@ -81,6 +83,7 @@ import { normalizeTaskParentIdWrite } from '../utils/taskWriteFields';
 import { syncTaskReadiness, syncDependentsReadiness } from '../utils/taskReadiness';
 import { lockRelatedApprovalsAtTerminal, reapAccessRequestsAtTerminal } from '../utils/accessRequestTerminal';
 import { runTaskTerminalEffects } from './TaskTerminalEffects';
+import { autoTaskRoleWarrantService } from './AutoTaskRoleWarrantService';
 import { verificationModeOf, verificationNoneSetterBasis, recordVerificationNone, recordVerificationNoneCleared, verifierStanding, VerificationModeError, type DisplacedVerifier, type VerificationMode } from './VerificationModes';
 import { assigningActExpiry, ROLE_GRANT_EXPIRY_FIELD, type RoleGrantExpiryRequest } from '../utils/roleGrantExpiry';
 import { isPlanningTaskStatusPatch, isTaskCompletionPatch, isTaskArchivePatch } from '../utils/taskLifecycle';
@@ -101,13 +104,14 @@ import {
   assertCompletedTaskWriteAuthority,
   SUBTASK_COMPLETION_REFUSAL,
   canVerifierJudgeReviewTask,
+  hasIndependentVerifierStanding,
 } from './TaskCompletionAuthority';
 import { readInboxPhase, resolveCreatePlacement, statusAbsent } from './ProjectInboxPhase';
 import { myWorkTaskIdsSql } from './NotificationHistoryService';
 import { usableVerifierPrincipalIds, verifierUnusableSql, verifierUsabilityOf, VERIFIER_ARM_REASONS, type DefaultVerifierWarning } from './VerifierUsability';
 import { legacyReportLinkKey, TaskReportLinkRouteRequiredError } from '../utils/taskReportLinks';
 import { TELEMETRY_REASONING_EFFORTS, type TelemetryReasoningEffort } from '../types/TelemetryEnvelope';
-import { taskRoleProfileService, type DefaultRoleProfileUnitWarning, type TaskRoleProfileRecord, type TaskProfileRole, validateRoleProfileInput } from './TaskRoleProfileService';
+import { taskRoleProfileService, type DefaultRoleProfileUnitWarning, type TaskRoleProfileRecord, type TaskProfileRole, type RoleProfileInput, validateRoleProfileInput } from './TaskRoleProfileService';
 import {
   VerifierProfileConnectorMismatchError, assertVerifierProfileMatchesTask, verifierChangeMismatches, verificationNoneMismatches,
   followTaskVerifierProfile, type DefaultVerifierProfileWarning, type VerifierProfileFollowRequest,
@@ -584,6 +588,14 @@ export interface ReviewHistoryEntry {
   completedAt?: string;
   statusBefore?: TaskStatus;
   statusAfter?: TaskStatus;
+  /** Card 1f225c9f: false for explicit early escalations (no review retry charged); true for counted rejections. */
+  charged?: boolean;
+  source?: string;
+  reviewedSnapshot?: {
+    taskUpdatedAt: string;
+    subtasks: Array<{ id: string; index: number; text: string; status: string }>;
+    reportIds: string[];
+  };
   findings: ReviewFinding[];
   evidence: {
     successCriteria: string[];
@@ -603,7 +615,11 @@ export interface Task extends BlueprintProvenanceFields {
   supersessionLinkAccess?: { allowed: boolean };
   /** GET /tasks/{id} (card a5ff4546, E766): may the caller add or remove a Dependency? Display hint only. */
   dependencyAccess?: { add: { allowed: boolean; reason: string | null }; remove: { allowed: boolean; reason: string | null } };
-  roleEditAccess?: { shepherd: { allowed: boolean; reason: string | null }; verifier: { allowed: boolean; reason: string | null } };
+  roleEditAccess?: {
+    implementer?: { allowed: boolean; reason: string | null };
+    shepherd: { allowed: boolean; reason: string | null };
+    verifier: { allowed: boolean; reason: string | null };
+  };
   // Core fields
   id: string;
   title: string;
@@ -747,6 +763,8 @@ export interface TaskFilters {
   offset?: number;
   excludeTaskId?: string;
   includeArchived?: boolean;
+  /** Keep archived Projects excluded even when specifically counting archived tasks. */
+  excludeArchivedProjects?: boolean;
   /** owner=<handle> — tasks whose Assignee is the principal with this exact handle. */
   ownerHandle?: string;
   /** Tasks whose Assignee is exactly this principal id. */
@@ -768,6 +786,8 @@ export interface TaskFilters {
   /** Card 41e24358: verifierUnusable=true - cards without a usable Verifier
    *  (services/VerifierUsability: no Verifier, or one failing an arm). */
   verifierUnusable?: boolean;
+  sortBy?: BoardSortField;
+  sortDir?: BoardSortDirection;
 }
 
 /**
@@ -887,6 +907,141 @@ export function appliedFieldNames(updates: object): string[] {
   return Object.keys(updates)
     .filter((key) => (updates as Record<string, unknown>)[key] !== undefined)
     .sort();
+}
+
+/**
+ * Card 1f225c9f: the shortest Verifier feedback that can name what is missing
+ * or incorrect. "no", "fix it" and "rejected" are not Request changes.
+ */
+export const REQUEST_CHANGES_MIN_LENGTH = 12;
+
+/**
+ * Card 1f225c9f: the generic move half of "no silent fourth attempt" and "the
+ * authorized resume action". Read under the Task row lock by updateTask.
+ *  - With every review attempt used, a Task cannot be submitted to Review
+ *    again, nor moved out of Stuck into active work, until an authorized
+ *    person adds attempts and resumes it.
+ *  - A direct Stuck with an open question leaves Stuck only through Resume.
+ *  - A Verifier-escalated Stuck Task (needs_review = true) leaves Stuck only
+ *    through Resume, even when review attempts remain.
+ *  - An Agent cannot lift a Verifier escalation by itself.
+ */
+export async function assertReviewBudgetMove(
+  client: PoolClient,
+  taskId: string,
+  current: Record<string, any>,
+  to: string,
+  agentWithoutAccountControl: boolean,
+): Promise<void> {
+  const from = String(current.status);
+  const used = Number(current.attempt_count ?? 0);
+  const limit = Number(current.max_retries ?? 3);
+  const active = to === 'todo' || to === 'in-progress' || to === 'review';
+  if (!active) return;
+  if (to === 'review' && from !== 'review' && used >= limit) {
+    throw new ConflictFault(
+      `All review attempts are used (${used}/${limit}). An authorized person must add review attempts before another submission.`,
+      'REVIEW_ATTEMPTS_EXHAUSTED',
+    );
+  }
+  if (from !== 'stuck') return;
+  if (used >= limit) {
+    throw new ConflictFault(
+      `All review attempts are used (${used}/${limit}). Add review attempts, then use Resume.`,
+      'REVIEW_ATTEMPTS_EXHAUSTED',
+    );
+  }
+  if (agentWithoutAccountControl) {
+    throw new ForbiddenFault('An Agent cannot move a Stuck Task back to active work; an authorized person must use Resume', 'STUCK_RESUME_REQUIRED');
+  }
+  if (current.needs_review === true) {
+    throw new ConflictFault(
+      'This Task is Stuck on a Verifier escalation; it leaves Stuck through Resume',
+      'STUCK_RESUME_REQUIRED',
+    );
+  }
+  const open = await client.query(
+    'SELECT 1 FROM task_stuck_escalations WHERE task_id = $1 AND resolved_at IS NULL LIMIT 1', [taskId]);
+  if (open.rowCount) {
+    throw new ConflictFault('This Task is Stuck on an open question to a person; it leaves Stuck through Resume', 'STUCK_RESUME_REQUIRED');
+  }
+}
+
+/**
+ * Card 1f225c9f: charge one review attempt for a Verifier's return with
+ * feedback, inside updateTask's transaction and row lock. Resolves the
+ * reviewed Subtasks exactly as the structured verdict does, and archives the
+ * reviewed snapshot (Task revision, Subtask states, linked Report ids) in a
+ * review history entry. The caller writes the counters with the move.
+ */
+export async function chargeVerifierReturn(
+  client: PoolClient,
+  taskId: string,
+  current: Record<string, any>,
+  requestedStatus: TaskStatus,
+  feedback: string,
+  now: string,
+): Promise<{ status: TaskStatus; exhausted: boolean; attemptsUsed: number; summary: string; reviewHistory: ReviewHistoryEntry[]; metadata: Record<string, unknown> }> {
+  const prior = Number(current.attempt_count ?? 0);
+  const limit = Number(current.max_retries ?? 3);
+  const used = prior + 1;
+  const exhausted = used >= limit;
+  const status: TaskStatus = exhausted ? 'stuck' : requestedStatus;
+  const summary = exhausted
+    ? `Review attempts exhausted (${used}/${limit}) after Verifier feedback: ${feedback}`
+    : `Verifier requested changes (${used}/${limit}): ${feedback}`;
+  const subtasks = await client.query(
+    'SELECT id, index, title, status, updated_at FROM subtasks WHERE task_id = $1 ORDER BY index FOR UPDATE', [taskId]);
+  const reports = await client.query(
+    'SELECT id FROM reports WHERE $1::uuid = ANY(task_ids) AND deleted_at IS NULL ORDER BY id', [taskId]);
+  const reviewed = subtasks.rows.filter((row: any) => row.status === 'review');
+  if (reviewed.length > 0) {
+    await client.query(
+      `UPDATE subtasks
+          SET status = $3::varchar,
+              note = CASE WHEN $3::varchar = 'empty' THEN 'REJECTED: ' || $4 ELSE 'ESCALATED: ' || $4 END,
+              blocked_reason = CASE WHEN $3::varchar = 'stuck' THEN $4 ELSE NULL END,
+              completed_at = NULL, updated_at = NOW()
+        WHERE task_id = $1 AND index = ANY($2::int[]) AND status = 'review'`,
+      [taskId, reviewed.map((row: any) => Number(row.index)), exhausted ? 'stuck' : 'empty', feedback],
+    );
+  }
+  const snapshot = {
+    taskUpdatedAt: current.updated_at instanceof Date ? current.updated_at.toISOString() : String(current.updated_at),
+    subtasks: subtasks.rows.map((row: any) => ({ id: String(row.id), index: Number(row.index), text: String(row.title), status: String(row.status) })),
+    reportIds: reports.rows.map((row: any) => String(row.id)),
+  };
+  const entry: ReviewHistoryEntry = {
+    id: randomUUID(),
+    decision: exhausted ? 'escalate' : 'reject',
+    summary,
+    triggeredBy: 'user',
+    createdAt: now,
+    completedAt: now,
+    statusBefore: 'review',
+    statusAfter: status,
+    findings: [{ severity: 'error', message: feedback }],
+    evidence: { successCriteria: [], reports: [], sessionRefs: [] },
+    charged: true,
+    source: 'verifier_return',
+    reviewedSnapshot: snapshot,
+  };
+  const history = Array.isArray(current.review_history) ? current.review_history as ReviewHistoryEntry[] : [];
+  return {
+    status,
+    exhausted,
+    attemptsUsed: used,
+    summary,
+    reviewHistory: [...history, entry].slice(-20),
+    metadata: {
+      decision: exhausted ? 'escalate' : 'reject',
+      origin: exhausted ? 'review_attempts_exhausted' : 'verifier_request_changes',
+      attemptsUsed: used,
+      attemptLimit: limit,
+      attemptsRemaining: Math.max(limit - used, 0),
+      historyEntryId: entry.id,
+    },
+  };
 }
 
 export class TaskManagerDB extends EventEmitter {
@@ -1413,7 +1568,21 @@ export class TaskManagerDB extends EventEmitter {
     // tie-break, so equal timestamps left page composition unspecified —
     // OFFSET windows need a total order to be stable at all. id DESC is the
     // same tiebreak the reports list uses.
-    let orderClause = 'ORDER BY t.created_at DESC, t.id DESC';
+    const dir = filters.sortDir === 'asc' ? 'ASC' : 'DESC';
+    const explicitOrderClause = (() => {
+      switch (filters.sortBy) {
+        case 'recent_activity':
+          return `ORDER BY t.updated_at ${dir}, t.id DESC`;
+        case 'priority':
+          return `ORDER BY CASE t.priority WHEN 'urgent' THEN 4 WHEN 'high' THEN 3 WHEN 'normal' THEN 2 WHEN 'low' THEN 1 ELSE 0 END ${dir}, t.created_at DESC, t.id DESC`;
+        case 'project':
+          return `ORDER BY (t.project_id IS NULL) ASC, LOWER(COALESCE((SELECT p_sort.name FROM projects p_sort WHERE p_sort.id = t.project_id), '')) ${dir}, t.created_at DESC, t.id DESC`;
+        case 'time_added':
+        default:
+          return `ORDER BY t.created_at ${dir}, t.id DESC`;
+      }
+    })();
+    let orderClause = explicitOrderClause;
 
     if (filters.statuses && filters.statuses.length > 0) {
       conditions.push(`t.status = ANY($${paramIndex++})`);
@@ -1449,7 +1618,7 @@ export class TaskManagerDB extends EventEmitter {
     const hasExplicitProjectFilter = Boolean(filters.project) || Boolean(filters.projects && filters.projects.length > 0);
     const queryingArchivedStatus = filters.status === 'archived'
       || Boolean(filters.statuses && filters.statuses.length > 0 && filters.statuses.every((status) => status === 'archived'));
-    if (!filters.includeArchived && !hasExplicitProjectFilter && !queryingArchivedStatus) {
+    if (filters.excludeArchivedProjects || (!filters.includeArchived && !hasExplicitProjectFilter && !queryingArchivedStatus)) {
       conditions.push(
         `(t.project_id IS NULL OR NOT EXISTS (SELECT 1 FROM projects archived_proj WHERE archived_proj.id = t.project_id AND archived_proj.status = 'archived'))`,
       );
@@ -1521,7 +1690,13 @@ export class TaskManagerDB extends EventEmitter {
         conditions.push(`t.owner_principal_id = $${paramIndex++}`);
         params.push(filterOwnerId);
       } else if (filterOwnerHandle) {
-        conditions.push(`t.owner_principal_id IN (SELECT id FROM principals WHERE handle = $${paramIndex++})`);
+        const handleParam = `$${paramIndex++}`;
+        const ownerSubtreeSql = `WITH RECURSIVE owner_subtree(id) AS (SELECT id FROM principals WHERE handle = ${handleParam} UNION SELECT c.id FROM principals c JOIN owner_subtree s ON c.parent_principal_id = s.id)`;
+        const hasSessionLinks = await this.taskTableExists('session_task_links');
+        const sessionArms = hasSessionLinks
+          ? ` OR EXISTS (${ownerSubtreeSql} SELECT 1 FROM session_task_links stl JOIN principals ag ON ag.id = stl.agent_id WHERE stl.task_id = t.id AND ag.status = 'active' AND (stl.agent_id IN (SELECT id FROM owner_subtree) OR stl.connector_id IN (SELECT id FROM owner_subtree)))`
+          : '';
+        conditions.push(`(t.owner_principal_id IN (${ownerSubtreeSql} SELECT id FROM owner_subtree)${sessionArms})`);
         params.push(filterOwnerHandle);
       }
     }
@@ -1550,8 +1725,6 @@ export class TaskManagerDB extends EventEmitter {
       params.push(filters.personalityId);
     }
 
-    let filterParamCount = params.length;
-
     const searchQuery = filters.q?.trim();
     if (searchQuery) {
       const normalizedSearch = searchQuery.replace(/-/g, '').toLowerCase();
@@ -1564,7 +1737,20 @@ export class TaskManagerDB extends EventEmitter {
       )`);
       params.push(`%${searchQuery}%`, `%${normalizedSearch}%`);
       paramIndex += 2;
+    }
 
+    if (filters.excludeTaskId) {
+      conditions.push(`t.id <> $${paramIndex++}`);
+      params.push(filters.excludeTaskId);
+    }
+
+    // All WHERE predicates are bound in $1..$filterParamCount before any
+    // relevance ORDER BY parameters, so count/id/scope queries never inherit
+    // unused ORDER BY placeholders regardless of sortBy or excludeTaskId.
+    const filterParamCount = params.length;
+
+    if (searchQuery && !filters.sortBy) {
+      const normalizedSearch = searchQuery.replace(/-/g, '').toLowerCase();
       const exactIdParam = `$${paramIndex++}`;
       const exactCompactIdParam = `$${paramIndex++}`;
       const exactShortIdParam = `$${paramIndex++}`;
@@ -1597,17 +1783,6 @@ export class TaskManagerDB extends EventEmitter {
         t.id DESC`;
     }
 
-    filterParamCount = searchQuery ? params.length - 7 : params.length;
-
-    if (filters.excludeTaskId) {
-      conditions.push(`t.id <> $${paramIndex++}`);
-      params.push(filters.excludeTaskId);
-    }
-
-    if (filters.excludeTaskId) {
-      filterParamCount = params.length;
-    }
-
     return { conditions, params, orderClause, filterParamCount };
   }
 
@@ -1631,6 +1806,23 @@ export class TaskManagerDB extends EventEmitter {
       );
       const exists = result.rows.length > 0;
       if (exists) this.taskColumnCache.set(columnName, true);
+      return exists;
+    } catch {
+      return false;
+    }
+  }
+
+  private taskTableCache = new Map<string, boolean>();
+
+  private async taskTableExists(tableName: string): Promise<boolean> {
+    if (this.taskTableCache.get(tableName)) return true;
+    try {
+      const result = await this.pool.query(
+        `SELECT 1 FROM pg_class WHERE oid = to_regclass($1) AND relkind IN ('r', 'p', 'v', 'm')`,
+        [tableName],
+      );
+      const exists = result.rows.length > 0;
+      if (exists) this.taskTableCache.set(tableName, true);
       return exists;
     } catch {
       return false;
@@ -1676,6 +1868,7 @@ export class TaskManagerDB extends EventEmitter {
       const client = await this.pool.connect();
       let claimedRow: { project_id?: string | null } | undefined;
       let previousOwner: string | null = null;
+      let allowUnarmedClaim = false;
       try {
         await client.query('BEGIN');
         const exists = (await client.query('SELECT id FROM tasks WHERE id=$1 FOR UPDATE', [taskId])).rows[0];
@@ -1686,8 +1879,16 @@ export class TaskManagerDB extends EventEmitter {
           ${assignedClaimBindingSql('t')} AS assigned_binding,
           ${assignedClaimEligibleSql('t')} AS assigned_eligible,
           ${assignedClaimPrincipalSql('t')} AS assigned_principal,
+          (SELECT p.kind FROM principals p WHERE p.id = $2) AS actor_kind,
+          (t.intended_assignee_principal_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM principals ia_g JOIN group_members ia_gm ON ia_gm.group_id = ia_g.id
+             WHERE ia_g.id = t.intended_assignee_principal_id AND ia_g.kind = 'group' AND ia_g.status = 'active'
+               AND ia_gm.account_principal_id = $2::uuid
+          )) AS intended_assignee_group_member,
           (SELECT CASE WHEN p.kind = 'agent' AND NOT p.legacy_identity THEN COALESCE(p.bound_task_role, 'unassigned') ELSE NULL END
-             FROM principals p WHERE p.id = $2) AS acting_nonlegacy_agent_role
+             FROM principals p WHERE p.id = $2) AS acting_nonlegacy_agent_role,
+          (SELECT CASE WHEN p.kind = 'agent' AND NOT p.legacy_identity THEN p.bound_task_id ELSE NULL END
+             FROM principals p WHERE p.id = $2) AS acting_bound_task_id
           FROM tasks t LEFT JOIN task_native_assignment_epochs e ON e.task_id=t.id
           WHERE t.id=$1`, [taskId, principalId])).rows[0];
         const refuse = async (outcome: 'not_found' | 'authority_changed' | 'epoch_mismatch' | 'project_archived') => {
@@ -1709,7 +1910,6 @@ export class TaskManagerDB extends EventEmitter {
             const epoch = BigInt(locked.assignment_epoch ?? '0');
             const expected = BigInt(expectedAssignmentEpoch);
             const retry = locked.owner_principal_id === principalId;
-            if (!locked.auto_start) return await refuse('authority_changed');
             if (epoch !== expected && !(retry && epoch === expected + 1n)) return await refuse('epoch_mismatch');
             if (!retry && !locked.assigned_eligible) return await refuse('authority_changed');
           } else {
@@ -1717,7 +1917,7 @@ export class TaskManagerDB extends EventEmitter {
             // remains; the assigned-Connector exception never supplies WRITE, while
             // a named human intendedAssignee holds 'claim' (never pre-claim 'write', §2.3).
             const checkAction = locked.intended_assignee_principal_id
-              && String(locked.intended_assignee_principal_id) === principalId
+              && (String(locked.intended_assignee_principal_id) === principalId || locked.intended_assignee_group_member === true)
               && !actor.authorization?.delegation?.links?.length
               ? 'claim'
               : 'write';
@@ -1765,6 +1965,36 @@ export class TaskManagerDB extends EventEmitter {
           throw refusal;
         }
         await taskContentConsentService.assertTaskRoleConfirmedWithin(client, taskId, 'implementer');
+        // Wave 1 Slice 1: a signed-in human or explicitly requested/dispatched worker
+        // (intended Worker, bound implementer Agent, or assigned Connector) claims directly
+        // without requiring auto_start=TRUE; unrequested Connectors remain gated on auto_start.
+        const isHumanClaimant = Boolean(
+          actor
+          && locked.actor_kind === 'human'
+          && !actor.authorization?.delegation?.links?.length
+          && actor.authorization?.role !== 'service'
+          && actor.authorization?.role !== 'agent',
+        );
+        const isIntendedWorker = Boolean(
+          actor
+          && locked.intended_assignee_principal_id
+          && (
+            String(locked.intended_assignee_principal_id) === principalId
+            || (locked.intended_assignee_group_member === true && !actor.authorization?.delegation?.links?.length)
+          ),
+        );
+        const isBoundImplementerAgent = Boolean(
+          actor
+          && locked.acting_nonlegacy_agent_role === 'implementer'
+          && locked.acting_bound_task_id
+          && String(locked.acting_bound_task_id) === taskId,
+        );
+        const isAssignedConnector = Boolean(
+          actor
+          && locked.assigned_binding
+          && locked.assigned_principal === principalId,
+        );
+        allowUnarmedClaim = isHumanClaimant || isIntendedWorker || isBoundImplementerAgent || isAssignedConnector;
         const isNoOpClaimRetry = previousOwner === principalId && (locked.intended_assignee_principal_id ?? null) === null;
         const claimSetClause = isNoOpClaimRetry
           ? `UPDATE tasks SET possibly_stalled_at = NULL, possibly_stalled_reason = NULL, updated_at = NOW()`
@@ -1775,7 +2005,7 @@ export class TaskManagerDB extends EventEmitter {
         const updated = await client.query(
           `${claimSetClause}
           WHERE id = $1 AND (owner_principal_id IS NULL OR owner_principal_id = $2)
-          AND auto_start = TRUE
+          ${allowUnarmedClaim ? '' : 'AND auto_start = TRUE'}
           AND (
             project_id IS NULL
             OR NOT EXISTS (
@@ -1874,7 +2104,7 @@ export class TaskManagerDB extends EventEmitter {
       // A parked dependent is blocked until its prerequisite completes; only
       // then is its independent arming requirement actionable (C9 D-7(d)).
       if (existing.rows[0]?.dependency_blocked === true) return 'dependency_blocked';
-      if (existing.rows.length > 0 && existing.rows[0].auto_start !== true) return 'unarmed';
+      if (!allowUnarmedClaim && existing.rows.length > 0 && existing.rows[0].auto_start !== true) return 'unarmed';
       return existing.rows.length > 0 ? 'conflict' : 'not_found';
     } catch (err) {
       if (err instanceof ShepherdAcknowledgeError) throw err;
@@ -2314,6 +2544,7 @@ export class TaskManagerDB extends EventEmitter {
           taskId, serviceId: nextAssignee, roleGrantExpiry: input.roleGrantExpiry, actor: taskAuditActor(actor),
         });
       }
+      await autoTaskRoleWarrantService.syncTaskRoleWarrants(client, taskId, taskAuditActor(actor), { roles: ['implementer'] });
 
       // 6. the durable record.
       await auditService.record({
@@ -2555,10 +2786,19 @@ export class TaskManagerDB extends EventEmitter {
    * resolves active Principals before calling here. */
   async assignTaskRoles(
     taskId: string,
-    assignments: { shepherdPrincipalId?: string | null; verifierPrincipalId?: string | null;
-      shepherdWarrantId?: string | null; verifierWarrantId?: string | null;
+    assignments: {
+      implementerPrincipalId?: string | null;
+      intendedAssigneePrincipalId?: string | null;
+      shepherdPrincipalId?: string | null;
+      verifierPrincipalId?: string | null;
+      implementerWarrantId?: string | null;
+      shepherdWarrantId?: string | null;
+      verifierWarrantId?: string | null;
+      roleProfiles?: Partial<Record<'implementer' | 'shepherd' | 'verifier', RoleProfileInput | null>>;
       warrantCaller?: WarrantCallerContext;
-      roleGrantExpiry?: RoleGrantExpiryRequest; consentDigests?: unknown },
+      roleGrantExpiry?: RoleGrantExpiryRequest;
+      consentDigests?: unknown;
+    },
     actor: AuditActor = { handle: 'system', authMethod: 'system' },
     transaction?: CreationTransaction,
     assigner?: AuthorizationActor,
@@ -2582,10 +2822,91 @@ export class TaskManagerDB extends EventEmitter {
     writeReceipt?: TaskExecutionWriteReceipt,
   ): Promise<'updated' | 'self_review' | 'not_found' | 'unavailable'> {
     if (transaction && actor.principalId !== transaction.actor.principalId) throw new Error('Creation actor mismatch');
+    const hasUnifiedExtras = (
+      assignments.implementerPrincipalId !== undefined
+      || assignments.intendedAssigneePrincipalId !== undefined
+      || assignments.implementerWarrantId !== undefined
+      || assignments.roleProfiles !== undefined
+    );
+    const rawRpMap = assignments.roleProfiles && typeof assignments.roleProfiles === 'object' && !Array.isArray(assignments.roleProfiles)
+      ? assignments.roleProfiles
+      : null;
+    if (
+      assignments.implementerPrincipalId !== undefined
+      && assignments.intendedAssigneePrincipalId !== undefined
+      && (assignments.implementerPrincipalId ?? null)?.toLowerCase() !== (assignments.intendedAssigneePrincipalId ?? null)?.toLowerCase()
+    ) {
+      throw new RequestFaultError(422, 'ROLE_PROFILE_MISMATCH', 'implementerPrincipalId and intendedAssigneePrincipalId must match when both are supplied');
+    }
+    let effectiveImplementerPrincipalId: string | null | undefined = assignments.implementerPrincipalId !== undefined
+      ? (assignments.implementerPrincipalId === null ? null : assignments.implementerPrincipalId.toLowerCase())
+      : (assignments.intendedAssigneePrincipalId !== undefined
+        ? (assignments.intendedAssigneePrincipalId === null ? null : assignments.intendedAssigneePrincipalId.toLowerCase())
+        : undefined);
+    let effectiveShepherdPrincipalId = assignments.shepherdPrincipalId;
+    let effectiveVerifierPrincipalId = assignments.verifierPrincipalId;
+    let effectiveImplWarrantId = assignments.implementerWarrantId;
+    let effectiveShepWarrantId = assignments.shepherdWarrantId;
+    let effectiveVerWarrantId = assignments.verifierWarrantId;
+
+    if (rawRpMap) {
+      for (const [r, topPid, topWid, setPid, setWid] of [
+        ['implementer', effectiveImplementerPrincipalId, effectiveImplWarrantId, (v: string | null) => { effectiveImplementerPrincipalId = v; }, (v: string | null) => { effectiveImplWarrantId = v; }],
+        ['shepherd', effectiveShepherdPrincipalId, effectiveShepWarrantId, (v: string | null) => { effectiveShepherdPrincipalId = v; }, (v: string | null) => { effectiveShepWarrantId = v; }],
+        ['verifier', effectiveVerifierPrincipalId, effectiveVerWarrantId, (v: string | null) => { effectiveVerifierPrincipalId = v; }, (v: string | null) => { effectiveVerWarrantId = v; }],
+      ] as const) {
+        const rp = rawRpMap[r];
+        if (rp === undefined) continue;
+        if (rp === null) {
+          if (topWid !== undefined && topWid !== null) {
+            throw new RequestFaultError(422, 'ROLE_PROFILE_MISMATCH', `Cannot clear roleProfiles.${r} while also specifying ${r}WarrantId`);
+          }
+          continue;
+        }
+        if (rp.warrantId !== undefined) {
+          const rpWid = rp.warrantId ? String(rp.warrantId).toLowerCase() : null;
+          if (topWid !== undefined && (topWid ? topWid.toLowerCase() : null) !== rpWid) {
+            throw new RequestFaultError(422, 'ROLE_PROFILE_MISMATCH', `${r}WarrantId and roleProfiles.${r}.warrantId must match when both are supplied`);
+          }
+          setWid(rpWid);
+        }
+        if (rp.serviceId !== undefined) {
+          if (rp.serviceId === null || rp.serviceId === '') {
+            // Explicit serviceId: null means non-connector profile; if topPid is a service principal, mismatch!
+            if (typeof topPid === 'string') {
+              const svcForTop = await serviceIdForPrincipal(transaction?.client ?? this.pool, topPid);
+              if (svcForTop) {
+                throw new RequestFaultError(422, 'ROLE_PROFILE_MISMATCH', `${r}PrincipalId names a Connector while roleProfiles.${r}.serviceId is null`);
+              }
+            }
+          } else {
+            const svcLookup = await (transaction?.client ?? this.pool).query(
+              `SELECT id::text AS id, principal_id::text AS principal_id
+                 FROM services
+                WHERE (id::text = $1 OR slug = $1) AND kind IN ('connector', 'gateway')
+                LIMIT 1`,
+              [String(rp.serviceId)],
+            );
+            const svcRow = svcLookup.rows[0];
+            if (svcRow?.principal_id) {
+              const svcPid = String(svcRow.principal_id).toLowerCase();
+              if (topPid === null) {
+                throw new RequestFaultError(422, 'ROLE_PROFILE_MISMATCH', `Unassigned ${r} cannot specify roleProfiles.${r}.serviceId`);
+              }
+              if (typeof topPid === 'string' && topPid.toLowerCase() !== svcPid) {
+                throw new RequestFaultError(422, 'ROLE_PROFILE_MISMATCH', `${r}PrincipalId and roleProfiles.${r}.serviceId must refer to the same Connector`);
+              }
+              if (topPid === undefined) setPid(svcPid);
+            }
+          }
+        }
+      }
+    }
+
     // §8.2/T36 + §5.3 (active from deploy): refuse cross-bound Agents first, then
-    // refuse ANY new naming of an Agent in a role (Shepherd/Verifier).
+    // refuse ANY new naming of an Agent in a role (Worker/Shepherd/Verifier).
     {
-      const roleIds = [assignments.shepherdPrincipalId, assignments.verifierPrincipalId]
+      const roleIds = [effectiveImplementerPrincipalId, effectiveShepherdPrincipalId, effectiveVerifierPrincipalId]
         .filter((value): value is string => typeof value === 'string');
       if (roleIds.length > 0) {
         const boundRows = await (transaction?.client ?? this.pool).query(
@@ -2613,6 +2934,15 @@ export class TaskManagerDB extends EventEmitter {
         `SELECT shepherd_principal_id, verifier_principal_id, verification_none, account_owner_principal_id, owner_principal_id, project_id FROM tasks WHERE id = $1 FOR UPDATE`,
         [taskId],
       )).rows[0];
+      if (hasUnifiedExtras && before) {
+        const beforeExtra = (await client.query(
+          `SELECT intended_assignee_principal_id, execution_service_id, execution_descriptor_version, execution_profile,
+                  execution_warrant_id, model, thinking_budget, personality_id, status
+             FROM tasks WHERE id = $1`,
+          [taskId],
+        )).rows[0];
+        if (beforeExtra) Object.assign(before, beforeExtra);
+      }
       // E1190 S3 (delta v2 W3, section 2.4): under this row lock, a Verifier
       // change may never contradict the stored Verifier role profile's
       // Connector. An unchanged Verifier is never refused.
@@ -2622,8 +2952,8 @@ export class TaskManagerDB extends EventEmitter {
       // Shepherd's Agent included, is refused as before (E1212), and told a
       // person can make the change. Every other caller is refused as before.
       let followProfile = false;
-      if (before && assignments.verifierPrincipalId !== undefined
-        && await verifierChangeMismatches(client, taskId, before.verifier_principal_id ?? null, assignments.verifierPrincipalId)) {
+      if (before && effectiveVerifierPrincipalId !== undefined
+        && await verifierChangeMismatches(client, taskId, before.verifier_principal_id ?? null, effectiveVerifierPrincipalId)) {
         if (verifierProfileFollow?.actor !== 'person') {
           throw new VerifierProfileConnectorMismatchError('verifierPrincipalId', verifierProfileFollow?.actor === 'agent');
         }
@@ -2632,49 +2962,362 @@ export class TaskManagerDB extends EventEmitter {
       if (
         ledger === undefined
         && ackActor
-        && typeof assignments.verifierPrincipalId === 'string'
-        && assignments.shepherdPrincipalId === undefined
+        && typeof effectiveVerifierPrincipalId === 'string'
+        && effectiveShepherdPrincipalId === undefined
       ) {
         await shepherdAcknowledgeService.enforceByTaskId(client, taskId, ackActor, {
           act: 'roles',
           category: 'shepherd_act',
         });
       }
+
       const fields: string[] = [];
       const params: unknown[] = [taskId];
       let shepherdSource: 'explicit' | null | undefined;
-      if (assignments.shepherdPrincipalId !== undefined) {
-        params.push(assignments.shepherdPrincipalId);
+      if (effectiveShepherdPrincipalId !== undefined) {
+        params.push(effectiveShepherdPrincipalId);
         fields.push(`shepherd_principal_id = $${params.length}`);
         // SD-L1 (§4): the roles route sets shepherd_source = 'explicit' on
         // assignment and clears it to NULL without re-inheriting on clear.
-        shepherdSource = assignments.shepherdPrincipalId === null ? null : 'explicit';
+        shepherdSource = effectiveShepherdPrincipalId === null ? null : 'explicit';
         params.push(shepherdSource);
         fields.push(`shepherd_source = $${params.length}`);
       }
       let verifierSource: VerifierSource | null | undefined;
       let verifierParam = 0;
-      if (assignments.verifierPrincipalId !== undefined) {
-        params.push(assignments.verifierPrincipalId);
+      if (effectiveVerifierPrincipalId !== undefined) {
+        params.push(effectiveVerifierPrincipalId);
         verifierParam = params.length;
         fields.push(`verifier_principal_id = $${verifierParam}`);
         // Card 41e24358: the source rides the same UPDATE, after the holder.
-        verifierSource = assignments.verifierPrincipalId === null ? null : (provenance?.verifierSource ?? 'assigned');
+        verifierSource = effectiveVerifierPrincipalId === null ? null : (provenance?.verifierSource ?? 'assigned');
         params.push(verifierSource);
         fields.push(`verifier_source = $${params.length}`);
         // Section 6.8 (E462 S4b): adding a Verifier clears `none` in the SAME
         // UPDATE; once cleared it can never be set again (migration 170).
-        if (assignments.verifierPrincipalId !== null) {
+        if (effectiveVerifierPrincipalId !== null) {
           fields.push('verification_none_cleared_at = CASE WHEN verification_none THEN clock_timestamp() ELSE verification_none_cleared_at END');
           fields.push('verification_none = FALSE');
         }
       }
-      if (fields.length === 0 && assignments.shepherdWarrantId === undefined && assignments.verifierWarrantId === undefined) {
+
+      let implMode: 'none' | 'connector' | 'human_or_group_or_null' | 'profile_only' = 'none';
+      let nextImplSvcId: string | null = null;
+      let nextImplConnectorNorm: Awaited<ReturnType<typeof validateRoleProfileInput>> | null = null;
+      let implConnectorChanged = false;
+      let implVehicleSwapNeeded = false;
+      let implNextWarrantForVehicle: string | null | undefined = effectiveImplWarrantId;
+      const implClearedItems: ClearedExecutionItem[] = [];
+      const implClearedWarnings: ExecutionOptionWarning[] = [];
+      let implCurProfileRow: any = null;
+
+      if (hasUnifiedExtras) {
+        if (!before) {
+          if (!transaction) await client.query('ROLLBACK');
+          return 'not_found';
+        }
+        const curImplRes = await client.query(
+          `SELECT service_id, descriptor_version, unit_ref, unit_inputs, options, parameters, model, effort, personality_id, warrant_id::text AS warrant_id
+             FROM task_role_profiles WHERE task_id = $1 AND role = 'implementer'`,
+          [taskId],
+        );
+        implCurProfileRow = curImplRes.rows[0] ?? null;
+
+        if (effectiveImplementerPrincipalId !== undefined) {
+          let nextImplKind: string | null = null;
+          if (typeof effectiveImplementerPrincipalId === 'string') {
+            const pRow = (await client.query(
+              'SELECT id, kind, status, parent_principal_id, bound_task_id, legacy_identity FROM principals WHERE id = $1::uuid',
+              [effectiveImplementerPrincipalId],
+            )).rows[0];
+            if (
+              !pRow
+              || pRow.status !== 'active'
+              || pRow.legacy_identity
+              || pRow.bound_task_id
+              || !((pRow.kind === 'human' && !pRow.parent_principal_id) || pRow.kind === 'group' || pRow.kind === 'service')
+            ) {
+              throw new RequestFaultError(422, 'INVALID_INTENDED_ASSIGNEE',
+                'implementerPrincipalId must resolve to an active person Account, active Group, or Connector');
+            }
+            nextImplKind = String(pRow.kind);
+            if (nextImplKind === 'service') {
+              nextImplSvcId = await serviceIdForPrincipal(client, effectiveImplementerPrincipalId);
+              if (!nextImplSvcId) {
+                throw new RequestFaultError(422, 'TASK_ROLE_PRINCIPAL_UNAVAILABLE',
+                  'Every assigned Task role must resolve to an active Principal');
+              }
+            }
+          }
+
+          const oldSvcPid = before.execution_service_id
+            ? String((await client.query('SELECT principal_id::text AS pid FROM services WHERE id = $1::uuid', [before.execution_service_id])).rows[0]?.pid ?? '').toLowerCase() || null
+            : null;
+          const oldHolderPid = before.owner_principal_id
+            ? String(before.owner_principal_id).toLowerCase()
+            : (oldSvcPid ?? (before.intended_assignee_principal_id ? String(before.intended_assignee_principal_id).toLowerCase() : null));
+          const workerHolderChanged = (oldHolderPid ?? null) !== (effectiveImplementerPrincipalId ?? null);
+
+          if (workerHolderChanged) {
+            if (['completed', 'archived'].includes(String(before.status))) {
+              throw new RequestFaultError(409, 'TASK_TERMINAL', 'Reopen the Task before reassigning the Worker');
+            }
+            if (before.owner_principal_id && effectiveImplementerPrincipalId !== String(before.owner_principal_id).toLowerCase()) {
+              throw new RequestFaultError(409, 'ACTIVE_CLAIM_CONFLICT', 'Release the active claimant before changing the Task Worker');
+            }
+            const activeLease = await client.query(
+              `SELECT 1 FROM task_execution_leases WHERE task_id = $1 AND status = 'active' LIMIT 1`,
+              [taskId],
+            );
+            if (activeLease.rows.length > 0) {
+              throw new RequestFaultError(409, 'ACTIVE_LEASE_CONFLICT', 'Release the active execution lease before changing the Task Worker');
+            }
+          }
+
+          const targetVerifier = effectiveVerifierPrincipalId !== undefined
+            ? (effectiveVerifierPrincipalId ? effectiveVerifierPrincipalId.toLowerCase() : null)
+            : (before.verifier_principal_id ? String(before.verifier_principal_id).toLowerCase() : null);
+          if (targetVerifier && effectiveImplementerPrincipalId && targetVerifier === effectiveImplementerPrincipalId.toLowerCase()) {
+            if (!transaction) await client.query('ROLLBACK');
+            return 'self_review';
+          }
+
+          if (nextImplSvcId) {
+            implMode = 'connector';
+            const invokeCheck = await assertAgentWorkerConnectorInvoke(client, assigner ?? null, nextImplSvcId);
+            if (!invokeCheck.ok) {
+              throw new ForbiddenFault(invokeCheck.message, invokeCheck.code);
+            }
+            const oldSvcId = before.execution_service_id ? String(before.execution_service_id) : null;
+            implConnectorChanged = oldSvcId !== nextImplSvcId;
+            const rpSpec = rawRpMap?.implementer && typeof rawRpMap.implementer === 'object' ? rawRpMap.implementer : {};
+            implNextWarrantForVehicle = effectiveImplWarrantId !== undefined
+              ? effectiveImplWarrantId
+              : (implConnectorChanged ? null : (before.execution_warrant_id ? String(before.execution_warrant_id) : null));
+            const rawImplProfile: Record<string, unknown> = {
+              ...rpSpec,
+              serviceId: nextImplSvcId,
+              ...(implNextWarrantForVehicle !== undefined ? { warrantId: implNextWarrantForVehicle } : {}),
+            };
+            let norm = await validateRoleProfileInput(client, 'implementer', rawImplProfile, assigner ?? null, 'roleProfiles.implementer');
+            if (implConnectorChanged && oldSvcId) {
+              const newDesc = await loadConnectorPinnedDescriptor(client, nextImplSvcId, norm.descriptorVersion);
+              const oldEp = (before.execution_profile && typeof before.execution_profile === 'object' ? before.execution_profile : {}) as Record<string, any>;
+              const rec = reconcileOnConnectorChange({
+                role: 'implementer',
+                newDescriptor: newDesc,
+                oldState: {
+                  model: implCurProfileRow?.model ? String(implCurProfileRow.model) : (before.model ? String(before.model) : null),
+                  effort: implCurProfileRow?.effort ? String(implCurProfileRow.effort) : (before.thinking_budget ? String(before.thinking_budget) : null),
+                  personalityId: implCurProfileRow?.personality_id ? String(implCurProfileRow.personality_id) : (before.personality_id ? String(before.personality_id) : null),
+                  unitRef: implCurProfileRow?.unit_ref ? String(implCurProfileRow.unit_ref) : (typeof oldEp.unitRef === 'string' ? oldEp.unitRef : null),
+                  unitInputs: (implCurProfileRow?.unit_inputs && typeof implCurProfileRow.unit_inputs === 'object' ? implCurProfileRow.unit_inputs : (oldEp.unitInputs ?? {})) as Record<string, unknown>,
+                  options: (implCurProfileRow?.options && typeof implCurProfileRow.options === 'object' ? implCurProfileRow.options : (oldEp.options ?? {})) as Record<string, unknown>,
+                  parameters: (implCurProfileRow?.parameters && typeof implCurProfileRow.parameters === 'object' ? implCurProfileRow.parameters : (oldEp.parameters ?? null)) as Record<string, unknown> | null,
+                  warrantId: before.execution_warrant_id ? String(before.execution_warrant_id) : null,
+                },
+                explicitInWrite: {
+                  model: norm.presentFields?.has('model'),
+                  effort: norm.presentFields?.has('effort'),
+                  personalityId: norm.presentFields?.has('personalityId'),
+                  unitRef: norm.presentFields?.has('unitRef'),
+                  unitInputs: norm.presentFields?.has('unitInputs'),
+                  options: norm.presentFields?.has('options'),
+                  parameters: norm.presentFields?.has('parameters'),
+                  warrantId: effectiveImplWarrantId !== undefined,
+                },
+                warrantResetToAuto: Boolean(before.execution_warrant_id && effectiveImplWarrantId === undefined),
+              });
+              implClearedItems.push(...rec.cleared);
+              implClearedWarnings.push(...rec.warnings);
+              norm = {
+                ...norm,
+                unitRef: norm.presentFields?.has('unitRef') ? norm.unitRef : rec.unitRef,
+                unitInputs: norm.presentFields?.has('unitInputs') ? norm.unitInputs : rec.unitInputs,
+                options: norm.presentFields?.has('options') ? norm.options : rec.options,
+                parameters: norm.presentFields?.has('parameters') ? norm.parameters : rec.parameters,
+                model: norm.presentFields?.has('model') ? norm.model : rec.model,
+                effort: norm.presentFields?.has('effort') ? norm.effort : rec.effort,
+                personalityId: norm.presentFields?.has('personalityId') ? norm.personalityId : rec.personalityId,
+              };
+            }
+            nextImplConnectorNorm = norm;
+            const epJson = {
+              serviceId: norm.serviceId,
+              descriptorVersion: norm.descriptorVersion,
+              ...(norm.unitRef ? { unitRef: norm.unitRef } : {}),
+              ...(norm.unitInputs && Object.keys(norm.unitInputs).length > 0 ? { unitInputs: norm.unitInputs } : {}),
+              options: norm.options ?? {},
+              ...(norm.parameters && Object.keys(norm.parameters).length > 0 ? { parameters: norm.parameters } : {}),
+            };
+            params.push(null);
+            fields.push(`intended_assignee_principal_id = $${params.length}`);
+            params.push(norm.serviceId);
+            fields.push(`execution_service_id = $${params.length}`);
+            params.push(norm.descriptorVersion);
+            fields.push(`execution_descriptor_version = $${params.length}`);
+            params.push(JSON.stringify(epJson));
+            fields.push(`execution_profile = $${params.length}::jsonb`);
+            if (norm.presentFields?.has('model') || implConnectorChanged) {
+              params.push(norm.model);
+              fields.push(`model = $${params.length}`);
+            }
+            if (norm.presentFields?.has('effort') || implConnectorChanged) {
+              params.push(norm.effort);
+              fields.push(`thinking_budget = $${params.length}`);
+              fields.push('thinking_auto_estimated = FALSE');
+            }
+            if (norm.presentFields?.has('personalityId')) {
+              params.push(norm.personalityId);
+              fields.push(`personality_id = $${params.length}`);
+            }
+            if ((implConnectorChanged || effectiveImplWarrantId === null) && before.execution_warrant_id) {
+              fields.push('execution_warrant_id = NULL');
+            }
+            const prevWarrant = before.execution_warrant_id ? String(before.execution_warrant_id) : null;
+            const nextExplicitWarrant = implNextWarrantForVehicle ?? null;
+            implVehicleSwapNeeded = implConnectorChanged || prevWarrant !== nextExplicitWarrant;
+          } else {
+            implMode = 'human_or_group_or_null';
+            const hadConnectorOrSettings = Boolean(
+              before.execution_service_id
+              || before.execution_warrant_id
+              || before.model
+              || before.thinking_budget
+              || implCurProfileRow?.service_id
+              || implCurProfileRow?.unit_ref
+              || implCurProfileRow?.model
+              || implCurProfileRow?.effort
+              || implCurProfileRow?.warrant_id
+              || (implCurProfileRow?.options && Object.keys(implCurProfileRow.options).length > 0),
+            );
+            params.push(effectiveImplementerPrincipalId);
+            fields.push(`intended_assignee_principal_id = $${params.length}`);
+            fields.push('execution_service_id = NULL');
+            fields.push('execution_descriptor_version = NULL');
+            fields.push('execution_profile = NULL');
+            fields.push('execution_warrant_id = NULL');
+            fields.push('model = NULL');
+            fields.push('thinking_budget = NULL');
+            fields.push('thinking_auto_estimated = FALSE');
+            if (rawRpMap?.implementer && typeof rawRpMap.implementer === 'object' && rawRpMap.implementer.personalityId !== undefined) {
+              params.push(rawRpMap.implementer.personalityId ?? null);
+              fields.push(`personality_id = $${params.length}`);
+            }
+            if (before.execution_service_id || before.execution_warrant_id) {
+              implVehicleSwapNeeded = true;
+            }
+            if (before.execution_warrant_id || implCurProfileRow?.warrant_id) {
+              implClearedItems.push({ role: 'implementer', field: 'executionWarrantId', reason: 'WHO_CHANGED_PERMISSION_AUTO' });
+              implClearedWarnings.push({
+                code: 'CONNECTOR_SETTING_CLEARED',
+                role: 'implementer',
+                field: 'executionWarrantId',
+                message: effectiveImplementerPrincipalId
+                  ? 'Reset implementer permission from Warrant to Auto because the Worker switched to a Human or Group.'
+                  : 'Reset implementer permission from Warrant to Auto because the Worker was unassigned.',
+              });
+            }
+            if (hadConnectorOrSettings && (before.model || implCurProfileRow?.model)) {
+              implClearedItems.push({ role: 'implementer', field: 'model', reason: 'WHO_CHANGED_NON_CONNECTOR' });
+            }
+            if (hadConnectorOrSettings && (before.thinking_budget || implCurProfileRow?.effort)) {
+              implClearedItems.push({ role: 'implementer', field: 'effort', reason: 'WHO_CHANGED_NON_CONNECTOR' });
+            }
+            if (hadConnectorOrSettings && implCurProfileRow?.unit_ref) {
+              implClearedItems.push({ role: 'implementer', field: 'unitRef', reason: 'WHO_CHANGED_NON_CONNECTOR' });
+            }
+          }
+        } else if (rawRpMap?.implementer !== undefined || effectiveImplWarrantId !== undefined) {
+          implMode = 'profile_only';
+          const curSvcId = before.execution_service_id ? String(before.execution_service_id) : null;
+          if (effectiveImplWarrantId && !curSvcId) {
+            throw new ProfileValidationError(
+              422,
+              'WARRANT_WITHOUT_ASSIGNMENT',
+              'roleProfiles.implementer.warrantId requires an assigned execution Connector',
+              'roleProfiles.implementer.warrantId',
+            );
+          }
+          if (rawRpMap?.implementer === null) {
+            fields.push('execution_profile = NULL');
+            fields.push('execution_warrant_id = NULL');
+            fields.push('model = NULL');
+            fields.push('thinking_budget = NULL');
+            fields.push('thinking_auto_estimated = FALSE');
+            if (before.execution_warrant_id) {
+              implVehicleSwapNeeded = true;
+              implNextWarrantForVehicle = null;
+            }
+          } else {
+            const rpSpec = rawRpMap?.implementer && typeof rawRpMap.implementer === 'object' ? rawRpMap.implementer : {};
+            const norm = await validateRoleProfileInput(
+              client,
+              'implementer',
+              {
+                ...rpSpec,
+                ...(curSvcId && rpSpec.serviceId === undefined ? { serviceId: curSvcId } : {}),
+                ...(effectiveImplWarrantId !== undefined ? { warrantId: effectiveImplWarrantId } : {}),
+              },
+              assigner ?? null,
+              'roleProfiles.implementer',
+            );
+            nextImplConnectorNorm = norm;
+            if (curSvcId) {
+              const epJson = {
+                serviceId: norm.serviceId ?? curSvcId,
+                descriptorVersion: norm.descriptorVersion ?? before.execution_descriptor_version,
+                ...(norm.unitRef ? { unitRef: norm.unitRef } : {}),
+                ...(norm.unitInputs && Object.keys(norm.unitInputs).length > 0 ? { unitInputs: norm.unitInputs } : {}),
+                options: norm.options ?? {},
+                ...(norm.parameters && Object.keys(norm.parameters).length > 0 ? { parameters: norm.parameters } : {}),
+              };
+              params.push(JSON.stringify(epJson));
+              fields.push(`execution_profile = $${params.length}::jsonb`);
+              if (norm.descriptorVersion !== null) {
+                params.push(norm.descriptorVersion);
+                fields.push(`execution_descriptor_version = $${params.length}`);
+              }
+            }
+            if (norm.presentFields?.has('model')) {
+              params.push(norm.model);
+              fields.push(`model = $${params.length}`);
+            }
+            if (norm.presentFields?.has('effort')) {
+              params.push(norm.effort);
+              fields.push(`thinking_budget = $${params.length}`);
+              fields.push('thinking_auto_estimated = FALSE');
+            }
+            if (norm.presentFields?.has('personalityId')) {
+              params.push(norm.personalityId);
+              fields.push(`personality_id = $${params.length}`);
+            }
+            if (effectiveImplWarrantId !== undefined) {
+              const prevWarrant = before.execution_warrant_id ? String(before.execution_warrant_id) : null;
+              if (prevWarrant !== effectiveImplWarrantId) {
+                if (effectiveImplWarrantId === null) fields.push('execution_warrant_id = NULL');
+                implVehicleSwapNeeded = true;
+                implNextWarrantForVehicle = effectiveImplWarrantId;
+              }
+            }
+          }
+        }
+      }
+
+      if (
+        fields.length === 0
+        && effectiveShepWarrantId === undefined
+        && effectiveVerWarrantId === undefined
+        && !rawRpMap?.shepherd
+        && !rawRpMap?.verifier
+        && rawRpMap?.shepherd !== null
+        && rawRpMap?.verifier !== null
+      ) {
         if (!transaction) await client.query('ROLLBACK');
         return 'updated';
       }
 
-      const verifierGuard = assignments.verifierPrincipalId !== undefined
+      const verifierGuard = effectiveVerifierPrincipalId !== undefined
         ? `AND (owner_principal_id IS NULL OR $${verifierParam}::uuid IS NULL OR owner_principal_id <> $${verifierParam}::uuid)
            AND (intended_assignee_principal_id IS NULL OR $${verifierParam}::uuid IS NULL OR intended_assignee_principal_id <> $${verifierParam}::uuid)`
         : '';
@@ -2700,10 +3343,10 @@ export class TaskManagerDB extends EventEmitter {
         const roleChanges = [
           { role: 'shepherd' as const, previous: before?.shepherd_principal_id,
             next: updated.rows[0].shepherd_principal_id,
-            supplied: assignments.shepherdPrincipalId !== undefined },
+            supplied: effectiveShepherdPrincipalId !== undefined },
           { role: 'verifier' as const, previous: before?.verifier_principal_id,
             next: updated.rows[0].verifier_principal_id,
-            supplied: assignments.verifierPrincipalId !== undefined },
+            supplied: effectiveVerifierPrincipalId !== undefined },
         ];
         for (const change of roleChanges) {
           if (!change.supplied) continue;
@@ -2726,12 +3369,175 @@ export class TaskManagerDB extends EventEmitter {
             });
           }
         }
-        if (before?.verification_none === true && assignments.verifierPrincipalId) {
-          await recordVerificationNoneCleared(client, taskId, actor, String(assignments.verifierPrincipalId));
+        if (before?.verification_none === true && effectiveVerifierPrincipalId) {
+          await recordVerificationNoneCleared(client, taskId, actor, String(effectiveVerifierPrincipalId));
         }
         // Card 3402be18: the profile follows on THIS client, before COMMIT,
         // still under the row lock taken above (K1).
-        const roleClearedItems: ClearedExecutionItem[] = [];
+        const roleClearedItems: ClearedExecutionItem[] = [...implClearedItems];
+        if (writeReceipt && implClearedItems.length > 0) {
+          writeReceipt.cleared.push(...implClearedItems);
+          writeReceipt.warnings.push(...implClearedWarnings);
+        }
+
+        // Unified Worker (`implementer`) vehicle, naming, and profile sync:
+        const vehicleActor: TaskActor = assigner?.principalId
+          ? {
+            principalId: assigner.principalId,
+            handle: actor.handle,
+            role: (assigner.role as any) ?? 'user',
+            authMethod: actor.authMethod,
+            credentialId: actor.credentialId ?? null,
+            authorization: assigner,
+          }
+          : {
+            principalId: actor.principalId ?? null,
+            handle: actor.handle,
+            role: 'user',
+            authMethod: actor.authMethod,
+            credentialId: actor.credentialId ?? null,
+          };
+        if (implMode === 'human_or_group_or_null') {
+          if (implVehicleSwapNeeded) {
+            await this.swapExecutionVehicle(client, {
+              taskId,
+              serviceId: null,
+              warrantId: null,
+              attach: false,
+              actor: vehicleActor,
+              reason: 'AZ-S7: Task Worker switched to Human, Group, or Unassigned',
+            });
+          }
+          await connectorSelectabilityService.clearNaming(client, 'task', taskId, 'implementer');
+          await connectorSelectabilityService.supersedePendingProposals(client, { targetType: 'task', targetId: taskId, role: 'implementer', actor });
+          if (implCurProfileRow) {
+            await client.query(
+              `UPDATE task_role_profiles
+                  SET service_id = NULL, descriptor_version = NULL, unit_ref = NULL, unit_inputs = '{}'::jsonb,
+                      options = '{}'::jsonb, parameters = '{}'::jsonb, model = NULL, effort = NULL,
+                      warrant_id = NULL, set_by_principal_id = $2, revision = gen_random_uuid(), updated_at = NOW()
+                WHERE task_id = $1 AND role = 'implementer'`,
+              [taskId, actor.principalId ?? null],
+            );
+          }
+        } else if (implMode === 'connector' && nextImplSvcId && nextImplConnectorNorm) {
+          const ev = await connectorSelectabilityService.evaluateNaming(client, {
+            targetType: 'task',
+            targetId: taskId,
+            role: 'implementer',
+            serviceId: nextImplSvcId,
+            actor: assigner ?? null,
+            authMethod: actor.authMethod,
+            auditActor: actor,
+            hasUnitOrInputs: Boolean(
+              nextImplConnectorNorm.unitRef
+              || (nextImplConnectorNorm.unitInputs && Object.keys(nextImplConnectorNorm.unitInputs).length > 0),
+            ),
+            ...(selectabilityOverride?.approvalId ? { basisOverride: 'approved' as const, approvalId: selectabilityOverride.approvalId } : {}),
+          });
+          if (ev.isConnector) {
+            if (ev.outcome === 'conceal_nonexistent') {
+              throw new RequestFaultError(422, 'PROFILE_SERVICE_NOT_FOUND', 'executionProfile.serviceId names no registered Service');
+            }
+            if (ev.outcome === 'needs_approval') throw new ConnectorNotSelectableError('implementer', ev.service.id);
+            await connectorSelectabilityService.writeNaming(client, {
+              targetType: 'task',
+              targetId: taskId,
+              role: 'implementer',
+              serviceId: ev.service.id,
+              namedByPrincipalId: selectabilityOverride?.namedByPrincipalId ?? ev.namedByPrincipalId,
+              basis: ev.basis,
+              approvalId: ev.approvalId,
+            });
+            await connectorSelectabilityService.supersedePendingProposals(client, {
+              targetType: 'task', targetId: taskId, role: 'implementer', actor, exceptApprovalId: selectabilityOverride?.approvalId ?? ev.approvalId ?? null,
+            });
+            if (!transaction && !selectabilityOverride?.approvalId && implConnectorChanged) {
+              await taskContentConsentService.applyNamingConsentWithin(client, {
+                taskId,
+                role: 'implementer',
+                serviceId: ev.service.id,
+                actorPrincipalId: actor.principalId ?? null,
+                consentDigests: assignments.consentDigests,
+              });
+            }
+          }
+          if (implVehicleSwapNeeded) {
+            await this.swapExecutionVehicle(client, {
+              taskId,
+              serviceId: nextImplSvcId,
+              warrantId: implNextWarrantForVehicle ?? null,
+              attach: !terminal,
+              actor: vehicleActor,
+              reason: 'AZ-S7: Task Worker assigned via /roles',
+              roleGrantExpiry: assignments.roleGrantExpiry,
+            });
+          } else if (assignments.roleGrantExpiry && !terminal) {
+            await accessVehicleService.redate(client, {
+              taskId, serviceId: nextImplSvcId, roleGrantExpiry: assignments.roleGrantExpiry, actor,
+            });
+          }
+          await taskRoleProfileService.upsertTaskRoleProfile(client, taskId, nextImplConnectorNorm, actor.principalId ?? null, {
+            actor: assigner ?? null,
+            authMethod: actor.authMethod ?? null,
+            auditActor: actor,
+            consentDigests: assignments.consentDigests,
+            skipPersonalityConsentHook: true,
+            warrantCaller: assignments.warrantCaller ?? {
+              principalId: actor.principalId ?? assigner?.principalId ?? null,
+              authMethod: actor.authMethod ?? null,
+              isRoot: Boolean(assigner?.scopes?.includes('root')),
+            },
+            receipt: writeReceipt,
+          });
+        } else if (implMode === 'profile_only') {
+          if (rawRpMap?.implementer === null) {
+            if (implVehicleSwapNeeded && before?.execution_service_id) {
+              await this.swapExecutionVehicle(client, {
+                taskId,
+                serviceId: String(before.execution_service_id),
+                warrantId: null,
+                attach: !terminal,
+                actor: vehicleActor,
+                reason: 'AZ-S7: implementer profile cleared to Auto',
+              });
+            }
+            if (implCurProfileRow) {
+              await client.query(
+                `UPDATE task_role_profiles
+                    SET unit_ref = NULL, unit_inputs = '{}'::jsonb, options = '{}'::jsonb, parameters = '{}'::jsonb,
+                        model = NULL, effort = NULL, warrant_id = NULL, set_by_principal_id = $2,
+                        revision = gen_random_uuid(), updated_at = NOW()
+                  WHERE task_id = $1 AND role = 'implementer'`,
+                [taskId, actor.principalId ?? null],
+              );
+            }
+          } else if (nextImplConnectorNorm) {
+            if (implVehicleSwapNeeded && before?.execution_service_id) {
+              await this.swapExecutionVehicle(client, {
+                taskId,
+                serviceId: String(before.execution_service_id),
+                warrantId: implNextWarrantForVehicle ?? null,
+                attach: !terminal,
+                actor: vehicleActor,
+                reason: 'AZ-S7: implementer Warrant changed via /roles',
+              });
+            }
+            await taskRoleProfileService.upsertTaskRoleProfile(client, taskId, nextImplConnectorNorm, actor.principalId ?? null, {
+              actor: assigner ?? null,
+              authMethod: actor.authMethod ?? null,
+              auditActor: actor,
+              consentDigests: assignments.consentDigests,
+              skipPersonalityConsentHook: true,
+              warrantCaller: assignments.warrantCaller ?? {
+                principalId: actor.principalId ?? assigner?.principalId ?? null,
+                authMethod: actor.authMethod ?? null,
+                isRoot: Boolean(assigner?.scopes?.includes('root')),
+              },
+              receipt: writeReceipt,
+            });
+          }
+        }
         if (followProfile && verifierProfileFollow) {
           verifierProfileFollow.result = (await followTaskVerifierProfile(client, taskId,
             updated.rows[0].verifier_principal_id ? String(updated.rows[0].verifier_principal_id) : null,
@@ -2743,9 +3549,9 @@ export class TaskManagerDB extends EventEmitter {
               writeReceipt.warnings.push(...(verifierProfileFollow.result.clearedWarnings ?? []));
             }
           }
-        } else if (assignments.verifierPrincipalId !== undefined
+        } else if (effectiveVerifierPrincipalId !== undefined
           && String(before?.verifier_principal_id ?? '') !== String(updated.rows[0].verifier_principal_id ?? '')
-          && assignments.verifierWarrantId === undefined) {
+          && effectiveVerWarrantId === undefined) {
           const verWarrantRes = await client.query(
             `SELECT warrant_id::text AS warrant_id FROM task_role_profiles WHERE task_id = $1 AND role = 'verifier'`,
             [taskId],
@@ -2777,7 +3583,7 @@ export class TaskManagerDB extends EventEmitter {
           }
         }
         // §4.4 + §5.3 + §8.2: Shepherd holder change keep-or-clear + Warrant reset to Auto on stored shepherd role profile.
-        if (assignments.shepherdPrincipalId !== undefined
+        if (effectiveShepherdPrincipalId !== undefined
           && String(before?.shepherd_principal_id ?? '') !== String(updated.rows[0].shepherd_principal_id ?? '')) {
           const shepProfileRes = await client.query(
             `SELECT service_id, descriptor_version, unit_ref, unit_inputs, options, parameters, model, effort, personality_id, warrant_id::text AS warrant_id
@@ -2786,7 +3592,7 @@ export class TaskManagerDB extends EventEmitter {
           );
           const spRow = shepProfileRes.rows[0];
           const prevShepWarrant = spRow?.warrant_id ? String(spRow.warrant_id) : null;
-          const resetShepWarrant = Boolean(prevShepWarrant && assignments.shepherdWarrantId === undefined);
+          const resetShepWarrant = Boolean(prevShepWarrant && effectiveShepWarrantId === undefined);
           if (spRow && spRow.service_id) {
             const nextShepherdId = updated.rows[0].shepherd_principal_id ? String(updated.rows[0].shepherd_principal_id) : null;
             const nextShepSvcId = nextShepherdId ? await serviceIdForPrincipal(client, nextShepherdId) : null;
@@ -2889,23 +3695,70 @@ export class TaskManagerDB extends EventEmitter {
             }
           }
         }
-        // RB3 (§8.3): apply explicit Shepherd / Verifier Warrant selection on /roles after holder changes commit.
-        for (const wPick of [
-          { role: 'shepherd' as const, warrantId: assignments.shepherdWarrantId },
-          { role: 'verifier' as const, warrantId: assignments.verifierWarrantId },
-        ]) {
-          if (wPick.warrantId === undefined) continue;
+        // RB3 (§8.3) + Unified Atomic Role Profiles for Shepherd / Verifier:
+        for (const roleName of ['shepherd', 'verifier'] as const) {
+          const rpBody = rawRpMap?.[roleName];
+          const wPick = roleName === 'shepherd' ? effectiveShepWarrantId : effectiveVerWarrantId;
+          if (rpBody === null) {
+            const existingRp = await client.query(
+              `SELECT service_id, unit_ref, model, effort, warrant_id::text AS warrant_id FROM task_role_profiles WHERE task_id = $1 AND role = $2`,
+              [taskId, roleName],
+            );
+            if (existingRp.rows[0]) {
+              await client.query(
+                `UPDATE task_role_profiles
+                    SET service_id = NULL, descriptor_version = NULL, unit_ref = NULL, unit_inputs = '{}'::jsonb,
+                        options = '{}'::jsonb, parameters = '{}'::jsonb, model = NULL, effort = NULL,
+                        warrant_id = NULL, set_by_principal_id = $3, revision = gen_random_uuid(), updated_at = NOW()
+                  WHERE task_id = $1 AND role = $2`,
+                [taskId, roleName, actor.principalId ?? null],
+              );
+            }
+            continue;
+          }
+          if (rpBody !== undefined) {
+            const mergedInput: RoleProfileInput = {
+              ...rpBody,
+              ...(wPick !== undefined ? { warrantId: wPick } : {}),
+            };
+            const norm = await validateRoleProfileInput(
+              client,
+              roleName,
+              mergedInput,
+              assigner ?? null,
+              `roleProfiles.${roleName}`,
+            );
+            if (roleName === 'verifier') await assertVerifierProfileMatchesTask(client, taskId, norm.serviceId);
+            await taskRoleProfileService.upsertTaskRoleProfile(client, taskId, norm, actor.principalId ?? null, {
+              actor: assigner ?? null,
+              authMethod: actor.authMethod ?? null,
+              auditActor: actor,
+              consentDigests: assignments.consentDigests,
+              skipPersonalityConsentHook: true,
+              warrantCaller: assignments.warrantCaller ?? {
+                principalId: actor.principalId ?? assigner?.principalId ?? null,
+                authMethod: actor.authMethod ?? null,
+                isRoot: Boolean(assigner?.scopes?.includes('root')),
+              },
+              receipt: writeReceipt,
+            });
+            if (roleName === 'shepherd') {
+              await taskRoleProfileService.assertShepherdProfileConnectorMatch(client, taskId);
+            }
+            continue;
+          }
+          if (wPick === undefined) continue;
           const existingRp = await client.query(
             `SELECT 1 FROM task_role_profiles WHERE task_id = $1 AND role = $2`,
-            [taskId, wPick.role],
+            [taskId, roleName],
           );
-          if (wPick.warrantId === null && existingRp.rows.length === 0) continue;
+          if (wPick === null && existingRp.rows.length === 0) continue;
           const norm = await validateRoleProfileInput(
             client,
-            wPick.role,
-            { warrantId: wPick.warrantId },
+            roleName,
+            { warrantId: wPick },
             assigner ?? null,
-            `roleProfiles.${wPick.role}`,
+            `roleProfiles.${roleName}`,
           );
           await taskRoleProfileService.upsertTaskRoleProfile(client, taskId, norm, actor.principalId ?? null, {
             actor: assigner ?? null,
@@ -2932,8 +3785,8 @@ export class TaskManagerDB extends EventEmitter {
           });
         }
         for (const rp of [
-          { role: 'shepherd' as const, val: assignments.shepherdPrincipalId, prev: before?.shepherd_principal_id },
-          { role: 'verifier' as const, val: assignments.verifierPrincipalId, prev: before?.verifier_principal_id },
+          { role: 'shepherd' as const, val: effectiveShepherdPrincipalId, prev: before?.shepherd_principal_id },
+          { role: 'verifier' as const, val: effectiveVerifierPrincipalId, prev: before?.verifier_principal_id },
         ]) {
           if (rp.val === undefined) continue;
           if (rp.val === null) {
@@ -3021,6 +3874,9 @@ export class TaskManagerDB extends EventEmitter {
         };
         if (deferFeedEvents) deferFeedEvents.push(roleFeedEvent);
         else await feedEventService.emit(client, roleFeedEvent);
+        await autoTaskRoleWarrantService.syncTaskRoleWarrants(client, taskId, actor, {
+          roles: hasUnifiedExtras ? ['implementer', 'shepherd', 'verifier'] : ['shepherd', 'verifier'],
+        });
         if (!transaction) await client.query('COMMIT');
         return 'updated';
       }
@@ -3033,6 +3889,8 @@ export class TaskManagerDB extends EventEmitter {
       if (error instanceof AssignmentAccessError) throw error;
       // E1190 S3 (delta v2 B2): the refusal reaches the caller by its code.
       if (error instanceof VerifierProfileConnectorMismatchError) throw error;
+      if (error instanceof ForbiddenFault) throw error;
+      if (error instanceof ProfileValidationError) throw error;
       if (error instanceof RequestFaultError) throw error;
       console.error('[TaskManagerDB] assignTaskRoles failed');
       return 'unavailable';
@@ -3098,6 +3956,7 @@ export class TaskManagerDB extends EventEmitter {
     };
     if (deferFeedEvents) deferFeedEvents.push(noneEvent);
     else await feedEventService.emit(client, noneEvent);
+    await autoTaskRoleWarrantService.syncTaskRoleWarrants(client, taskId, taskAuditActor(actor), { roles: ['verifier'] });
   }
 
   async setTaskVerificationNone(taskId: string, value: boolean, actor: TaskActor,
@@ -3496,7 +4355,7 @@ export class TaskManagerDB extends EventEmitter {
     // set it. Only the Blueprint human-gate branch passes it.
     // Runner identity S1 (design v0.2 A-1): `blueprintInstantiationId` marks a Blueprint step created armed;
     // only BlueprintInstantiationService passes it, never a request body.
-    internal?: { skipInheritedVerifierConnector?: true; suppressInheritedShepherd?: true; suppressInheritedVerifier?: true; blueprintInstantiationId?: string },
+    internal?: { skipInheritedVerifierConnector?: true; suppressInheritedShepherd?: true; suppressInheritedVerifier?: true; suppressInheritedWorker?: true; blueprintInstantiationId?: string },
     parentTarget?: AuthorizedParentTarget,
   ): Promise<Task> {
     if (transaction && actor?.principalId !== transaction.actor.principalId) throw new Error('Creation actor mismatch');
@@ -3583,7 +4442,7 @@ export class TaskManagerDB extends EventEmitter {
       // Resolve Project owner & defaults (Q9 A mandatory effective owner, Q5 A default max_run_retries)
       const projectMetaRow = projectId
         ? (await client.query(
-          'SELECT owner_principal_id, default_shepherd_principal_id, default_max_run_retries FROM projects WHERE id = $1',
+          'SELECT owner_principal_id, default_shepherd_principal_id, default_worker_principal_id, default_max_run_retries FROM projects WHERE id = $1',
           [projectId],
         )).rows[0]
         : null;
@@ -3653,9 +4512,15 @@ export class TaskManagerDB extends EventEmitter {
           'SELECT id, kind, status, parent_principal_id, legacy_identity FROM principals WHERE id = $1',
           [intendedAssigneeId],
         )).rows[0];
-        if (!iaRow || iaRow.status !== 'active' || iaRow.kind !== 'human' || iaRow.parent_principal_id || iaRow.legacy_identity) {
+        const validWorker = Boolean(
+          iaRow
+          && iaRow.status === 'active'
+          && !iaRow.legacy_identity
+          && ((iaRow.kind === 'human' && !iaRow.parent_principal_id) || iaRow.kind === 'group'),
+        );
+        if (!validWorker) {
           throw new RequestFaultError(422, 'INVALID_INTENDED_ASSIGNEE',
-            'intendedAssigneePrincipalId must resolve to an active parentless human Account');
+            'intendedAssigneePrincipalId must resolve to an active parentless human Account or active Group');
         }
       }
 
@@ -3993,6 +4858,8 @@ export class TaskManagerDB extends EventEmitter {
       // refused. Same rule, same choke point, same proof as an update.
       const createdAssignment = (data as any).executionServiceId ?? null;
       let createdWarrantId: string | null = null;
+      let inheritedWorkerApplied = false;
+      let inheritedWorkerRoleProfileApplied = false;
       if (createdAssignment) {
         const implEval = await connectorSelectabilityService.evaluateNaming(client, {
           targetType: 'task',
@@ -4031,6 +4898,145 @@ export class TaskManagerDB extends EventEmitter {
           createdWarrantId = attached.warrantId;
           await client.query('UPDATE tasks SET execution_warrant_id = $1 WHERE id = $2', [attached.warrantId, taskId]);
         }
+      } else if (
+        !intendedAssigneeId
+        && !(data as any).roleProfiles?.implementer
+        && projectId !== null
+        && internal?.suppressInheritedWorker !== true
+      ) {
+        let chosenWorkerPid: string | null = null;
+        let workerSource: 'inherited-phase' | 'inherited-project' = 'inherited-project';
+        let workerSourceId: string = projectId;
+        if (data.phaseId) {
+          const phW = await client.query('SELECT default_worker_principal_id FROM phases WHERE id = $1', [data.phaseId]);
+          if (phW.rows[0]?.default_worker_principal_id) {
+            chosenWorkerPid = String(phW.rows[0].default_worker_principal_id).toLowerCase();
+            workerSource = 'inherited-phase';
+            workerSourceId = String(data.phaseId);
+          }
+        }
+        if (!chosenWorkerPid && projectMetaRow?.default_worker_principal_id) {
+          chosenWorkerPid = String(projectMetaRow.default_worker_principal_id).toLowerCase();
+          workerSource = 'inherited-project';
+          workerSourceId = projectId;
+        }
+        if (chosenWorkerPid) {
+          const pushWorkerWarn = (reason: string, message: string) => {
+            receipt?.warnings.push({
+              code: 'DEFAULT_WORKER_UNUSABLE',
+              source: workerSource,
+              reason,
+              principalId: chosenWorkerPid,
+              message,
+            } as any);
+          };
+          const activeVerifierId = createdVerifier?.verifierPrincipalId ? String(createdVerifier.verifierPrincipalId).toLowerCase() : null;
+          if (activeVerifierId && activeVerifierId === chosenWorkerPid) {
+            pushWorkerWarn('self_review', 'Inherited default Worker matches the Task Verifier and was left unset.');
+          } else {
+            const wPrincipal = (await client.query(
+              'SELECT id, kind, status, parent_principal_id, bound_task_id, legacy_identity FROM principals WHERE id = $1',
+              [chosenWorkerPid],
+            )).rows[0];
+            if (!wPrincipal || wPrincipal.status !== 'active' || wPrincipal.bound_task_id || wPrincipal.legacy_identity) {
+              pushWorkerWarn('principal', 'Inherited default Worker is inactive or unavailable and was left unset.');
+            } else if ((wPrincipal.kind === 'human' && !wPrincipal.parent_principal_id) || wPrincipal.kind === 'group') {
+              await client.query('SAVEPOINT rh_inherit_worker');
+              try {
+                await client.query('UPDATE tasks SET intended_assignee_principal_id = $2 WHERE id = $1', [taskId, chosenWorkerPid]);
+                taskResult.rows[0].intended_assignee_principal_id = chosenWorkerPid;
+                intendedAssigneeId = chosenWorkerPid;
+                inheritedWorkerApplied = true;
+                await client.query('RELEASE SAVEPOINT rh_inherit_worker');
+              } catch {
+                await client.query('ROLLBACK TO SAVEPOINT rh_inherit_worker');
+                pushWorkerWarn('assignment', 'Inherited default Worker could not be applied and was left unset.');
+              }
+            } else if (wPrincipal.kind === 'service') {
+              const wSvcId = await serviceIdForPrincipal(client, chosenWorkerPid);
+              if (!wSvcId) {
+                pushWorkerWarn('service', 'Inherited default Worker Connector is unavailable and was left unset.');
+              } else {
+                await client.query('SAVEPOINT rh_inherit_worker');
+                try {
+                  const invokeCheck = await assertAgentWorkerConnectorInvoke(client, actor?.authorization ?? null, wSvcId);
+                  if (!invokeCheck.ok) {
+                    throw new Error(invokeCheck.code);
+                  }
+                  const svcMeta = (await client.query(
+                    'SELECT current_descriptor_version FROM services WHERE id = $1 AND kind IN (\'connector\', \'gateway\') AND status = \'published\'',
+                    [wSvcId],
+                  )).rows[0];
+                  if (!svcMeta?.current_descriptor_version) {
+                    throw new Error('SERVICE_UNPUBLISHED');
+                  }
+                  const descVer = Number(svcMeta.current_descriptor_version);
+                  const defProfRes = await client.query(
+                    `SELECT * FROM scope_default_role_profiles WHERE scope_type = $1 AND scope_id = $2 AND role = 'implementer'`,
+                    [workerSource === 'inherited-phase' ? 'phase' : 'project', workerSourceId],
+                  );
+                  const defProf = defProfRes.rows[0] ?? null;
+                  const useProf = defProf && (!defProf.service_id || String(defProf.service_id) === wSvcId);
+                  const inheritedEp: Record<string, unknown> = {
+                    serviceId: wSvcId,
+                    descriptorVersion: useProf && defProf.descriptor_version ? Number(defProf.descriptor_version) : descVer,
+                    ...(useProf && defProf.unit_ref ? { unitRef: String(defProf.unit_ref) } : {}),
+                    ...(useProf && defProf.unit_inputs && Object.keys(defProf.unit_inputs).length > 0 ? { unitInputs: defProf.unit_inputs } : {}),
+                    options: useProf && defProf.options ? defProf.options : {},
+                    ...(useProf && defProf.parameters && Object.keys(defProf.parameters).length > 0 ? { parameters: defProf.parameters } : {}),
+                  };
+                  const nextModel = createModel ?? (useProf && defProf.model ? String(defProf.model) : null);
+                  const nextEffort = (data.thinking !== undefined ? thinking.thinking : null)
+                    ?? (useProf && defProf.effort ? (String(defProf.effort) as TelemetryReasoningEffort) : thinking.thinking);
+                  const nextPersonality = (data as any).personalityId
+                    ?? (useProf && defProf.personality_id ? String(defProf.personality_id) : null);
+                  await client.query(
+                    `UPDATE tasks
+                        SET execution_service_id = $2,
+                            execution_descriptor_version = $3,
+                            execution_profile = $4::jsonb,
+                            model = $5,
+                            thinking_budget = $6,
+                            personality_id = COALESCE($7, personality_id)
+                      WHERE id = $1`,
+                    [taskId, wSvcId, inheritedEp.descriptorVersion, JSON.stringify(inheritedEp), nextModel, nextEffort, nextPersonality],
+                  );
+                  taskResult.rows[0].execution_service_id = wSvcId;
+                  taskResult.rows[0].execution_descriptor_version = inheritedEp.descriptorVersion;
+                  taskResult.rows[0].execution_profile = inheritedEp;
+                  taskResult.rows[0].model = nextModel;
+                  taskResult.rows[0].thinking_budget = nextEffort;
+                  if (nextPersonality) taskResult.rows[0].personality_id = nextPersonality;
+                  createModel = nextModel;
+                  if (nextEffort) thinking = { thinking: nextEffort, thinkingAutoEstimated: false };
+                  await connectorSelectabilityService.copyInheritedNaming(client, {
+                    taskId,
+                    role: 'implementer',
+                    sourceType: workerSource === 'inherited-phase' ? 'phase' : 'project',
+                    sourceId: workerSourceId,
+                    serviceId: wSvcId,
+                  });
+                  const attached = await this.attachExecutionVehicle(client, {
+                    taskId,
+                    serviceId: wSvcId,
+                    warrantId: null,
+                    actor,
+                    roleGrantExpiry: assigningActExpiry(data),
+                  });
+                  if (attached.warrantId) {
+                    createdWarrantId = attached.warrantId;
+                    await client.query('UPDATE tasks SET execution_warrant_id = $1 WHERE id = $2', [attached.warrantId, taskId]);
+                  }
+                  inheritedWorkerApplied = true;
+                  await client.query('RELEASE SAVEPOINT rh_inherit_worker');
+                } catch {
+                  await client.query('ROLLBACK TO SAVEPOINT rh_inherit_worker');
+                  pushWorkerWarn('assignment', 'Inherited default Worker Connector could not be applied and was left unset.');
+                }
+              }
+            }
+          }
+        }
       }
 
       // Section 6.8 (E462 S4b): who may set `none` (never an Agent, never a
@@ -4059,12 +5065,23 @@ export class TaskManagerDB extends EventEmitter {
           audits: createChoiceAudits,
         });
       }
+      const inheritProfileRoles: Array<'implementer' | 'shepherd' | 'verifier'> = (
+        !createdAssignment
+        && !(data as any).roleProfiles?.implementer
+        && !intendedAssigneeId
+        && internal?.suppressInheritedWorker !== true
+      )
+        ? ['implementer', 'shepherd', 'verifier']
+        : (inheritedWorkerApplied && Boolean(taskResult.rows[0].execution_service_id))
+          ? ['implementer', 'shepherd', 'verifier']
+          : ['shepherd', 'verifier'];
+      inheritedWorkerRoleProfileApplied = inheritProfileRoles.includes('implementer');
       await taskRoleProfileService.applyInheritedTaskRoleDefaults(
         client,
         taskId,
         projectId,
         data.phaseId ?? null,
-        ['shepherd', 'verifier'],
+        inheritProfileRoles,
         actor?.principalId ?? null,
         {
           skipVerifierConnector: internal?.skipInheritedVerifierConnector === true,
@@ -4074,19 +5091,21 @@ export class TaskManagerDB extends EventEmitter {
           cleared: receipt ? (receipt.cleared ??= []) : undefined,
         },
       );
-      await taskRoleProfileService.syncImplementerFromTaskFields(client, taskId, {
-        serviceId: (data as any).executionServiceId ?? null,
-        descriptorVersion: (data as any).executionDescriptorVersion ?? null,
-        unitRef: (data.executionProfile as any)?.unitRef ?? null,
-        unitInputs: (data.executionProfile as any)?.unitInputs ?? {},
-        options: (data.executionProfile as any)?.options ?? {},
-        parameters: (data.executionProfile as any)?.parameters ?? null,
-        model: createModel,
-        effort: thinking.thinking ?? null,
-        personalityId: (data as any).personalityId ?? null,
-        warrantId: createdWarrantId,
-        actorPrincipalId: actor?.principalId ?? null,
-      });
+      if (!inheritedWorkerRoleProfileApplied || createdAssignment) {
+        await taskRoleProfileService.syncImplementerFromTaskFields(client, taskId, {
+          serviceId: (data as any).executionServiceId ?? null,
+          descriptorVersion: (data as any).executionDescriptorVersion ?? null,
+          unitRef: (data.executionProfile as any)?.unitRef ?? null,
+          unitInputs: (data.executionProfile as any)?.unitInputs ?? {},
+          options: (data.executionProfile as any)?.options ?? {},
+          parameters: (data.executionProfile as any)?.parameters ?? null,
+          model: createModel,
+          effort: thinking.thinking ?? null,
+          personalityId: (data as any).personalityId ?? null,
+          warrantId: createdWarrantId,
+          actorPrincipalId: actor?.principalId ?? null,
+        });
+      }
       const rawRoleProfiles = (data as any).roleProfiles;
       if (rawRoleProfiles && typeof rawRoleProfiles === 'object' && !Array.isArray(rawRoleProfiles)) {
         const createRpReceipt = { warnings: [] as ExecutionOptionWarning[], cleared: [] as ClearedExecutionItem[] };
@@ -4126,6 +5145,7 @@ export class TaskManagerDB extends EventEmitter {
       // TRM Shepherd execution delta v2 section 3.1: a Connector Shepherd and
       // its role profile's Connector must agree (explicit or inherited).
       await taskRoleProfileService.assertShepherdProfileConnectorMatch(client, taskId);
+      await autoTaskRoleWarrantService.syncTaskRoleWarrants(client, taskId, taskAuditActor(actor));
       await taskContentConsentService.syncCreationConsentWithin(client, {
         taskId,
         actorPrincipalId: actor?.principalId ?? null,
@@ -4487,6 +5507,30 @@ export class TaskManagerDB extends EventEmitter {
           proposed: { status: updates.status, archived: updates.status === 'archived' },
         });
       }
+      // Card 1f225c9f: no silent extra review attempt and no generic bypass of
+      // the authorized resume act. Decided under the same row lock as the write.
+      if (updates.status && updates.status !== current.status && !internalReviewer && !restoring) {
+        await assertReviewBudgetMove(client, id, current, updates.status, actor?.role === 'agent' && !accountControl);
+      }
+      // Card 1f225c9f: a Verifier returning a Task from Review to the worker
+      // is "Request changes": it carries specific feedback (below, where it is
+      // charged). A bare generic move by the Verifier would be an uncharged
+      // rejection, so it is refused.
+      if (current.status === 'review' && (updates.status === 'todo' || updates.status === 'in-progress')
+        && updates.feedback === undefined && updates.archiveReason === undefined
+        && actor?.principalId && !internalReviewer) {
+        const bareStanding = await verifierStanding(
+          client,
+          { id, verifier_principal_id: current.verifier_principal_id ? String(current.verifier_principal_id) : null },
+          actor.principalId,
+        );
+        if (bareStanding) {
+          throw new InvalidRequestFault(
+            'Request changes needs specific feedback on the missing or incorrect work; send feedback with the move or use the Verifier reject action',
+            'REVIEW_FEEDBACK_REQUIRED',
+          );
+        }
+      }
 
       // Validate dependencies if being updated
       if (updates.dependsOn !== undefined) {
@@ -4540,6 +5584,7 @@ export class TaskManagerDB extends EventEmitter {
       // feedback append in one transaction so a refused move never leaves a note
       // and Verifier return feedback is server-distinguishable from ordinary notes.
       let verifierFeedbackStanding: 'exact' | 'agent' | null = null;
+      let reviewCharge: Record<string, unknown> | null = null;
       if (updates.feedback !== undefined) {
         if (updates.notes !== undefined) {
           throw new InvalidRequestFault('Send either notes or feedback, not both', 'FEEDBACK_CONFLICTS_WITH_NOTES');
@@ -4572,6 +5617,37 @@ export class TaskManagerDB extends EventEmitter {
             { id, verifier_principal_id: current.verifier_principal_id ? String(current.verifier_principal_id) : null },
             actor.principalId,
           );
+        }
+        // Card 1f225c9f: the Verifier's return with feedback IS a confirmed
+        // rejection. Charge exactly one review attempt in this same write
+        // (the row is locked; a replay finds the Task no longer in Review and
+        // charges nothing), archive the reviewed snapshot in the decision
+        // history, and route the last attempt straight to Stuck.
+        if (isWorkerReturn && verifierFeedbackStanding && !internalReviewer) {
+          if (trimmedFeedback.length < REQUEST_CHANGES_MIN_LENGTH) {
+            throw new InvalidRequestFault(
+              `Request changes needs specific feedback on the missing or incorrect work (at least ${REQUEST_CHANGES_MIN_LENGTH} characters)`,
+              'REVIEW_FEEDBACK_NOT_SPECIFIC',
+            );
+          }
+          const charge = await chargeVerifierReturn(client, id, current, updates.status as TaskStatus, trimmedFeedback, now);
+          reviewCharge = charge.metadata;
+          if (charge.status !== updates.status) {
+            await lifecyclePolicyService.evaluate(client, {
+              action: 'task.transition',
+              subject: { kind: 'task', id, revision: current.updated_at ?? null },
+              current: { status: current.status, archived: current.archived_at !== null },
+              proposed: { status: charge.status, archived: false },
+            });
+          }
+          updates = {
+            ...updates,
+            status: charge.status,
+            attemptCount: charge.attemptsUsed,
+            needsReview: charge.exhausted,
+            reviewHistory: charge.reviewHistory,
+            ...(charge.exhausted ? { blockedReason: charge.summary } : {}),
+          };
         }
       }
 
@@ -4829,8 +5905,9 @@ export class TaskManagerDB extends EventEmitter {
             'SELECT id, kind, status, parent_principal_id, legacy_identity FROM principals WHERE id = $1',
             [iaId],
           )).rows[0];
-          if (!iaRow || iaRow.status !== 'active' || iaRow.kind !== 'human' || iaRow.parent_principal_id || iaRow.legacy_identity) {
-            throw new RequestFaultError(422, 'INVALID_INTENDED_ASSIGNEE', 'intendedAssigneePrincipalId must resolve to an active parentless human Account');
+          if (!iaRow || iaRow.status !== 'active' || iaRow.legacy_identity
+            || !((iaRow.kind === 'human' && !iaRow.parent_principal_id) || iaRow.kind === 'group')) {
+            throw new RequestFaultError(422, 'INVALID_INTENDED_ASSIGNEE', 'intendedAssigneePrincipalId must resolve to an active parentless human Account or active Group');
           }
           if (current.verifier_principal_id && String(current.verifier_principal_id) === iaId) {
             throw new RequestFaultError(409, 'CLAIMANT_VERIFIER_CONFLICT', 'intendedAssigneePrincipalId cannot match verifierPrincipalId');
@@ -5401,6 +6478,19 @@ export class TaskManagerDB extends EventEmitter {
           await taskRoleProfileService.assertShepherdProfileConnectorMatch(client, id);
         }
       }
+      if (
+        !isTerminal
+        && (
+          x1Updates.executionServiceId !== undefined
+          || x1Updates.executionWarrantId !== undefined
+          || rpMap !== null
+          || wasTerminal
+          || updates.project !== undefined
+          || updates.phaseId !== undefined
+        )
+      ) {
+        await autoTaskRoleWarrantService.syncTaskRoleWarrants(client, id, vehicleAuditActor);
+      }
       const editedSealedFields: SealedFieldKey[] = [];
       if (updates.title !== undefined) editedSealedFields.push('title');
       if (updates.description !== undefined) editedSealedFields.push('description');
@@ -5503,7 +6593,7 @@ export class TaskManagerDB extends EventEmitter {
             id,
             `${oldStatus} -> ${updates.status}`,
             (feedActor ?? actor)?.principalId ?? null,
-            { from: oldStatus, to: updates.status },
+            { from: oldStatus, to: updates.status, ...(reviewCharge ?? {}) },
           ],
         );
       }
@@ -5659,6 +6749,13 @@ export class TaskManagerDB extends EventEmitter {
     }
     await accessVehicleService.detach(client, id, { handle: 'system', authMethod: 'system' },
       'AZ-S7: the assigned task was deleted');
+    await autoTaskRoleWarrantService.revokeTaskAutoWarrants(
+      client,
+      id,
+      'task deleted',
+      taskAuditActor(actor),
+      { skipVehicleDetach: true },
+    );
     await reapAccessRequestsAtTerminal(client, { type: 'task', id, to: 'deleted', via: 'deleteTask' },
       { handle: 'system', authMethod: 'system' });
     // Zero-migration parent integrity: clear child parent_id references in
@@ -6457,7 +7554,7 @@ export class TaskManagerDB extends EventEmitter {
   ): Promise<Array<{
     id: string; title: string; status: string; priority: string;
     project: string | null; phaseId: string | null; updated: string;
-    agent: string | null;
+    agent: string | null; archiveDisposition: ArchiveDisposition | null;
   }>> {
     const filters: TaskFilters = {
       ...baseFilters,
@@ -6471,7 +7568,8 @@ export class TaskManagerDB extends EventEmitter {
       // graph's optional badge empty rather than inventing an actor identity.
       `SELECT t.id, t.title, t.status, t.priority, p.name AS project,
               t.phase_id, t.updated_at,
-              NULL::text AS agent_name
+              NULL::text AS agent_name,
+              t.archive_disposition
        FROM tasks t
        LEFT JOIN projects p ON p.id = t.project_id
        ${whereClause}`,
@@ -6486,6 +7584,41 @@ export class TaskManagerDB extends EventEmitter {
       phaseId: row.phase_id ?? null,
       updated: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
       agent: row.agent_name ?? null,
+      archiveDisposition: (row.archive_disposition ?? null) as ArchiveDisposition | null,
+    }));
+  }
+
+  /**
+   * Archived finished tasks (`archive_disposition IS DISTINCT FROM 'abandoned'`)
+   * within the caller's filtered Map scope, so aggregate Map cards include
+   * completed-then-archived work in `"X done"` even when archived tiles stay
+   * collapsed (`includeArchived=false`). Caller narrows every returned row
+   * through `filterAuthorizedResources(..., 'read', ...)` before grouping.
+   */
+  async queryArchivedFinishedScopeRows(
+    baseFilters: Omit<TaskFilters, 'status' | 'statuses' | 'limit' | 'offset'> = {}
+  ): Promise<Array<{
+    id: string; project: string | null; phaseId: string | null; updated: string;
+  }>> {
+    const filters: TaskFilters = {
+      ...baseFilters,
+      status: 'archived',
+    };
+    const { conditions, params, filterParamCount } = await this.buildTaskWhere(filters);
+    conditions.push(`t.archive_disposition IS DISTINCT FROM 'abandoned'`);
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const result = await this.pool.query(
+      `SELECT t.id, p.name AS project, t.phase_id, t.updated_at
+       FROM tasks t
+       LEFT JOIN projects p ON p.id = t.project_id
+       ${whereClause}`,
+      params.slice(0, filterParamCount)
+    );
+    return result.rows.map((row: any) => ({
+      id: String(row.id),
+      project: row.project ?? null,
+      phaseId: row.phase_id ?? null,
+      updated: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
     }));
   }
 
@@ -6935,11 +8068,19 @@ export class TaskManagerDB extends EventEmitter {
           'TASK_COMPLETION_FORBIDDEN',
         );
       }
+      let verifiedSkipByVerifier = false;
       if (newStatus === 'completed' && actor) {
         const owner = await assertSubtaskCompletionAuthority(client, parent.rows[0], actor, currentStatus, subtaskId);
         if (owner) await recordAccountTaskDisposition(client, taskId, actor, owner, newStatus, subtaskId);
       } else if (account && actor) {
         await recordAccountTaskDisposition(client, taskId, actor, account, newStatus, subtaskId);
+      } else if (
+        newStatus === 'skipped'
+        && actor
+        && role === 'agent'
+        && await hasIndependentVerifierStanding(client, parent.rows[0], actor)
+      ) {
+        verifiedSkipByVerifier = true;
       } else {
         assertSubtaskStatusTransition(role, currentStatus, newStatus);
       }
@@ -6947,7 +8088,8 @@ export class TaskManagerDB extends EventEmitter {
       if (byIdAckActor) {
         const verdictEligible = Boolean(
           (feedActor !== undefined && (newStatus === 'completed' || newStatus === 'empty'))
-          || (role === 'reviewer' && newStatus === 'stuck'),
+          || (role === 'reviewer' && newStatus === 'stuck')
+          || verifiedSkipByVerifier,
         );
         await shepherdAcknowledgeService.enforceByTaskId(client, taskId, byIdAckActor, {
           act: 'subtask',
@@ -6964,7 +8106,7 @@ export class TaskManagerDB extends EventEmitter {
           WHERE task_id = $6 AND id = $7`,
         [
           newStatus,
-          reviewNote || subtask.note || null,
+          (newStatus === 'skipped' ? (reviewNote || blockedReason) : reviewNote) || subtask.note || null,
           newStatus === 'stuck' ? (blockedReason || null) : null,
           newStatus === 'completed' ? now : null,
           now,
@@ -8115,6 +9257,19 @@ export class TaskManagerDB extends EventEmitter {
       }
       if (status !== 'todo' && status !== 'stuck') {
         throw new ConflictFault(`Task in status '${status}' cannot be re-armed (must be todo or stuck)`, 'TASK_REARM_INVALID_STATUS');
+      }
+      if (Number(row.attempt_count ?? 0) >= Number(row.max_retries ?? 3)) {
+        throw new ConflictFault(
+          `All review attempts are used (${row.attempt_count ?? 0}/${row.max_retries ?? 3}). Add review attempts, then use Resume.`,
+          'REVIEW_ATTEMPTS_EXHAUSTED',
+        );
+      }
+      if (status === 'stuck') {
+        const openStuck = await client.query(
+          'SELECT 1 FROM task_stuck_escalations WHERE task_id = $1 AND resolved_at IS NULL LIMIT 1', [taskId]);
+        if (openStuck.rowCount || row.needs_review === true) {
+          throw new ConflictFault('This Stuck Task requires an authorized human Resume rather than Shepherd re-arm', 'STUCK_RESUME_REQUIRED');
+        }
       }
       await shepherdAcknowledgeService.enforceInTransaction(client, row, actor, {
         act: 'rearm',

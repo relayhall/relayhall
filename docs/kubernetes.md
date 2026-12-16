@@ -20,7 +20,8 @@ Total connections per Core pod at default K8s settings: **`15`** (`14` pooled + 
 - **`templates/service.yaml` & `templates/ingress.yaml`**: ClusterIP with `sessionAffinity: None`; opt-in WebSocket-aware `Ingress` (`proxy-http-version: "1.1"`, `proxy-read-timeout: "3600"`).
 - **`templates/pdb.yaml` & `templates/hpa.yaml`**: `PodDisruptionBudget` (`minAvailable: 1` default, or mutually exclusive `maxUnavailable`) and opt-in `autoscaling/v2` `HorizontalPodAutoscaler` with CPU/memory targets and `scaleDown.stabilizationWindowSeconds: 300` to avoid WebSocket churn.
 - **`templates/networkpolicy.yaml`**: Default-on `Ingress`/`Egress` scoping CoreDNS (`53`), PostgreSQL (`database.directPort` + distinct `database.pooledPort`), outbound HTTPS (`443`), and opt-in `[C11]` RelayBrain API traffic (`relaybrainRemote.enabled=true`).
-- **`values-k8s-remote.yaml`**: Opt-in `[C11]` remote-HA overlay enabling `replicaCount: 3`, `hpa` (`3..10`), `pdb.minAvailable: 2`, zone/node spread, `PgBouncer` `:6432` + direct `:5432`, and remote RelayBrain egress.
+- **`templates/relaybrain-remote.yaml`**: Opt-in (`relaybrainRemote.enabled=true` + `relaybrainRemote.manageManifests=true`) RelayBrain `[C11]` multi-replica `Service`, `Deployment` (`replicas >= 2`, `readOnlyRootFilesystem: true`, `/livez`, `/readyz`), `PodDisruptionBudget`, and `NetworkPolicy` configuring `S3CasBackend` (`RELAYBRAIN_CAS_BACKEND=s3`, `RELAYBRAIN_CAS_VERIFY_RD=true`), `K8sRemotePgClockProvider`, PG-backed governor state (`RELAYBRAIN_GOVERNOR_STATE=postgres`), and PG advisory leader-lease coordination (`RELAYBRAIN_LEADER_LEASE_MODE=pg-advisory-lock`).
+- **`values-k8s-remote.yaml`**: Opt-in `[C11]` remote-HA overlay enabling `replicaCount: 3`, `hpa` (`3..10`), `pdb.minAvailable: 2`, zone/node spread, `PgBouncer` `:6432` + direct `:5432`, and managed RelayBrain remote manifests.
 
 ## Prerequisites for `[C11]` Remote RelayBrain
 
@@ -39,6 +40,15 @@ helm template relayhall ./deployment/k8s -f ./deployment/k8s/values.yaml -f ./de
 helm upgrade --install relayhall ./deployment/k8s \
   -f ./deployment/k8s/values.yaml \
   -f ./deployment/k8s/values-k8s-remote.yaml
+
+# Run chart verification + live 2-replica PG16 rehearsal drill
+python3 scripts/drill-k8s-multi-replica.py --chart-only
+python3 scripts/drill-k8s-multi-replica.py
 ```
 
-During rolling upgrades across `W135-B` emitters (`projectId` on `task.deleted`/`task.archived` frames when `principals: null`), ensure pods emit `projectId` before enforcing receiver-side `projectId` filtering. Keep `RELAYHALL_MIGRATE_ON_BOOT=false` on application pods so `/readiness` blocks traffic to unmigrated replicas until the migration hook completes.
+### W135-B Rolling-Deploy Window (`principals: null`)
+
+When deleting or archiving a Task with more than 100 authorized pre-delete readers, pods emit a compact id-less `{ kind: "task.deleted", principals: null, projectId }` envelope over PostgreSQL `NOTIFY` (`W135 = B`). Newer receiving pods require `projectId` to scope the refetch strictly to Project readers and fail closed when `projectId` is missing (no-Project Tasks or pre-`W135-B` emitter pods).
+
+- **Standard zero-downtime upgrade (`RollingUpdate`, `maxUnavailable: 0`):** Safe whenever all running replicas already emit `projectId` (`>= v1.0.0-beta.169`).
+- **Crossing the `W135-B` emitter boundary:** If upgrading from a pre-`W135-B` build where older emitters still omit `projectId`, either roll in two steps (upgrade emitters to emit `projectId` first, then enforce receiver check) or apply a single-version rollout window (`--set strategy.type=Recreate`) so stale mixed-version `task.deleted` envelopes never leave cards un-refetched until manual page refresh. Keep `RELAYHALL_MIGRATE_ON_BOOT=false` on application pods so `/readiness` blocks traffic to unmigrated replicas until the migration hook completes.

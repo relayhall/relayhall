@@ -37,6 +37,7 @@ export interface Project {
   inboxPhaseId?: string | null;
   /** The default Verifier (card 41e24358): new cards inherit it when neither
    *  the request nor their landing Phase names one. null = none. */
+  defaultWorkerPrincipalId?: string | null;
   defaultVerifierPrincipalId?: string | null;
   defaultShepherdPrincipalId?: string | null;
   defaultMaxRunRetries?: number;

@@ -141,7 +141,7 @@ describe('composing a Task\'s sessions (M-LINK-3)', () => {
     expect([none.state, none.needsAttention, none.totals.wallClockMs]).toEqual(['none', false, 0]);
   });
 
-  it('lastTaskActivityAt keeps task-local lastEventAt while isFocusedTask drops >3s after handoff and stays true for envelope_correlation', () => {
+  it('lastTaskActivityAt keeps task-local lastEventAt while isFocusedTask drops >3s after handoff across all link sources including envelope_correlation', () => {
     const tTaskEvent = minutes(10);
     const tWithin3s = new Date(Date.parse(tTaskEvent) + 3_000).toISOString();
     const tOver3s = new Date(Date.parse(tTaskEvent) + 3_001).toISOString();
@@ -158,15 +158,21 @@ describe('composing a Task\'s sessions (M-LINK-3)', () => {
       lastWriteAt: tTaskEvent,
       globalLastEventAt: tOver3s,
     };
-    const correlatedMulti: SessionTaskLinkRow = {
+    const correlatedFocused: SessionTaskLinkRow = {
       ...link(R3, tTaskEvent),
+      linkSource: 'envelope_correlation',
+      globalLastEventAt: tWithin3s,
+    };
+    const correlatedMovedElsewhere: SessionTaskLinkRow = {
+      ...link(R3, tTaskEvent),
+      sessionRef: `rhp_${'d'.repeat(27)}`,
       linkSource: 'envelope_correlation',
       globalLastEventAt: now.toISOString(),
     };
 
     const row = composeTaskSessions({
       taskId: T1,
-      links: [mcpFocused, mcpHandedOff, correlatedMulti],
+      links: [mcpFocused, mcpHandedOff, correlatedFocused, correlatedMovedElsewhere],
       summaries,
       names,
       detail: false,
@@ -182,6 +188,7 @@ describe('composing a Task\'s sessions (M-LINK-3)', () => {
       { linkSource: 'mcp_write', lastTaskActivityAt: tTaskEvent, lastSeenAt: minutes(1), isFocusedTask: true },
       { linkSource: 'mcp_write', lastTaskActivityAt: tTaskEvent, lastSeenAt: tTaskEvent, isFocusedTask: false },
       { linkSource: 'envelope_correlation', lastTaskActivityAt: tTaskEvent, lastSeenAt: tTaskEvent, isFocusedTask: true },
+      { linkSource: 'envelope_correlation', lastTaskActivityAt: tTaskEvent, lastSeenAt: tTaskEvent, isFocusedTask: false },
     ]);
   });
 

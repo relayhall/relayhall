@@ -10,6 +10,7 @@ import { NotificationsCard } from '../components/dashboard/NotificationsCard';
 import { ConnectAgentCard } from '../components/dashboard/ConnectAgentCard';
 import { MasonryGrid, type MasonryColumnMap, type MasonryItem } from '../components/dashboard/MasonryGrid';
 import { DecisionNotice } from '../components/approvals/DecisionNotice';
+import { ConnectorHealthNotice } from '../components/connections/ConnectorHealthNotice';
 import { Task } from '../types/task';
 import { authenticatedFetch } from '../utils/auth';
 import './DashboardPage.css';
@@ -177,6 +178,8 @@ export const DashboardPage: React.FC = () => {
       {/* T1 (card b1e3b16d, lane L1): "N decisions need you", or an error
           that never claims zero; nothing at all while loading or at zero. */}
       <DecisionNotice />
+
+      <ConnectorHealthNotice variant="dashboard" />
 
       <ConnectAgentCard />
 

@@ -26,7 +26,7 @@ const TIMELINE_FILTERS: ReadonlyArray<{ value: TimelineFilter; label: string }> 
 
 const MAX_ANCHOR_SEARCH_PAGES = 20;
 const OWNER_ROLE_LABELS: Readonly<Record<string, string>> = {
-  claimant: 'Assignee',
+  claimant: 'Worker',
   shepherd: 'Shepherd',
   verifier: 'Verifier',
 };

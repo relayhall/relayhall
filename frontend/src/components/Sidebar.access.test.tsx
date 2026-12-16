@@ -328,3 +328,61 @@ describe('the footer wordmark is the one About link (E1275)', () => {
     }
   });
 });
+
+describe('account displayName preference and handle fallback (70809fb8)', () => {
+  const mobile = () => vi.stubGlobal('matchMedia', () => ({
+    matches: true, addEventListener: () => {}, removeEventListener: () => {},
+  }));
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  test('renders displayName and monogram initial on desktop and closed mobile header with combined tooltip when distinct from handle', () => {
+    useMyPrincipal.mockReturnValue({
+      me: { id: 'p1', role: 'user', handle: 'jlee', displayName: 'Alex Rivera' },
+      scopes: ['tasks:read'],
+      loading: false,
+    });
+    const { container } = render(<MemoryRouter><Sidebar connected /></MemoryRouter>);
+    const row = container.querySelector('.sidebar-account') as HTMLElement;
+    expect(row).toHaveAttribute('title', 'Alex Rivera (@jlee)');
+    expect(row.querySelector('.sidebar-account-avatar')!.textContent).toBe('A');
+    expect(within(row).getByText('Alex Rivera')).toBeVisible();
+    expect(within(row).queryByText('jlee')).not.toBeInTheDocument();
+    expect(Array.from(row.children)).toHaveLength(3);
+    expect(document.body.textContent).not.toContain('Signed in as');
+    cleanup();
+
+    mobile();
+    const { container: mob } = render(<MemoryRouter><Sidebar connected /></MemoryRouter>);
+    const chip = mob.querySelector('.sidebar-mobile-account') as HTMLElement;
+    expect(chip).toHaveAttribute('title', 'Alex Rivera (@jlee)');
+    expect(chip.querySelector('.sidebar-mobile-account-avatar')!.textContent).toBe('A');
+    expect(chip.querySelector('.sidebar-mobile-account-handle')!.textContent).toBe('Alex Rivera');
+    expect(mob.querySelector('.sidebar-mobile-bell')).toHaveClass('sidebar-mobile-bell--in-chip');
+  });
+
+  test('falls back cleanly to handle when displayName is whitespace-only or null', () => {
+    for (const displayName of ['   \t  ', null]) {
+      useMyPrincipal.mockReturnValue({
+        me: { id: 'p1', role: 'user', handle: 'jlee', displayName },
+        scopes: ['tasks:read'],
+        loading: false,
+      });
+      const { container } = render(<MemoryRouter><Sidebar connected /></MemoryRouter>);
+      const row = container.querySelector('.sidebar-account') as HTMLElement;
+      expect(row).toHaveAttribute('title', 'jlee');
+      expect(row.querySelector('.sidebar-account-avatar')!.textContent).toBe('J');
+      expect(within(row).getByText('jlee')).toBeVisible();
+      cleanup();
+
+      mobile();
+      const { container: mob } = render(<MemoryRouter><Sidebar connected /></MemoryRouter>);
+      const chip = mob.querySelector('.sidebar-mobile-account') as HTMLElement;
+      expect(chip).toHaveAttribute('title', 'jlee');
+      expect(chip.querySelector('.sidebar-mobile-account-avatar')!.textContent).toBe('J');
+      expect(chip.querySelector('.sidebar-mobile-account-handle')!.textContent).toBe('jlee');
+      expect(mob.querySelector('.sidebar-mobile-bell')).toHaveClass('sidebar-mobile-bell--in-chip');
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+  });
+});

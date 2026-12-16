@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 """FEAT-A transport controls, copied source only; never connects to PostgreSQL."""
-import difflib,hashlib,json,os,re,shutil,subprocess,tempfile
+import difflib,hashlib,json,os,re,shutil,subprocess,sys,tempfile
 from pathlib import Path
 os.umask(0o077)
 root=Path(__file__).resolve().parents[1]
-out=Path(os.environ.get('RELAYHALL_FEATA_MCP_DRILL_OUT',str(root/'tmp/feata-mcp-red-proofs'))).resolve()
-out.mkdir(parents=True,exist_ok=True)
-run_dir=Path(tempfile.mkdtemp(prefix='run-',dir=out)).resolve()
-copy=run_dir/'source';copy.mkdir()
 registry='src/mcp/registry.ts';spec='src/openapi/spec.ts'
 def once(source,before,after):
  assert source.count(before)==1,('Mutation anchor count',source.count(before),before[:90])
@@ -32,6 +28,15 @@ controls=[
  ('zone-type',registry,'one exact advertised Task deadline shape refuses malformed structural input: {"local":"2026-09-07T19:00:00","zone":null}',*in_due_arm("properties: { local: { type: 'string' }, zone: { type: 'string' } }","properties: { local: { type: 'string' }, zone: {} }"),'shape'),
  ('fold-wording',spec,'one exact advertised Task deadline shape OpenAPI describes the measured PostgreSQL policy without an earlier-fold promise','PostgreSQL AT TIME ZONE using the post-transition offset','PostgreSQL AT TIME ZONE using the EARLIER occurrence','wording'),
 ]
+for name,relative,_selector,before,after,_oracle in controls:
+ once((root/'backend'/relative).read_text(),before,after)
+if '--describe' in sys.argv:
+ print(json.dumps([{'name':name,'file':'backend/'+relative,'selector':selector} for name,relative,selector,*_ in controls],indent=2))
+ raise SystemExit(0)
+out=Path(os.environ.get('RELAYHALL_FEATA_MCP_DRILL_OUT',str(root/'tmp/feata-mcp-red-proofs'))).resolve()
+out.mkdir(parents=True,exist_ok=True)
+run_dir=Path(tempfile.mkdtemp(prefix='run-',dir=out)).resolve()
+copy=run_dir/'source';copy.mkdir()
 env=os.environ.copy()
 for key in list(env):
  if key.startswith(('DB_','PG')) or key in ['DATABASE_URL','RELAYHALL_TEST_DB_URL','BOOT_CHECK']:env.pop(key,None)

@@ -41,8 +41,8 @@ const ALLOWED_POSTS: readonly RegExp[] = [
   new RegExp(`^/tasks/${ID}/native-reviews/${ID}/cancel$`),
   // releasing a claim, recording where it stopped, and the handback
   new RegExp(`^/tasks/${ID}/(release|stream|notes|reports|references|finish)$`),
-  // telemetry ingest (quota reports among it)
-  /^\/telemetry\/.+$/,
+  // telemetry ingest (quota reports among it), excluding link revocation
+  /^\/telemetry\/(?!session-links\/[^/]+\/revoke$).+$/,
 ];
 /** Report writes, every method (`/reports` and below). */
 const REPORT_WRITES = /^\/reports(\/.*)?$/;

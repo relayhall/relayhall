@@ -83,6 +83,12 @@ function makePool(opts: {
   rateSlot?: boolean;
   registry?: { delivery_mode: string; delivery_endpoint: string | null; delivery_secret: string | null } | null;
   assignedTaskIds?: string[];
+  roleTasks?: Array<{
+    id: string;
+    verifier_id?: string | null;
+    shepherd_id?: string | null;
+    has_active_dispatch?: boolean;
+  }>;
 } = {}) {
   const subs = opts.subs ?? [];
   const connectors = opts.connectors ?? [];
@@ -100,6 +106,11 @@ function makePool(opts: {
       return { rows: connectors, rowCount: connectors.length };
     }
     if (text.includes('FROM tasks')) {
+      if (text.includes('verifier_principal_id')) {
+        const asked: string[] = params[0] ?? [];
+        const rows = (opts.roleTasks ?? []).filter((r) => asked.includes(r.id));
+        return { rows, rowCount: rows.length };
+      }
       const assigned = opts.assignedTaskIds ?? [TASK_ID];
       const asked: string[] = params[0] ?? [];
       const rows = asked.filter((id) => assigned.includes(id)).map((id) => ({ id }));
@@ -608,5 +619,39 @@ describe('C2 delivery invariants that must not regress', () => {
     // divergent authorization implementation.
     expect(source).not.toMatch(/FROM grants/);
     expect(source).not.toMatch(/scopesForRole/);
+  });
+
+  test('delivers signed webhook role doorbells to assigned webhook Verifier and remote connector-hermes Shepherd', async () => {
+    const { pool } = makePool({
+      connectors: [connectorState()],
+      assignedTaskIds: [],
+      roleTasks: [
+        { id: TASK_ID, verifier_id: SUBSCRIBER, shepherd_id: OTHER, has_active_dispatch: true },
+        { id: TASK_OTHER, verifier_id: OTHER, shepherd_id: SUBSCRIBER, has_active_dispatch: false },
+      ],
+    });
+    const { worker } = makeWorker(pool, [
+      feedEvent({ cursor: '11', name: 'task.review_requested', objectId: TASK_ID }),
+      feedEvent({ cursor: '12', name: 'subtask.review_requested', objectId: TASK_ID }),
+      feedEvent({ cursor: '13', name: 'task.possibly_stalled', objectId: TASK_OTHER }),
+      feedEvent({ cursor: '14', name: 'task.guidance', objectId: TASK_OTHER, payload: { target: 'shepherd' } }),
+      // Non-shepherd guidance and unrelated task events must NOT be sent
+      feedEvent({ cursor: '15', name: 'task.guidance', objectId: TASK_OTHER, payload: {} }),
+      feedEvent({ cursor: '16', name: 'task.review_requested', objectId: TASK_OTHER }),
+    ]);
+    const sent = capture();
+
+    const result = await worker.runPass();
+    expect(result.workDeliveries).toBe(1);
+    expect(sent).toHaveLength(1);
+    const body = JSON.parse(sent[0].init.body);
+    expect(body.events.map((e: any) => [e.cursor, e.name, e.objectId])).toEqual([
+      ['11', 'task.review_requested', TASK_ID],
+      ['12', 'subtask.review_requested', TASK_ID],
+      ['13', 'task.possibly_stalled', TASK_OTHER],
+      ['14', 'task.guidance', TASK_OTHER],
+    ]);
+    const expectedSig = 'sha256=' + crypto.createHmac('sha256', SECRET).update(sent[0].init.body).digest('hex');
+    expect(sent[0].init.headers['X-RelayHall-Signature']).toBe(expectedSig);
   });
 });

@@ -184,6 +184,7 @@ export function PhaseDetailPage() {
           projectId={projectId}
           projectName={projectName}
           projectOwnerPrincipalId={project?.ownerPrincipalId ?? null}
+          projectDefaultWorkerPrincipalId={project?.defaultWorkerPrincipalId ?? null}
           projectDefaultShepherdPrincipalId={project?.defaultShepherdPrincipalId ?? null}
           projectDefaultVerifierPrincipalId={project?.defaultVerifierPrincipalId ?? null}
           editing={phase}

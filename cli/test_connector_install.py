@@ -75,27 +75,165 @@ def proxy_args(name=HANDLE):
 
 # ── gates before anything is written ──────────────────────────────────────
 
-@pytest.mark.parametrize("platform", ["linux", "darwin"])
-def test_macos_and_linux_refuse_before_asking_for_anything(tmp_path, platform):
+@pytest.mark.parametrize("platform", ["freebsd13"])
+def test_unsupported_platforms_refuse_before_asking_for_anything(tmp_path, platform):
     with StubBoard() as board:
         rt = make_runtime(tmp_path, platform=platform)
         assert install(rt, board, "claude-code") == connector.EXIT_UNSUPPORTED
         assert rt.prompts == [] and board.requests == []
-    assert "Windows only" in rt.stderr.getvalue()
+    assert "Windows (DPAPI), macOS (Keychain), and Linux" in rt.stderr.getvalue()
     assert all_files(home(rt)) == []
 
 
-@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("platform", ["freebsd13"])
 @pytest.mark.parametrize("verb", [["mcp", "--name", HANDLE], ["run", "--name", HANDLE], ["check"], ["status"],
                                   ["uninstall"]], ids=lambda v: v[0])
-def test_every_other_verb_says_windows_only_on_macos_and_linux(tmp_path, platform, verb):
+def test_every_other_verb_refuses_unsupported_os(tmp_path, platform, verb):
     rt = make_runtime(tmp_path, platform=platform)
-    del rt.environ["LOCALAPPDATA"]  # as on a real macOS or Linux machine
+    del rt.environ["LOCALAPPDATA"]
     rt.state_root = None
     assert run_verb(rt, verb) == connector.EXIT_UNSUPPORTED
     err = rt.stderr.getvalue()
-    assert "Windows only" in err and "LOCALAPPDATA" not in err
+    assert "Nothing was installed" in err and "LOCALAPPDATA" not in err
     assert all_files(home(rt)) == []
+
+
+def test_macos_launchd_install_status_check_and_uninstall(tmp_path):
+    import types
+    calls = []
+    loaded = set()
+
+    def fake_run(argv):
+        calls.append(list(argv))
+        if argv[0] == "launchctl":
+            sub = argv[1]
+            if sub == "bootout":
+                loaded.discard(argv[2].split("/")[-1])
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if sub == "bootstrap":
+                loaded.add(Path(argv[3]).stem)
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if sub == "print":
+                label = argv[2].split("/")[-1]
+                if label in loaded:
+                    return types.SimpleNamespace(returncode=0, stdout="state = running\n", stderr="")
+                return types.SimpleNamespace(returncode=113, stdout="", stderr="Could not find service")
+            if sub == "list":
+                label = argv[2]
+                return types.SimpleNamespace(returncode=0 if label in loaded else 1, stdout="", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with StubBoard() as board:
+        import relayhall_connector_custody as custody_module
+        rt = make_runtime(tmp_path, platform="darwin")
+        rt.environ["HOME"] = rt.environ["USERPROFILE"]
+        rt.environ["USER"] = "tester"
+        rt.run = fake_run
+        keychain_items = {}
+
+        def fake_security(argv, *, stdin_text=None, env=None):
+            if argv[1] == "-i":
+                parts = stdin_text.strip().split(" -")
+                acct = [p[2:].strip('"') for p in parts if p.startswith("a ")][0]
+                keychain_items[acct] = TOKEN
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if argv[1] == "find-generic-password":
+                acct = argv[argv.index("-a") + 1]
+                if acct not in keychain_items:
+                    return types.SimpleNamespace(returncode=44, stdout="", stderr="not found")
+                return types.SimpleNamespace(returncode=0, stdout=keychain_items[acct] + "\n" if "-w" in argv else "", stderr="")
+            if argv[1] == "delete-generic-password":
+                acct = argv[argv.index("-a") + 1]
+                keychain_items.pop(acct, None)
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            raise AssertionError(argv)
+
+        rt._custody = custody_module.MacOSKeychainCustody(
+            rt.root(), runner=fake_security, which_fn=lambda _: "/usr/bin/security", environ=rt.environ,
+        )
+        assert install(rt, board, "claude-code") == 0, output(rt)
+        plist = Path(rt.environ["HOME"]) / "Library" / "LaunchAgents" / f"com.relayhall.connector.{HANDLE}.plist"
+        assert plist.is_file()
+        plist_text = plist.read_text(encoding="utf-8")
+        assert "<key>RunAtLoad</key>" in plist_text
+        assert f"<string>{HANDLE}</string>" in plist_text
+        assert any(c[:2] == ["launchctl", "bootstrap"] for c in calls)
+
+        # Status & check inspect launchd state without schtasks.
+        rt.stdout.truncate(0); rt.stdout.seek(0)
+        assert run_verb(rt, ["status", "--name", HANDLE]) == 0
+        assert "loaded (running)" in rt.stdout.getvalue()
+
+        assert not any(c[0] == "schtasks" for c in calls)
+
+        # Check ring task validation on macOS.
+        manifest = connector.load_manifest(rt, HANDLE)
+        assert connector.task_is_ours(rt, manifest["task"], HANDLE) is True
+
+        # Uninstall boots out agent and deletes plist.
+        assert run_verb(rt, ["uninstall", "--name", HANDLE]) == 0
+        assert not plist.exists()
+        assert any(c[:2] == ["launchctl", "bootout"] for c in calls)
+
+
+def test_linux_systemd_user_install_linger_warning_and_uninstall(tmp_path):
+    import types
+    calls = []
+    enabled_units = set()
+    linger_state = {"val": "no"}
+
+    def fake_run(argv):
+        calls.append(list(argv))
+        if argv[:2] == ["systemctl", "--user"]:
+            sub = argv[2]
+            if sub == "daemon-reload":
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if sub == "enable":
+                enabled_units.add(argv[4])
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if sub == "disable":
+                enabled_units.discard(argv[4])
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if sub == "is-active":
+                unit = argv[3]
+                return types.SimpleNamespace(returncode=0 if unit in enabled_units else 3,
+                                             stdout="active\n" if unit in enabled_units else "inactive\n", stderr="")
+            if sub == "is-enabled":
+                unit = argv[3]
+                return types.SimpleNamespace(returncode=0 if unit in enabled_units else 1,
+                                             stdout="enabled\n" if unit in enabled_units else "disabled\n", stderr="")
+        if argv[:2] == ["loginctl", "show-user"]:
+            return types.SimpleNamespace(returncode=0, stdout=linger_state["val"] + "\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with StubBoard() as board:
+        rt = make_runtime(tmp_path, platform="linux")
+        rt.environ["HOME"] = rt.environ["USERPROFILE"]
+        rt.environ["XDG_CONFIG_HOME"] = str(tmp_path / "xdg-cfg")
+        rt.environ["USER"] = "linuser"
+        rt.run = fake_run
+
+        assert install(rt, board, "codex") == 0
+        unit_file = tmp_path / "xdg-cfg" / "systemd" / "user" / f"relayhall-connector-{HANDLE}.service"
+        assert unit_file.is_file()
+        unit_text = unit_file.read_text(encoding="utf-8")
+        assert f"connector run --name {HANDLE}" in unit_text
+        assert "Restart=on-failure" in unit_text
+        assert "enable-linger linuser" in rt.stdout.getvalue()
+
+        # Linger flipped on -> status reflects linger=yes.
+        linger_state["val"] = "yes"
+        rt.stdout.truncate(0); rt.stdout.seek(0)
+        assert run_verb(rt, ["status", "--name", HANDLE]) == 0
+        assert "active, enabled, linger=yes" in rt.stdout.getvalue()
+
+        manifest = connector.load_manifest(rt, HANDLE)
+        assert connector.task_is_ours(rt, manifest["task"], HANDLE) is True
+
+        # Uninstall disables and removes unit file.
+        assert run_verb(rt, ["uninstall", "--name", HANDLE]) == 0
+        assert not unit_file.exists()
+        assert any(c[:3] == ["systemctl", "--user", "disable"] for c in calls)
 
 
 def test_a_global_token_flag_is_refused(tmp_path):
@@ -839,6 +977,19 @@ def write_harness_file(rt, harness, servers, top=None):
                 lines += ["", f"[mcp_servers.{name}.env]"] + [f"{k} = {json.dumps(v)}" for k, v in entry["env"].items()]
             lines.append("")
         path.write_text("\n".join(lines), encoding="utf-8")
+    elif harness == "hermes":
+        lines = ["model: hermes-4", "", "mcp_servers:"]
+        for name, entry in servers.items():
+            lines += [
+                f"  {name}:",
+                f"    command: {json.dumps(entry['command'])}",
+                f"    args: {json.dumps(entry.get('args', []))}",
+            ]
+            if entry.get("env"):
+                lines.append("    env:")
+                for k, v in entry["env"].items():
+                    lines.append(f"      {k}: {json.dumps(v)}")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     else:
         data = dict(top or {})
         data["servers" if harness == "vscode" else "mcpServers"] = servers
@@ -854,7 +1005,7 @@ def neighbour_with(key):
     return {"command": "npx", "args": ["-y", "@example/mcp"], "env": {key: LONG_PATH_SECRET}}
 
 
-ALL_HARNESSES = ["claude-code", "codex", "vscode", "antigravity"]
+ALL_HARNESSES = ["claude-code", "codex", "vscode", "antigravity", "hermes"]
 
 
 @pytest.mark.parametrize("harness", ALL_HARNESSES)
@@ -880,10 +1031,12 @@ def test_a_neighbours_credential_is_never_copied_whatever_its_path_looks_like(tm
             # The decision never depends on it, but a printable name is printed and an opaque one is not.
             assert (field in out) is (len(field) < 32)
         assert run_verb(rt, ["uninstall"]) == 0, output(rt)
-    if harness == "codex":
-        assert path.read_bytes() == original
-    else:
-        assert json.loads(path.read_text()) == json.loads(original)
+        if harness == "codex":
+            assert path.read_bytes() == original
+        elif harness == "hermes":
+            assert path.read_bytes() == original
+        else:
+            assert json.loads(path.read_text()) == json.loads(original)
 
 
 OWN_ENTRY_SECRET = "rv2" + "OwnEntryEditedCredential" + "55555"
@@ -1212,3 +1365,99 @@ def test_install_pair_stdin_refusal_changes_nothing_and_rejects_mutual_exclusion
         rt2.stdin = io.StringIO("RH-AB12-CD34-EF56\n")
         with pytest.raises(SystemExit):
             install(rt2, board, "claude-code", "--pair-stdin", "--token-stdin")
+
+
+def test_install_second_harness_from_installed_current_allows_runtime_ref_only(tmp_path):
+    import base64
+    import shutil
+    import types
+    from connector_testkit import (
+        MemoryCustodyForTests,
+        build_posix_signed_bundle,
+        ed25519_keypair_for_tests,
+    )
+
+    pub_kp = ed25519_keypair_for_tests(bytes(range(1, 33)))
+    bundle = build_posix_signed_bundle(
+        tmp_path, platform_key="linux-x64", version="1.7.1", name_tag="linux-current",
+        sign_seed=pub_kp[0], sign_pub=pub_kp[1],
+    )
+    pub_file = tmp_path / "pub.json"
+    pub_file.write_text(json.dumps({
+        "schemaVersion": "rh.connector-publisher-key/1",
+        "keyId": "pub-v1",
+        "algorithm": "Ed25519",
+        "publicKeyBase64": base64.b64encode(pub_kp[1]).decode("ascii"),
+    }), encoding="utf-8")
+    custody = MemoryCustodyForTests()
+    xdg_cfg = str(tmp_path / "xdg-cfg")
+
+    def fake_run(argv):
+        if argv[:2] == ["systemctl", "--user"] and len(argv) >= 3 and argv[2] in ("is-active", "is-enabled"):
+            return types.SimpleNamespace(returncode=0, stdout="active\n", stderr="")
+        if argv[:2] == ["loginctl", "show-user"]:
+            return types.SimpleNamespace(returncode=0, stdout="yes\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def make_lin_rt(work_dir: Path, client_dir: str, token: str, *, base_rt=None):
+        work_dir.mkdir(parents=True, exist_ok=True)
+        rt = make_runtime(work_dir, platform="linux", stdin_text=token + "\n")
+        rt.machine = "x86_64"
+        rt.client_dir = client_dir
+        rt.publisher_key_path = pub_file
+        rt.update_user_path = lambda _b, add=True: None
+        rt.run = fake_run
+        rt._custody = custody
+        rt.environ["XDG_CONFIG_HOME"] = xdg_cfg
+        rt.environ["USER"] = "linuser"
+        if base_rt is not None:
+            rt.state_root = base_rt.state_root
+            rt.environ = dict(base_rt.environ)
+        return rt
+
+    with StubBoard() as board:
+        # 1. Install first harness (claude-code) from unpacked Linux bundle.
+        rt1 = make_lin_rt(tmp_path, str(tmp_path / "client"), board.token)
+        assert run_verb(rt1, [
+            "install", "--harness", "claude-code", "--board", board.origin,
+            "--bundle-dir", str(bundle["bundleDir"]), "--trust-root", "publisher", "--token-stdin", "--yes",
+        ]) == 0, output(rt1)
+
+        manifest1 = connector.load_manifest(rt1, HANDLE)
+        current_dir = Path(manifest1["bundleLayout"]["currentDir"])
+        assert (current_dir / "runtime.ref").is_file()
+        launcher_text = (Path(rt1.client_dir) / "bin" / "relayhall").read_text(encoding="utf-8")
+        assert " -I -B " in launcher_text
+
+        # 2. Fresh --bundle-dir carrying runtime.ref outside <client_root> is still refused.
+        spoofed_dir = tmp_path / "spoofed-bundle"
+        shutil.copytree(bundle["bundleDir"], spoofed_dir)
+        (spoofed_dir / "runtime.ref").write_text(
+            (current_dir / "runtime.ref").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        rt_spoof = make_lin_rt(tmp_path / "spoof-rt", str(tmp_path / "spoof-client"), board.token)
+        assert run_verb(rt_spoof, [
+            "install", "--harness", "codex", "--board", board.origin,
+            "--bundle-dir", str(spoofed_dir), "--trust-root", "publisher", "--token-stdin", "--yes",
+        ]) == 1
+        assert "unexpected file present in staging bundle: runtime.ref" in output(rt_spoof).lower()
+        assert not (Path(rt_spoof.client_dir) / "boards.json").exists()
+
+        # 3. Second harness install launched from installed current/ without --bundle-dir succeeds.
+        rt2 = make_lin_rt(tmp_path, rt1.client_dir, board.token, base_rt=rt1)
+        rt2.script = current_dir / "relayhall-connector.pyz"
+        assert run_verb(rt2, [
+            "install", "--harness", "codex", "--name", "codex-conn",
+            "--board", board.origin, "--token-stdin", "--yes",
+        ]) == 0, output(rt2)
+
+        # 4. Arbitrary unexpected file inside installed current/ is still refused.
+        (current_dir / "evil.txt").write_text("rogue", encoding="utf-8")
+        rt_evil = make_lin_rt(tmp_path, rt1.client_dir, board.token, base_rt=rt1)
+        rt_evil.script = current_dir / "relayhall-connector.pyz"
+        assert run_verb(rt_evil, [
+            "install", "--harness", "vscode", "--name", "vsc-conn",
+            "--board", board.origin, "--token-stdin", "--yes",
+        ]) == 1
+        assert "unexpected file present in staging bundle: evil.txt" in output(rt_evil).lower()

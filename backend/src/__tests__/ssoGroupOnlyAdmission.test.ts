@@ -541,11 +541,11 @@ async function executeSql(state: DbState, rawText: string, params: any[] = []): 
   if (sql.startsWith('SELECT DISTINCT task_id, role FROM access_vehicle_links')) {
     return { rows: [], rowCount: 0 };
   }
-  if (sql.startsWith('SELECT * FROM principals WHERE id = $1')) {
+  if (sql.startsWith('SELECT *') && sql.includes('FROM principals WHERE id = $1')) {
     const row = state.principals.find((p) => p.id === params[0]);
     return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
   }
-  if (sql.startsWith('SELECT * FROM principals WHERE handle = $1')) {
+  if (sql.startsWith('SELECT *') && sql.includes('FROM principals WHERE handle = $1')) {
     const row = state.principals.find((p) => p.handle === params[0]);
     return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
   }
@@ -1002,6 +1002,10 @@ async function executeSql(state: DbState, rawText: string, params: any[] = []): 
   }
 
   if (sql.startsWith('UPDATE connector_pairing_reservations')) {
+    return { rows: [], rowCount: 0 };
+  }
+
+  if (sql.includes('FROM warrants') && sql.includes('auto_managed = TRUE')) {
     return { rows: [], rowCount: 0 };
   }
 

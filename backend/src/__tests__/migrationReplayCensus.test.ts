@@ -49,6 +49,8 @@ const COMMITTED_REPLAYS: Record<string, string> = {
 const ROLLED_BACK_REPLAYS = [
   'knowledgeSharedWritersLive.test.ts 157_knowledge_shared_writers.sql',
   'pluginAvailabilityLive.test.ts 166_plugin_availability_settings.sql',
+  'autoTaskRoleWarrantsLive.test.ts 254_auto_task_role_warrants.sql',
+  'autoTaskRoleWarrantsLive.test.ts 257_auto_warrant_task_delete_fix.sql',
 ];
 
 const key = (site: { suite: string; migration: string }) => `${site.suite} ${site.migration}`;

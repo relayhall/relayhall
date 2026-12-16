@@ -127,8 +127,8 @@ describe('authenticated About surface', () => {
     const expected: Array<[string, string]> = [
       ['MIT licence', 'https://github.com/relayhall/relayhall/blob/main/LICENSE'],
       ['Source', 'https://github.com/relayhall/relayhall'],
-      ['Documentation', 'https://github.com/relayhall/relayhall/tree/main/docs'],
-      ['Blueprint authoring and use guide', 'https://github.com/relayhall/relayhall/blob/main/docs/blueprints/README.md'],
+      ['Documentation', 'https://relayhall.com/docs/'],
+      ['Training videos', 'https://relayhall.com/training/'],
       ['Report a problem', 'https://github.com/relayhall/relayhall/issues/new/choose'],
     ];
     const links = within(nav).getAllByRole('link');

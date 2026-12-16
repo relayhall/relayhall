@@ -188,3 +188,34 @@ test('task.updated bumps activityRefreshEpoch so active Map glow clears live wit
  await waitFor(()=>expect(h.result.current.activityRefreshEpoch).toBeGreaterThan(before));
  expect(h.result.current.graph.nodes[0].status).toBe('review');
 });
+
+test('incremental updatedSince merge preserves previous archivedFinished when server omits it unchanged',async()=>{
+ const initial = {
+  ...graph('t-1'),
+  archivedFinished: [{ project: 'RelayHall', phaseId: null, count: 4 }],
+ };
+ const deltaWithoutArchived = {
+  ...graph('t-1'),
+  generatedAt: '2026-12-09T12:01:00.000Z',
+ };
+ const deltaCleared = {
+  ...graph('t-1'),
+  archivedFinished: [],
+  generatedAt: '2026-12-09T12:02:00.000Z',
+ };
+ fetcher
+  .mockResolvedValueOnce(initial)
+  .mockResolvedValueOnce(deltaWithoutArchived)
+  .mockResolvedValueOnce(deltaCleared);
+ const h = mount();
+ await waitFor(()=>expect(h.result.current.authorityReady).toBe(true));
+ expect(h.result.current.graph.archivedFinished).toEqual([{ project: 'RelayHall', phaseId: null, count: 4 }]);
+
+ event('tasks.updated');
+ await waitFor(()=>expect(h.result.current.generatedAt).toBe('2026-12-09T12:01:00.000Z'));
+ expect(h.result.current.graph.archivedFinished).toEqual([{ project: 'RelayHall', phaseId: null, count: 4 }]);
+
+ event('tasks.updated');
+ await waitFor(()=>expect(h.result.current.generatedAt).toBe('2026-12-09T12:02:00.000Z'));
+ expect(h.result.current.graph.archivedFinished).toEqual([]);
+});

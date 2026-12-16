@@ -76,7 +76,7 @@ SOURCES = {
     "claude-code": {"provider": "claude-code", "sourceProduct": "claude-code"},
     "codex": {"provider": "openai", "sourceProduct": "codex"},
 }
-UNSUPPORTED_SOURCES = {"vscode": "github-copilot", "antigravity": "antigravity"}
+UNSUPPORTED_SOURCES = {"vscode": "github-copilot", "antigravity": "antigravity", "hermes": "hermes"}
 
 # A failed read is retried only when the cause can be transient. An account mismatch, a turn the provider
 # started, a trust refusal or a child the connector could not end is never retried.
@@ -214,6 +214,9 @@ def load_config(folder, harness):
 
 def discover_collector_config(harness, environ, home, now_iso):
     """Build an rh.connector-collector/1 dict from a local signed-in harness profile (no credentials read)."""
+    if harness == "hermes":
+        import relayhall_connector_hermes as hermes_module
+        return hermes_module.discover_collector_config(environ, home, now_iso)
     if harness != "claude-code":
         return None
     custom_dir = environ.get("CLAUDE_CONFIG_DIR")

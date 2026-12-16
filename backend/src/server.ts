@@ -2,6 +2,7 @@
 // secrets with a readable reason and exit 1 (config/bootSecretsCheck).
 import './config/bootSecretsCheck';
 import { runWarrantLifecycleSweep } from './utils/warrantLifecycleSchedule';
+import { registerWakeTriggerListener } from './utils/wakeTriggerBus';
 import { startKnowledgeLifecycleExporter } from './services/KnowledgeLifecycleExporter';
 import express, { Express, NextFunction, Request, Response } from 'express';
 import cors from 'cors';
@@ -249,6 +250,7 @@ import { telemetryRetentionService } from './services/TelemetryRetentionService'
 import { workMetricRollupService } from './services/WorkMetricRollupService';
 import { connectorHoldEnrolmentService } from './services/ConnectorHoldEnrolmentService';
 import { telemetryQuarantineService } from './services/TelemetryQuarantineService';
+import { connectorAlertsService, isExpiryStaleAlertsEnabled } from './services/ConnectorAlertsService';
 import { registerTelemetrySchedules } from './utils/telemetrySchedules';
 import { warrantService } from './services/WarrantService';
 import { oauthAuthorizationService } from './services/OAuthAuthorizationService';
@@ -400,6 +402,10 @@ if (!BOOT_CHECK_MODE) {
   webhookDeliveryWorker.start();
   bulkChangeApplyWorker.start();
   connectorWakeService.start();
+  registerWakeTriggerListener(() => {
+    void connectorWakeService.runPass().catch(() => undefined);
+    void webhookDeliveryWorker.runPass().catch(() => undefined);
+  });
 }
 // Note: nginx strips /api/ prefix, so routes are registered without it
 
@@ -455,6 +461,12 @@ if (!BOOT_CHECK_MODE) {
       logCaughtWarning('[Startup] task.stuck sweep failed', err as Error);
     });
   }, 60_000).unref();
+  setInterval(() => {
+    if (!isExpiryStaleAlertsEnabled()) return;
+    withPgAdvisoryLock('relayhall.sweeper.credentialExpiryAlerts', (client) => connectorAlertsService.evaluateBackgroundAlerts(client)).catch((err: unknown) => {
+      logCaughtWarning('[Startup] credential expiry / stale connector alert sweep failed', err as Error);
+    });
+  }, 300_000).unref();
 }
 
 // Card c8f95fef: the LEASE EXPIRY sweep, beside the derivation above and on

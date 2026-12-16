@@ -370,7 +370,12 @@ For a source that declares the neighbourhood read:
   note's readable Report (`relayhall:report/<id>@<content-hash>`) and Task
   (`relayhall:task/<id>@stream:<stream-entry-id>`) references with their cited
   revision provenance. Unreadable or absent notes, Reports and Tasks are never
-  counted or marked. A source whose link index does not carry the update the
+  counted or marked. For readers who cannot read every area, curator notes
+  (`moc-` and `hub-`) are omitted from `neighbourhood` walks without graph
+  placeholders (while `links` and `backlinks` continue to release `hub-` entries
+  titled `"Topic hub"`), so depth-2 notes reachable only through such a curator
+  note are absent from that reader's local graph. A source whose link index does
+  not carry the update the
   neighbourhood needs yet answers `not_available_yet`, shown as "Available
   after the link index update".
 

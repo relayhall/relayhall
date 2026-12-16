@@ -20,6 +20,7 @@ import type { AuthorizationActor } from './AuthorizationService';
 import { taskElementService } from './TaskElementService';
 import { supersessionLinkWriteBasis } from './VerificationModes';
 import { pool } from '../db/connection';
+import { resolveEffectiveSuccessCriteria } from '../utils/defaultSuccessCriteria';
 import {
   hashReviewReports,
   taskReviewAttemptService,
@@ -31,6 +32,20 @@ const DEFAULT_MAX_RETRIES = 3;
 const REVIEW_HISTORY_LIMIT = 20;
 const POSITIVE_TEST_SIGNAL_PATTERN = /(?:\b\d+\s+(?:tests?\s+)?passed\b|\b(?:pytest|jest|vitest|npm test|pnpm test|bun test|cargo test|go test|tests?)\b.{0,80}\bpass(?:ed|ing)?\b|\b(?:build|compile|lint|type[ -]?check)\b.{0,80}\b(?:succeeded|passed|exit(?:ed)?\s+0)\b)/i;
 const NEGATIVE_TEST_SIGNAL_PATTERN = /\b(?:pytest|jest|vitest|npm test|pnpm test|bun test|cargo test|go test|tests?|build|compile|lint|type[ -]?check)\b.{0,80}(?<!\b0\s)(?<!\bno\s)(?<!\bzero\s)\b(?:fail(?:ed|ing|ure)?|errored|timeout|timed out)\b/i;
+const INLINE_MARKDOWN_PATTERN = /[`*]+|(?<!\w)_+|_+(?!\w)/g;
+const ZERO_NEGATIVE_COUNT_PATTERN = /\b(?:(?:0|no|zero|without)\s+(?:[a-z0-9_-]+\s+){0,2}(?:failed|failing|failures?|errored|timeouts?)|0\s*\/\s*\d+\s+(?:failed|failing|failures?|errored)|(?:failed|failing|failures?|errored|timeouts?)[a-z0-9_]*\s*(?:=|:)\s*(?:(?:0|none|false)\b|\[\s*\]))/gi;
+const BENIGN_NEGATIVE_TOPIC_PATTERN = new RegExp(
+  [
+    // UI / regression topic descriptors (e.g. fail-closed, failure-handling, failure alert, timeout fix, failed save/clear/draft)
+    String.raw`\b(?:fail[-_\s]*(?:closed|safe|fast|forward|over)|failure[-_\s]+(?:handling|modes?|cases?|paths?|recovery|injection|scenarios?|states?|messages?|banners?|alerts?|toasts?|notices?|indicators?|warnings?|telemetry)|(?:timeout|timed[- ]out)[-_\s]+(?:fix(?:es)?|handling|regression|guards?|protection|workarounds?|budgets?|configs?|configuration|thresholds?|tests?|specs?)|failed[-_\s]+(?:save|clear|draft|login|sign[- ]?in|auth|validation|requests?|upload|submit|submission|write|mutation)(?:\s*\/\s*(?:save|clear|draft|login|sign[- ]?in|auth|validation|requests?|upload|submit|submission|write|mutation))*)\b`,
+    // Meta-signal taxonomy phrases describing prior evidence-gate findings
+    String.raw`\b(?:test(?:\/build)?|build)\s+signals?\s+and\s+(?:an?\s+)?unresolved\s+(?:failing|negative)\s+(?:(?:test(?:\/build)?|build)\s+)?signals?\b`,
+    String.raw`\b(?:unresolved|conflicting|ambiguous(?:\/conflicting|\s+or\s+conflicting)?)\s+(?:current\s+)?(?:(?:failing|negative)\s+)?(?:(?:test(?:\/build)?|build)\s+)?signals?\b`,
+    // Explicit negated-finding clauses (e.g. "neither establishes a new Sidebar test failure")
+    String.raw`\b(?:neither\s+establishes|does\s+not\s+(?:establish|report|identify|show)|do\s+not\s+(?:establish|report|identify|show))\s+(?:a\s+|an\s+|any\s+)?(?:new\s+)?(?:[a-z0-9_-]+\s+){0,3}(?:test|build|check)\s+(?:failure|error|timeout)s?\b`,
+  ].join('|'),
+  'gi',
+);
 // A failing line is resolved in place only when the SAME line says the check
 // then passed ("failed, fixed, now passing"). Nothing else in a Report — its
 // title, its summary, a section heading, or words calling a line historical —
@@ -39,6 +54,28 @@ const NEGATIVE_TEST_SIGNAL_PATTERN = /\b(?:pytest|jest|vitest|npm test|pnpm test
 // Reference of kind `report` carrying `metadata.supersedesReportId`; see
 // `ReportManager.getSupersessionLinksForTask`).
 const RESOLVED_NEGATIVE_PATTERN = /\b(?:resolved|fixed|now|then|subsequently|after (?:the )?fix)\b.{0,60}\bpass(?:ed|ing)?\b/i;
+
+function stripInlineMarkdown(line: string): string {
+  return line.replace(INLINE_MARKDOWN_PATTERN, '');
+}
+
+/**
+ * Detect genuine unresolved negative test/build/check signals after stripping
+ * explicit zero-count expressions (`0 failed`, `failed=0`, `failed5xx=[]`,
+ * `no failed`, `zero failed`) and benign test-topic descriptors (`fail-closed`,
+ * `failure-handling`, `timeout fix`, `failed save/clear/draft`). Scrubbing
+ * benign spans before testing keeps mixed lines (containing both a benign
+ * phrase and a real failure) flagged as negative.
+ */
+function hasNegativeTestSignal(plainLine: string): boolean {
+  const scrubbed = plainLine
+    .replace(ZERO_NEGATIVE_COUNT_PATTERN, ' ')
+    .replace(BENIGN_NEGATIVE_TOPIC_PATTERN, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!scrubbed) return false;
+  return NEGATIVE_TEST_SIGNAL_PATTERN.test(scrubbed);
+}
 const TEST_REQUIRED_PATTERN = /\b(?:tests?|build|compile|lint|type[ -]?check)\b/i;
 const CANDIDATE_SHA_PATTERN = /\b(?:commit|candidate|sha|deployed|exact|on)\s*[:=#]?\s*([0-9a-f]{7,40})\b/gi;
 const RAW_SHA40_PATTERN = /\b([0-9a-f]{40})\b/gi;
@@ -160,7 +197,14 @@ export class TaskReviewerService {
     const task = await this.requireTask(taskId);
     const triggeredBy = options.triggeredBy || 'user';
     const maxRetries = task.maxRetries ?? DEFAULT_MAX_RETRIES;
-    const successCriteria = normalizeTextList(task.successCriteria ?? task.definitionOfDone);
+    const explicitCriteria = normalizeTextList(task.successCriteria ?? task.definitionOfDone);
+    const resolvedCriteria = resolveEffectiveSuccessCriteria({
+      successCriteria: explicitCriteria,
+      title: task.title,
+      description: task.description,
+      subtasks: task.subtasks,
+    });
+    const successCriteria = resolvedCriteria.items;
     const reports = await this.deps.getReportsForTask(task.id, options.actor);
     const recordedLinks = this.deps.getSupersessionLinks
       ? await this.deps.getSupersessionLinks(task.id)
@@ -310,6 +354,7 @@ export class TaskReviewerService {
       completedAt: new Date().toISOString(),
       statusBefore: task.status,
       statusAfter: options.dryRun ? task.status : nextStatus,
+      charged: countsAsRejection,
       findings,
       evidence,
     };
@@ -469,6 +514,7 @@ export class TaskReviewerService {
       completedAt: new Date().toISOString(),
       statusBefore: task.status,
       statusAfter: nextStatus,
+      charged: true,
       findings,
       evidence: manualEvidence,
     };
@@ -501,6 +547,7 @@ export class TaskReviewerService {
         attemptCount: nextAttemptCount,
         reviewHistory,
         needsReview: decision === 'escalate',
+        ...(decision === 'escalate' ? { blockedReason: reason } : {}),
       };
       if (options.feedActor) await this.deps.updateTask(task.id, verdictUpdate, options.feedActor);
       else await this.deps.updateTask(task.id, verdictUpdate);
@@ -536,9 +583,28 @@ export class TaskReviewerService {
     if (task.status !== 'review') {
       throw new ConflictFault('Only a Task in review can be escalated to stuck', 'TASK_NOT_IN_REVIEW');
     }
+    const now = new Date().toISOString();
+    const historyEntry: ReviewHistoryEntry = {
+      id: randomUUID(),
+      decision: 'escalate',
+      summary: `Verifier escalated task: ${reason}`,
+      triggeredBy: options.triggeredBy || 'user',
+      createdAt: now,
+      completedAt: now,
+      statusBefore: task.status,
+      statusAfter: 'stuck',
+      charged: false,
+      findings: [{ severity: 'error', message: reason }],
+      evidence: {
+        successCriteria: normalizeTextList(task.successCriteria ?? task.definitionOfDone),
+        reports: [],
+        ...await this.executionEvidence(task.id),
+      },
+    };
+    const reviewHistory = [...(task.reviewHistory || []), historyEntry].slice(-REVIEW_HISTORY_LIMIT);
     const updated = await this.deps.updateTask(
       task.id,
-      { status: 'stuck', blockedReason: reason, needsReview: true },
+      { status: 'stuck', blockedReason: reason, needsReview: true, reviewHistory },
       options.feedActor,
     );
     await this.deps.notifyEscalation(updated, `Verifier escalated task: ${reason}`);
@@ -593,9 +659,10 @@ export class TaskReviewerService {
     for (const line of text.split(/\n+/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      const isNegative = NEGATIVE_TEST_SIGNAL_PATTERN.test(trimmed);
-      const isResolvedInline = RESOLVED_NEGATIVE_PATTERN.test(trimmed);
-      const isPositive = POSITIVE_TEST_SIGNAL_PATTERN.test(trimmed);
+      const plainLine = stripInlineMarkdown(trimmed);
+      const isNegative = hasNegativeTestSignal(plainLine);
+      const isResolvedInline = RESOLVED_NEGATIVE_PATTERN.test(plainLine);
+      const isPositive = POSITIVE_TEST_SIGNAL_PATTERN.test(plainLine);
 
       if (isNegative) {
         if (isResolvedInline) {

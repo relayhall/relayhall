@@ -26,6 +26,7 @@
  * row: an item carries a held value only when the descriptor declares it, and
  * the timeline entry, notice and audit carry role, classes and version only.
  */
+import { Pool } from 'pg';
 import type { AuthorizationActor } from './AuthorizationService';
 import { auditService, type AuditActor } from './AuditService';
 import { canReadConnectorService, type Queryable } from './ConnectorSelectabilityService';
@@ -227,8 +228,9 @@ export interface BlueprintDraftNeedsAdjustment {
   items?: Array<Omit<DriftItem, 'heldValue'> & { field: string }>;
 }
 
-// Immutable version bodies, cached forever by (service, version) (design §2.1).
-const bodyCache = new Map<string, ServiceDescriptor | null>();
+// Only a pool's committed, immutable version bodies are reusable (§2.1).
+// A transaction can observe a version that rolls back and is then reused.
+const bodyCaches = new WeakMap<Pool, Map<string, ServiceDescriptor>>();
 const BODY_CACHE_LIMIT = 1024;
 
 /** Maximum distinct concrete Connector references judged per Blueprint draft/review document. */
@@ -286,7 +288,18 @@ export class ExecutionDriftService {
         ORDER BY s.id, v.version`,
       [serviceIds],
     );
-    const missing: Array<{ sid: string; version: number }> = [];
+    let cache: Map<string, ServiceDescriptor> | undefined;
+    if (q instanceof Pool) {
+      cache = bodyCaches.get(q);
+      if (!cache) {
+        cache = new Map();
+        bodyCaches.set(q, cache);
+      }
+    }
+    // Snapshot every hit before fetching misses. Eviction (even by another
+    // read while we await SQL) must never discard part of this judgment.
+    const local = new Map<string, ServiceDescriptor>();
+    const missing = new Map<string, { sid: string; version: number }>();
     for (const r of meta?.rows ?? []) {
       const sid = text(r?.service_id);
       const version = int(r?.version);
@@ -299,28 +312,38 @@ export class ExecutionDriftService {
         descriptor: null,
       });
       out.set(sid, entry);
-      if (!bodyCache.has(`${sid}:${version}`)) missing.push({ sid, version });
+      const key = `${sid}:${version}`;
+      const hit = cache?.get(key);
+      if (hit) local.set(key, hit);
+      else missing.set(key, { sid, version });
     }
-    if (missing.length > 0) {
+    if (missing.size > 0) {
+      const wanted = [...missing.values()];
       const bodies = await q.query(
         `SELECT service_id::text AS service_id, version, descriptor
            FROM service_descriptor_versions
-          WHERE service_id = ANY($1::uuid[])`,
-        [[...new Set(missing.map((m) => m.sid))]],
+          WHERE (service_id, version) IN (SELECT * FROM unnest($1::uuid[], $2::integer[]))`,
+        [wanted.map((m) => m.sid), wanted.map((m) => m.version)],
       );
       for (const b of bodies?.rows ?? []) {
         const sid = text(b?.service_id);
         const version = int(b?.version);
-        if (!sid || version === null) continue;
-        if (bodyCache.size >= BODY_CACHE_LIMIT) {
-          const oldest = bodyCache.keys().next().value;
-          if (oldest !== undefined) bodyCache.delete(oldest);
+        if (!sid || version === null || !b.descriptor) continue;
+        const key = `${sid}:${version}`;
+        if (!missing.delete(key)) continue;
+        const descriptor = b.descriptor as ServiceDescriptor;
+        local.set(key, descriptor);
+        if (!cache || cache.has(key)) continue;
+        if (cache.size >= BODY_CACHE_LIMIT) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
         }
-        bodyCache.set(`${sid}:${version}`, (b.descriptor as ServiceDescriptor | null) ?? null);
+        cache.set(key, descriptor);
       }
     }
+    // A missing row stays absent. Never substitute a later shared cache fill.
     for (const [sid, entry] of out) {
-      for (const row of entry.rows) row.descriptor = bodyCache.get(`${sid}:${row.version}`) ?? null;
+      for (const row of entry.rows) row.descriptor = local.get(`${sid}:${row.version}`) ?? null;
     }
     return out;
   }
@@ -341,9 +364,10 @@ export class ExecutionDriftService {
     q: Queryable,
     holders: readonly RoleHolder[],
     versions: Map<string, { current: number | null; rows: DriftVersionRow[] }>,
+    // An adjustment poll already observed this setting for its revision key.
+    enforced: boolean | null = null,
   ): Promise<DriftedRole[]> {
     const out: DriftedRole[] = [];
-    let enforced: boolean | null = null;
     for (const h of holders) {
       const v = versions.get(h.serviceId);
       if (!v || v.current === null) continue;
@@ -393,7 +417,7 @@ export class ExecutionDriftService {
    * list flag above and the "Affected assignments" queue share it. The caller
    * passes ids it has already admitted (no existence or read is decided here).
    */
-  async driftedRolesForTasks(q: Queryable, taskIds: readonly string[]): Promise<Map<string, DriftedRole[]>> {
+  async driftedRolesForTasks(q: Queryable, taskIds: readonly string[], enforced?: boolean): Promise<Map<string, DriftedRole[]>> {
     const ids = [...new Set(taskIds.map((id) => String(id).toLowerCase()).filter((id) => UUID_SHAPE.test(id)))];
     const drifted = new Map<string, DriftedRole[]>();
     if (ids.length === 0) return drifted;
@@ -438,7 +462,7 @@ export class ExecutionDriftService {
     if (holdersByTask.size === 0) return drifted;
     const versions = await this.versionsFor(q, [...new Set([...holdersByTask.values()].flat().map((h) => h.serviceId))]);
     for (const [taskId, hs] of holdersByTask) {
-      const roles = await this.classifyHolders(q, hs, versions);
+      const roles = await this.classifyHolders(q, hs, versions, enforced);
       if (roles.length > 0) drifted.set(taskId, roles);
     }
     return drifted;
@@ -473,30 +497,36 @@ export class ExecutionDriftService {
    * reader; the "Affected assignments" queue groups them). The caller decides
    * who may see the scope.
    */
-  async driftedScopeDefaults(q: Queryable, scopeType: 'project' | 'phase', scopeId: string): Promise<DriftedRole[]> {
+  async driftedScopeDefaults(q: Queryable, scopeType: 'project' | 'phase', scopeId: string, enforced?: boolean): Promise<DriftedRole[]> {
     const rowsRes = await q.query(
       `SELECT role, service_id::text AS service_id, descriptor_version, unit_ref, options, parameters,
               unit_inputs, model, effort
          FROM scope_default_role_profiles
-        WHERE scope_type = $1 AND scope_id = $2::uuid AND role IN ('shepherd', 'verifier')`,
+        WHERE scope_type = $1 AND scope_id = $2::uuid AND role IN ('implementer', 'shepherd', 'verifier')`,
       [scopeType, scopeId],
     );
-    const rows = (rowsRes?.rows ?? []).filter((r: any) => r && (r.role === 'shepherd' || r.role === 'verifier'));
+    const rows = (rowsRes?.rows ?? []).filter((r: any) => r && (r.role === 'implementer' || r.role === 'shepherd' || r.role === 'verifier'));
     if (rows.length === 0) return [];
     const holderRes = await q.query(
       scopeType === 'project'
-        ? `SELECT sp.kind AS shepherd_kind, ss.id::text AS shepherd_service_id,
+        ? `SELECT wp.kind AS worker_kind, ws.id::text AS worker_service_id,
+                  sp.kind AS shepherd_kind, ss.id::text AS shepherd_service_id,
                   vp.kind AS verifier_kind, vs.id::text AS verifier_service_id
              FROM projects p
+             LEFT JOIN principals wp ON wp.id = p.default_worker_principal_id
+             LEFT JOIN services ws ON ws.principal_id = p.default_worker_principal_id AND ws.kind = 'connector'
              LEFT JOIN principals sp ON sp.id = p.default_shepherd_principal_id
              LEFT JOIN services ss ON ss.principal_id = p.default_shepherd_principal_id AND ss.kind = 'connector'
              LEFT JOIN principals vp ON vp.id = p.default_verifier_principal_id
              LEFT JOIN services vs ON vs.principal_id = p.default_verifier_principal_id AND vs.kind = 'connector'
             WHERE p.id = $1::uuid`
-        : `SELECT sp.kind AS shepherd_kind, ss.id::text AS shepherd_service_id,
+        : `SELECT wp.kind AS worker_kind, ws.id::text AS worker_service_id,
+                  sp.kind AS shepherd_kind, ss.id::text AS shepherd_service_id,
                   vp.kind AS verifier_kind, vs.id::text AS verifier_service_id
              FROM phases ph
              JOIN projects p ON p.id = ph.project_id
+             LEFT JOIN principals wp ON wp.id = COALESCE(ph.default_worker_principal_id, p.default_worker_principal_id)
+             LEFT JOIN services ws ON ws.principal_id = COALESCE(ph.default_worker_principal_id, p.default_worker_principal_id) AND ws.kind = 'connector'
              LEFT JOIN principals sp ON sp.id = COALESCE(ph.default_shepherd_principal_id, p.default_shepherd_principal_id)
              LEFT JOIN services ss ON ss.principal_id = COALESCE(ph.default_shepherd_principal_id, p.default_shepherd_principal_id) AND ss.kind = 'connector'
              LEFT JOIN principals vp ON vp.id = COALESCE(ph.default_verifier_principal_id, p.default_verifier_principal_id)
@@ -507,10 +537,12 @@ export class ExecutionDriftService {
     const h = holderRes?.rows?.[0] ?? {};
     const holders: RoleHolder[] = [];
     for (const p of rows) {
-      const role = p.role as 'shepherd' | 'verifier';
-      if ((role === 'shepherd' ? h.shepherd_kind : h.verifier_kind) === 'human') continue;
+      const role = p.role as 'implementer' | 'shepherd' | 'verifier';
+      const holderKind = role === 'implementer' ? h.worker_kind : (role === 'shepherd' ? h.shepherd_kind : h.verifier_kind);
+      if (holderKind === 'human' || holderKind === 'group') continue;
       const ownSid = text(p.service_id);
-      const sid = ownSid ?? text(role === 'shepherd' ? h.shepherd_service_id : h.verifier_service_id);
+      const fallbackSid = role === 'implementer' ? h.worker_service_id : (role === 'shepherd' ? h.shepherd_service_id : h.verifier_service_id);
+      const sid = ownSid ?? text(fallbackSid);
       if (!sid) continue;
       holders.push({
         role,
@@ -524,7 +556,7 @@ export class ExecutionDriftService {
     }
     if (holders.length === 0) return [];
     const versions = await this.versionsFor(q, [...new Set(holders.map((x) => x.serviceId))]);
-    return this.classifyHolders(q, holders, versions);
+    return this.classifyHolders(q, holders, versions, enforced);
   }
 
   /**

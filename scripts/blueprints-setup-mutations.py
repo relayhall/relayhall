@@ -19,12 +19,9 @@ def inventory(base):
     return dict(sorted(result.items()))
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output-dir',type=Path,required=True);args=parser.parse_args()
-    root=Path(__file__).resolve().parents[1];out=args.output_dir.resolve()
-    if out==root or root in out.parents:raise ValueError('Proof output must be a fresh directory outside source')
-    os.umask(0o077);out.mkdir(parents=True,exist_ok=False)
-    env={k:v for k,v in os.environ.items() if not k.startswith(('DB_','PG')) and k not in ['DATABASE_URL','RELAYHALL_TEST_DB_URL']}
-    env.update(NODE_ENV='test',DB_HOST='127.0.0.1',DB_PORT='59999',DB_NAME='none',FORCE_COLOR='0')
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output-dir',type=Path);parser.add_argument('--describe',action='store_true');args=parser.parse_args()
+    if not args.describe and not args.output_dir:parser.error('--output-dir is required unless --describe is set')
+    root=Path(__file__).resolve().parents[1]
     creator='src/services/GrantService.ts';setup='src/services/BlueprintSetupService.ts';project='src/services/ProjectService.ts'
     tests=['src/__tests__/projectCreatorAccess.test.ts','src/__tests__/blueprintWorkflowSetup.test.ts']
     channel='Blueprint outer transaction owns both creator Grants on its client, without the home-group act or a nested commit/release'
@@ -47,6 +44,16 @@ def main():
       ('setup-phase-membership-omitted',setup,'|| (task.phase_id ?? null) !== staged.phaseId','|| staged.phaseId === undefined && false','changed phase_id membership refuses before assignment'),
       ('setup-invoke-omitted',setup,"if (invocable.size !== services.length)","if (invocable.size < 0)",'lost invoke authority refuses before descriptor lookup or canonical assignment'),
     ]
+    for name,file,before,_after,_selected in controls:
+        assert (root/'backend'/file).read_text().count(before)==1,name+': ambiguous mutation anchor'
+    if args.describe:
+        print(json.dumps([{'name':name,'file':'backend/'+file,'expected':selected} for name,file,_,_,selected in controls],indent=2))
+        return
+    out=args.output_dir.resolve()
+    if out==root or root in out.parents:raise ValueError('Proof output must be a fresh directory outside source')
+    os.umask(0o077);out.mkdir(parents=True,exist_ok=False)
+    env={k:v for k,v in os.environ.items() if not k.startswith(('DB_','PG')) and k not in ['DATABASE_URL','RELAYHALL_TEST_DB_URL']}
+    env.update(NODE_ENV='test',DB_HOST='127.0.0.1',DB_PORT='59999',DB_NAME='none',FORCE_COLOR='0')
     receipts=[]
     with tempfile.TemporaryDirectory(prefix='rh-blueprint-setup-') as temporary:
         copied=Path(temporary)/'backend';shutil.copytree(root/'backend',copied,ignore=shutil.ignore_patterns('node_modules','dist','coverage','.env*','*.log','__pycache__','*.pyc'))

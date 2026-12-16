@@ -288,6 +288,7 @@ def test_a_codex_run_uses_exec_json_and_ignores_the_user_config(tmp_path, board)
     assert argv[argv.index("-C") + 1] == str(workdir)
     entry = argv[argv.index("-c") + 1]
     assert entry.startswith("mcp_servers.relayhall={command=") and '"--run"' in entry
+    assert 'default_tools_approval_mode="approve"' in entry
     assert outcomes(sock) == [("started", None), ("finished", None)]
     assert spawn.calls[0]["files"].keys() == {"run.json", "agent.cred"}
 
@@ -1436,7 +1437,12 @@ def test_the_default_trust_gate_is_the_collectors_publisher_trust(setup):
 
 def test_the_toast_names_the_short_id_the_kind_and_the_link_and_never_free_text():
     xml = ring_module.toast_xml("https://board.example", TASK_ID, "verify", "NO_WARRANT")
-    assert "Task 7a5c0000 (NO_WARRANT)" in xml and f"https://board.example/tasks/{TASK_ID}" in xml
+    expected_link = f"https://board.example/dashboard/tasks/{TASK_ID}"
+    assert "Task 7a5c0000 (NO_WARRANT)" in xml
+    assert f'launch="{expected_link}"' in xml
+    assert f'<action content="Open Task" activationType="protocol" arguments="{expected_link}"/>' in xml
+    assert f"<text>{expected_link}</text>" not in xml
+    assert '<text placement="attribution">board.example</text>' in xml
     assert "verification is waiting" in xml and TASK_TITLE not in xml
 
 
@@ -1445,7 +1451,56 @@ def test_the_windows_notifier_passes_only_the_toast(tmp_path):
     notifier = ring_module.Notifier("https://board.example", platform="win32",
                                     runner=lambda xml: seen.append(xml) or (0, b""))
     assert notifier.notify(TASK_ID, "stuck") is True and "a Task is stuck" in seen[0]
-    assert ring_module.Notifier("https://board.example", platform="linux").notify(TASK_ID, "stuck") is False
+    assert "Open Task" in seen[0]
+    assert ring_module.Notifier("https://board.example", platform="freebsd13").notify(TASK_ID, "stuck") is False
+
+
+def test_macos_osascript_and_linux_notify_send_notifications():
+    mac_calls = []
+    mac_notifier = ring_module.Notifier(
+        "https://board.example",
+        platform="darwin",
+        runner=lambda argv: mac_calls.append(list(argv)) or (0, b""),
+        which_fn=lambda cmd: "/usr/bin/osascript" if cmd == "osascript" else None,
+    )
+    assert mac_notifier.notify(TASK_ID, "verify", "NO_WARRANT") is True
+    assert len(mac_calls) == 1
+    assert mac_calls[0][0] == "/usr/bin/osascript"
+    assert mac_calls[0][1] == "-e"
+    assert mac_calls[0][3] == "RelayHall"
+    assert mac_calls[0][4] == "verification is waiting"
+    assert f"Task {TASK_ID[:8]} (NO_WARRANT)" in mac_calls[0][5]
+    assert "board.example" in mac_calls[0][5]
+    assert f"https://board.example/dashboard/tasks/{TASK_ID}" not in mac_calls[0][5]
+    assert TASK_TITLE not in " ".join(mac_calls[0])
+
+    lin_calls = []
+    lin_notifier = ring_module.Notifier(
+        "https://board.example",
+        platform="linux",
+        runner=lambda argv: lin_calls.append(list(argv)) or (0, b""),
+        which_fn=lambda cmd: "/usr/bin/notify-send" if cmd == "notify-send" else None,
+        icon_resolver=lambda **_: "/tmp/relayhall-icon.png",
+    )
+    assert lin_notifier.notify(TASK_ID, "stuck") is True
+    assert lin_calls == [[
+        "/usr/bin/notify-send",
+        "-a",
+        "RelayHall",
+        "-i",
+        "/tmp/relayhall-icon.png",
+        "RelayHall: a Task is stuck",
+        f"Task {TASK_ID[:8]} - board.example",
+    ]]
+    assert TASK_TITLE not in " ".join(lin_calls[0])
+
+    # Missing notify-send or failing helper returns False cleanly (never raises).
+    assert ring_module.Notifier("https://board.example", platform="linux", which_fn=lambda _: None).notify(TASK_ID, "stuck") is False
+    assert ring_module.Notifier(
+        "https://board.example", platform="linux",
+        runner=lambda argv: (1, b"no dbus"),
+        which_fn=lambda _: "/usr/bin/notify-send",
+    ).notify(TASK_ID, "stuck") is False
 
 
 # ── supervision of a real process tree ─────────────────────────────────────────
@@ -2412,3 +2467,204 @@ def test_the_1_2_label_and_task_id_shape_are_the_boards():
     validator = (backend / "utils" / "telemetryEnvelopeValidator.ts").read_text(encoding="utf-8")
     shape = re.search(r"CANONICAL_TASK_ID_RE = /\^(.+)\$/;", validator)
     assert shape and shape.group(1) == ring_module.CANONICAL_TASK_ID.pattern
+
+
+def test_toast_xml_and_notification_content_handle_protocol_3_and_unknown_kinds():
+    board = "https://board.example"
+    expected_link = f"{board}/dashboard/tasks/{TASK_ID}"
+    for kind in ("implement", "verify", "stuck", "armable", "orchestrate", "possibly_stalled",
+                 "review_waiting", "guidance", "future_unlisted_kind"):
+        title, body = ring_module.notification_content(board + "/", TASK_ID, kind, reason="TEST_REASON")
+        xml = ring_module.toast_xml(board + "/", TASK_ID, kind, reason="TEST_REASON")
+        assert title.startswith("RelayHall: ")
+        assert TASK_ID[:8] in body and "TEST_REASON" in body and "board.example" in body
+        assert expected_link not in body and f"{board}/tasks/{TASK_ID}" not in body
+        assert title in xml
+        assert f'launch="{expected_link}"' in xml
+        assert f'<action content="Open Task" activationType="protocol" arguments="{expected_link}"/>' in xml
+        assert f"<text>{expected_link}</text>" not in xml
+        assert f"{board}/tasks/{TASK_ID}" not in xml
+        assert "<toast " in xml and "</toast>" in xml
+    assert "a Task can be armed" in ring_module.toast_xml(board, TASK_ID, "armable")
+    assert "a Task may be stalled" in ring_module.toast_xml(board, TASK_ID, "possibly_stalled")
+    assert "future unlisted kind" in ring_module.toast_xml(board, TASK_ID, "future_unlisted_kind")
+
+
+def test_codex_harness_invocation_sets_mcp_startup_and_tool_timeouts(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    policy = ring_module.validate_policy({"schemaVersion": ring_module.RING_SCHEMA, "enabled": True})
+    argv, _ = ring_module.harness_invocation(
+        "codex", "codex", tmp_path, work, policy, TASK_ID, "implement", ["python", "relayhall", "connector", "mcp", "--run", "f"],
+    )
+    entry = argv[argv.index("-c") + 1]
+    assert "startup_timeout_sec=45" in entry
+    assert "tool_timeout_sec=120" in entry
+    assert 'default_tools_approval_mode="approve"' in entry
+
+
+def test_trust_timeout_maps_to_transient_and_keeps_notify_silent(setup):
+    s = setup
+    assert "TRUST_CHECK_TIMEOUT" in ring_module.TRANSIENT
+    assert "TRUST_CHECK_TIMEOUT" not in ring_module.NOTIFY_PERSON
+
+    # 1. Initial trust gate timeout -> transient TRUST_CHECK_TIMEOUT
+    s["routes"].add_task(assigned_task())
+    notifier = RecordingNotifier()
+    ring, sock = started_ring(s, notifier=notifier, trust_gate=FakeRunTrust("/x", refuse="PACKAGE_METADATA_TIMEOUT"))
+    ring.on_message(sock, json.dumps(wake()))
+    settle(ring)
+    assert outcomes(sock) == [("refused", "TRUST_CHECK_TIMEOUT")]
+    assert s["routes"].mints == [] and notifier.sent == []
+    assert ring.state.pending.get(TASK_ID) == "implement"
+    ring.stop()
+
+    # 2. Pre-spawn recheck timeout -> transient TRUST_CHECK_TIMEOUT
+    class RecheckTimeoutGate(FakeRunTrust):
+        def __init__(self, binary, *, fail_on=1):
+            super().__init__(binary)
+            self.fail_on = fail_on
+            self.calls = 0
+
+        def recheck(self, product, verified):
+            import relayhall_connector_trust as trust_mod
+            self.calls += 1
+            if self.calls >= self.fail_on:
+                raise trust_mod.TrustRefusal("PACKAGE_METADATA_TIMEOUT")
+            return verified
+
+    sock2 = FakeSocket()
+    notifier2 = RecordingNotifier()
+    ring2 = make_ring(s["rt"], sock=sock2, notifier=notifier2, spawn=RecordingSpawn(CLAUDE_STREAM),
+                      trust_gate=RecheckTimeoutGate("/x", fail_on=1), run_root=str(s["tmp"]))
+    ring2.start()
+    ring2.on_message(sock2, json.dumps({"type": "wake.status", "enabled": True}))
+    ring2.on_message(sock2, json.dumps({**wake(), "wakeId": "73e4c2d0-0000-4000-8000-000000000002"}))
+    settle(ring2)
+    assert outcomes(sock2) == [("refused", "TRUST_CHECK_TIMEOUT")]
+    assert notifier2.sent == []
+    assert ring2.state.pending.get(TASK_ID) == "implement"
+    ring2.stop()
+
+    # 3. Post-run recheck timeout -> finished TRUST_CHECK_TIMEOUT (not RUN_BINARY_CHANGED, no notify)
+    s["routes"].add_task(assigned_task())
+    sock3 = FakeSocket()
+    notifier3 = RecordingNotifier()
+    ring3 = make_ring(s["rt"], sock=sock3, notifier=notifier3,
+                      spawn=RecordingSpawn(CLAUDE_STREAM, on_start=in_progress(s["routes"])),
+                      trust_gate=RecheckTimeoutGate("/x", fail_on=2), run_root=str(s["tmp"]))
+    ring3.start()
+    ring3.on_message(sock3, json.dumps({"type": "wake.status", "enabled": True}))
+    ring3.on_message(sock3, json.dumps({**wake(), "wakeId": "73e4c2d0-0000-4000-8000-000000000003"}))
+    settle(ring3)
+    assert outcomes(sock3) == [("started", None), ("finished", "TRUST_CHECK_TIMEOUT")]
+    assert notifier3.sent == []
+    ring3.stop()
+
+
+def test_mcp_proxy_writes_ready_file_and_unreachable_mcp_allows_verify_retry(tmp_path):
+    import io
+    import stat as stat_mod
+    import relayhall_connector_mcp as mcp_mod
+
+    ready = tmp_path / "mcp-ready.json"
+
+    class FakeResp:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps(self._payload).encode()
+
+    class FakeOpener:
+        def __init__(self, tools):
+            self._tools = tools
+
+        def open(self, req, timeout=None):
+            msg = json.loads(req.data.decode("utf-8"))
+            if msg.get("method") == "tools/list":
+                return FakeResp({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": list(self._tools)}})
+            if msg.get("method") == "tools/call":
+                return FakeResp({"jsonrpc": "2.0", "id": msg["id"], "result": {"content": []}})
+            return FakeResp({"jsonrpc": "2.0", "id": msg.get("id"), "result": {"protocolVersion": "2025-06-18"}})
+
+    # Empty tools/list must NOT mark ready (prevents quick exits with 0 tools from skipping RUN_MCP_UNREACHABLE)
+    empty_proxy = mcp_mod.McpProxy("secret-tok", "https://board.example/api/mcp", stdout=io.BytesIO(),
+                                   opener=FakeOpener([]), ready_file=ready)
+    assert empty_proxy.serve(stdin=io.BytesIO((json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n").encode())) == 0
+    assert not ready.exists()
+
+    # initialize alone must NOT mark ready (prevents 10-12s early drops from skipping RUN_MCP_UNREACHABLE)
+    non_empty_tools = [{"name": "relayhall_principal_whoami"}]
+    stdin_init = io.BytesIO((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}) + "\n").encode())
+    stdout_init = io.BytesIO()
+    proxy_init = mcp_mod.McpProxy("secret-tok", "https://board.example/api/mcp", stdout=stdout_init,
+                                  opener=FakeOpener(non_empty_tools), ready_file=ready)
+    assert proxy_init.serve(stdin=stdin_init) == 0
+    assert not ready.exists()
+
+    # Once tools/list completes with >=1 tool, ready_file is written (0o600) with toolCalls=0, then increments on tools/call
+    stdin = io.BytesIO(
+        (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}) + "\n").encode()
+        + (json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n").encode()
+    )
+    stdout = io.BytesIO()
+    proxy = mcp_mod.McpProxy("secret-tok", "https://board.example/api/mcp", stdout=stdout,
+                             opener=FakeOpener(non_empty_tools), ready_file=ready)
+    assert proxy.serve(stdin=stdin) == 0
+    assert json.loads(ready.read_text()) == {"schemaVersion": 1, "ready": True, "toolCalls": 0}
+    if sys.platform != "win32":
+        assert stat_mod.S_IMODE(ready.stat().st_mode) == 0o600
+    assert proxy.serve(stdin=io.BytesIO((json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call"}) + "\n").encode())) == 0
+    assert json.loads(ready.read_text()) == {"schemaVersion": 1, "ready": True, "toolCalls": 1}
+
+
+def test_unreachable_mcp_verify_skips_attempted_and_retries_cleanly(tmp_path, board):
+    assert "RUN_MCP_UNREACHABLE" in ring_module.TRANSIENT
+    assert "RUN_MCP_UNREACHABLE" not in ring_module.NOTIFY_PERSON
+
+    routes = RingRoutes(board)
+    rt = install_for_ring(tmp_path, board, harness="codex")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    write_ring_policy(rt, HANDLE, workdir, serviceId=SERVICE_ID)
+    routes.add_task(verify_task())
+    routes.actions = [{"key": f"verify:{TASK_ID}", "kind": "verify", "seen": False, "reasons": ["verifier"],
+                       "since": "2026-10-24T20:00:00.000Z", "object": {"type": "task", "id": TASK_ID, "title": None},
+                       "project": None, "href": f"/tasks/{TASK_ID}", "detail": {}}]
+    notifier = RecordingNotifier()
+    spawn = RecordingSpawn(CODEX_STREAM[:5], stderr=[])
+    ready_flag = [False]
+    ring = make_ring(rt, sock=None, spawn=spawn, notifier=notifier, run_root=str(tmp_path),
+                     mcp_ready_check=lambda _folder: ready_flag[0])
+    ring.start()
+
+    # First reconcile: MCP never connected -> RUN_MCP_UNREACHABLE, transient, no notify, attempted NOT poisoned
+    ring.reconcile()
+    settle(ring)
+    assert len(spawn.calls) == 1
+    assert TASK_ID not in ring.state.attempted
+    assert ring.state.pending.get(TASK_ID) == "verify"
+    assert notifier.sent == []
+    assert ring.state.runs[-1]["code"] == "RUN_MCP_UNREACHABLE"
+
+    # Second reconcile with MCP connected -> retries cleanly and records attempted once
+    ready_flag[0] = True
+    spawn.stderr = codex_stderr(("relayhall",))
+    spawn.lines = CODEX_STREAM
+    ring.reconcile()
+    settle(ring)
+    assert len(spawn.calls) == 2
+    assert TASK_ID in ring.state.attempted
+    assert ring.state.runs[-1]["code"] is None
+    assert notifier.sent == []
+    ring.stop()

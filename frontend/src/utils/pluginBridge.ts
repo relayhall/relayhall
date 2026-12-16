@@ -3,8 +3,14 @@ import { createVisibilityAwareInterval } from './visibilityPolling';
 type Listener = (payload: unknown, error?: string) => void;
 // `stopTimer` ends the 15 s poll, which pauses while the tab is hidden and
 // re-reads once when it is shown again (see `visibilityPolling`).
-interface Feed { listeners:Set<Listener>; controller:AbortController|null; stopTimer:()=>void; busy:boolean; stopped:boolean; poll:()=>Promise<void> }
+interface Feed { listeners:Set<Listener>; controller:AbortController|null; stopTimer:()=>void; busy:boolean; dirty:boolean; stopped:boolean; poll:(force?:boolean)=>Promise<void> }
 const feeds = new Map<string,Feed>();
+export const PLUGIN_SETTINGS_UPDATED_EVENT = 'relayhall:plugin-settings-updated';
+/** Notify mounted plugin bridges immediately when plugin settings or availability change (RELAYHAL-45). */
+export function notifyPluginSettingsUpdated(pluginName?: string): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent(PLUGIN_SETTINGS_UPDATED_EVENT, { detail: { pluginName } }));
+}
 export function trustedPluginMessage(event: MessageEvent, iframe: HTMLIFrameElement): boolean {
   return event.origin === window.location.origin && event.source === iframe.contentWindow;
 }
@@ -12,10 +18,11 @@ export function attachPluginBridge(iframe: HTMLIFrameElement, name: string, apiB
   const key=apiBase+'|'+name;
   let feed=feeds.get(key);
   if(!feed){
-    const created:Feed={listeners:new Set(),controller:null,stopTimer:()=>undefined,busy:false,stopped:false,poll:async()=>{}};
-    created.poll=async()=>{
-      if(created.stopped||created.busy)return;
-      created.busy=true;created.controller=new AbortController();
+    const created:Feed={listeners:new Set(),controller:null,stopTimer:()=>undefined,busy:false,dirty:false,stopped:false,poll:async()=>{}};
+    created.poll=async(force=false)=>{
+      if(created.stopped)return;
+      if(created.busy){if(force)created.dirty=true;return;}
+      created.busy=true;created.dirty=false;created.controller=new AbortController();
       try{
         const response=await authenticatedFetch(apiBase+'/plugin-host/'+encodeURIComponent(name)+'/bridge',{signal:created.controller.signal});
         if(!response.ok)throw new Error('unavailable');
@@ -23,7 +30,10 @@ export function attachPluginBridge(iframe: HTMLIFrameElement, name: string, apiB
         if(!created.stopped)created.listeners.forEach(listener=>listener(payload));
       }catch{
         if(!created.stopped)created.listeners.forEach(listener=>listener(null,'unavailable'));
-      }finally{created.busy=false;}
+      }finally{
+        created.busy=false;
+        if(created.dirty&&!created.stopped){created.dirty=false;void created.poll(false);}
+      }
     };
     created.stopTimer=createVisibilityAwareInterval(()=>void created.poll(),15000);
     feeds.set(key,created);feed=created;
@@ -33,11 +43,15 @@ export function attachPluginBridge(iframe: HTMLIFrameElement, name: string, apiB
   const current=feed;
   const ready=(event:MessageEvent)=>{if(trustedPluginMessage(event,iframe)&&event.data?.type==='relayhall-plugin-ready'&&event.data.version===1)void current.poll();};
   const onLoad=()=>void current.poll();
-  const onAppearanceUpdated=()=>void current.poll();
-  window.addEventListener('message',ready);window.addEventListener('relayhall:appearance-updated',onAppearanceUpdated);iframe.addEventListener('load',onLoad);
+  const onAppearanceUpdated=()=>void current.poll(true);
+  const onPluginSettingsUpdated=(event:Event)=>{
+    const target=(event as CustomEvent<{ pluginName?: string }>).detail?.pluginName;
+    if(!target||target===name)void current.poll(true);
+  };
+  window.addEventListener('message',ready);window.addEventListener('relayhall:appearance-updated',onAppearanceUpdated);window.addEventListener(PLUGIN_SETTINGS_UPDATED_EVENT,onPluginSettingsUpdated);iframe.addEventListener('load',onLoad);
   void current.poll();
   return ()=>{
-    window.removeEventListener('message',ready);window.removeEventListener('relayhall:appearance-updated',onAppearanceUpdated);iframe.removeEventListener('load',onLoad);current.listeners.delete(post);
+    window.removeEventListener('message',ready);window.removeEventListener('relayhall:appearance-updated',onAppearanceUpdated);window.removeEventListener(PLUGIN_SETTINGS_UPDATED_EVENT,onPluginSettingsUpdated);iframe.removeEventListener('load',onLoad);current.listeners.delete(post);
     if(!current.listeners.size){current.stopped=true;current.controller?.abort();current.stopTimer();feeds.delete(key);}
   };
 }

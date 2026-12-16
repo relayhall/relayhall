@@ -553,7 +553,14 @@ describe('B1: the two-connection race', () => {
     throw new Error(`expected ${n} lock waiters`);
   }
 
-  async function race(firstIsProfile: boolean): Promise<{ profile: Answer; roles: Answer; verifier: string | null; service: string | null }> {
+  async function race(firstIsProfile: boolean): Promise<{
+    profile: Answer;
+    roles: Answer;
+    verifier: string | null;
+    service: string | null;
+    secondSettledBeforeCommit: boolean;
+    preCommitService: string | null;
+  }> {
     const { projectId } = await newProject(null);
     const t = await taskWithVerifier(projectId, pV1);
     const holder = new Client({ connectionString: url });
@@ -565,18 +572,26 @@ describe('B1: the two-connection race', () => {
       const rolesCall = () => rest(ownerCookie, 'PATCH', `/tasks/${t}/roles`, { verifierPrincipalId: pV2 });
       const first = firstIsProfile ? profileCall() : rolesCall();
       await waitForLockWaiters(1);
-      if (firstIsProfile) {
-        const waiting = await pool.query(
-          `SELECT query FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`);
-        expect(waiting.rows.map((r: any) => String(r.query).replace(/\s+/g, ' ').trim()))
-          .toContain('SELECT * FROM tasks WHERE id = $1 FOR UPDATE');
-      }
-      const second = firstIsProfile ? rolesCall() : profileCall();
+      let secondSettled = false;
+      const second = (firstIsProfile ? rolesCall() : profileCall()).then((answer) => {
+        secondSettled = true;
+        return answer;
+      });
       await waitForLockWaiters(2);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const secondSettledBeforeCommit = secondSettled;
+      const preCommitService = await profileServiceOf(t);
       await holder.query('COMMIT');
       const [a, b] = await Promise.all([first, second]);
       const [profile, roles] = firstIsProfile ? [a, b] : [b, a];
-      return { profile, roles, verifier: await verifierOf(t), service: await profileServiceOf(t) };
+      return {
+        profile,
+        roles,
+        verifier: await verifierOf(t),
+        service: await profileServiceOf(t),
+        secondSettledBeforeCommit,
+        preCommitService,
+      };
     } finally {
       await holder.end();
     }
@@ -586,6 +601,8 @@ describe('B1: the two-connection race', () => {
   // The owner's change now reads the committed profile under the lock and lets it follow.
   test('profile first: the Verifier change waits on the row lock, then the profile follows it', async () => {
     const r = await race(true);
+    expect(r.secondSettledBeforeCommit).toBe(false);
+    expect(r.preCommitService).toBeNull();
     expect(r.profile.status).toBe(200);
     expect(r.roles.status).toBe(200);
     expect(r.roles.body.warnings).toEqual([expect.objectContaining({ code: FOLLOWED, action: 'followed', serviceId: sV2 })]);
@@ -626,9 +643,40 @@ describe('B1: the two-connection race', () => {
 
   test('Verifier change first: the profile write reads the new Verifier under the lock and is refused', async () => {
     const r = await race(false);
+    expect(r.secondSettledBeforeCommit).toBe(false);
+    expect(r.preCommitService).toBeNull();
     expect(r.roles.status).toBe(200);
     expectRefusal(r.profile, 'roleProfiles.verifier.serviceId');
     expect([r.verifier, r.service]).toEqual([pV2, null]);
+  });
+
+  test('behavioural race (2087445): concurrent profile and non-follow Verifier writes serialize cleanly — one wins, the other loses 422, zero contradictory state', async () => {
+    const { projectId } = await newProject(null);
+    const t = await taskWithVerifier(projectId, pV1);
+    const holder = new Client({ connectionString: url });
+    await holder.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT id FROM tasks WHERE id = $1 FOR UPDATE', [t]);
+      const profilePromise = rest(caller, 'PATCH', `/tasks/${t}`, {
+        roleProfiles: { verifier: { serviceId: sV1, descriptorVersion: 1 } },
+      });
+      await waitForLockWaiters(1);
+      // Queue a non-follow assignTaskRoles write (change-request / bulk / Blueprint shape) concurrently.
+      // Without K1's `FOR UPDATE` on tasks, assignTaskRoles would read verifier=pV1 + empty profile before
+      // profilePromise commits sV1, then overwrite verifier=pV2 leaving contradictory (pV2, sV1).
+      const rolesPromise = taskManagerDB.assignTaskRoles(t, { verifierPrincipalId: pV2 });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await holder.query('COMMIT');
+      const [profileAns, rolesRes] = await Promise.allSettled([profilePromise, rolesPromise]);
+      expect(profileAns.status).toBe('fulfilled');
+      expect((profileAns as PromiseFulfilledResult<Answer>).value.status).toBe(200);
+      expect(rolesRes.status).toBe('rejected');
+      expect((rolesRes as PromiseRejectedResult).reason).toMatchObject({ status: 422, code: CODE, field: 'verifierPrincipalId' });
+      expect([await verifierOf(t), await profileServiceOf(t)]).toEqual([pV1, sV1]);
+    } finally {
+      await holder.end();
+    }
   });
 });
 

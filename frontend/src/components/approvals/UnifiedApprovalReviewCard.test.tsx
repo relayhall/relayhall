@@ -379,4 +379,70 @@ describe('UnifiedApprovalReviewCard (5.5)', () => {
     const results = await axe.run(container, { rules: { 'color-contrast': { enabled: false } }, resultTypes: ['violations'] });
     expect(results.violations).toEqual([]);
   });
+
+  test('bf5e865d section 6 Decision controls parity: authority-edit within Account Owner authority shows decision controls; exceeding authority says another person decides', async () => {
+    const authEditApproval: ApprovalItem = {
+      ...SAMPLE_CREDENTIAL_APPROVAL,
+      id: '55555555-5555-4555-8555-555555555555',
+      kind: 'authority-edit',
+      requestedScopes: [],
+      requestedRules: [],
+      ownership: {
+        class: 'private',
+        groups: [],
+        ownerHandle: 'alice',
+        ownerIsViewer: true,
+      },
+      authorityEdit: {
+        objectType: 'credential',
+        objectKindLabel: 'Connector configuration',
+        objectId: 'cred-1',
+        before: { scopes: ['tasks:read'], transport: 'any' },
+        requested: { scopes: ['tasks:read', 'knowledge-contents:write'], transport: 'any' },
+        approved: null,
+        diff: [{ field: 'scopes', before: ['tasks:read'], after: ['tasks:read', 'knowledge-contents:write'] }],
+        lifetime: null,
+      },
+      accessRequest: {
+        ...SAMPLE_CREDENTIAL_APPROVAL.accessRequest!,
+        granteePrincipalId: OWNER_ID,
+        granteeHandle: 'alice',
+        requestedExpiresAt: null as unknown as string,
+      },
+    };
+
+    render(
+      <MemoryRouter>
+        <UnifiedApprovalReviewCard
+          approval={{ ...authEditApproval, decidable: true }}
+          principalById={PRINCIPALS}
+          mode="inline"
+          mayDecide={true}
+        />
+      </MemoryRouter>,
+    );
+    const decidableControls = screen.getByRole('region', { name: 'Decision controls' });
+    expect(within(decidableControls).getByLabelText('Lifetime for this edit')).toBeInTheDocument();
+    expect(within(decidableControls).getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(within(decidableControls).getByRole('button', { name: 'Deny' })).toBeEnabled();
+    expect(within(decidableControls).queryByText('Another person decides this request.')).not.toBeInTheDocument();
+
+    cleanup();
+
+    render(
+      <MemoryRouter>
+        <UnifiedApprovalReviewCard
+          approval={{ ...authEditApproval, decidable: false }}
+          principalById={PRINCIPALS}
+          mode="inline"
+          mayDecide={false}
+        />
+      </MemoryRouter>,
+    );
+    const restrictedControls = screen.getByRole('region', { name: 'Decision controls' });
+    expect(within(restrictedControls).getByText('Another person decides this request.')).toBeInTheDocument();
+    expect(within(restrictedControls).queryByLabelText('Lifetime for this edit')).not.toBeInTheDocument();
+    expect(within(restrictedControls).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+    expect(within(restrictedControls).queryByRole('button', { name: 'Deny' })).not.toBeInTheDocument();
+  });
 });

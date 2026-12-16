@@ -3,7 +3,10 @@ import { useQuery } from '@tanstack/react-query';
 import { authenticatedFetch } from '../utils/auth';
 import type { Project } from '../types/project';
 import type { PersonalitySummary } from '../types/personality';
-import type { DirectoryPrincipal } from '../components/principals/principalDirectory';
+import {
+  fetchPrincipalsDirectoryList,
+  type DirectoryPrincipal,
+} from '../components/principals/principalDirectory';
 import { useMyPrincipal } from './usePrincipals';
 import { inboxPhaseInForce, usePhaseOptions, type PhaseOption } from '../components/tasks/PhaseSelect';
 import {
@@ -110,12 +113,7 @@ export function useTaskFormOptions(
     staleTime: 60_000,
     queryFn: async () => {
       try {
-        const response = await authenticatedFetch(`${API_BASE_URL}/principals`);
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok || !data?.success || !Array.isArray(data.principals)) {
-          return [] as DirectoryPrincipal[];
-        }
-        return data.principals as DirectoryPrincipal[];
+        return await fetchPrincipalsDirectoryList();
       } catch {
         return [] as DirectoryPrincipal[];
       }

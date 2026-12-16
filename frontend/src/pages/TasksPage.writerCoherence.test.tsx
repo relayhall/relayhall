@@ -62,7 +62,7 @@ const mkTask = (n: number, status: string, title?: string) => ({
   id: uuid(n), title: title ?? `Task ${n}`, description: '', status, priority: 'normal',
   tags: [], subtasks: [], links: [], autoStart: false,
   blockedBy: [], dependsOn: [], project: null, phaseId: null,
-  created: '2026-08-16T10:00:00.000Z', updated: '2026-08-16T12:00:00.000Z',
+  created: new Date(Date.UTC(2026, 7, 16, 10, 0, Math.max(0, 59 - n))).toISOString(), updated: '2026-08-16T12:00:00.000Z',
 });
 
 const ALL = ['ideas', 'todo', 'in-progress', 'review', 'stuck', 'completed', 'archived'];

@@ -34,7 +34,7 @@ export const VERIFIER_FLAG_SENTENCES: Record<string, string> = {
   removes_review: 'This removes review from the Task: nobody would verify it.',
   removes_verifier: 'This clears the Verifier.',
   requester_as_verifier: 'This names the requester as the Verifier.',
-  assignee_as_verifier: "This names the Task's Assignee as the Verifier.",
+  assignee_as_verifier: "This names the Task's Worker as the Verifier.",
   guard_chain_conflict: 'Verifier lies in the task guard chain G(Task).',
 };
 

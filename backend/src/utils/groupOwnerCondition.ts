@@ -150,3 +150,7 @@ export function groupOwnerCondition(input: GroupOwnerInput): string {
                   )
                 ))`;
 }
+
+export function intendedAssigneeGroupMemberCondition(groupExpr: string, account: string): string {
+  return `EXISTS (SELECT 1 FROM principals ia_g JOIN group_members ia_gm ON ia_gm.group_id = ia_g.id WHERE ia_g.id = ${groupExpr} AND ia_g.kind = 'group' AND ia_g.status = 'active' AND ia_gm.account_principal_id = ${account})`;
+}

@@ -239,6 +239,42 @@ function splitRuns(points: ReadonlyArray<SplinePoint | null>): SplinePoint[][] {
   return runs;
 }
 
+/**
+ * Split a stacked run's visible stroke into contiguous sub-runs containing ONLY
+ * segments where at least one endpoint has `value > 0`, so zero-thickness
+ * stretches never overdraw the stroke of active bands beneath them.
+ */
+function splitPositiveStrokeSubRuns(
+  run: ReadonlyArray<SplinePoint>,
+  topSegments: ReadonlyArray<SplineSegment>,
+): Array<{ points: SplinePoint[]; segments: SplineSegment[] }> {
+  if (run.length === 0) return [];
+  if (run.length === 1) {
+    return run[0].value > 0 ? [{ points: [run[0]], segments: [] }] : [];
+  }
+  const subRuns: Array<{ points: SplinePoint[]; segments: SplineSegment[] }> = [];
+  let currentPoints: SplinePoint[] = [];
+  let currentSegs: SplineSegment[] = [];
+  for (let i = 0; i < run.length - 1; i += 1) {
+    const a = run[i];
+    const b = run[i + 1];
+    const seg = topSegments[i];
+    if (seg && (a.value > 0 || b.value > 0)) {
+      if (currentPoints.length === 0) currentPoints.push(a);
+      currentPoints.push(b);
+      currentSegs.push(seg);
+    } else if (currentPoints.length > 0) {
+      subRuns.push({ points: currentPoints, segments: currentSegs });
+      currentPoints = [];
+      currentSegs = [];
+    }
+  }
+  if (currentPoints.length > 0) {
+    subRuns.push({ points: currentPoints, segments: currentSegs });
+  }
+  return subRuns;
+}
+
 export const SplineAreaChart: React.FC<SplineAreaChartProps> = ({
   buckets,
   grain,
@@ -601,17 +637,22 @@ export const SplineAreaChart: React.FC<SplineAreaChartProps> = ({
           hasAnyHatch,
         }) => {
           const gradId = `chart-grad-${safeId}-${item.key.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+          const hideZeroInStackedArea = mode === 'area' && !hasIsolatedSeries;
           return (
             <g key={item.key} data-series-key={item.key}>
               {runs.map((run, rIdx) => {
+                // Skip zero-only runs in non-isolated stacked area mode so empty
+                // series never draw phantom slivers or paint over lower strokes.
+                if (hideZeroInStackedArea && run.every((pt) => pt.value === 0)) {
+                  return null;
+                }
                 const base = baseRuns[rIdx];
                 const topSegs = topSegmentsPerRun[rIdx] ?? [];
                 const lowerSegs = lowerSegmentsPerRun[rIdx] ?? null;
                 const areaPath = buildClosedBandPathFromSegments(run, topSegs, base, lowerSegs);
-                const strokePath =
-                  run.length === 2
-                    ? `M ${run[0].x.toFixed(1)} ${run[0].y.toFixed(1)} L ${run[1].x.toFixed(1)} ${run[1].y.toFixed(1)}`
-                    : formatSplineSegmentsForward(topSegs);
+                const strokeSubRuns = hideZeroInStackedArea
+                  ? splitPositiveStrokeSubRuns(run, topSegs)
+                  : [{ points: run, segments: topSegs }];
                 return (
                   <g key={`${item.key}-run-${rIdx}`}>
                     <path
@@ -633,24 +674,35 @@ export const SplineAreaChart: React.FC<SplineAreaChartProps> = ({
                         className="chart-spline-hatch"
                       />
                     )}
-                    {run.length > 1 ? (
-                      <path
-                        d={strokePath}
-                        fill="none"
-                        stroke={item.color}
-                        pathLength={1}
-                        data-series-stroke={item.key}
-                        className="chart-spline-stroke"
-                      />
-                    ) : (
-                      <circle
-                        cx={run[0].x}
-                        cy={run[0].y}
-                        r={4}
-                        fill={item.color}
-                        className="chart-spline-dot"
-                      />
-                    )}
+                    {strokeSubRuns.map((subRun, sIdx) => {
+                      if (subRun.points.length > 1) {
+                        const strokePath =
+                          subRun.points.length === 2 && !lowerSegs
+                            ? `M ${subRun.points[0].x.toFixed(1)} ${subRun.points[0].y.toFixed(1)} L ${subRun.points[1].x.toFixed(1)} ${subRun.points[1].y.toFixed(1)}`
+                            : formatSplineSegmentsForward(subRun.segments);
+                        return (
+                          <path
+                            key={`${item.key}-stroke-${rIdx}-${sIdx}`}
+                            d={strokePath}
+                            fill="none"
+                            stroke={item.color}
+                            pathLength={1}
+                            data-series-stroke={item.key}
+                            className="chart-spline-stroke"
+                          />
+                        );
+                      }
+                      return (
+                        <circle
+                          key={`${item.key}-dot-${rIdx}-${sIdx}`}
+                          cx={subRun.points[0].x}
+                          cy={subRun.points[0].y}
+                          r={4}
+                          fill={item.color}
+                          className="chart-spline-dot"
+                        />
+                      );
+                    })}
                   </g>
                 );
               })}
@@ -659,7 +711,7 @@ export const SplineAreaChart: React.FC<SplineAreaChartProps> = ({
                 const pt = runs
                   .flatMap((r) => r)
                   .find((p) => p.index === newestPartialBucket);
-                if (!pt) return null;
+                if (!pt || (hideZeroInStackedArea && pt.value === 0)) return null;
                 return (
                   <g className="chart-live-indicator" data-live-bucket={buckets[pt.index]}>
                     <circle
@@ -720,7 +772,7 @@ export const SplineAreaChart: React.FC<SplineAreaChartProps> = ({
             />
             {renderedSeries.map(({ item, points }) => {
               const pt = points[hoveredBucket];
-              if (!pt) return null;
+              if (!pt || (mode === 'area' && !hasIsolatedSeries && pt.value === 0)) return null;
               return (
                 <circle
                   key={`crosshair-dot-${item.key}`}

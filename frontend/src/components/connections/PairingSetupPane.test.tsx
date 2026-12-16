@@ -8,7 +8,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { PairingSetupData, PairingSetupPane } from './PairingSetupPane';
 
 const fetchMock = vi.fn();
@@ -135,7 +135,7 @@ describe('PairingSetupPane: only its own reservation (V-218 R3)', () => {
     expect(screen.queryByTestId('pairing-bootstrap-prompt')).not.toBeInTheDocument();
   });
 
-  it('008d6ef1 UX: defaults to Agent Bootstrap when !data.platform and Download installer when data.platform is present', async () => {
+  it('defaults to 1. Bootstrap prompt regardless of data.platform and renders options in order (1. Bootstrap prompt -> 2. Download installer -> 3. Manual advanced configuration)', async () => {
     fetchMock.mockImplementation(async () => ok({ success: true, reservation: awaiting('res-own', 'MY-LAPTOP', 'amber falcon river') }));
     const noPlatform = data({
       platform: undefined,
@@ -146,11 +146,28 @@ describe('PairingSetupPane: only its own reservation (V-218 R3)', () => {
       unavailableReason: 'no-signing-key',
     });
     const { rerender } = render(<PairingSetupPane mode="wizard" data={noPlatform} origin="https://board.example" pollIntervalMs={5000} />);
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs.map((tab) => tab.getAttribute('data-testid'))).toEqual([
+      'wizard-tab-bootstrap',
+      'wizard-tab-download',
+      'wizard-tab-technical',
+    ]);
+    expect(tabs[0]).toHaveTextContent(/1\. Bootstrap prompt/);
+    expect(tabs[1]).toHaveTextContent(/2\. Download installer/);
+    expect(tabs[2]).toHaveTextContent(/3\. Manual advanced configuration/);
     expect(screen.getByTestId('wizard-tab-bootstrap')).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByTestId('wizard-option-bootstrap')).toBeInTheDocument();
 
     rerender(<PairingSetupPane mode="wizard" data={data()} origin="https://board.example" pollIntervalMs={5000} />);
-    await waitFor(() => expect(screen.getByTestId('wizard-tab-download')).toHaveAttribute('aria-selected', 'true'));
+    await waitFor(() => expect(screen.getByTestId('wizard-tab-bootstrap')).toHaveAttribute('aria-selected', 'true'));
+    expect(screen.getByTestId('wizard-option-bootstrap')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('wizard-tab-download'));
+    expect(screen.getByTestId('wizard-tab-download')).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByTestId('wizard-option-download')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('wizard-tab-technical'));
+    expect(screen.getByTestId('wizard-tab-technical')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByTestId('wizard-option-technical')).toBeInTheDocument();
   });
 });

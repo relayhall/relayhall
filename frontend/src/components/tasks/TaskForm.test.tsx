@@ -149,7 +149,7 @@ describe('TaskForm and props-only pickers (BP-FORM §4.1)', () => {
     expect(verifierOptions).not.toContain('x'.repeat(70));
 
     // Selecting Implementer writes Service name (not UUID) into implementerServiceName.
-    chooseConnectorValue(screen.getByLabelText('Assignee Connector'), 'Runner Service');
+    chooseConnectorValue(screen.getByLabelText('Worker Connector'), 'Runner Service');
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({
       implementerServiceName: 'Runner Service',
       executionProfile: expect.objectContaining({ serviceId: 'svc-1', descriptorVersion: 3 }),
@@ -169,7 +169,7 @@ describe('TaskForm and props-only pickers (BP-FORM §4.1)', () => {
     );
     expect(screen.queryByLabelText('Service')).toBeNull();
     expect(screen.getByLabelText('Environment')).toBeInTheDocument();
-    expect(screen.getByLabelText('Assignee model')).toBeInTheDocument();
+    expect(screen.getByLabelText('Worker model')).toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -198,7 +198,7 @@ describe('TaskForm and props-only pickers (BP-FORM §4.1)', () => {
       />,
     );
 
-    chooseConnectorValue(screen.getByLabelText('Assignee Connector'), 'Builder Service');
+    chooseConnectorValue(screen.getByLabelText('Worker Connector'), 'Builder Service');
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({
       implementerServiceName: 'Builder Service',
       executionProfile: {
@@ -331,9 +331,9 @@ describe('TaskForm and props-only pickers (BP-FORM §4.1)', () => {
       />,
     );
 
-    const intendedAssignee = screen.getByLabelText('Intended Assignee');
-    expect(intendedAssignee.textContent).toContain('Anyone who may take it');
-    expect(intendedAssignee.textContent).not.toContain('Auto Agent');
+    const workerPicker = screen.getByLabelText('Worker');
+    expect(workerPicker.textContent).toContain('Anyone who may take it');
+    expect(workerPicker.textContent).not.toContain('Auto Agent');
     expect(screen.getByLabelText('Shepherd').textContent).not.toContain('Auto Agent');
     expect(screen.getByLabelText('Verifier').textContent).not.toContain('Auto Agent');
   });

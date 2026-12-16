@@ -2,8 +2,9 @@
 """Pinned descriptor semantics: copied-source, exact assertion failure sets."""
 import argparse,hashlib,json,os,shutil,subprocess,tempfile
 from pathlib import Path
-parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path,required=True);args=parser.parse_args()
-root=Path(__file__).resolve().parents[1];backend=root/'backend';out=args.output_dir.resolve();out.mkdir(parents=True,exist_ok=False)
+parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path);parser.add_argument('--describe',action='store_true');args=parser.parse_args()
+if not args.describe and not args.output_dir:parser.error('--output-dir is required unless --describe is set')
+root=Path(__file__).resolve().parents[1];backend=root/'backend'
 plan='src/services/BlueprintPlanService.ts';doc='src/utils/blueprintDocument.ts';test='src/__tests__/blueprintDescriptor.test.ts'
 # The Role-profile control reddens a test of the plan suite; every suite run is held to its exact count.
 plan_test='src/__tests__/blueprintPlan.test.ts';counts={test:20,plan_test:12}
@@ -25,6 +26,12 @@ controls=[
  ('plain-service-execution',plan,"resolvedDescriptor && resolvedDescriptor.kind !== 'connector'",'false',['plain Services cannot become execution']),
  ('option-field-name',doc,"if (Object.keys(e.options).some(key => /\\{\\{|\\}\\}/.test(key))) fail(ef + '.options', 'Substitution is not allowed in field names');",'/* mutation: field names unvalidated */',['placeholder field names are refused']),
 ]
+for label,file,before,_after,_selectors,*_rest in controls:
+ assert (backend/file).read_text().count(before)==1,(label,'anchor')
+if args.describe:
+ print(json.dumps([{'control':label,'file':'backend/'+file} for label,file,*_ in controls],indent=2))
+ raise SystemExit(0)
+out=args.output_dir.resolve();out.mkdir(parents=True,exist_ok=False)
 receipt={'sourceSha256':original,'controls':[]}
 with tempfile.TemporaryDirectory(prefix='rh-blueprint-descriptor-') as tmp:
  copied=Path(tmp)/'backend';shutil.copytree(backend,copied,ignore=shutil.ignore_patterns('node_modules','dist','coverage','.env*','*.log'));(copied/'node_modules').symlink_to((backend/'node_modules').resolve(),target_is_directory=True)

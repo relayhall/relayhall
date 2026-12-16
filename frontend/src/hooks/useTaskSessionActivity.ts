@@ -22,6 +22,31 @@ export interface TaskSessionCost { currency: string | null; basis: string; amoun
 export type TaskSessionAgentRole = 'implementer' | 'verifier' | 'shepherd';
 const AGENT_ROLES: readonly string[] = ['implementer', 'verifier', 'shepherd'];
 
+export interface TaskConnectedNativePeer {
+  linkId: string;
+  connectorId: string;
+  sourceProduct: string;
+  sessionRef: string;
+  bindingSource: string;
+  state: TaskSessionState;
+  models: string[];
+  efforts: string[];
+  allTokens: number;
+  allTokensUnknownConvention: number;
+  cost: TaskSessionCost[];
+  sharedTaskCount: number;
+}
+
+export interface TaskConnectedNativeTotals {
+  sessionCount: number;
+  allTokens: number;
+  allTokensUnknownConvention: number;
+  models: string[];
+  efforts: string[];
+  cost: TaskSessionCost[];
+  sharedWithOtherTasks: boolean;
+}
+
 export interface TaskLinkedSession {
   sessionRef: string | null;
   connectorId: string | null;
@@ -44,6 +69,8 @@ export interface TaskLinkedSession {
   allTokens: number | null;
   allTokensUnknownConvention: number | null;
   cost: TaskSessionCost[];
+  /** Verified cross-channel native peers linked to this session (detail view only; separate from totals). */
+  connectedPeers?: TaskConnectedNativePeer[];
   /** performance.now() at which a live (active or idle) session turns stale with no refresh. */
   freshUntil?: number;
 }
@@ -69,6 +96,8 @@ export interface TaskSessionActivity {
   /** At most five recent sessions (the activity read) or one page (the Task read). */
   sessions: TaskLinkedSession[];
   totals: TaskSessionTotals;
+  /** Separate aggregate of verified connected native peers (never folded into `totals` or split per Task). */
+  connectedNativeTotals?: TaskConnectedNativeTotals;
   truncated: boolean;
   /** performance.now() at which every live session of the row turns stale with no refresh. */
   freshUntil?: number;
@@ -105,10 +134,19 @@ export function sessionActivityApplies(task: { status: Task['status'] | string }
   return task.status === 'in-progress' || task.status === 'review' || task.status === 'stuck';
 }
 
-/** Number of linked sessions actively writing to this Task over MCP (`mcp_write`). */
+/** Number of linked sessions actively focused on and writing to this Task over MCP (`mcp_write`). */
 export function activeWorkSessionCount(activity: TaskSessionActivity | undefined | null): number {
   if (!activity) return 0;
-  return activity.sessions.filter(session => session.state === 'active' && session.linkSource === 'mcp_write').length;
+  return activity.sessions.filter(
+    session => session.state === 'active'
+      && session.linkSource === 'mcp_write'
+      && session.isFocusedTask !== false,
+  ).length;
+}
+
+/** True when a globally active linked session has moved focus to another Task. */
+export function isSessionActiveElsewhere(session: Pick<TaskLinkedSession, 'state' | 'isFocusedTask'>): boolean {
+  return session.state === 'active' && session.isFocusedTask === false;
 }
 
 /** True only when at least one active session wrote directly to this Task (`linkSource === 'mcp_write'`). */
@@ -191,6 +229,37 @@ function parseSession(raw: unknown, observedAt: number, requestedAt: number): Ta
     allTokens: row.allTokens,
     allTokensUnknownConvention: row.allTokensUnknownConvention,
     cost: (row.cost as TaskSessionCost[]).map(cost => ({ ...cost })),
+    ...(Array.isArray(row.connectedPeers)
+      ? {
+          connectedPeers: row.connectedPeers.flatMap((rawPeer) => {
+            if (!rawPeer || typeof rawPeer !== 'object') return [];
+            const peer = rawPeer as Record<string, unknown>;
+            if (typeof peer.linkId !== 'string' || typeof peer.connectorId !== 'string'
+              || typeof peer.sourceProduct !== 'string' || typeof peer.sessionRef !== 'string'
+              || typeof peer.bindingSource !== 'string'
+              || typeof peer.state !== 'string' || !SESSION_STATES.includes(peer.state)
+              || !isStrings(peer.models) || !isStrings(peer.efforts)
+              || typeof peer.allTokens !== 'number' || typeof peer.allTokensUnknownConvention !== 'number'
+              || !validCost(peer.cost) || !isCount(peer.sharedTaskCount)) {
+              return [];
+            }
+            return [{
+              linkId: peer.linkId,
+              connectorId: peer.connectorId,
+              sourceProduct: peer.sourceProduct,
+              sessionRef: peer.sessionRef,
+              bindingSource: peer.bindingSource,
+              state: peer.state as TaskSessionState,
+              models: [...peer.models],
+              efforts: [...peer.efforts],
+              allTokens: peer.allTokens,
+              allTokensUnknownConvention: peer.allTokensUnknownConvention,
+              cost: (peer.cost as TaskSessionCost[]).map(c => ({ ...c })),
+              sharedTaskCount: peer.sharedTaskCount,
+            }];
+          }),
+        }
+      : {}),
   };
   if (state === 'active' || state === 'idle') {
     // Skew within the tolerance is age zero: it never adds lifetime.
@@ -227,6 +296,26 @@ export function parseTaskSessionActivity(raw: unknown, observedAt: number, reque
   }
   const sessions = row.sessions.map(session => parseSession(session, observedAt, requestedAt));
   const live = sessions.flatMap(session => (session.freshUntil === undefined ? [] : [session.freshUntil]));
+  const rawConnectedTotals = row.connectedNativeTotals as Record<string, unknown> | undefined;
+  const connectedNativeTotals: TaskConnectedNativeTotals | undefined = rawConnectedTotals
+    && typeof rawConnectedTotals === 'object'
+    && isCount(rawConnectedTotals.sessionCount)
+    && typeof rawConnectedTotals.allTokens === 'number'
+    && typeof rawConnectedTotals.allTokensUnknownConvention === 'number'
+    && isStrings(rawConnectedTotals.models)
+    && isStrings(rawConnectedTotals.efforts)
+    && validCost(rawConnectedTotals.cost)
+    && typeof rawConnectedTotals.sharedWithOtherTasks === 'boolean'
+    ? {
+        sessionCount: rawConnectedTotals.sessionCount,
+        allTokens: rawConnectedTotals.allTokens,
+        allTokensUnknownConvention: rawConnectedTotals.allTokensUnknownConvention,
+        models: [...rawConnectedTotals.models],
+        efforts: [...rawConnectedTotals.efforts],
+        cost: (rawConnectedTotals.cost as TaskSessionCost[]).map(c => ({ ...c })),
+        sharedWithOtherTasks: rawConnectedTotals.sharedWithOtherTasks,
+      }
+    : undefined;
   return {
     taskId: row.taskId.toLowerCase(),
     activeCount: row.activeCount,
@@ -237,6 +326,7 @@ export function parseTaskSessionActivity(raw: unknown, observedAt: number, reque
     needsAttention: row.needsAttention,
     sessions,
     totals: parseTotals(row.totals),
+    ...(connectedNativeTotals ? { connectedNativeTotals } : {}),
     truncated: row.truncated,
     // The newest live session listed bounds every live session of the row:
     // the listed sessions are the most recent ones.

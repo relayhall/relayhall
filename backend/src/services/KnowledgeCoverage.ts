@@ -55,14 +55,18 @@ export type KnowledgeCoverageOutcome =
   | 'refusedBySource'
   | 'refusedByPolicy';
 
-/** Core-authored reasons. A source's own error text is never forwarded (§7.3). */
-export type KnowledgeUnavailableReason = 'transport' | 'rate-limited';
+/** Core-authored reasons. A source's own free-form error text is never forwarded (§7.3). */
+export type KnowledgeUnavailableReason = 'transport' | 'rate-limited' | 'request-refused';
 
 export interface KnowledgeUnavailableEntry {
   id: string;
   reason: KnowledgeUnavailableReason;
   /** Core-parsed from Retry-After into a bounded integer; never echoed raw. */
   retryAfterSeconds?: number;
+  /** Upstream HTTP status when the source refused the search request itself (e.g. 400). */
+  httpStatus?: number;
+  /** Bounded machine refusal token from the source JSON body (never free-form prose). */
+  refusalCode?: string;
 }
 
 export interface KnowledgeSkippedEntry {
@@ -159,13 +163,20 @@ export class KnowledgeCoverageBuilder {
     this.outcomes.set(id, outcome);
   }
 
-  /** `unavailable` carries a reason and an optional bounded Retry-After. */
-  recordUnavailable(id: string, reason: KnowledgeUnavailableReason, retryAfterSeconds?: number): void {
+  /** `unavailable` carries a reason and optional bounded metadata (Retry-After, upstream 400 status/code). */
+  recordUnavailable(
+    id: string,
+    reason: KnowledgeUnavailableReason,
+    retryAfterSeconds?: number,
+    refusalDetail?: { httpStatus?: number; refusalCode?: string },
+  ): void {
     this.record(id, 'unavailable');
     this.unavailable.set(id, {
       id,
       reason,
       ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+      ...(refusalDetail?.httpStatus !== undefined ? { httpStatus: refusalDetail.httpStatus } : {}),
+      ...(refusalDetail?.refusalCode !== undefined ? { refusalCode: refusalDetail.refusalCode } : {}),
     });
   }
 

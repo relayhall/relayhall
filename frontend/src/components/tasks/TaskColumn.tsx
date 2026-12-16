@@ -7,6 +7,8 @@ import { Task, TaskStatus, Principal, SubtaskTransitionHandler } from '../../typ
 import { TaskCard } from './TaskCard';
 import { Button } from '../Button';
 import { IconButton } from '../ui/IconButton';
+import { groupColumnTasks, type TaskGroupBy } from './taskBoardArrangement';
+import type { PhaseFilterOption, PhaseFilterProject } from './phaseFilterScope';
 import './TaskColumn.css';
 
 const EMPTY_STATES: Record<string, { icon: LucideIcon; message: string; hint: string }> = {
@@ -57,8 +59,14 @@ interface TaskColumnProps {
   onRestoreArchived?: (taskId: string) => void;
   /** Principal directory for attribution; empty until the substrate is live. */
   principalsById?: Map<string, Principal>;
+  /** Phase catalog entries for phase and project-phase grouping. */
+  phases?: readonly PhaseFilterOption[] | null;
+  /** Project directory for fallback resolution in project-phase grouping. */
+  phaseProjects?: readonly PhaseFilterProject[] | null;
   /** The viewing principal — being your own Assignee is the unremarkable case. */
   viewerPrincipalId?: string | null;
+  /** Column card grouping mode (`none` | `person` | `phase` | `project-phase`). */
+  groupBy?: TaskGroupBy;
 }
 
 export const TaskColumn: React.FC<TaskColumnProps> = ({
@@ -93,7 +101,10 @@ export const TaskColumn: React.FC<TaskColumnProps> = ({
   onDeepLinkHandled,
   onRestoreArchived,
   principalsById,
+  phases,
+  phaseProjects,
   viewerPrincipalId,
+  groupBy = 'none',
 }) => {
   const [isDragOver, setIsDragOver] = useState(false);
   const remainingCount = Math.max((total || 0) - tasks.length, 0);
@@ -109,7 +120,7 @@ export const TaskColumn: React.FC<TaskColumnProps> = ({
   const VIRTUAL_OVERSCAN = 8;
   const contentRef = useRef<HTMLDivElement>(null);
   const [scrollWindow, setScrollWindow] = useState({ start: 0, end: VIRTUAL_THRESHOLD });
-  const virtualized = tasks.length > VIRTUAL_THRESHOLD && !collapsed;
+  const virtualized = groupBy === 'none' && tasks.length > VIRTUAL_THRESHOLD && !collapsed;
   const handleContentScroll = () => {
     const node = contentRef.current;
     if (!node || !virtualized) return;
@@ -170,6 +181,63 @@ export const TaskColumn: React.FC<TaskColumnProps> = ({
     collapsed ? 'task-column-collapsed' : 'task-column-expanded',
     isDragOver ? 'task-column-drag-over' : ''
   ].filter(Boolean).join(' ');
+
+  const phasesById = useMemo(
+    () => (phases?.length ? new Map(phases.map(phase => [phase.id, phase])) : undefined),
+    [phases],
+  );
+  const projectsById = useMemo(
+    () => (phaseProjects?.length ? new Map(phaseProjects.map(project => [project.id, project])) : undefined),
+    [phaseProjects],
+  );
+  const groupedSections = useMemo(
+    () => groupColumnTasks(groupBy, tasks, { principalsById, phasesById, projectsById }),
+    [groupBy, tasks, principalsById, phasesById, projectsById],
+  );
+
+  const renderTaskWrapper = (task: Task) => (
+    <div
+      key={task.id}
+      data-task-id={task.id}
+      className={`task-card-wrapper ${pulsedTaskIds?.has(task.id) ? 'task-card-wrapper--pulse' : ''} ${highlightedTaskIds?.has(task.id) ? 'task-card-wrapper--highlighted' : ''}`}
+    >
+      <TaskCard
+        task={task}
+        onDragStart={() => onDragStart(task)}
+        onDragEnd={onDragEnd}
+        onUpdate={(updates) => onUpdateTask(task.id, updates)}
+        onSubtaskTransition={onSubtaskTransition}
+        onDelete={() => onDeleteTask(task.id)}
+        disableDrag={isMobile}
+        onMoveTask={onMoveTask}
+        archiveAvailable={archiveAvailable}
+        onArchiveTask={onArchiveTask}
+        openerTabbable={rovingTaskId == null || rovingTaskId === task.id}
+        onOpenerFocus={onOpenerFocus}
+        onTagClick={onTagClick}
+        agentWrite={agentWrites?.get(task.id.toLowerCase())}
+        sessionActivity={sessionActivity?.get(task.id.toLowerCase())}
+        deepLinkTaskId={deepLinkTaskId}
+        onDeepLinkHandled={onDeepLinkHandled}
+        principalsById={principalsById}
+        viewerPrincipalId={viewerPrincipalId}
+      />
+      {status === 'archived' && onRestoreArchived && (
+        <Button
+          variant="secondary"
+          size="compact"
+          className="task-column-restore-action"
+          icon={<ArchiveRestore size={16} />}
+          onClick={(e) => {
+            e.stopPropagation();
+            onRestoreArchived(task.id);
+          }}
+        >
+          Unarchive
+        </Button>
+      )}
+    </div>
+  );
 
   return (
     <div 
@@ -239,51 +307,49 @@ export const TaskColumn: React.FC<TaskColumnProps> = ({
             </div>
           ) : (
             <>
-              {topSpacerPx > 0 && <div className="task-column-virtual-spacer" style={{ height: topSpacerPx }} aria-hidden="true" />}
-              {renderedTasks.map(task => (
-                <div
-                  key={task.id}
-                  data-task-id={task.id}
-                  className={`task-card-wrapper ${pulsedTaskIds?.has(task.id) ? 'task-card-wrapper--pulse' : ''} ${highlightedTaskIds?.has(task.id) ? 'task-card-wrapper--highlighted' : ''}`}
-                >
-                  <TaskCard
-                    task={task}
-                    onDragStart={() => onDragStart(task)}
-                    onDragEnd={onDragEnd}
-                    onUpdate={(updates) => onUpdateTask(task.id, updates)}
-                    onSubtaskTransition={onSubtaskTransition}
-                    onDelete={() => onDeleteTask(task.id)}
-                    disableDrag={isMobile}
-                    onMoveTask={onMoveTask}
-                    archiveAvailable={archiveAvailable}
-                    onArchiveTask={onArchiveTask}
-                    openerTabbable={rovingTaskId == null || rovingTaskId === task.id}
-                    onOpenerFocus={onOpenerFocus}
-                    onTagClick={onTagClick}
-                    agentWrite={agentWrites?.get(task.id.toLowerCase())}
-                    sessionActivity={sessionActivity?.get(task.id.toLowerCase())}
-                    deepLinkTaskId={deepLinkTaskId}
-                    onDeepLinkHandled={onDeepLinkHandled}
-                    principalsById={principalsById}
-                    viewerPrincipalId={viewerPrincipalId}
-                  />
-                  {status === 'archived' && onRestoreArchived && (
-                    <Button
-                      variant="secondary"
-                      size="compact"
-                      className="task-column-restore-action"
-                      icon={<ArchiveRestore size={16} />}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onRestoreArchived(task.id);
-                      }}
-                    >
-                      Unarchive
-                    </Button>
-                  )}
-                </div>
-              ))}
-              {bottomSpacerPx > 0 && <div className="task-column-virtual-spacer" style={{ height: bottomSpacerPx }} aria-hidden="true" />}
+              {groupedSections ? (
+                groupedSections.map(group => (
+                  <section
+                    key={group.key}
+                    className="task-column-person-group"
+                    aria-label={`${group.label}, ${group.tasks.length} tasks`}
+                  >
+                    <header className="task-column-person-group-header">
+                      <span className="task-column-person-group-name">{group.label}</span>
+                      <span className="task-column-person-group-count">{group.tasks.length}</span>
+                    </header>
+                    {group.subgroups ? (
+                      <div className="task-column-phase-subgroups">
+                        {group.subgroups.map(subgroup => (
+                          <section
+                            key={subgroup.key}
+                            className="task-column-phase-subgroup"
+                            aria-label={`${group.label} / ${subgroup.label}, ${subgroup.tasks.length} tasks`}
+                          >
+                            <header className="task-column-phase-subgroup-header">
+                              <span className="task-column-phase-subgroup-name">{subgroup.label}</span>
+                              <span className="task-column-phase-subgroup-count">{subgroup.tasks.length}</span>
+                            </header>
+                            <div className="task-column-person-group-items">
+                              {subgroup.tasks.map(renderTaskWrapper)}
+                            </div>
+                          </section>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="task-column-person-group-items">
+                        {group.tasks.map(renderTaskWrapper)}
+                      </div>
+                    )}
+                  </section>
+                ))
+              ) : (
+                <>
+                  {topSpacerPx > 0 && <div className="task-column-virtual-spacer" style={{ height: topSpacerPx }} aria-hidden="true" />}
+                  {renderedTasks.map(renderTaskWrapper)}
+                  {bottomSpacerPx > 0 && <div className="task-column-virtual-spacer" style={{ height: bottomSpacerPx }} aria-hidden="true" />}
+                </>
+              )}
               <div ref={sentinelRef} className="task-column-scroll-sentinel" aria-hidden="true" />
               {hasMore && onLoadMore && (
                 <Button

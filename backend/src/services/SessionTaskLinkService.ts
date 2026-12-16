@@ -59,7 +59,7 @@ export const TASK_SESSION_ACTIVITY_RECENT = 5;
 export const TASK_SESSIONS_MAX = 500;
 export const TASK_SESSIONS_DEFAULT_LIMIT = 50;
 export const TASK_SESSIONS_MAX_LIMIT = 200;
-/** Window within which a session touching multiple Tasks keeps parallel focus on non-correlation links. */
+/** Window within which a session touching multiple Tasks keeps parallel focus. */
 export const TASK_SESSION_FOCUS_WINDOW_MS = 3_000;
 
 interface Queryable {
@@ -122,6 +122,39 @@ export interface TaskSessionBy {
 export type TaskSessionAgentRole = 'implementer' | 'verifier' | 'shepherd';
 const TASK_SESSION_AGENT_ROLES: readonly string[] = ['implementer', 'verifier', 'shepherd'];
 
+export interface SessionTaskLinkDetail {
+  taskId: string;
+  linkSource: SessionTaskLinkSource;
+  firstLinkedAt: string;
+  lastLinkedAt: string;
+  lastWriteAt: string | null;
+}
+
+export interface TaskConnectedNativeTotals {
+  sessionCount: number;
+  allTokens: number;
+  allTokensUnknownConvention: number;
+  models: string[];
+  efforts: TelemetryReasoningEffort[];
+  cost: TelemetryCostRow[];
+  sharedWithOtherTasks: boolean;
+}
+
+export interface TaskConnectedPeerBrief {
+  linkId: string;
+  connectorId: string;
+  sourceProduct: string;
+  sessionRef: string;
+  bindingSource: string;
+  state: TaskSessionState;
+  models: string[];
+  efforts: TelemetryReasoningEffort[];
+  allTokens: number;
+  allTokensUnknownConvention: number;
+  cost: TelemetryCostRow[];
+  sharedTaskCount: number;
+}
+
 export interface TaskLinkedSession {
   sessionRef: string | null;
   connectorId: string | null;
@@ -146,6 +179,7 @@ export interface TaskLinkedSession {
   allTokens: number | null;
   allTokensUnknownConvention: number | null;
   cost: TelemetryCostRow[];
+  connectedPeers?: TaskConnectedPeerBrief[];
 }
 
 export interface TaskSessionTotals {
@@ -170,6 +204,7 @@ export interface TaskSessionActivity {
   needsAttention: boolean;
   sessions: TaskLinkedSession[];
   totals: TaskSessionTotals;
+  connectedNativeTotals?: TaskConnectedNativeTotals;
   /** True when more linked sessions exist than this read considered. */
   truncated: boolean;
 }
@@ -275,7 +310,7 @@ export function addDecimalStrings(a: string, b: string): string {
   return `${negative ? '-' : ''}${whole}${fraction ? `.${fraction}` : ''}`;
 }
 
-function mergeCost(into: TelemetryCostRow[], rows: readonly TelemetryCostRow[]): void {
+export function mergeCost(into: TelemetryCostRow[], rows: readonly TelemetryCostRow[]): void {
   for (const row of rows) {
     const found = into.find((c) => c.currency === row.currency && c.basis === row.basis);
     if (found) {
@@ -301,10 +336,13 @@ export function composeTaskSessions(input: {
   now: Date;
   recent?: number;
   truncated?: boolean;
+  connectedPeers?: ReadonlyMap<string, TaskConnectedPeerBrief[]>;
+  connectedSummaries?: ReadonlyMap<string, { summary: TelemetryLinkedSessionSummary; sharedTaskCount: number }>;
 }): TaskSessionActivity {
   const nowMs = input.now.getTime();
   const sessions: TaskLinkedSession[] = input.links.map((link) => {
-    const summary = input.summaries.get(telemetrySessionKeyString(link));
+    const keyStr = telemetrySessionKeyString(link);
+    const summary = input.summaries.get(keyStr);
     const lastSeenAt = summary
       ? new Date(Math.max(new Date(summary.lastSeenAt).getTime(), new Date(link.lastEventAt).getTime())).toISOString()
       : link.lastEventAt;
@@ -322,8 +360,8 @@ export function composeTaskSessions(input: {
     const globalEventMs = link.globalLastEventAt ? new Date(link.globalLastEventAt).getTime() : taskEventMs;
     const isFocusedTask = link.isFocusedTask !== undefined
       ? link.isFocusedTask
-      : link.linkSource === 'envelope_correlation'
-        || (globalEventMs - taskEventMs) <= TASK_SESSION_FOCUS_WINDOW_MS;
+      : (globalEventMs - taskEventMs) <= TASK_SESSION_FOCUS_WINDOW_MS;
+    const peers = input.detail ? (input.connectedPeers?.get(keyStr) ?? []) : [];
     return {
       sessionRef: input.detail ? link.sessionRef : null,
       connectorId: input.detail ? link.connectorId : null,
@@ -343,6 +381,7 @@ export function composeTaskSessions(input: {
       allTokens: input.detail ? (summary?.allTokens ?? 0) : null,
       allTokensUnknownConvention: input.detail ? (summary?.allTokensUnknownConvention ?? 0) : null,
       cost: input.detail ? (summary?.cost ?? []).map((c) => ({ ...c })) : [],
+      ...(peers.length > 0 ? { connectedPeers: peers } : {}),
     };
   });
 
@@ -373,6 +412,43 @@ export function composeTaskSessions(input: {
     mergeCost(cost, summary.cost);
   }
 
+  let connectedNativeTotals: TaskConnectedNativeTotals | undefined;
+  if (input.detail && input.connectedSummaries && input.connectedPeers) {
+    const peerKeys = new Set<string>();
+    for (const link of input.links) {
+      for (const peer of input.connectedPeers.get(telemetrySessionKeyString(link)) ?? []) {
+        peerKeys.add(telemetrySessionKeyString(peer));
+      }
+    }
+    if (peerKeys.size > 0) {
+      const pModels = new Set<string>();
+      const pEfforts = new Set<string>();
+      const pCost: TelemetryCostRow[] = [];
+      let pAllTokens = 0;
+      let pUnknown = 0;
+      let sharedWithOtherTasks = false;
+      for (const peerKey of peerKeys) {
+        const entry = input.connectedSummaries.get(peerKey);
+        if (!entry) continue;
+        entry.summary.models.forEach((m) => pModels.add(m));
+        entry.summary.efforts.forEach((e) => pEfforts.add(e));
+        pAllTokens += entry.summary.allTokens;
+        pUnknown += entry.summary.allTokensUnknownConvention;
+        mergeCost(pCost, entry.summary.cost);
+        if (entry.sharedTaskCount > 1) sharedWithOtherTasks = true;
+      }
+      connectedNativeTotals = {
+        sessionCount: peerKeys.size,
+        allTokens: pAllTokens,
+        allTokensUnknownConvention: pUnknown,
+        models: [...pModels].sort(),
+        efforts: TELEMETRY_REASONING_EFFORTS.filter((e) => pEfforts.has(e)),
+        cost: pCost,
+        sharedWithOtherTasks,
+      };
+    }
+  }
+
   const recent = input.recent ?? sessions.length;
   return {
     taskId: input.taskId,
@@ -392,6 +468,7 @@ export function composeTaskSessions(input: {
       efforts: input.detail ? TELEMETRY_REASONING_EFFORTS.filter((e) => efforts.has(e)) : [],
       cost: input.detail ? cost : [],
     },
+    ...(connectedNativeTotals ? { connectedNativeTotals } : {}),
     truncated: input.truncated === true,
   };
 }
@@ -509,7 +586,21 @@ export class SessionTaskLinkService {
     viewerScope: TelemetryReadScope,
     keys: readonly TelemetrySessionKey[],
   ): Promise<Map<string, string[]>> {
+    const details = await this.linkDetailsForSessions(viewerScope, keys);
     const out = new Map<string, string[]>();
+    for (const [k, list] of details) out.set(k, list.map((d) => d.taskId));
+    return out;
+  }
+
+  /**
+   * Authoritative Task links + provenance (`mcp_read` | `mcp_write` | `envelope_correlation`)
+   * per session key under `viewerScope`. Callers filter Task ids through live task read checks.
+   */
+  async linkDetailsForSessions(
+    viewerScope: TelemetryReadScope,
+    keys: readonly TelemetrySessionKey[],
+  ): Promise<Map<string, SessionTaskLinkDetail[]>> {
+    const out = new Map<string, SessionTaskLinkDetail[]>();
     if (keys.length === 0) return out;
     const params: unknown[] = [
       keys.map((k) => k.connectorId), keys.map((k) => k.sourceProduct), keys.map((k) => k.sessionRef),
@@ -517,8 +608,52 @@ export class SessionTaskLinkService {
     const narrowing = renderTelemetryScopeSql(viewerScope, 'l.account_id', params.length + 1);
     params.push(...narrowing.params);
     const result = await this.readPool.query(
-      `SELECT l.connector_id, l.source_product, l.session_ref,
-              ARRAY_AGG(DISTINCT l.task_id::text) AS task_ids
+      `SELECT l.connector_id, l.source_product, l.session_ref, l.task_id::text AS task_id,
+              CASE MAX(CASE l.link_source WHEN 'mcp_write' THEN 3 WHEN 'envelope_correlation' THEN 2 ELSE 1 END)
+                WHEN 3 THEN 'mcp_write' WHEN 2 THEN 'envelope_correlation' ELSE 'mcp_read' END AS link_source,
+              MIN(l.first_linked_at) AS first_linked_at,
+              MAX(l.last_linked_at) AS last_linked_at,
+              MAX(l.last_write_at) AS last_write_at
+         FROM session_task_links l
+        WHERE ${narrowing.sql}
+          AND (l.connector_id, l.source_product, l.session_ref) IN (
+                SELECT k.connector_id, k.source_product, k.session_ref
+                  FROM unnest($1::uuid[], $2::text[], $3::text[]) AS k(connector_id, source_product, session_ref))
+        GROUP BY l.connector_id, l.source_product, l.session_ref, l.task_id
+        ORDER BY l.task_id::text ASC`,
+      params,
+    );
+    for (const row of result.rows) {
+      const key = telemetrySessionKeyString({
+        connectorId: String(row.connector_id), sourceProduct: String(row.source_product), sessionRef: String(row.session_ref),
+      });
+      const list = out.get(key) ?? [];
+      list.push({
+        taskId: String(row.task_id),
+        linkSource: linkSourceOf(row.link_source),
+        firstLinkedAt: iso(row.first_linked_at),
+        lastLinkedAt: iso(row.last_linked_at),
+        lastWriteAt: isoOrNull(row.last_write_at),
+      });
+      out.set(key, list);
+    }
+    return out;
+  }
+
+  /** Distinct Task count per session triple under `viewerScope` (for multi-task non-duplication warnings). */
+  async sessionTaskCounts(
+    viewerScope: TelemetryReadScope,
+    keys: readonly TelemetrySessionKey[],
+  ): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
+    if (keys.length === 0) return out;
+    const params: unknown[] = [
+      keys.map((k) => k.connectorId), keys.map((k) => k.sourceProduct), keys.map((k) => k.sessionRef),
+    ];
+    const narrowing = renderTelemetryScopeSql(viewerScope, 'l.account_id', params.length + 1);
+    params.push(...narrowing.params);
+    const result = await this.readPool.query(
+      `SELECT l.connector_id, l.source_product, l.session_ref, COUNT(DISTINCT l.task_id)::int AS task_count
          FROM session_task_links l
         WHERE ${narrowing.sql}
           AND (l.connector_id, l.source_product, l.session_ref) IN (
@@ -531,7 +666,7 @@ export class SessionTaskLinkService {
       const key = telemetrySessionKeyString({
         connectorId: String(row.connector_id), sourceProduct: String(row.source_product), sessionRef: String(row.session_ref),
       });
-      out.set(key, Array.isArray(row.task_ids) ? (row.task_ids as unknown[]).map(String).sort() : []);
+      out.set(key, Number(row.task_count) || 0);
     }
     return out;
   }

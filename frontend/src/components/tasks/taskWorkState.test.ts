@@ -40,7 +40,7 @@ describe('taskWorkState: one case per row of the design table', () => {
   test('2 Working: In Progress with the Assignee heartbeat, or an implementer session writing', () => {
     const byBeat = taskWorkState(task('in-progress', { assigneePrincipalId: ASSIGNEE }), beat('active'), null, activeWrite('Example worker'), ctx);
     expect(byBeat).toMatchObject({ kind: 'working', label: 'Working', tone: 'active', editedLine: null, showAgentWriteLine: true });
-    expect(byBeat.lines).toEqual(['Assignee Example worker · heartbeat 1 min ago']);
+    expect(byBeat.lines).toEqual(['Worker Example worker · heartbeat 1 min ago']);
     const bySession = taskWorkState(task('in-progress', { assigneePrincipalId: ASSIGNEE }), null, sessions([session({ agentRole: 'implementer' })]), null, ctx);
     expect(bySession).toMatchObject({ kind: 'working', showSessionLine: true });
     // the Assignee's own Connector session with no role
@@ -53,12 +53,12 @@ describe('taskWorkState: one case per row of the design table', () => {
   });
   test('4 Stalled: lease expired, a stale heartbeat, or a session needing attention', () => {
     expect(taskWorkState(task('in-progress', { assigneePrincipalId: ASSIGNEE, possiblyStalledAt: new Date(NOW).toISOString(), possiblyStalledReason: 'lease_expired' }), null, null, null, ctx))
-      .toMatchObject({ kind: 'stalled', label: 'Stalled', tone: 'attention', lines: ['Lease expired', 'Assignee Example worker'] });
+      .toMatchObject({ kind: 'stalled', label: 'Stalled', tone: 'attention', lines: ['Lease expired', 'Worker Example worker'] });
     expect(taskWorkState(task('in-progress', { assigneePrincipalId: ASSIGNEE }), beat('stale', 15), null, null, ctx).lines[0]).toBe('No heartbeat for 15 min');
     expect(taskWorkState(task('in-progress', { assigneePrincipalId: ASSIGNEE }), null, sessions([], true), null, ctx).kind).toBe('stalled');
   });
   test('5 Unassigned: In Progress with no Assignee', () => {
-    expect(taskWorkState(task('in-progress'), null, null, null, ctx)).toMatchObject({ kind: 'unassigned', label: 'Unassigned', tone: 'attention', lines: ['In Progress with no Assignee'] });
+    expect(taskWorkState(task('in-progress'), null, null, null, ctx)).toMatchObject({ kind: 'unassigned', label: 'Unassigned', tone: 'attention', lines: ['In Progress with no Worker'] });
   });
   test('6 Idle: claimed, quiet', () => {
     expect(taskWorkState(task('in-progress', { assigneePrincipalId: ASSIGNEE }), beat('idle', 20), null, null, ctx))
@@ -140,4 +140,122 @@ describe('taskWorkState: every status x Assignee x write (C1)', () => {
       }
     }
   }
+});
+
+describe('taskWorkState: telemetry coherence (89ce8441)', () => {
+  test('(a) in-progress + possiblyStalledAt (activity_stale) + active envelope_correlation => Working with Telemetry active and No direct Task write recently', () => {
+    const older = session({
+      sessionRef: 's-older',
+      linkSource: 'envelope_correlation',
+      by: { kind: 'connector', label: 'Older worker' },
+      lastSeenAt: new Date(NOW - 5 * 60_000).toISOString(),
+    });
+    const newer = session({
+      sessionRef: 's-newer',
+      linkSource: 'envelope_correlation',
+      by: { kind: 'connector', label: 'Codex Runner' },
+      lastSeenAt: new Date(NOW - 2 * 60_000).toISOString(),
+    });
+    const state = taskWorkState(
+      task('in-progress', {
+        assigneePrincipalId: ASSIGNEE,
+        possiblyStalledAt: new Date(NOW - 20 * 60_000).toISOString(),
+        possiblyStalledReason: 'activity_stale',
+      }),
+      null,
+      sessions([older, newer]),
+      null,
+      ctx,
+    );
+    expect(state).toMatchObject({
+      kind: 'working',
+      label: 'Working',
+      tone: 'active',
+      lines: ['Telemetry active · Codex Runner · 2 min ago', 'No direct Task write recently'],
+    });
+  });
+
+  test('(b) lease_expired + active envelope_correlation => Stalled showing both Lease expired and Telemetry active', () => {
+    const reported = session({
+      linkSource: 'envelope_correlation',
+      by: { kind: 'hidden', label: null },
+      lastSeenAt: new Date(NOW - 90_000).toISOString(),
+    });
+    const state = taskWorkState(
+      task('in-progress', {
+        assigneePrincipalId: ASSIGNEE,
+        possiblyStalledAt: new Date(NOW - 10 * 60_000).toISOString(),
+        possiblyStalledReason: 'lease_expired',
+      }),
+      null,
+      sessions([reported]),
+      null,
+      ctx,
+    );
+    expect(state).toMatchObject({
+      kind: 'stalled',
+      label: 'Stalled',
+      tone: 'attention',
+      lines: ['Lease expired', 'Telemetry active · an agent · 1 min ago', 'Worker Example worker'],
+    });
+  });
+
+  test('(c) activity_stale + active mcp_read only => Stalled with read-only note (never green)', () => {
+    const readOnly = session({
+      linkSource: 'mcp_read',
+      by: { kind: 'connector', label: 'Reader IDE' },
+      lastSeenAt: new Date(NOW - 30_000).toISOString(),
+    });
+    const state = taskWorkState(
+      task('in-progress', {
+        assigneePrincipalId: ASSIGNEE,
+        possiblyStalledAt: new Date(NOW - 20 * 60_000).toISOString(),
+        possiblyStalledReason: 'activity_stale',
+      }),
+      null,
+      sessions([readOnly]),
+      null,
+      ctx,
+    );
+    expect(state).toMatchObject({
+      kind: 'stalled',
+      label: 'Stalled',
+      tone: 'attention',
+      lines: ['No recent Task writes (read-only session linked)', 'Worker Example worker'],
+    });
+  });
+
+  test('(d) isFocusedTask: false stays Stalled even with envelope_correlation', () => {
+    const unfocused = session({
+      linkSource: 'envelope_correlation',
+      isFocusedTask: false,
+      lastSeenAt: new Date(NOW - 30_000).toISOString(),
+    });
+    const state = taskWorkState(
+      task('in-progress', {
+        assigneePrincipalId: ASSIGNEE,
+        possiblyStalledAt: new Date(NOW - 20 * 60_000).toISOString(),
+        possiblyStalledReason: 'activity_stale',
+      }),
+      null,
+      sessions([unfocused]),
+      null,
+      ctx,
+    );
+    expect(state).toMatchObject({
+      kind: 'stalled',
+      label: 'Stalled',
+      tone: 'attention',
+      lines: ['No recent activity', 'Worker Example worker'],
+    });
+  });
+
+  test('(e) todo, review, and stuck never turn active/Working from envelope_correlation (E1418 C1)', () => {
+    const reported = session({ linkSource: 'envelope_correlation' });
+    for (const status of ['todo', 'review', 'stuck'] as const) {
+      const state = taskWorkState(task(status, { assigneePrincipalId: ASSIGNEE }), null, sessions([reported]), null, ctx);
+      expect(state.tone).not.toBe('active');
+      expect(state.kind).not.toBe('working');
+    }
+  });
 });

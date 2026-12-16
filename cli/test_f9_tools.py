@@ -704,3 +704,27 @@ def test_cli_149_tools_area_restriction_parity_startup_whoami_and_empty_audience
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_service_client_status_lists_all_missing_prerequisites(monkeypatch, capsys):
+    envelope = {
+        'success': True,
+        'configured': False,
+        'reason': 'no signing key is set',
+        'message': (
+            'No signing key is set (RELAYHALL_CONNECTOR_SIGNING_KEY). No clients can be served. '
+            'The publisher verification key is missing or invalid. '
+            'Missing or incomplete client bundles for windows-x64.'
+        ),
+        'missingBundlePlatforms': ['windows-x64'],
+        'platforms': [],
+    }
+    monkeypatch.setattr(cli, 'resource_api', lambda method, path: (200, json.dumps(envelope)))
+    monkeypatch.setattr(sys, 'argv', ['relayhall', 'service', 'client-status'])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert 'no signing key is set' in out.lower()
+    assert 'publisher verification key' in out.lower()
+    assert 'windows-x64' in out

@@ -667,7 +667,7 @@ function RegisterNoticeDetail({ approval, mayDecide, busy, onDecide }: {
 }
 
 function executionRoleLabel(role: unknown): string {
-  if (role === 'implementer') return 'Assignee';
+  if (role === 'implementer') return 'Worker';
   if (role === 'shepherd') return 'Shepherd';
   if (role === 'verifier') return 'Verifier';
   return typeof role === 'string' && role ? role : 'Role';

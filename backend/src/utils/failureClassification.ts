@@ -88,6 +88,8 @@ export const ERROR_CLASS_NAMES = [
   // Runner identity S2 (94da35d1 / 7ad3f3f0): services/InvokerAssertionSigner.ts.
   'InvokerAssertionError',
   'DeviceNameError',
+  // Task de79d9cd: model pricing & usage cost service errors.
+  'ModelPricingError',
   // Platform and driver.
   'Error',
   'TypeError',
@@ -143,6 +145,8 @@ export const ERROR_CLASS_NAMES = [
   // Its status, code and message are developer-authored in FirstRunService by
   // construction; it never carries a driver's text.
   'FirstRunError',
+  'BoardPublicationError',
+  'BoardPublicationSignerError',
   'SessionAuthenticationUnavailableError',
   'StepUpError',
   // CLI step-up (E560, slice CS-2): the hand-off store's refusals, the act
@@ -384,6 +388,10 @@ export const ERROR_CLASS_NAMES = [
   'AgentUnitInputApprovalRequiredError',
   // E1514 (card 423a35d2): Skill attached-file validation refusals (literal messages only).
   'SkillFileError',
+  // Task e40a192e: verified connector device-binding lifecycle refusals (literal codes/messages only).
+  'ConnectorDeviceBindingError',
+  // Task 1f50a257: human-only connector health notice dismissal refusals (literal codes/messages only).
+  'ConnectorHealthNoticeError',
   // Answers that are not class names.
   'UNKNOWN',
   'NonError',

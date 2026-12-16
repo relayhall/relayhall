@@ -68,9 +68,11 @@ def proxy_round_trip(command, args):
         "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake-harness", "version": "1"}}})
     initialized = read(1)
     send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+    send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    read(2)
+    send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
           "params": {"name": "relayhall_principal_whoami", "arguments": {}}})
-    answer = read(2)
+    answer = read(3)
     process.stdin.close()
     process.wait(timeout=30)
     stderr = process.stderr.read().decode("utf-8", errors="replace")
