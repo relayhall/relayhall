@@ -488,3 +488,123 @@ describe('Combined vs By source results view (E1163)', () => {
     expect(queryBodies.at(-1)?.q).toBe('original failed query');
   });
 });
+
+
+describe('single-word RelayHall Board search', () => {
+  const boardSource = { ...SOURCES[1], name: 'RelayHall Board', slug: 'board', inProcess: true };
+  const noHits = { sourceId: FILES, sourceSlug: 'board', results: [] };
+  const incomplete = { coverage: coverage({ consulted: [NOTES, FILES], answered: [FILES], timedOut: [NOTES] }),
+    groups: [noHits], auditRef: 'audit' };
+  const boardHit = { coverage: coverage({ consulted: [FILES], answered: [FILES] }),
+    groups: [{ ...noHits, results: HITS }], auditRef: 'board-audit' };
+  const searchRequests = () => calls('/knowledge-queries').map(([, init]) => JSON.parse(init!.body as string));
+
+  test('allows an explicit word choice, preserves the submitted filters, and restores the original view without searching', async () => {
+    serve({ sources: { body: { sources: [SOURCES[0], boardSource] } }, query: { body: incomplete } });
+    render(<KnowledgePage />);
+    await ready();
+    fireEvent.click(screen.getByRole('button', { name: 'Include archive' }));
+    await searchFor('Which release gate applies?');
+    const select = screen.getByRole('combobox', { name: 'Word from your search' });
+    const start = screen.getByRole('button', { name: 'Search RelayHall Board only' });
+    expect(start).toBeDisabled();
+    expect(within(select).queryByRole('option', { name: 'Which' })).toBeNull();
+    expect(searchRequests()).toHaveLength(1);
+    fireEvent.change(select, { target: { value: 'release' } });
+    expect(start).toBeEnabled();
+    fireEvent.change(screen.getByLabelText('Search knowledge'), { target: { value: 'unsent draft' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Include archive' }));
+    serve({ query: { body: boardHit } });
+    fireEvent.click(start);
+    const heading = await screen.findByRole('heading', { name: 'RelayHall Board only' });
+    expect(heading).toHaveFocus();
+    expect(await screen.findByRole('button', { name: 'Release gate decision' })).toBeVisible();
+    expect(searchRequests()).toEqual([
+      expect.objectContaining({ q: 'Which release gate applies?', includeArchive: true }),
+      { ...searchRequests()[0], q: 'release', sources: [FILES] },
+    ]);
+    const restore = screen.getByRole('button', { name: 'Return to original search' });
+    fireEvent.click(restore);
+    expect(screen.queryByRole('button', { name: 'Release gate decision' })).toBeNull();
+    expect(screen.getByLabelText('Search knowledge')).toHaveValue('Which release gate applies?');
+    expect(screen.getByRole('button', { name: 'Include archive' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('combobox', { name: 'Word from your search' })).toHaveFocus();
+    expect(screen.getByRole('button', { name: 'Retry search' })).toBeVisible();
+    expect(searchRequests()).toHaveLength(2);
+  });
+
+  test.each([
+    ['unlisted board', [SOURCES[0]], incomplete],
+    ['different source with a Board-like label', [SOURCES[0], { ...boardSource, inProcess: false }], incomplete],
+    ['board skipped', [SOURCES[0], boardSource], { ...incomplete, coverage: coverage({ consulted: [NOTES], answered: [], timedOut: [NOTES] }), groups: [] }],
+    ['complete miss', [SOURCES[0], boardSource], { ...incomplete, coverage: coverage({ consulted: [FILES], answered: [FILES] }) }],
+  ])('does not offer recovery for %s', async (_name, sources, result) => {
+    serve({ sources: { body: { sources } }, query: { body: result } });
+    render(<KnowledgePage />);
+    await ready();
+    await searchFor('release procedure');
+    expect(screen.queryByRole('button', { name: 'Search RelayHall Board only' })).toBeNull();
+    expect(searchRequests()).toHaveLength(1);
+  });
+
+  test('a Board request failure offers a manual Board-only retry', async () => {
+    serve({ sources: { body: { sources: [SOURCES[0], boardSource] } }, query: { body: incomplete } });
+    render(<KnowledgePage />);
+    await ready();
+    await searchFor('release procedure');
+    fireEvent.change(screen.getByRole('combobox', { name: 'Word from your search' }), { target: { value: 'release' } });
+    serve({ query: { status: 503, body: {} } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search RelayHall Board only' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('The Board search could not finish.');
+    expect(searchRequests()).toHaveLength(2);
+    serve({ query: { body: boardHit } });
+    fireEvent.click(screen.getByRole('button', { name: 'Retry Board search' }));
+    expect(await screen.findByRole('button', { name: 'Release gate decision' })).toBeVisible();
+    expect(searchRequests().slice(1)).toEqual([searchRequests()[1], searchRequests()[1]]);
+    expect(searchRequests()[1]).toMatchObject({ q: 'release', sources: [FILES] });
+  });
+
+  test('a Board-only response cannot show another source and no scoped results survive leaving Search', async () => {
+    serve({ sources: { body: { sources: [SOURCES[0], boardSource] } }, query: { body: incomplete } });
+    render(<KnowledgePage />);
+    await ready();
+    await searchFor('release procedure');
+    fireEvent.change(screen.getByRole('combobox', { name: 'Word from your search' }), { target: { value: 'release' } });
+    serve({ query: { body: { ...boardHit, groups: [{ sourceId: NOTES, sourceSlug: 'notes', results: HITS }] } } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search RelayHall Board only' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('The Board search could not finish.');
+    expect(screen.queryByRole('button', { name: 'Release gate decision' })).toBeNull();
+    serve({ query: { body: boardHit } });
+    fireEvent.click(screen.getByRole('button', { name: 'Retry Board search' }));
+    expect(await screen.findByRole('button', { name: 'Release gate decision' })).toBeVisible();
+    fireEvent.click(screen.getByRole('tab', { name: 'Sources' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Search' }));
+    expect(screen.queryByText('Release gate decision')).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'RelayHall Board only' })).toBeNull();
+    expect(searchRequests()).toHaveLength(3);
+  });
+
+  test('ignores a late Board response after a new normal search', async () => {
+    serve({ sources: { body: { sources: [SOURCES[0], boardSource] } }, query: { body: incomplete } });
+    render(<KnowledgePage />);
+    await ready();
+    await searchFor('release procedure');
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    let respondToBoard!: (response: Response) => void;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      if (String(input).includes('/knowledge-queries') && JSON.parse(init!.body as string).q === 'release') {
+        return new Promise(resolve => { respondToBoard = resolve; });
+      }
+      return base(input, init);
+    });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Word from your search' }), { target: { value: 'release' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search RelayHall Board only' }));
+    await screen.findByRole('heading', { name: 'RelayHall Board only' });
+    await searchFor('new ordinary search');
+    const [, boardInit] = calls('/knowledge-queries')[1];
+    expect(boardInit?.signal?.aborted).toBe(true);
+    respondToBoard(respond({ body: boardHit }, null));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Release gate decision' })).toBeNull());
+    expect(screen.queryByRole('heading', { name: 'RelayHall Board only' })).toBeNull();
+  });
+});

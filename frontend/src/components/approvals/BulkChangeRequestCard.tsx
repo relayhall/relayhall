@@ -13,7 +13,7 @@ function formatFlagLabel(code: string): string {
       return 'Verifier is in task guard chain G(Task)';
     case 'CLAIMANT_VERIFIER_CONFLICT':
     case 'assigneeAsVerifierCount':
-      return 'Verifier equals task claimant / assignee';
+      return 'Verifier equals task claimant / worker';
     case 'VERIFICATION_NONE_TASK_STARTED':
       return 'Verification-none disabled on already-started tasks';
     case 'removesReviewCount':

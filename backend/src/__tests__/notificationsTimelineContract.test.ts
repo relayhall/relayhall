@@ -41,7 +41,23 @@ describe('(1) the /notifications route family', () => {
       .filter((layer: any) => layer.route)
       .map((layer: any) => `${Object.keys(layer.route.methods).join(',').toUpperCase()} ${layer.route.path}`)
       .sort();
-    expect(routes).toEqual(['GET /actions', 'GET /actions/owner', 'GET /timeline', 'POST /actions/seen', 'POST /timeline/seen']);
+    expect(routes).toEqual([
+      'GET /actions',
+      'GET /actions/owner',
+      'GET /actions/reconcile',
+      'GET /actions/reconcile/projects/:projectId/audit',
+      'GET /actions/reconcile/projects/:projectId/policy',
+      'GET /actions/reconcile/projects/:projectId/preview',
+      'GET /actions/reconcile/snapshots',
+      'GET /actions/verify-buckets',
+      'GET /timeline',
+      'POST /actions/reconcile/projects/:projectId/rollback',
+      'POST /actions/reconcile/projects/:projectId/verify',
+      'POST /actions/reconcile/snapshots',
+      'POST /actions/seen',
+      'POST /timeline/seen',
+      'PUT /actions/reconcile/projects/:projectId/policy',
+    ]);
   });
 
   it('rides tasks:read for those five, and root for anything else under the mount', () => {
@@ -55,6 +71,15 @@ describe('(1) the /notifications route family', () => {
     expect(requiredScopeFor('GET', '/notifications/timeline')).toBe('tasks:read');
     expect(requiredScopeFor('POST', '/notifications/timeline/seen')).toBe('tasks:read');
     expect(requiredScopeFor('POST', '/notifications/actions/seen')).toBe('tasks:read');
+    expect(requiredScopeFor('GET', '/notifications/actions/reconcile')).toBe('tasks:read');
+    expect(requiredScopeFor('GET', '/notifications/actions/reconcile/snapshots')).toBe('tasks:read');
+    expect(requiredScopeFor('POST', '/notifications/actions/reconcile/snapshots')).toBe('projects:write');
+    expect(requiredScopeFor('GET', '/notifications/actions/reconcile/projects/p/preview')).toBe('tasks:read');
+    expect(requiredScopeFor('GET', '/notifications/actions/reconcile/projects/p/policy')).toBe('tasks:read');
+    expect(requiredScopeFor('PUT', '/notifications/actions/reconcile/projects/p/policy')).toBe('projects:write');
+    expect(requiredScopeFor('POST', '/notifications/actions/reconcile/projects/p/rollback')).toBe('projects:write');
+    expect(requiredScopeFor('POST', '/notifications/actions/reconcile/projects/p/verify')).toBe('projects:write');
+    expect(requiredScopeFor('GET', '/notifications/actions/reconcile/projects/p/audit')).toBe('tasks:read');
     expect(requiredScopeFor('GET', '/notifications/actions/seen')).toBe('root');
     expect(requiredScopeFor('DELETE', '/notifications/actions/seen')).toBe('root');
     expect(requiredScopeFor('POST', '/notifications/actions/seen/extra')).toBe('root');

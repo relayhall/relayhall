@@ -263,6 +263,8 @@ export interface DescriptorKnowledgeNotes {
   backlinks?: true;
   /** Backlinks and graph design v1 section 3.4 (slice G3): the edges read among notes the caller already holds. */
   edges?: true;
+  /** Task 72ed3810: source supports server-side connectivity filtering (unlinked/linked) on POST /knowledge/notes/list. */
+  connectivityFilter?: true;
 }
 
 /** DD-5 (§8.2, §12.1): the closed allowlist of document media types a knowledge source may declare. */
@@ -1294,13 +1296,17 @@ export function validateDescriptorWithWarnings(
           fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'notes' must be an object {protocol_version: 1, neighbourhood?: true, links?: true, list?: true, backlinks?: true, edges?: true}", 'descriptor.knowledgeSource.notes');
         }
         const notes = block.notes as Record<string, unknown>;
-        rejectUnknownKeys(notes, ['protocol_version', ...DESCRIPTOR_NOTES_FLAGS], 'descriptor.knowledgeSource.notes');
+        rejectUnknownKeys(notes, ['protocol_version', ...DESCRIPTOR_NOTES_FLAGS, 'connectivityFilter'], 'descriptor.knowledgeSource.notes');
         const declared = DESCRIPTOR_NOTES_FLAGS.filter((flag) => notes[flag] !== undefined);
         if (notes.protocol_version !== 1 || declared.length === 0 || declared.some((flag) => notes[flag] !== true)) {
           fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'notes' must be {protocol_version: 1} with at least one of neighbourhood, links, list, backlinks, edges set to true", 'descriptor.knowledgeSource.notes');
         }
+        if (notes.connectivityFilter !== undefined && (notes.connectivityFilter !== true || notes.list !== true)) {
+          fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'notes.connectivityFilter' must be true and requires 'notes.list'", 'descriptor.knowledgeSource.notes.connectivityFilter');
+        }
         const normalised: DescriptorKnowledgeNotes = { protocol_version: 1 };
         for (const flag of declared) normalised[flag] = true;
+        if (notes.connectivityFilter === true) normalised.connectivityFilter = true;
         descriptor.knowledgeSource.notes = normalised;
       }
       // Note erase design v1.4 section 6: the optional erasure block, refused

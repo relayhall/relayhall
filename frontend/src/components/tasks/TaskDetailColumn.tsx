@@ -45,20 +45,25 @@ export function useCurrentSection(panelRef: RefObject<HTMLElement>, selector: st
     };
     const schedule = () => { if (!frame) frame = window.requestAnimationFrame(measure); };
     measure();
+    const observer = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(schedule)
+      : null;
+    observer?.observe(panel, { childList: true, subtree: true });
     panel.addEventListener('scroll', schedule, { passive: true });
-    window.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('scroll', schedule, { passive: true, capture: true });
     window.addEventListener('resize', schedule);
     return () => {
       if (frame) window.cancelAnimationFrame(frame);
+      observer?.disconnect();
       panel.removeEventListener('scroll', schedule);
-      window.removeEventListener('scroll', schedule);
+      window.removeEventListener('scroll', schedule, { capture: true });
       window.removeEventListener('resize', schedule);
     };
   }, [panelRef, selector, headerRef, remountKey]);
   return current;
 }
 
-export function TaskDetailColumnHeader({ headingId, heading, headingHidden = false, current, expanded, onToggle, headerRef, controlsId, buttonRef }: {
+export function TaskDetailColumnHeader({ headingId, heading, headingHidden = false, current, expanded, onToggle, headerRef, controlsId, buttonRef, headerClassName, buttonClassName }: {
   headingId: string;
   heading: string;
   /** Keep the h2 for structure but show only the current section (the Work column). */
@@ -69,15 +74,19 @@ export function TaskDetailColumnHeader({ headingId, heading, headingHidden = fal
   headerRef: RefObject<HTMLDivElement>;
   controlsId: string;
   buttonRef?: RefObject<HTMLButtonElement>;
+  headerClassName?: string;
+  buttonClassName?: string;
 }) {
-  return <div ref={headerRef} className="task-detail-column-header">
+  const containerClass = headerClassName ? `${headerClassName} task-detail-column-header` : 'task-detail-column-header';
+  const expandClass = buttonClassName ? `${buttonClassName} task-detail-column-expand` : 'task-detail-column-expand';
+  return <div ref={headerRef} className={containerClass}>
     <h2 id={headingId} className={headingHidden ? 'sr-only' : undefined}>{heading}</h2>
     {current && current !== heading
       ? <span className="task-detail-column-current" title={current}>{headingHidden ? current : `· ${current}`}</span>
       : null}
     <IconButton
       ref={buttonRef}
-      className="task-detail-column-expand"
+      className={expandClass}
       variant="ghost"
       ariaLabel={expanded ? `Restore ${heading} width` : `Expand ${heading} to full width`}
       ariaPressed={expanded}

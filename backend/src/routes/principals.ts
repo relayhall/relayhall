@@ -46,6 +46,10 @@ import {
   compileSessionBrief, parseBriefInlineOptions, ReportReferenceLookupError,
 } from '../utils/promptTemplate';
 import { recordBootstrap } from '../services/McpBootstrapService';
+import { MCP_SESSION_SOURCE_PRODUCT, mcpSessionSeed } from '../services/McpSessionTelemetry';
+import { telemetryPrincipalService } from '../services/TelemetryPrincipalService';
+import { sessionChannelLinkService, signBootstrapBindingToken } from '../services/SessionChannelLinkService';
+import { telemetryPepperConfigured, telemetrySessionReference } from '../utils/telemetryPepper';
 import { actorFromRequest } from '../middleware/sharedAuthorization';
 import { authorizationService } from '../services/AuthorizationService';
 import { accessSurfaceService } from '../services/AccessSurfaceService';
@@ -782,6 +786,56 @@ router.post('/me/brief', async (req: AuthRequest, res: Response): Promise<void> 
       },
     );
     const record = await recordBootstrap(req.credentialId);
+    let telemetrySession: {
+      connectorId: string;
+      sourceProduct: string;
+      sessionRef: string;
+      bindingToken: string;
+      bootstrappedAt: string;
+      expiresAt: string;
+    } | undefined;
+    try {
+      if (telemetryPepperConfigured()) {
+        const derived = await telemetryPrincipalService.derive({
+          actingPrincipalId: req.principal.id,
+          delegationLinks: req.delegationLinks,
+        });
+        if (derived.ok) {
+          const organizationId = await sessionChannelLinkService.resolveActiveOrganizationAnchor(
+            derived.binding.accountId,
+            derived.binding.connectorId,
+          );
+          if (organizationId) {
+            const bootstrappedAtDate = new Date(record.bootstrappedAt);
+            const expiresAtDate = new Date(record.expiresAt);
+            const seed = mcpSessionSeed(req.credentialId, { bootstrappedAt: bootstrappedAtDate });
+            const sessionRef = telemetrySessionReference(MCP_SESSION_SOURCE_PRODUCT, { conversation_id: seed });
+            const bindingToken = sessionRef
+              ? signBootstrapBindingToken({
+                  accountId: derived.binding.accountId,
+                  organizationId,
+                  connectorId: derived.binding.connectorId,
+                  mcpSessionRef: sessionRef,
+                  bootstrappedAtMs: bootstrappedAtDate.getTime(),
+                  expiresAtMs: expiresAtDate.getTime(),
+                })
+              : null;
+            if (sessionRef && bindingToken) {
+              telemetrySession = {
+                connectorId: derived.binding.connectorId,
+                sourceProduct: MCP_SESSION_SOURCE_PRODUCT,
+                sessionRef,
+                bindingToken,
+                bootstrappedAt: record.bootstrappedAt,
+                expiresAt: record.expiresAt,
+              };
+            }
+          }
+        }
+      }
+    } catch {
+      telemetrySession = undefined;
+    }
     res.json({
       success: true,
       brief,
@@ -789,6 +843,7 @@ router.post('/me/brief', async (req: AuthRequest, res: Response): Promise<void> 
       credentialId: req.credentialId,
       bootstrappedUntil: record.expiresAt,
       tokenEstimate: Math.ceil(brief.length / 4),
+      ...(telemetrySession ? { telemetrySession } : {}),
     });
   } catch (err) {
     if (err instanceof ReportReferenceLookupError) {
@@ -1237,6 +1292,66 @@ router.patch('/me/connectors/:id/device', async (req: AuthRequest, res: Response
     }
     const errorId = logCaughtFailure('[Principals API] connector device update failed:', err);
     res.status(500).json({ error: 'Internal Server Error', code: 'CONNECTOR_DEVICE_UPDATE_FAILED', message: 'Failed to update Connector device settings', errorId });
+  } finally {
+    client.release();
+  }
+});
+
+/**
+ * PATCH /principals/me/connectors/:id/alerts -- mute or unmute stale-telemetry
+ * alerts (`principals.stale_alert_muted`) on the caller's own active, direct
+ * Connector (card 125fbef7, F6 Alerts Q2).
+ */
+router.patch('/me/connectors/:id/alerts', async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!isStoredLoginSessionKind(req.authMethod) || !req.sessionId || !req.principal
+    || req.principal.kind !== 'human' || req.principal.parentPrincipalId) {
+    refuseHumanAct(req, res, 'CN1', {
+      status: 403,
+      code: 'OWNER_SESSION_REQUIRED',
+      error: 'A current stored login session of the owning human Account is required to update Connector alert settings',
+    });
+    return;
+  }
+  if (!PRINCIPAL_ID_PATTERN.test(req.params.id)) {
+    sendApiError(res, 400, 'INVALID_PRINCIPAL_ID', 'connector id must be a full UUID');
+    return;
+  }
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    sendApiError(res, 422, 'INVALID_ALERT_SETTINGS', 'Request body must be a JSON object');
+    return;
+  }
+  const bodyObj = req.body as Record<string, unknown>;
+  const unknownFields = Object.keys(bodyObj).filter((k) => k !== 'staleAlertMuted');
+  if (unknownFields.length > 0 || !('staleAlertMuted' in bodyObj)) {
+    sendApiError(
+      res,
+      422,
+      'INVALID_ALERT_SETTINGS',
+      unknownFields.length > 0
+        ? `Unknown field(s): ${unknownFields.join(', ')}`
+        : 'staleAlertMuted is required',
+    );
+    return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const updated = await ownConnectorsService.updateAlertSettings(client, {
+      connectorId: req.params.id,
+      accountPrincipalId: req.principal.id,
+      staleAlertMuted: bodyObj.staleAlertMuted,
+      actor: auditActorFromRequest(req),
+    });
+    await client.query('COMMIT');
+    res.json({ success: true, ...updated });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (err instanceof ConnectorObjectCapError) {
+      sendApiError(res, err.status, err.code, err.message, undefined, err.field ? { field: err.field } : undefined);
+      return;
+    }
+    const errorId = logCaughtFailure('[Principals API] connector alert update failed:', err);
+    res.status(500).json({ error: 'Internal Server Error', code: 'CONNECTOR_ALERT_UPDATE_FAILED', message: 'Failed to update Connector alert settings', errorId });
   } finally {
     client.release();
   }

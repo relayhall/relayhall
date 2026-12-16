@@ -321,6 +321,86 @@ export class AccessExplorerService {
   }
 
   /**
+   * Run a verdict's two-pass evaluation inside a single read-only transaction:
+   * pass 1 evaluates the 10 per-action boolean decisions; pass 2 runs only when
+   * at least one action passed and factors any shared `source.gate` (such as
+   * the ~25 KB `delegation-chain` predicate) once per action via `CROSS JOIN
+   * LATERAL` instead of inlining it into every source column.
+   */
+  private async queryVerdictRows(
+    from: string,
+    resourceIdSql: string,
+    objectId: string,
+    columns: string[],
+    params: unknown[],
+    plan: Array<{ action: AuthorizationAction; column: string; sources: Array<{ basis: string; column: string }> }>,
+    decisionFor: (
+      action: AuthorizationAction,
+      paramOffset: number,
+    ) => { sql: string; params: unknown[]; sources?: Array<{ basis: string; sql: string; gate?: string }> },
+    queryable: Queryable,
+  ): Promise<Record<string, unknown>> {
+    const client = queryable === pool ? await pool.connect() : null;
+    const run: Queryable = client ?? queryable;
+    let row: Record<string, unknown>;
+    try {
+      if (client) {
+        await client.query('BEGIN READ ONLY');
+        await client.query(`SET LOCAL jit=off; SET LOCAL statement_timeout='${verdictStatementTimeoutMs()}ms'`);
+      }
+      row = (await run.query(`SELECT ${columns.join(', ')} FROM ${from} WHERE ${resourceIdSql} = $1::uuid`, params)).rows[0] ?? {};
+      const allowed = plan.filter((entry) => row[entry.column] === true);
+      if (allowed.length > 0) {
+        const sourceParams: unknown[] = [objectId];
+        const sourceColumns: string[] = [];
+        const gateColumns: string[] = [];
+        for (const entry of allowed) {
+          const decision = decisionFor(entry.action, sourceParams.length + 1);
+          const sources = decision.sources ?? [];
+          if (sources.length === 0) continue;
+          const gateExprByBasis = new Map<string, string>();
+          for (const source of sources) {
+            if (source.gate && !gateExprByBasis.has(source.gate)) {
+              const gateSql = sources.find((candidate) => candidate.basis === source.gate)?.sql ?? 'FALSE';
+              const gateAlias = `_g_${gateColumns.length}`;
+              gateColumns.push(`(${gateSql}) AS ${gateAlias}`);
+              gateExprByBasis.set(source.gate, `_gates.${gateAlias}`);
+            }
+          }
+          const startCount = sourceColumns.length;
+          const traced = sources.map((source) => {
+            const gateExpr = source.gate ? gateExprByBasis.get(source.gate)! : 'TRUE';
+            const sourceColumn = `source_${sourceColumns.length}`;
+            sourceColumns.push(`bool_or(COALESCE((${source.sql}) AND (${gateExpr}), FALSE)) AS ${sourceColumn}`);
+            return { basis: source.basis, column: sourceColumn };
+          });
+          if (sourceColumns.length > startCount) {
+            sourceParams.push(...decision.params);
+            entry.sources = traced;
+          }
+        }
+        if (sourceColumns.length > 0) {
+          const lateralJoin = gateColumns.length > 0
+            ? ` CROSS JOIN LATERAL (SELECT ${gateColumns.join(', ')}) _gates`
+            : '';
+          const sourceRow = (await run.query(
+            `SELECT ${sourceColumns.join(', ')} FROM ${from}${lateralJoin} WHERE ${resourceIdSql} = $1::uuid`,
+            sourceParams,
+          )).rows[0] ?? {};
+          row = { ...row, ...sourceRow };
+        }
+      }
+      if (client) await client.query('COMMIT');
+    } catch (error) {
+      if (client) await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client?.release();
+    }
+    return row;
+  }
+
+  /**
    * The same evaluator render as `verdict`, over an explicit `{from, resource}`
    * shape: the access map's "why" uses it for the cut-down Project shape that
    * `project-report-read` is decided on (card a82bd9df).
@@ -335,31 +415,18 @@ export class AccessExplorerService {
       params.push(...decision.params);
       const column = `decision_${columns.length}`;
       columns.push(`bool_or(COALESCE((${decision.sql}), FALSE)) AS ${column}`);
-      const sources = decision.sources ?? [];
-      const traced = sources.map((source) => {
-        const gate = source.gate ? sources.find((entry) => entry.basis === source.gate)?.sql ?? 'FALSE' : 'TRUE';
-        const sourceColumn = `source_${columns.length}`;
-        columns.push(`bool_or(COALESCE((${source.sql}) AND (${gate}), FALSE)) AS ${sourceColumn}`);
-        return { basis: source.basis, column: sourceColumn };
-      });
-      plan.push({ action, column, sources: traced });
+      plan.push({ action, column, sources: [] });
     }
-    const client = queryable === pool ? await pool.connect() : null;
-    const run: Queryable = client ?? queryable;
-    let row: any;
-    try {
-      if (client) {
-        await client.query('BEGIN READ ONLY');
-        await client.query(`SET LOCAL jit=off; SET LOCAL statement_timeout='${verdictStatementTimeoutMs()}ms'`);
-      }
-      row = (await run.query(`SELECT ${columns.join(', ')} FROM ${from} WHERE ${resource.id} = $1::uuid`, params)).rows[0] ?? {};
-      if (client) await client.query('COMMIT');
-    } catch (error) {
-      if (client) await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client?.release();
-    }
+    const row = await this.queryVerdictRows(
+      from,
+      resource.id,
+      objectId,
+      columns,
+      params,
+      plan,
+      (action, paramOffset) => authorizationService.sqlCondition(actor, action, resource, paramOffset, { includeSources: true }),
+      queryable,
+    );
     return plan.filter((entry) => row[entry.column] === true).map((entry) => ({
       action: entry.action,
       sources: [...new Set(entry.sources.filter((source) => row[source.column] === true).map((source) => source.basis))],
@@ -390,31 +457,21 @@ export class AccessExplorerService {
       params.push(...decision.params);
       const column = `decision_${columns.length}`;
       columns.push(`bool_or(COALESCE((${decision.sql}), FALSE)) AS ${column}`);
-      const sources = decision.sources ?? [];
-      const traced = sources.map((source) => {
-        const gate = source.gate ? sources.find((entry) => entry.basis === source.gate)?.sql ?? 'FALSE' : 'TRUE';
-        const sourceColumn = `source_${columns.length}`;
-        columns.push(`bool_or(COALESCE((${source.sql}) AND (${gate}), FALSE)) AS ${sourceColumn}`);
-        return { basis: source.basis, column: sourceColumn };
-      });
-      plan.push({ action, column, sources: traced });
+      plan.push({ action, column, sources: [] });
     }
-    const client = queryable === pool ? await pool.connect() : null;
-    const run: Queryable = client ?? queryable;
-    let row: any;
-    try {
-      if (client) {
-        await client.query('BEGIN READ ONLY');
-        await client.query(`SET LOCAL jit=off; SET LOCAL statement_timeout='${verdictStatementTimeoutMs()}ms'`);
-      }
-      row = (await run.query(`SELECT ${columns.join(', ')} FROM ${from} WHERE ${resource.id} = $1::uuid`, params)).rows[0] ?? {};
-      if (client) await client.query('COMMIT');
-    } catch (error) {
-      if (client) await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client?.release();
-    }
+    const row = await this.queryVerdictRows(
+      from,
+      resource.id,
+      objectId,
+      columns,
+      params,
+      plan,
+      (action, paramOffset) => authorizationService.sqlCondition(actor, action, resource, paramOffset, {
+        includeSources: true,
+        assumeMembership,
+      }),
+      queryable,
+    );
     return plan.filter((entry) => row[entry.column] === true).map((entry) => ({
       action: entry.action,
       sources: [...new Set(entry.sources.filter((source) => row[source.column] === true).map((source) => source.basis))],

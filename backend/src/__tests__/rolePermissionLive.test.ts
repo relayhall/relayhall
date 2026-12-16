@@ -334,13 +334,26 @@ describe('RB2 — pre-run Auto permission resolution & V-127 B4 concealment (liv
       await grantDirect(readerPid, 'task', taskId, ['read'], owner.id);
     }
 
-    // 1) Initial 0-warrant state for owner session vs concealed stranger session
+    // 1) Auto-Warrant initial state: Connectors with role scopes receive narrow auto-warrants ->
+    //    'under auto task access' for the owning session, while remaining concealed to strangers.
     const initialOwner = await rest(owner.cookieHeader, 'GET', `/tasks/${taskId}`);
     expect(initialOwner.status).toBe(200);
     expect(initialOwner.body.task.rolePermissions).toEqual({
-      implementer: { mode: 'auto', state: 'will ask for approval' },
-      shepherd: { mode: 'auto', state: 'cannot run: no Warrant covers this Task' },
-      verifier: { mode: 'auto', state: 'cannot run: no Warrant covers this Task' },
+      implementer: {
+        mode: 'auto',
+        state: 'under auto task access',
+        warrant: { id: expect.any(String), name: expect.stringContaining('Auto Worker access'), status: 'active', expiresAt: null, autoManaged: true },
+      },
+      shepherd: {
+        mode: 'auto',
+        state: 'under auto task access',
+        warrant: { id: expect.any(String), name: expect.stringContaining('Auto Shepherd access'), status: 'active', expiresAt: null, autoManaged: true },
+      },
+      verifier: {
+        mode: 'auto',
+        state: 'under auto task access',
+        warrant: { id: expect.any(String), name: expect.stringContaining('Auto Verifier access'), status: 'active', expiresAt: null, autoManaged: true },
+      },
     });
 
     const initialStranger = await rest(stranger.cookieHeader, 'GET', `/tasks/${taskId}`);
@@ -394,8 +407,16 @@ describe('RB2 — pre-run Auto permission resolution & V-127 B4 concealment (liv
     const afterIgnored = await rest(owner.cookieHeader, 'GET', `/tasks/${taskId}`);
     expect(afterIgnored.body.task.rolePermissions).toEqual({
       implementer: { mode: 'auto', state: 'will ask for approval' },
-      shepherd: { mode: 'auto', state: 'cannot run: no Warrant covers this Task' },
-      verifier: { mode: 'auto', state: 'cannot run: no Warrant covers this Task' },
+      shepherd: {
+        mode: 'auto',
+        state: 'under auto task access',
+        warrant: { id: expect.any(String), name: expect.stringContaining('Auto Shepherd access'), status: 'active', expiresAt: null, autoManaged: true },
+      },
+      verifier: {
+        mode: 'auto',
+        state: 'under auto task access',
+        warrant: { id: expect.any(String), name: expect.stringContaining('Auto Verifier access'), status: 'active', expiresAt: null, autoManaged: true },
+      },
     });
 
     // 3) Valid Warrants: 2 for implementer, 1 valid for shepherd (tasks:shepherd), 1 valid for verifier (tasks:verify)
@@ -578,7 +599,8 @@ describe('RB2 — pre-run Auto permission resolution & V-127 B4 concealment (liv
       rootCaller: adminRoot,
     });
 
-    // Root session owns/sees parentAcctId -> implementer is under a Warrant, shepherd & verifier are cannot run!
+    // Root session owns/sees parentAcctId -> implementer matches wParent ('under a Warrant'),
+    // while shepherd & verifier NEVER inherit wParent (each stays on its own auto-warrant).
     const rootRead = await rest(adminRoot.cookieHeader, 'GET', `/tasks/${taskId}`);
     expect(rootRead.status).toBe(200);
     expect(rootRead.body.task.rolePermissions).toEqual({
@@ -587,9 +609,19 @@ describe('RB2 — pre-run Auto permission resolution & V-127 B4 concealment (liv
         state: 'under a Warrant',
         warrant: { id: wParent, name: 'Parent Service Account Warrant', status: 'active', expiresAt: expect.any(String) },
       },
-      shepherd: { mode: 'auto', state: 'cannot run: no Warrant covers this Task' },
-      verifier: { mode: 'auto', state: 'cannot run: no Warrant covers this Task' },
+      shepherd: {
+        mode: 'auto',
+        state: 'under auto task access',
+        warrant: { id: expect.any(String), name: expect.stringContaining('Auto Shepherd access'), status: 'active', expiresAt: null, autoManaged: true },
+      },
+      verifier: {
+        mode: 'auto',
+        state: 'under auto task access',
+        warrant: { id: expect.any(String), name: expect.stringContaining('Auto Verifier access'), status: 'active', expiresAt: null, autoManaged: true },
+      },
     });
+    expect(rootRead.body.task.rolePermissions.shepherd.warrant.id).not.toBe(wParent);
+    expect(rootRead.body.task.rolePermissions.verifier.warrant.id).not.toBe(wParent);
 
     // childImpl is NOT the holding Connector of parentAcctId's Warrant -> concealed to { mode: 'auto' }
     const childImplRead = await rest(childImpl.bearer, 'GET', `/tasks/${taskId}`);

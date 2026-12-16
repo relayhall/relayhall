@@ -1,0 +1,202 @@
+{{- if and .Values.relaybrainRemote.enabled .Values.relaybrainRemote.manageManifests }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "relayhall.fullname" . }}-relaybrain
+  labels:
+    app.kubernetes.io/name: relaybrain-api
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  selector:
+    app.kubernetes.io/name: relaybrain-api
+  ports:
+    - name: http
+      port: {{ .Values.relaybrainRemote.port }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "relayhall.fullname" . }}-relaybrain
+  labels:
+    app.kubernetes.io/name: relaybrain-api
+spec:
+  replicas: {{ .Values.relaybrainRemote.replicas }}
+  {{- with .Values.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: relaybrain-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: relaybrain-api
+    spec:
+      serviceAccountName: {{ include "relayhall.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.relaybrainRemote.serviceAccount.automountServiceAccountToken }}
+      terminationGracePeriodSeconds: {{ .Values.shutdown.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: relaybrain
+          image: "{{ .Values.relaybrainRemote.image.repository }}:{{ .Values.relaybrainRemote.image.tag }}"
+          imagePullPolicy: {{ .Values.relaybrainRemote.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.relaybrainRemote.port }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: PORT
+              value: "{{ .Values.relaybrainRemote.port }}"
+            - name: RELAYBRAIN_CAS_BACKEND
+              value: "s3"
+            - name: RELAYBRAIN_CAS_S3_BUCKET
+              value: {{ .Values.relaybrainRemote.s3.bucket | quote }}
+            - name: RELAYBRAIN_CAS_S3_PREFIX
+              value: {{ .Values.relaybrainRemote.s3.prefix | quote }}
+            - name: RELAYBRAIN_CAS_S3_ENDPOINT
+              value: {{ .Values.relaybrainRemote.s3.endpoint | quote }}
+            - name: RELAYBRAIN_CAS_S3_REGION
+              value: {{ .Values.relaybrainRemote.s3.region | quote }}
+            - name: RELAYBRAIN_CAS_VERIFY_RD
+              value: "{{ .Values.relaybrainRemote.s3.verifyRdStrict }}"
+            - name: RELAYBRAIN_CLOCK_PROVIDER
+              value: {{ .Values.relaybrainRemote.clock.provider | quote }}
+            - name: RELAYBRAIN_CLOCK_MAX_RTT_MS
+              value: "{{ .Values.relaybrainRemote.clock.maxRttMs }}"
+            - name: RELAYBRAIN_GOVERNOR_STATE
+              value: {{ .Values.relaybrainRemote.governorState | quote }}
+            - name: RELAYBRAIN_LEADER_LEASE_MODE
+              value: {{ .Values.relaybrainRemote.leaderLeaseMode | quote }}
+            - name: RELAYBRAIN_INGEST_CONCURRENCY
+              value: "{{ .Values.relaybrainRemote.ingestConcurrency }}"
+            - name: DB_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecretName }}
+                  key: {{ .Values.database.hostKey }}
+            - name: DB_PORT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecretName }}
+                  key: {{ .Values.database.portKey }}
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecretName }}
+                  key: {{ .Values.database.nameKey }}
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecretName }}
+                  key: {{ .Values.database.userKey }}
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecretName }}
+                  key: {{ .Values.database.passwordKey }}
+            - name: DB_DIRECT_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecretName }}
+                  key: {{ .Values.database.directHostKey }}
+            - name: DB_DIRECT_PORT
+              value: "{{ .Values.database.directPort }}"
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.relaybrainRemote.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "relayhall.fullname" . }}-relaybrain
+  labels:
+    app.kubernetes.io/name: relaybrain-api
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: relaybrain-api
+---
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "relayhall.fullname" . }}-relaybrain
+  labels:
+    app.kubernetes.io/name: relaybrain-api
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: relaybrain-api
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: relayhall-backend
+      ports:
+        - protocol: TCP
+          port: {{ .Values.relaybrainRemote.port }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - {{- if .Values.networkPolicy.postgresCidrs }}
+      to:
+        {{- range .Values.networkPolicy.postgresCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.database.directPort }}
+        {{- if ne (int .Values.database.pooledPort) (int .Values.database.directPort) }}
+        - protocol: TCP
+          port: {{ .Values.database.pooledPort }}
+        {{- end }}
+    - {{- if .Values.relaybrainRemote.s3.egressCidrs }}
+      to:
+        {{- range .Values.relaybrainRemote.s3.egressCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.relaybrainRemote.s3.port }}
+{{- end }}
+{{- end }}

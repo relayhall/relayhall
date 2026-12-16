@@ -3209,3 +3209,76 @@ describe('E938 — archived progress accounting & upstream chain satisfaction', 
     }
   });
 });
+
+describe('6c3afaf2 — Map aggregate coherence (inProgress vs inReview, abandoned exclusion, archivedFinished)', () => {
+  const mkNode = (
+    id: string,
+    status: MapTaskNode['status'],
+    phaseId: string | null = 'ph-0',
+    archiveDisposition?: 'completed' | 'abandoned' | null,
+  ): MapTaskNode => ({
+    id,
+    title: `Task ${id}`,
+    status,
+    priority: 'normal',
+    project: 'cink.uk',
+    phaseId,
+    updated: '2026-12-13T10:00:00.000Z',
+    agent: null,
+    progress: null,
+    ...(archiveDisposition !== undefined ? { archiveDisposition } : {}),
+  });
+
+  test('splits active (in-progress only) from inReview while preserving inFlight chain semantics and excluding abandoned archives', () => {
+    const nodes: MapTaskNode[] = [
+      mkNode('p1', 'in-progress'),
+      mkNode('p2', 'in-progress'),
+      mkNode('r1', 'review'),
+      mkNode('c1', 'completed'),
+      mkNode('a-done', 'archived', 'ph-0', 'completed'),
+      mkNode('a-legacy', 'archived', 'ph-0', null),
+      mkNode('a-abandoned', 'archived', 'ph-0', 'abandoned'),
+    ];
+    const facts = aggregateFactsOf(nodes);
+    expect(facts.inProgress).toBe(2);
+    expect(facts.inReview).toBe(1);
+    expect(facts.inFlight).toBe(3);
+    expect(facts.completed).toBe(1);
+    expect(facts.archived).toBe(2);
+    expect(facts.abandoned).toBe(1);
+    expect(facts.taskCount).toBe(7);
+    expect(facts.progress).toBe(0.5); // 3 done / (7 - 1 abandoned)
+    expect(aggregateChainState(facts)).toBe('active');
+    expect(aggregateChainState(aggregateFactsOf([mkNode('r-only', 'review')]))).toBe('active');
+  });
+
+  test('archivedFinished folds hidden completed-archived counts into project and phase aggregates without duplicate tiles', () => {
+    const graph: MapGraph = {
+      nodes: [mkNode('p1', 'in-progress', 'ph-0'), mkNode('r1', 'review', 'ph-0')],
+      edges: [],
+      phases: [{ id: 'ph-0', name: 'Phase 0', goal: null, position: 0, projectId: 'cink' }],
+      reports: [],
+      archivedFinished: [
+        { project: 'cink.uk', phaseId: 'ph-0', count: 4 },
+        { project: 'cink.uk', phaseId: 'ph-hidden', count: 6 },
+      ],
+    };
+    const [projAgg] = buildAggregates(graph, 'project');
+    const [phaseAgg] = buildAggregates(graph, 'phase');
+    expect(projAgg.archived).toBe(10);
+    expect(projAgg.taskCount).toBe(12);
+    expect(projAgg.inProgress).toBe(1);
+    expect(projAgg.inReview).toBe(1);
+    expect(phaseAgg.archived).toBe(4);
+    expect(phaseAgg.taskCount).toBe(6);
+
+    for (const layoutFn of [layoutHorizontal, layoutVertical, layoutRadial, layoutOrganic]) {
+      const laid = layoutFn(graph, {});
+      const lane = laid.elements.find((el): el is PlacedLaneHeader => el.kind === 'lane')!;
+      expect(lane.archived).toBe(10);
+      expect(lane.taskCount).toBe(12);
+      expect(lane.inProgress).toBe(1);
+      expect(lane.inReview).toBe(1);
+    }
+  });
+});

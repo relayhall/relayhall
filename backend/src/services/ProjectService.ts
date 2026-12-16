@@ -59,6 +59,7 @@ export interface Project extends BlueprintProvenanceFields {
   /** Card 41e24358 (migration 155): the Verifier new cards inherit; written only by PUT /projects/:id/default-verifier. */
   defaultVerifierPrincipalId: string | null;
   defaultShepherdPrincipalId: string | null;
+  defaultWorkerPrincipalId: string | null;
   defaultMaxRunRetries: number;
   stallTimeoutMinutes: number;
   /** Opaque revision, rotated on every mutation; If-Match binds it. */
@@ -313,6 +314,7 @@ export class ProjectService {
       inboxPhaseId: row.inbox_phase_id ?? null,
       defaultVerifierPrincipalId: row.default_verifier_principal_id ?? null,
       defaultShepherdPrincipalId: row.default_shepherd_principal_id ?? null,
+      defaultWorkerPrincipalId: row.default_worker_principal_id ?? null,
       defaultMaxRunRetries: row.default_max_run_retries !== undefined && row.default_max_run_retries !== null ? Number(row.default_max_run_retries) : 3,
       stallTimeoutMinutes: row.stall_timeout_minutes !== undefined && row.stall_timeout_minutes !== null ? Number(row.stall_timeout_minutes) : 30,
       revision: row.revision,

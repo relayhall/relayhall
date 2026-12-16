@@ -263,6 +263,50 @@
   background: var(--bg-elevated);
 }
 
+.principals-sort-cell {
+  min-width: 0;
+}
+
+.principals-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  padding: var(--space-0) var(--space-1);
+  margin-left: calc(var(--space-1) * -1);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  transition: color var(--transition-fast), background var(--transition-fast);
+}
+
+.principals-sort-btn:hover {
+  color: var(--text-primary);
+}
+
+.principals-sort-btn--active {
+  color: var(--text-primary);
+}
+
+.principals-sort-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.principals-sort-icon {
+  flex-shrink: 0;
+  opacity: 0.6;
+}
+
+.principals-sort-btn--active .principals-sort-icon {
+  opacity: 1;
+}
+
 /* The row that is you is tinted, not filled, so its ink is the ordinary
    body tier. --text-on-fill is the ink for a FILLED affordance and measured
    1.1:1 here in all three Themes (walkthrough item R7). */

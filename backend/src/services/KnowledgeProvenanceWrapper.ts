@@ -138,13 +138,13 @@ export function renderResult(result: KnowledgeEmittedResult, provenance: string,
 }
 
 /** One group, rendered under its own core-authored heading. */
-export function renderGroup(group: KnowledgeGroup): string {
+export function renderGroup(group: KnowledgeGroup, incomplete = false): string {
   const provenance = sourceProvenance(group.sourceId, group.sourceSlug);
   const heading = `## ${provenance} — ${group.results.length} result(s)`;
   const lines = [heading];
   if (group.reading) lines.push(quotedJsonBlock({ reading: group.reading }));
   if (group.results.length === 0) {
-    lines.push('no matching authorized results');
+    lines.push(incomplete ? 'No results returned from this incomplete source.' : 'no matching authorized results');
   } else {
     if (groupNoStrongMatch(group.results)) lines.push('No strong match');
     lines.push(...group.results.map((result, index) => renderResult(result, provenance, index + 1)));
@@ -203,13 +203,52 @@ export function renderKnowledgeResponse(
   coverage: KnowledgeCoverage,
   groups: readonly KnowledgeGroup[],
   auditRef: string,
+  query = '',
 ): string {
+  const incompleteSources = new Set([
+    ...(coverage.partialSources ?? []).map(entry => entry.id),
+    ...coverage.truncatedResults,
+    ...coverage.invalidResults,
+  ]);
   const degraded = coverage.timedOut.length > 0
     || coverage.unavailable.length > 0
     || coverage.refusedBySource.length > 0
     || coverage.refusedByPolicy.length > 0
     || coverage.skipped.length > 0
-    || (coverage.partialSources?.length ?? 0) > 0;
+    || incompleteSources.size > 0;
+  const canRetry = !coverage.unavailable.some(entry => entry.reason === 'rate-limited') && (
+    coverage.timedOut.length > 0
+    || coverage.unavailable.some(entry => entry.reason === 'transport')
+    || coverage.partialSources?.some(entry => entry.reasons.some(reason => reason === 'deadline' || reason === 'store-unavailable'))
+  );
+
+  const incomplete = coverage.consulted.length > coverage.answered.length || incompleteSources.size > 0;
+  const retryableIds = canRetry
+    ? [...new Set([
+      ...coverage.timedOut,
+      ...coverage.unavailable.filter((entry) => entry.reason === 'transport').map((entry) => entry.id),
+      ...(coverage.partialSources ?? [])
+        .filter((entry) => entry.reasons.some((reason) => reason === 'deadline' || reason === 'store-unavailable'))
+        .map((entry) => entry.id),
+    ])]
+    : [];
+  const hasScopedRetry = retryableIds.length > 0 && retryableIds.length < coverage.consulted.length;
+  const deadlineDiagnostics = (coverage.partialSources ?? [])
+    .filter((entry) => entry.deadlineFired !== undefined)
+    .map((entry) =>
+      `Boundary timing: source ${entry.id} reported partial (${entry.reasons.join(', ')}) at ${
+        entry.deadlineFired === 'caller_deadline'
+          ? 'caller request deadline (caller_deadline)'
+          : 'source cold/internal deadline (source_deadline)'
+      }.`,
+    );
+  const wholeQuery = query.trim().toLowerCase();
+  const hasShorterWord = Array.from(query.matchAll(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu))
+    .some(([word]) => word.length >= 3 && word.toLowerCase() !== wholeQuery);
+  const board = hasShorterWord && incomplete && groups.every(group => group.results.length === 0) && groups.find(group =>
+    group.sourceSlug === 'board' && coverage.consulted.includes(group.sourceId)
+    && coverage.answered.includes(group.sourceId) && !incompleteSources.has(group.sourceId),
+  );
 
   return [
     '# Knowledge search coverage',
@@ -217,8 +256,17 @@ export function renderKnowledgeResponse(
     // silent." The sentence is core's, and it is emitted before the record it
     // describes so a truncating reader cannot lose it.
     degraded
-      ? 'Some identity-filtered sources were skipped or unreachable — see the coverage record below.'
+      ? 'Some sources did not give a complete answer. See the coverage record below.'
       : 'Every source in your queryable set answered.',
+    ...deadlineDiagnostics,
+    ...(board ? [
+      'The RelayHall Board matches literal text. If requested, try a single distinctive word from the original query.',
+      `Keep the existing filters and set sources to ${JSON.stringify([board.sourceId])} to search only the Board.`,
+      ...(hasScopedRetry ? [`Keep the existing filters and set sources to ${JSON.stringify(retryableIds)} to retry only the incomplete source(s).`] : []),
+    ] : canRetry ? [
+      'Repeat the search with the same filters to try to recover missing results.',
+      ...(hasScopedRetry ? [`Keep the existing filters and set sources to ${JSON.stringify(retryableIds)} to retry only the incomplete source(s) without re-querying complete sources.`] : []),
+    ] : []),
     // Card 40e0e542 (owner ruling E127 (5)): every answer states which scopes
     // were searched, in core's words, before the record it summarises.
     knowledgeScopeSentence(coverage),
@@ -227,6 +275,6 @@ export function renderKnowledgeResponse(
     '',
     '# Results',
     ...resultsSummaryLines(groups),
-    ...groups.map(renderGroup),
+    ...groups.map(group => renderGroup(group, incompleteSources.has(group.sourceId))),
   ].join('\n');
 }

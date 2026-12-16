@@ -967,9 +967,15 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({ project, s
                 objectId={currentProject.id}
                 projectId={currentProject.id}
                 revision={currentProject.revision}
+                workerPrincipalId={currentProject.defaultWorkerPrincipalId}
                 shepherdPrincipalId={currentProject.defaultShepherdPrincipalId}
                 verifierPrincipalId={currentProject.defaultVerifierPrincipalId}
                 canEdit={!isArchived && canSetDefaultVerifier(me, blueprintScopes, currentProject.ownerPrincipalId)}
+                onWorkerSaved={saved => setCurrentProject({
+                  ...currentProject,
+                  revision: saved.revision,
+                  defaultWorkerPrincipalId: saved.defaultWorkerPrincipalId,
+                })}
                 onShepherdSaved={saved => setCurrentProject({
                   ...currentProject,
                   revision: saved.revision,

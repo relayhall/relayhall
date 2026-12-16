@@ -166,8 +166,8 @@ def build_client_state_report(
     harness = str((manifest or {}).get("harness") or "")
     supports_hook = harness == "claude-code"
     supports_relay = harness in ("claude-code", "codex", "vscode")
-    supports_ring = harness in ("claude-code", "codex", "antigravity")
-    supports_collector = harness in ("claude-code", "codex", "antigravity")
+    supports_ring = harness in ("claude-code", "codex", "antigravity", "hermes")
+    supports_collector = harness in ("claude-code", "codex", "antigravity", "hermes")
 
     def off_reason(supported, by_policy=False):
         if not supported:

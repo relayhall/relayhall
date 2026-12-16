@@ -376,6 +376,35 @@ describe('the warrant form ceiling-rules field', () => {
     expect(createCalls()).toHaveLength(0);
   });
 
+  test('RELAYHAL-97: Search permissions filters ceiling rules, offers quick-add for matching resource types, and preserves hidden rows', async () => {
+    const form = await openForm();
+    const search = form.getByLabelText('Search permissions');
+    await userEvent.type(search, 'service invoke');
+    expect(form.getByRole('status')).toHaveTextContent(/1 resource type, 1 verb match/i);
+    await userEvent.click(form.getByRole('button', { name: 'Add service' }));
+    let rows = ruleGroups(form);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].getByLabelText('Resource type')).toHaveValue('service');
+    expect(rows[0].getByRole('checkbox', { name: 'invoke' })).toBeChecked();
+
+    await userEvent.click(form.getByRole('button', { name: 'Clear permissions search' }));
+    await pasteRules(form, JSON.stringify(PACKET));
+    expect(ruleGroups(form)).toHaveLength(3);
+
+    await userEvent.type(search, 'report');
+    expect(form.getByText('Showing 1 of 3 rules')).toBeInTheDocument();
+    rows = ruleGroups(form);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].getByLabelText('Resource type')).toHaveValue('report');
+
+    await userEvent.clear(search);
+    await userEvent.type(search, 'nonexistent-perm');
+    expect(form.getByText(/No ceiling rules match/)).toBeInTheDocument();
+
+    await userEvent.click(form.getByRole('button', { name: 'Clear permissions search' }));
+    expect(ruleGroups(form)).toHaveLength(3);
+  });
+
   test('the request carries ceilingRules exactly as pasted, and no profile beside them', async () => {
     const form = await openForm();
     await fillTheRest(form);

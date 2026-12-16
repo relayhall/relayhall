@@ -114,6 +114,7 @@ describe('TaskManagerDB queryTasks search', () => {
     expect(params).toEqual([
       '%dependency picker%',
       '%dependency picker%',
+      'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
       'dependency picker',
       'dependency picker',
       'dependen',
@@ -121,7 +122,6 @@ describe('TaskManagerDB queryTasks search', () => {
       'dependency picker%',
       '%dependency picker%',
       'dependency picker%',
-      'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
     ]);
   });
 

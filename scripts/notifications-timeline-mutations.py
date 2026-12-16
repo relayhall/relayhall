@@ -62,6 +62,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -394,6 +395,37 @@ def migrate_fresh(database):
             raise SystemExit(f'migrating the fresh template failed at {command[-1]}: {result.stderr.strip()[-300:]}')
 
 
+def existing_databases(names):
+    pg = str(ROOT / 'backend/node_modules/pg')
+    js = (
+        "const { Client } = require(process.argv[1]);"
+        "const url = new URL(process.argv[2]); url.pathname = '/postgres';"
+        "const wanted = JSON.parse(process.argv[3]);"
+        "(async () => {"
+        "  const client = new Client({ connectionString: url.toString() });"
+        "  await client.connect();"
+        "  try {"
+        "    const r = await client.query('SELECT datname FROM pg_database WHERE datname = ANY($1::text[])', [wanted]);"
+        "    process.stdout.write(JSON.stringify(r.rows.map((x) => String(x.datname))));"
+        "  } finally { await client.end(); }"
+        "})().catch((e) => { console.error(String(e && e.message)); process.exit(1); });"
+    )
+    res = subprocess.run(['node', '-e', js, pg, os.environ['RELAYHALL_TEST_DB_URL'], json.dumps(list(names))],
+                         capture_output=True, text=True, timeout=60)
+    if res.returncode != 0:
+        raise SystemExit(f'database check failed: {res.stderr.strip()[:300]}')
+    return set(json.loads(res.stdout))
+
+
+def install_signal_handlers():
+    def _on_signal(signum, _frame):
+        raise SystemExit(128 + signum)
+    for sig_name in ('SIGINT', 'SIGTERM', 'SIGHUP'):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            signal.signal(sig, _on_signal)
+
+
 def fresh_database():
     name, template = database_names()
     database_statements([f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)', f'CREATE DATABASE "{name}" TEMPLATE "{template}"'])
@@ -469,14 +501,20 @@ def main():
     before = fingerprints(ROOT)
     copy = Path(tempfile.mkdtemp(prefix='notifications-timeline-drill-'))
     receipts = []
+    install_signal_handlers()
     database, template = database_names()
     original = f'{database}_ntdrill_original'
+    existing = existing_databases([database, original, template])
+    if database not in existing and original in existing:
+        database_statements([f'CREATE DATABASE "{database}" TEMPLATE "{original}"'])
     # The named database is copied aside (restored at the end); the template is
     # a fresh database, migrated here, never a copy of the named one.
+    original_ready = False
     database_statements([f'DROP DATABASE IF EXISTS "{template}" WITH (FORCE)',
                          f'DROP DATABASE IF EXISTS "{original}" WITH (FORCE)',
                          f'CREATE DATABASE "{original}" TEMPLATE "{database}"',
                          f'CREATE DATABASE "{template}"'])
+    original_ready = True
     try:
         migrate_fresh(template)
         shutil.copytree(ROOT, copy, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*IGNORED, '*.log'))
@@ -517,10 +555,17 @@ def main():
                 raise SystemExit(f'control did not fail at its declared assertions: {name}')
     finally:
         shutil.rmtree(copy, ignore_errors=True)
-        database_statements([f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)',
-                             f'CREATE DATABASE "{database}" TEMPLATE "{original}"',
-                             f'DROP DATABASE IF EXISTS "{original}" WITH (FORCE)',
-                             f'DROP DATABASE IF EXISTS "{template}" WITH (FORCE)'])
+        cleanup = []
+        if original_ready:
+            cleanup.extend([
+                f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)',
+                f'CREATE DATABASE "{database}" TEMPLATE "{original}"',
+            ])
+        cleanup.extend([
+            f'DROP DATABASE IF EXISTS "{original}" WITH (FORCE)',
+            f'DROP DATABASE IF EXISTS "{template}" WITH (FORCE)',
+        ])
+        database_statements(cleanup)
         after = fingerprints(ROOT)
         (out / 'closure.json').write_text(json.dumps({
             'sourceUnchanged': before == after, 'copyRemoved': not copy.exists(), 'controls': len(receipts),

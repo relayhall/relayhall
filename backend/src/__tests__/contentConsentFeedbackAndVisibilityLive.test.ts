@@ -394,6 +394,9 @@ describe('CC-5 Notes, Verifier feedback, contentHold visibility & non-disclosing
     });
     if (created.status !== 201) throw new Error(`created failed ${created.status}: ${created.text}`);
     const taskId = created.body.task.id as string;
+    // Card 1f225c9f charges each Verifier return with feedback against max_retries;
+    // this CC-5 fixture runs 4 sequential return/reject checks on one Task.
+    await pool.query(`UPDATE tasks SET max_retries = 5 WHERE id = $1::uuid`, [taskId]);
     await grantTask(implConn.servicePrincipalId, taskId, owner.id, 'write');
     await grantTask(verifier.id, taskId, owner.id, 'write');
     await grantTask(verConn.servicePrincipalId, taskId, owner.id, 'write');
@@ -806,6 +809,9 @@ describe('CC-5 Notes, Verifier feedback, contentHold visibility & non-disclosing
     });
     if (created.status !== 201) throw new Error(`diff created failed ${created.status}: ${created.text}`);
     const taskId = created.body.task.id as string;
+    // Card 1f225c9f charges each Verifier return with feedback against max_retries;
+    // this CC-5 fixture runs 4 sequential return/reject checks on one Task.
+    await pool.query(`UPDATE tasks SET max_retries = 5 WHERE id = $1::uuid`, [taskId]);
     await grantTask(outsider.id, taskId, owner.id, 'write');
     await confirmAllForRole(owner, taskId, 'implementer');
 

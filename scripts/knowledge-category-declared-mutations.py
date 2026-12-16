@@ -4,6 +4,8 @@
 Mutates real production code in a disposable copy of the tree and verifies that
 backend REST/MCP/audit tests and frontend reader Vitest suites kill every mutant.
 """
+import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -68,12 +70,18 @@ def clean_env():
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--describe', action='store_true')
+    args = parser.parse_args()
     for name, rel, target, _rep, _pkg, _cmd in CONTROLS:
         text = (ROOT / rel).read_text(encoding='utf-8')
         count = text.count(target)
         if count != 1:
             print(f'ANCHOR ERROR ({name}): expected 1 match in {rel}, got {count}', file=sys.stderr)
             return 2
+    if args.describe:
+        print(json.dumps([{'control': name, 'file': rel} for name, rel, *_ in CONTROLS], indent=2))
+        return 0
 
     tmp = Path(tempfile.mkdtemp(prefix='kc_cat_mut_'))
     try:

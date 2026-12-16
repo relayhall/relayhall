@@ -172,7 +172,7 @@ with their own credentials and security boundaries.
 ## What ships in the core
 
 - Kanban tasks with subtasks, dependencies, priorities, keyed batch updates,
-  Assignees, and explicit review gates
+  Workers, and explicit review gates
 - Continuous living Map with Horizontal, Vertical and Organic organizations and
   two-tier live activity glow
 - Projects with Charters, Phases, links, and structured resource references
@@ -386,7 +386,7 @@ core never receives host-level runtime authority.
 Integrated, gated, and running in `1.0.0-beta.255`:
 
 - **The board & living Map** — Tasks with Subtasks, dependencies, priorities,
-  keyed batch updates, Assignees and an explicit review lifecycle; Projects
+  keyed batch updates, Workers and an explicit review lifecycle; Projects
   with a Charter, Phases and typed Resources; durable Reports; and one
   continuous, size-truthful Map plane in Horizontal, Vertical and Organic
   organizations with two-tier live activity glow.

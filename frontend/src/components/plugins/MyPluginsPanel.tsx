@@ -6,6 +6,7 @@ import {
 } from '../../utils/pluginSettingsApi';
 import { PluginSettingsForm } from './PluginSettingsForm';
 import { RequestPluginCapabilityButton } from '../approvals/RequestPluginCapabilityDialog';
+import { notifyPluginSettingsUpdated } from '../../utils/pluginBridge';
 import './PluginSettingsPanels.css';
 
 const STATE_SENTENCES: Record<PluginChoice['state'], string> = {
@@ -49,6 +50,7 @@ export const MyPluginsPanel: React.FC<{ onChanged?: () => void }> = ({ onChanged
       setMessage({ kind: 'status', text: `${choice.label} is now ${saved.enabled ? 'on' : 'off'} for you.` });
       if (!saved.enabled && open === choice.name) { setOpen(null); setSettings(null); }
       await load();
+      notifyPluginSettingsUpdated(choice.name);
       onChanged?.();
     } catch (err) {
       setMessage({ kind: 'alert', text: (err as Error).message || 'The change was not saved.' });
@@ -62,6 +64,8 @@ export const MyPluginsPanel: React.FC<{ onChanged?: () => void }> = ({ onChanged
     try {
       await saveOwnPluginSettings(settings.name, values, settings.revision);
       await openSettings(settings.name, true);
+      notifyPluginSettingsUpdated(settings.name);
+      onChanged?.();
       setMessage({ kind: 'status', text: 'Your settings are saved.' });
     } catch (err) {
       setMessage({ kind: 'alert', text: (err as Error).message || 'Your settings were not saved.' });

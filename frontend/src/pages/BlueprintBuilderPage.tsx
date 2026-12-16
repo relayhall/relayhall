@@ -690,7 +690,7 @@ export function BlueprintBuilderPage() {
       if (field === 'phase') return { path: ['tasks', activeTaskIndex, 'phase'], label: 'Phase' };
       if (field === 'tags') return { path: ['tasks', activeTaskIndex, 'tags'], label: 'Tags' };
       if (field === 'roles.intendedAssignee') {
-        return { path: ['tasks', activeTaskIndex, 'roles', 'intendedAssignee'], label: 'Assignee' };
+        return { path: ['tasks', activeTaskIndex, 'roles', 'intendedAssignee'], label: 'Worker' };
       }
       if (field === 'roles.shepherd') {
         if (armOwnership?.controllingGate) return null;
@@ -698,10 +698,10 @@ export function BlueprintBuilderPage() {
       }
       if (field === 'roles.verifier') return { path: ['tasks', activeTaskIndex, 'roles', 'verifier'], label: 'Verifier' };
       if (field === 'defaults.executionProfile.service') {
-        return { path: ['tasks', activeTaskIndex, 'defaults', 'executionProfile', 'service'], label: 'Assignee Connector' };
+        return { path: ['tasks', activeTaskIndex, 'defaults', 'executionProfile', 'service'], label: 'Worker Connector' };
       }
       if (field === 'defaults.executionProfile.unitRef') {
-        return { path: ['tasks', activeTaskIndex, 'defaults', 'executionProfile', 'unitRef'], label: 'Assignee Unit' };
+        return { path: ['tasks', activeTaskIndex, 'defaults', 'executionProfile', 'unitRef'], label: 'Worker Unit' };
       }
       if (field === 'defaults.personality') return { path: ['tasks', activeTaskIndex, 'defaults', 'personality'], label: 'Personality' };
       if (field === 'defaults.model') return { path: ['tasks', activeTaskIndex, 'defaults', 'model'], label: 'Model' };
@@ -716,7 +716,7 @@ export function BlueprintBuilderPage() {
       if (rpMatch) {
         const roleKey = rpMatch[1] as 'implementer' | 'shepherd' | 'verifier';
         const sub = rpMatch[2];
-        const roleName = roleKey === 'implementer' ? 'Assignee' : roleKey === 'shepherd' ? 'Shepherd' : 'Verifier';
+        const roleName = roleKey === 'implementer' ? 'Worker' : roleKey === 'shepherd' ? 'Shepherd' : 'Verifier';
         const roleDescriptor =
           roleKey === 'implementer'
             ? formOptions.descriptor

@@ -533,7 +533,22 @@ function ConnectorTreePickerInner(
                       {leaf.handleOrSlug && leaf.handleOrSlug !== leaf.label ? (
                         <span className="identity-picker-row-meta"> · {leaf.handleOrSlug}</span>
                       ) : null}
+                      {leaf.deviceSummary?.visibleDeviceLabel ? (
+                        <span className="identity-picker-row-meta"> · Device: {leaf.deviceSummary.visibleDeviceLabel}</span>
+                      ) : null}
                     </span>
+                    {leaf.deviceSummary && leaf.deviceSummary.availability !== 'unknown' ? (
+                      <span
+                        className={`connector-tree-badge ${leaf.deviceSummary.launchReadiness === 'ready' ? 'connector-tree-badge--ready' : 'connector-tree-badge--muted'}`}
+                        title={`Availability: ${leaf.deviceSummary.availability}; Reporting: ${leaf.deviceSummary.reportingFreshness}; Launch: ${leaf.deviceSummary.launchReadiness}`}
+                      >
+                        {leaf.deviceSummary.availability === 'online'
+                          ? (leaf.deviceSummary.launchReadiness === 'ready'
+                            ? 'Online · Ready'
+                            : `Online · ${leaf.deviceSummary.launchReadiness === 'manual_only' ? 'Manual only' : 'Not ready'}`)
+                          : 'Offline · Not ready'}
+                      </span>
+                    ) : null}
                     {leaf.connector.automationMarked ? (
                       <span className="connector-tree-badge">Automation Connector</span>
                     ) : null}

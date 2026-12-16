@@ -223,7 +223,23 @@ def verify_bundle_manifest_signature(
     return manifest, sig_env
 
 
-def verify_staged_files_against_manifest(staging_dir: Path, manifest: dict) -> None:
+def _expected_launcher_for_manifest(manifest: dict) -> str:
+    raw_plat = str(manifest.get("platform") or manifest.get("os") or "").strip().lower()
+    if not raw_plat:
+        raise UpdateVerificationError("INVALID_MANIFEST", "Manifest missing platform field.")
+    if raw_plat == "windows" or raw_plat.startswith("win"):
+        return "relayhall.cmd"
+    if raw_plat in ("linux", "darwin") or raw_plat.startswith(("linux-", "darwin-", "macos")):
+        return "relayhall"
+    raise UpdateVerificationError("INVALID_MANIFEST", f"Unsupported manifest platform: {raw_plat!r}.")
+
+
+def verify_staged_files_against_manifest(
+    staging_dir: Path,
+    manifest: dict,
+    *,
+    allow_installed_runtime_ref: bool = False,
+) -> None:
     """Verify every file (app, launcher, NOTICE, and entire runtime layer) against the signed manifest (§6.2 step 3)."""
     staging_dir = Path(staging_dir)
     if manifest.get("schemaVersion") != "rh.connector-bundle-manifest/1":
@@ -265,8 +281,24 @@ def verify_staged_files_against_manifest(staging_dir: Path, manifest: dict) -> N
                 f"SHA-256 mismatch for {rel_str}: got {actual_sha}, expected {expected_sha}.",
             )
 
-    if "relayhall-connector.pyz" not in seen_rel or "relayhall.cmd" not in seen_rel:
-        raise UpdateVerificationError("INVALID_MANIFEST", "Manifest must declare relayhall-connector.pyz and relayhall.cmd.")
+    expected_launcher = _expected_launcher_for_manifest(manifest)
+    other_launcher = "relayhall" if expected_launcher == "relayhall.cmd" else "relayhall.cmd"
+    if "relayhall-connector.pyz" not in seen_rel or expected_launcher not in seen_rel:
+        raise UpdateVerificationError(
+            "INVALID_MANIFEST",
+            f"Manifest must declare relayhall-connector.pyz and {expected_launcher}.",
+        )
+    if other_launcher in seen_rel:
+        raise UpdateVerificationError(
+            "INVALID_MANIFEST",
+            f"Manifest declares mismatched launcher {other_launcher!r} for platform {manifest.get('platform') or manifest.get('os')!r}.",
+        )
+    declared_launcher = (manifest.get("launcher") or {}).get("filename")
+    if declared_launcher and declared_launcher != expected_launcher:
+        raise UpdateVerificationError(
+            "INVALID_MANIFEST",
+            f"Manifest launcher {declared_launcher!r} does not match expected {expected_launcher!r}.",
+        )
     if not any(rel.startswith("runtime/") for rel in seen_rel):
         raise UpdateVerificationError("INVALID_MANIFEST", "Manifest must declare runtime/ files.")
 
@@ -275,6 +307,17 @@ def verify_staged_files_against_manifest(staging_dir: Path, manifest: dict) -> N
     runtime_meta = manifest.get("runtime") or {}
     if not runtime_meta.get("archiveSha256") or not app_layer.get("sha256"):
         raise UpdateVerificationError("INVALID_MANIFEST", "Manifest missing appLayer or runtime digest.")
+
+    if allow_installed_runtime_ref:
+        ref_path = staging_dir / "runtime.ref"
+        if ref_path.is_file() and not ref_path.is_symlink():
+            try:
+                ref_data = json.loads(ref_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                ref_data = None
+            expected_rt_digest = str(runtime_meta.get("archiveSha256") or "").lower()
+            if isinstance(ref_data, dict) and str(ref_data.get("runtimeDigest") or "").lower() == expected_rt_digest:
+                expected_paths.add(Path("runtime.ref"))
 
     # Reject any unexpected extra files in staging (prevent unverified payload injection).
     for dirpath, _dirnames, filenames in os.walk(staging_dir):
@@ -462,6 +505,10 @@ def _safe_extract_zip(archive_bytes: bytes, staging_dir: Path) -> None:
             dest.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as src, dest.open("wb") as out:
                 shutil.copyfileobj(src, out)
+            if os.name != "nt":
+                perm_bits = (info.external_attr >> 16) & 0o777
+                if perm_bits & 0o111:
+                    os.chmod(dest, 0o755)
 
 
 def platform_key_for_identity(plat_name: str | None = None, machine_name: str | None = None) -> str:
@@ -619,3 +666,92 @@ def perform_board_update(
         }
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def review_distribution_trust(
+    *,
+    board_url: str,
+    platform_key: str,
+    trust_root: str = "publisher",
+    instance_public_key: bytes | None = None,
+    publisher_public_key: bytes | None = None,
+    publisher_key_error: str | None = None,
+    installed_version: str | None = None,
+    last_sequence: int = 0,
+    opener=None,
+    now_utc: datetime | None = None,
+) -> dict:
+    """Inspect distribution served-set & publisher/instance trust BEFORE downloading or installing."""
+    issues = []
+    if trust_root == "publisher" and publisher_public_key is None:
+        issues.append(publisher_key_error or "PUBLISHER_KEY_UNCONFIGURED")
+
+    statement = None
+    served_entry = None
+    base = board_url.rstrip("/")
+    try:
+        stmt_bytes = _http_get_bytes(opener, f"{base}/connectors/client/served-set", max_bytes=MAX_SERVED_SET_BYTES)
+        statement = json.loads(stmt_bytes.decode("utf-8"))
+    except UpdateVerificationError as error:
+        issues.append(error.code)
+    except Exception:
+        issues.append("SERVED_SET_UNREADABLE")
+
+    if isinstance(statement, dict):
+        if instance_public_key is None:
+            cand_pub = statement.get("instancePublicKeyBase64")
+            if isinstance(cand_pub, str) and cand_pub.strip():
+                try:
+                    instance_public_key = signing_module.parse_ed25519_public_key(cand_pub)
+                except signing_module.SigningError as error:
+                    issues.append(error.code)
+            else:
+                issues.append("INSTANCE_KEY_MISSING")
+
+        if instance_public_key is not None:
+            try:
+                verify_served_set_statement(
+                    statement,
+                    instance_public_key=instance_public_key,
+                    last_sequence=last_sequence,
+                    now_utc=now_utc,
+                    expected_board_url=board_url,
+                )
+            except UpdateVerificationError as error:
+                issues.append(error.code)
+
+        platforms = statement.get("platforms") or {}
+        if platform_key not in platforms or not isinstance(platforms.get(platform_key), dict):
+            issues.append("PLATFORM_NOT_SERVED")
+        else:
+            served_entry = platforms[platform_key]
+            target_version = str(served_entry.get("version") or "")
+            target_digest = str(served_entry.get("sourceDigest") or "")
+            try:
+                verify_version_policy(
+                    candidate_version=target_version,
+                    candidate_source_digest=target_digest,
+                    installed_version=installed_version,
+                    statement=statement,
+                    pin_confirmed=True,
+                )
+            except UpdateVerificationError as error:
+                issues.append(error.code)
+
+    deduped = []
+    for code in issues:
+        if code not in deduped:
+            deduped.append(code)
+    return {
+        "trusted": len(deduped) == 0,
+        "board": board_url,
+        "platform": platform_key,
+        "trustRoot": trust_root,
+        "publisherKeyConfigured": publisher_public_key is not None,
+        "instanceKeyFingerprint": (statement or {}).get("instanceKeyFingerprint"),
+        "sequence": (statement or {}).get("sequence"),
+        "servedVersion": (served_entry or {}).get("version"),
+        "servedArchiveSha256": (served_entry or {}).get("archiveSha256"),
+        "signerKind": (served_entry or {}).get("signerKind"),
+        "issues": deduped,
+    }

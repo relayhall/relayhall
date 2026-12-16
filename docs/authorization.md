@@ -78,11 +78,11 @@ The editor, user, `reviewer`, qa and agent roles share the same general working 
 Their names describe intended use; they are not five ascending privilege levels.
 The `reviewer` and qa roles retain a compatibility exception for verifying older Tasks
 without an assigned Verifier. Once a Verifier is assigned, that identity is
-required; the Assignee cannot also be the Verifier. Workflow checks still apply.
+required; the Worker cannot also be the Verifier. Workflow checks still apply.
 
 An Account role is separate from both its identity kind and its role on an
 individual Task. Selecting agent here does not create a delegated Agent or
-assign a Task. Assignee, Shepherd and Verifier are Task assignments, described
+assign a Task. Worker, Shepherd and Verifier are Task assignments, described
 below.
 
 ### Changing a role
@@ -425,7 +425,7 @@ Authorization is evaluated in this order:
 1. authentication and credential scope ceiling;
 2. Principal role ceiling;
 3. administrator or object-owner authority (a Group owner by tier, see Group ownership);
-4. Task roles: Assignee (`claimant`), Shepherd, and Verifier;
+4. Task roles: Worker (`claimant`), Shepherd, and Verifier;
 5. initiator read access from server-written provenance;
 6. exact and typed-wildcard grants, excluding expired grants;
 7. authenticated-read visibility (`shared`, `public`, and Report `default`).
@@ -451,7 +451,7 @@ than presenting an ineffective Grant as owner-management authority.
 
 Ownership supplies existing bounded Project and Phase object authority to the
 Account and eligible descendants through the normal predicate. It never lifts
-a role or credential scope ceiling. It does not supply Task Assignee,
+a role or credential scope ceiling. It does not supply Task Worker,
 Shepherd, Verifier or Project-derived Task authority. Transferring or clearing
 ownership removes only the old owner arm; independent Grants and Task roles
 remain until changed through their own controls. The owner and Project
@@ -479,9 +479,9 @@ The dashboard JWT remains an identity token rather than a capability token: it d
 
 Task-role identifiers are server-written:
 
-- `ownerPrincipalId` is the `claimant` identifier, labelled **Assignee** in the UI. The Assignee can read, work, finish, and release the Task.
+- `ownerPrincipalId` is the `claimant` identifier, labelled **Worker** in the UI. The Worker can read, work, finish, and release the Task.
 - `shepherdPrincipalId` is the **Shepherd**. The Shepherd can read, release, and use the dedicated role-assignment surface. Every Task names one.
-- `verifierPrincipalId` is the **Verifier**. The Verifier can judge completion but cannot do the Assignee's work.
+- `verifierPrincipalId` is the **Verifier**. The Verifier can judge completion but cannot do the Worker's work.
 
 Ordinary authenticated Task creation records revocable, exact read/write Grants
 for the actual creator in the creating transaction when that creator is an
@@ -498,7 +498,7 @@ accepted.
 This deliberately replaces the former creator-only creation policy. The
 acting Connector or Agent remains the actual creator and Shepherd: sponsorship
 appoints no
-Assignee or Verifier and grants no admin authority. Scope, role, explicit object
+Worker or Verifier and grants no admin authority. Scope, role, explicit object
 caps and ordinary lifecycle rules still apply. Exact Task grants do not grant
 Project access or reveal unrelated restricted Tasks. Only the owning human
 Account receives the grants, never the creating or intermediate Connectors. Task-bound Agents still cannot work outside their bound Task.
@@ -521,7 +521,7 @@ prior revocations. The repair evidence binds immutable grant audit events and
 returned grant IDs; it must not manufacture creation-time sponsor provenance.
 Task details expose caller-scoped lifecycle decisions; mutations recheck authority.
 
-The database and claim operation both refuse an Assignee who is also the Verifier. Tasks created before assignable Verifiers have a bounded compatibility window: a legacy Verifier-capable identity may judge them only while `verifierPrincipalId` is null. Once a Verifier is assigned, exact Principal identity is required.
+The database and claim operation both refuse a Worker who is also the Verifier. Tasks created before assignable Verifiers have a bounded compatibility window: a legacy Verifier-capable identity may judge them only while `verifierPrincipalId` is null. Once a Verifier is assigned, exact Principal identity is required.
 
 Generic Task update rejects every Task-role Principal-id field, and generic Task creation rejects every one except `verifierPrincipalId`, which it admits only as a Project or Phase default (see [Default Verifier](#default-verifier) below). A Shepherd or administrator uses:
 
@@ -591,7 +591,7 @@ it.
 **The chain guard G(Task).** The execution connector's principal; every
 principal that has ever claimed the Task (the `task.claimed` entry's
 `metadata.assigneePrincipalId`) or authored a `handover.finish` on it, and the
-current Assignee; every Agent ever bound to the Task as `implementer`, revoked
+current Worker; every Agent ever bound to the Task as `implementer`, revoked
 ones included; and the ancestors (stopping below the human Account) and
 descendants of each of these. A human Account is never in G. The `verify` arm
 of the exact Verifier refuses when the Verifier is not a person and is in G;
@@ -655,7 +655,7 @@ target: `/roles`, `/recover`, `/release`, `/guide`, `/claim`, `/finish`,
 verdict and subtask routes, Reports, grants, `roleProfiles`, `effort`,
 `executionProfile`, `status`, any other Task. Reads are not acts. A run's
 re-arm is admitted only when, inside the Task's row lock, the Task is To Do
-with no Assignee (binding condition C1); otherwise `409
+with no Worker (binding condition C1); otherwise `409
 SHEPHERD_RUN_REARM_TODO_ONLY`, so a run never lifts a `stuck` Task and never
 clears a claim. From an unclaimed To Do the run-retry budget still applies.
 Shepherd acts are not inputs of the chain guard G(Task).
@@ -724,7 +724,7 @@ active and, for a delegated principal, a live credential; legacy identities are
 exempt as the evaluator exempts them); **scope** (`tasks:write` survives the
 chain intersection on at least one live credential, one credential at a time,
 never a union; an Account answers with its role-derived set); **independence**
-(the Verifier is not the Assignee). There is no "paused" principal state:
+(the Verifier is not the Worker). There is no "paused" principal state:
 pausing a Connector means disabling it or revoking its credentials, and the
 chain arm fails. The same function answers the Review warning, the create
 warning, the default write, the `verifierUnusable` list filter and the morning
@@ -736,7 +736,7 @@ and a create directly in Review answer as before, plus `warnings[]` with
 `VERIFIER_NOT_USABLE` and the failed arm; the text is folded into the existing
 `warning` string. Each warning is audited `task.review.verifier_warning`.
 
-**Consequences to know.** Because the Verifier must differ from the Assignee,
+**Consequences to know.** Because the Verifier must differ from the Worker,
 a Project's default Verifier cannot claim a new Task of that Project
 (`self_review`) until a Shepherd or administrator changes that Task's
 Verifier; a session that is both the worker and the default Verifier has its
@@ -1434,7 +1434,7 @@ only when the harness calls the board.
   following holds (with a denied point read concealed as `404 REPORT_NOT_FOUND`):
   1. Non-delegated Administrator (`root` or `admin` / `operator` / `orchestrator`).
   2. Report author (`r.author_principal_id`).
-  3. Holder of a Task role (creator, Assignee, Shepherd, Verifier, or active
+  3. Holder of a Task role (creator, Worker, Shepherd, Verifier, or active
      human Account ancestor in `evidence_audience`) on a Task linked to `r`.
      Under `E767` Q9, unlinking a Report from a Task removes it from the Task's
      active review evidence (`unlinked_at IS NOT NULL`) while the Task's role

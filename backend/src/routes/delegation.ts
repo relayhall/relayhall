@@ -209,7 +209,7 @@ router.post('/agent-mints', idempotent('agent.mint.request'), async (req: AuthRe
         res.status(422).json({ error: 'Refused', code: 'AGENT_PLANE_REFUSED', message: 'Agent-layer credentials never mint (AZ-28): a sub-worker is a sibling minted by the Connector' });
         return;
       }
-      normalizeMintRole(req.body?.role, scopes);
+      const mintRole = normalizeMintRole(req.body?.role, scopes);
       try {
         // §7.4: the Brief compiles FIRST and fails closed — a mint whose
         // pack cannot carry its Brief never happens.
@@ -229,6 +229,15 @@ router.post('/agent-mints', idempotent('agent.mint.request'), async (req: AuthRe
           }
           res.status(compiled.status).json({ error: 'Refused', code: compiled.code, message: compiled.message });
           return;
+        }
+        if (!warrantId) {
+          const { autoTaskRoleWarrantService } = require('../services/AutoTaskRoleWarrantService') as typeof import('../services/AutoTaskRoleWarrantService');
+          await autoTaskRoleWarrantService.ensureOnDemandForMint({
+            actingPrincipalId: req.principal.id,
+            targetTaskId,
+            role: mintRole,
+            actor: auditActorFromRequest(req),
+          });
         }
         const pack = await warrantService.mintUnderWarrant({
           actingPrincipalId: req.principal.id,

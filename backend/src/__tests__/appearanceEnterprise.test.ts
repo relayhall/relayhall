@@ -36,6 +36,7 @@ jest.mock('../services/AuditService', () => ({
 import {
   AppearanceService,
   AppearanceValidationError,
+  appearanceClearAuditAction,
   parseAppearanceOverrides,
 } from '../services/AppearanceService';
 import {
@@ -257,6 +258,142 @@ describe('Enterprise Branding & Appearance v2 (E1534 / 56a1a803)', () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  describe('RELAYHAL-55: clearing an advanced asset writes an audit action the database accepts', () => {
+    // The live CHECK on audit_events.action, read from the migration that
+    // defines it so this test follows the constraint rather than a copy of it.
+    const auditActionCheck = (() => {
+      const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '087_audit_events.sql'), 'utf8');
+      const match = sql.match(/action TEXT NOT NULL CHECK \(action ~ '([^']+)'\)/);
+      if (!match) throw new Error('audit_events.action CHECK not found in 087_audit_events.sql');
+      return new RegExp(match[1]);
+    })();
+
+    const versionRows: Array<{ reason: string; asset_refs: Record<string, string> }> = [];
+
+    function mountRouter() {
+      const app = express();
+      app.use(express.json());
+      app.use((req: any, _res, next) => {
+        req.scopes = ['root'];
+        req.userId = 'root';
+        req.principal = { id: 'p-root', handle: 'root', role: 'admin' };
+        req.authMethod = 'session';
+        next();
+      });
+      app.use('/api/admin/appearance', appearanceAdminRouter);
+      return http.createServer(app);
+    }
+
+    beforeEach(() => {
+      versionRows.length = 0;
+      // Behave like Postgres: an action outside the CHECK aborts the write.
+      mockAuditRecord.mockImplementation(async (write: { action: string }) => {
+        if (!auditActionCheck.test(write.action)) {
+          throw Object.assign(new Error('new row for relation "audit_events" violates check constraint "audit_events_action_check"'), { code: '23514' });
+        }
+        return { id: 'audit-1' };
+      });
+      mockClientQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (/INSERT INTO appearance_versions/i.test(sql)) {
+          const row = {
+            id: `v-${versionRows.length + 2}`, version_no: versionRows.length + 2, snapshot: {},
+            asset_refs: JSON.parse(String(params?.[1] ?? '{}')), reason: String(params?.[2]),
+            created_at: '2026-12-13T00:00:00.000Z', created_by: 'p-root',
+          };
+          versionRows.push(row);
+          return { rows: [row] };
+        }
+        return { rows: [] };
+      });
+    });
+
+    it.each([
+      ['custom-css', 'appearance.custom_css.clear'],
+      ['custom-js', 'appearance.custom_js.clear'],
+      ['font-body', 'appearance.font_body.clear'],
+      ['font-mono', 'appearance.font_mono.clear'],
+    ] as const)('clearAsset(%s) records %s and appends a version', async (kind, action) => {
+      expect(appearanceClearAuditAction(kind)).toBe(action);
+      expect(auditActionCheck.test(action)).toBe(true);
+      const svc = new AppearanceService();
+      await svc.clearAsset(kind, 'p-root', { principalId: 'p-root', handle: 'root', authMethod: 'session' });
+      expect(mockAuditRecord).toHaveBeenCalledWith(expect.objectContaining({ action }), expect.anything());
+      expect(versionRows).toHaveLength(1);
+      expect(versionRows[0].reason).toBe(kind === 'custom-css' || kind === 'custom-js' ? 'safe-disable' : 'save');
+      expect(mockClientQuery).toHaveBeenCalledWith('COMMIT');
+      expect(mockClientQuery).not.toHaveBeenCalledWith('ROLLBACK');
+    });
+
+    it('DELETE /custom-css answers 200 with a new Version History entry instead of "Failed to clear custom css appearance"', async () => {
+      const server = mountRouter();
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const addr = server.address() as { port: number };
+        const resp = await fetch(`http://127.0.0.1:${addr.port}/api/admin/appearance/custom-css`, { method: 'DELETE' });
+        const json = (await resp.json()) as any;
+        expect(json.message).not.toBe('Failed to clear custom css appearance');
+        expect(resp.status).toBe(200);
+        expect(json.success).toBe(true);
+        expect(versionRows).toEqual([expect.objectContaining({ reason: 'safe-disable', asset_refs: {} })]);
+        expect(mockAuditRecord).toHaveBeenCalledWith(
+          expect.objectContaining({ action: 'appearance.custom_css.clear', metadata: expect.objectContaining({ kind: 'custom-css', versionNo: 2 }) }),
+          expect.anything(),
+        );
+        // Clearing is the safe-disable path; it never consumes or asks for a step-up token.
+        expect(mockConsumeStepUp).not.toHaveBeenCalled();
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it('PUT /custom-css still refuses without a step-up token after the fix', async () => {
+      mockConsumeStepUp.mockRejectedValueOnce(
+        new StepUpError(403, 'STEP_UP_REQUIRED', 'Step-up authentication required', {
+          error: 'insufficient_user_authentication', action: 'appearance.custom_css.save', targetId: 'singleton', max_age: 0, methods: ['password'],
+        }),
+      );
+      const server = mountRouter();
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const addr = server.address() as { port: number };
+        const resp = await fetch(`http://127.0.0.1:${addr.port}/api/admin/appearance/custom-css`, {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cssText: '.a { color: inherit; }' }),
+        });
+        const json = (await resp.json()) as any;
+        expect(resp.status).toBe(403);
+        expect(json.code).toBe('STEP_UP_REQUIRED');
+        expect(versionRows).toHaveLength(0);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it('rejects empty and null Custom CSS on sanitizeCustomCss and PUT /custom-css without mutating state', async () => {
+      for (const emptyVal of ['', '   \n\t  ', null]) {
+        expect(() => sanitizeCustomCss(emptyVal, AppearanceValidationError)).toThrow(AppearanceValidationError);
+      }
+      const server = mountRouter();
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const addr = server.address() as { port: number };
+        for (const cssText of ['', null]) {
+          const resp = await fetch(`http://127.0.0.1:${addr.port}/api/admin/appearance/custom-css`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cssText, stepUpToken: 'tok-1' }),
+          });
+          const json = (await resp.json()) as any;
+          expect(resp.status).toBe(400);
+          expect(json.code).toBe('INVALID_CUSTOM_CSS');
+        }
+        expect(mockConsumeStepUp).not.toHaveBeenCalled();
+        expect(versionRows).toHaveLength(0);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
   });
 
   it('validates Orb branding modes, 1..12 text, 1..4 hex colors, and strict pure-geometry SVG allowlist', () => {

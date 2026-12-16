@@ -97,7 +97,7 @@ export const PairingSetupPane: React.FC<PairingSetupPaneProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmationOff, setConfirmationOff] = useState<null | { cancelled: boolean }>(null);
-  const [activeOption, setActiveOption] = useState<WizardStep3Option>(() => (data.platform ? 'download' : 'bootstrap'));
+  const [activeOption, setActiveOption] = useState<WizardStep3Option>('bootstrap');
   const [manualSecret, setManualSecret] = useState<string | null>(null);
   const [manualMintError, setManualMintError] = useState<string | null>(null);
   const [mintingManual, setMintingManual] = useState(false);
@@ -108,7 +108,7 @@ export const PairingSetupPane: React.FC<PairingSetupPaneProps> = ({
     setExpiresAt(data.expiresAt);
     setReservation(null);
     setOwnMissing(false);
-    setActiveOption(data.platform ? 'download' : 'bootstrap');
+    setActiveOption('bootstrap');
   }, [data.pairingCode, data.reservationId, data.expiresAt, data.platform]);
 
   const pollStatus = useCallback(async () => {
@@ -522,26 +522,25 @@ export const PairingSetupPane: React.FC<PairingSetupPaneProps> = ({
         <button
           type="button"
           role="tab"
-          aria-selected={activeOption === 'download'}
-          className={activeOption === 'download' ? 'conn-step3-tab conn-step3-tab--on' : 'conn-step3-tab'}
-          onClick={() => setActiveOption('download')}
-          data-testid="wizard-tab-download"
-        >
-          <Download size={16} aria-hidden="true" />
-          <span>1. Download installer</span>
-          {data.platform && <span className="conn-start-here">Default</span>}
-        </button>
-        <button
-          type="button"
-          role="tab"
           aria-selected={activeOption === 'bootstrap'}
           className={activeOption === 'bootstrap' ? 'conn-step3-tab conn-step3-tab--on' : 'conn-step3-tab'}
           onClick={() => setActiveOption('bootstrap')}
           data-testid="wizard-tab-bootstrap"
         >
           <MessageSquareText size={16} aria-hidden="true" />
-          <span>2. Agent Bootstrap</span>
-          {!data.platform && <span className="conn-start-here">Default</span>}
+          <span>1. Bootstrap prompt</span>
+          <span className="conn-start-here">Default</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeOption === 'download'}
+          className={activeOption === 'download' ? 'conn-step3-tab conn-step3-tab--on' : 'conn-step3-tab'}
+          onClick={() => setActiveOption('download')}
+          data-testid="wizard-tab-download"
+        >
+          <Download size={16} aria-hidden="true" />
+          <span>2. Download installer</span>
         </button>
         <button
           type="button"
@@ -552,7 +551,7 @@ export const PairingSetupPane: React.FC<PairingSetupPaneProps> = ({
           data-testid="wizard-tab-technical"
         >
           <Wrench size={16} aria-hidden="true" />
-          <span>3. Technical details</span>
+          <span>3. Manual advanced configuration</span>
         </button>
       </div>
 
@@ -647,16 +646,16 @@ export const PairingSetupPane: React.FC<PairingSetupPaneProps> = ({
                 installer package is not served on this board yet.
               </p>
               <p className="conn-note">
-                Use <strong>Agent Bootstrap</strong> to let your local agent exchange a one-time onboarding code
+                Use <strong>Bootstrap prompt</strong> to let your local agent exchange a one-time onboarding code
                 directly into secure storage (no raw <code className="conn-inline-code">rh_</code> token in chat), or
-                open <strong>Technical details</strong> for manual configuration.
+                open <strong>Manual advanced configuration</strong> for API &amp; tokens.
               </p>
               <div className="conn-actions">
                 <Button onClick={() => setActiveOption('bootstrap')}>
-                  Use Agent Bootstrap (recommended)
+                  Use Bootstrap prompt (recommended)
                 </Button>
                 <Button variant="secondary" onClick={() => setActiveOption('technical')}>
-                  Open Technical details
+                  Open Manual advanced configuration
                 </Button>
               </div>
             </div>
@@ -797,9 +796,9 @@ export interface ConnectionSetupPaneProps {
 /**
  * Re-shown Setup guide for an existing connection in My connections (`E1519`).
  * Shares the exact same 3-option progressive setup layout as ConnectAgentWizard Step 3:
- *   1. Step-by-step guide with option to download/pair a computer when ready,
- *   2. Single all-in-one Agent Bootstrap prompt (no raw secret inside),
- *   3. Technical details with API/MCP endpoints and all client JSON config files.
+ *   1. Single all-in-one Bootstrap prompt (no raw secret inside, default),
+ *   2. Step-by-step guide with option to download/pair a computer when ready,
+ *   3. Manual advanced configuration with API/MCP endpoints and all client JSON config files.
  */
 export const ConnectionSetupPane: React.FC<ConnectionSetupPaneProps> = ({
   connection,
@@ -810,7 +809,7 @@ export const ConnectionSetupPane: React.FC<ConnectionSetupPaneProps> = ({
   mayPairComputer,
   onOpenPair,
 }) => {
-  const [activeOption, setActiveOption] = useState<WizardStep3Option>('download');
+  const [activeOption, setActiveOption] = useState<WizardStep3Option>('bootstrap');
   const [copied, setCopied] = useState<'install' | 'prompt' | 'api' | 'mcp' | 'blocked' | null>(null);
 
   const installLine = installLineFor(template, instructions.boardEndpoint);
@@ -840,25 +839,25 @@ export const ConnectionSetupPane: React.FC<ConnectionSetupPaneProps> = ({
         <button
           type="button"
           role="tab"
-          aria-selected={activeOption === 'download'}
-          className={activeOption === 'download' ? 'conn-step3-tab conn-step3-tab--on' : 'conn-step3-tab'}
-          onClick={() => setActiveOption('download')}
-          data-testid="wizard-tab-download"
-        >
-          <Download size={16} aria-hidden="true" />
-          <span>1. Step-by-step &amp; Download</span>
-          <span className="conn-start-here">Default</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
           aria-selected={activeOption === 'bootstrap'}
           className={activeOption === 'bootstrap' ? 'conn-step3-tab conn-step3-tab--on' : 'conn-step3-tab'}
           onClick={() => setActiveOption('bootstrap')}
           data-testid="wizard-tab-bootstrap"
         >
           <MessageSquareText size={16} aria-hidden="true" />
-          <span>2. Agent Bootstrap</span>
+          <span>1. Bootstrap prompt</span>
+          <span className="conn-start-here">Default</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeOption === 'download'}
+          className={activeOption === 'download' ? 'conn-step3-tab conn-step3-tab--on' : 'conn-step3-tab'}
+          onClick={() => setActiveOption('download')}
+          data-testid="wizard-tab-download"
+        >
+          <Download size={16} aria-hidden="true" />
+          <span>2. Step-by-step &amp; Download</span>
         </button>
         <button
           type="button"
@@ -869,7 +868,7 @@ export const ConnectionSetupPane: React.FC<ConnectionSetupPaneProps> = ({
           data-testid="wizard-tab-technical"
         >
           <Wrench size={16} aria-hidden="true" />
-          <span>3. Technical details</span>
+          <span>3. Manual advanced configuration</span>
         </button>
       </div>
 
@@ -998,7 +997,7 @@ export const ConnectionSetupPane: React.FC<ConnectionSetupPaneProps> = ({
               </p>
               <div className="conn-actions">
                 <Button variant="secondary" size="compact" onClick={() => setActiveOption('technical')}>
-                  Open Technical details
+                  Open Manual advanced configuration
                 </Button>
               </div>
             </div>

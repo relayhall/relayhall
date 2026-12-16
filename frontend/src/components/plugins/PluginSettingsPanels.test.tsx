@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { PluginSettingsForm, SET_BY_ADMINISTRATOR, CONFIGURED_BY_INSTALLER, BACKEND_ONLY_NOTE, REMOVE_SAVED_VALUE, parseSettingInput } from './PluginSettingsForm';
 import { MyPluginsPanel } from './MyPluginsPanel';
 import { PluginAdministrationPanel } from './PluginAdministrationPanel';
+import { PLUGIN_SETTINGS_UPDATED_EVENT } from '../../utils/pluginBridge';
 import type { PluginSettingDeclaration } from '../../utils/pluginSettingsApi';
 
 const calls = vi.hoisted(() => ({ list: [] as Array<{ url: string; init?: RequestInit }>, routes: {} as Record<string, () => Response> }));
@@ -155,4 +156,115 @@ test('the administration panel asks for a step-up bound to (plugin.admin, the pl
   expect(JSON.parse(String(put.init!.body))).toEqual({ availability: 'available', clearChoices: true, stepUpToken: 'rhsu_test_token' });
   expect((put.init!.headers as Record<string, string>)['If-Match']).toBe('2');
   expect(await screen.findByText('Availability saved; 4 personal choices cleared.')).toBeInTheDocument();
+});
+
+test('RELAYHAL-45: saving Classic Orb in My plugins or Plugin administration notifies the live bridge and parent without a reload', async () => {
+  const events: Array<string | undefined> = [];
+  const listener = (e: Event) => events.push((e as CustomEvent<{ pluginName?: string }>).detail?.pluginName);
+  window.addEventListener(PLUGIN_SETTINGS_UPDATED_EVENT, listener);
+  try {
+    const orbSchema: PluginSettingDeclaration[] = [
+      { key: 'design', label: 'Orb design', type: 'enum', scope: 'account_overridable',
+        options: [{ value: 'relayhall', label: 'RelayHall (Nebula)' }, { value: 'classic', label: 'Classic' }] },
+    ];
+    calls.routes['GET /api/plugin-host/choices'] = json({ plugins: [
+      { name: 'relayhall-orb', label: 'Activity Status', state: 'default_on', enabled: true, userControlled: true, revision: 1 },
+    ] });
+    calls.routes['GET /api/plugin-host/relayhall-orb/settings'] = json({ name: 'relayhall-orb', label: 'Activity Status', revision: 1,
+      schema: orbSchema, values: { design: 'relayhall' },
+      sources: { design: { source: 'default', locked: false } }, stale: [] });
+    calls.routes['PUT /api/plugin-host/relayhall-orb/settings/account'] = json({ success: true, revision: 2, changedKeys: ['design'] });
+
+    const onChanged = vi.fn();
+    render(<MyPluginsPanel onChanged={onChanged} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+    fireEvent.change(await screen.findByLabelText('Orb design'), { target: { value: 'classic' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+    await screen.findByText('Your settings are saved.');
+    expect(events).toEqual(['relayhall-orb']);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    calls.routes['GET /api/plugin-admin'] = json({ plugins: [
+      { name: 'relayhall-orb', label: 'Activity Status', description: '', state: 'default_on', revision: 1, settings: 1 },
+    ] });
+    calls.routes['GET /api/plugin-admin/relayhall-orb/settings'] = json({ name: 'relayhall-orb', revision: 1,
+      schema: orbSchema, values: { design: 'relayhall' }, lockedKeys: [], stale: { keys: [], lockedKeys: [], accountRows: 0 } });
+    calls.routes['PUT /api/plugin-admin/relayhall-orb/settings'] = json({ success: true, revision: 2, changedKeys: ['design'] });
+
+    const onAdminChanged = vi.fn();
+    render(<PluginAdministrationPanel onChanged={onAdminChanged} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage' }));
+    fireEvent.change(await screen.findByLabelText('Orb design'), { target: { value: 'classic' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm plugin.admin relayhall-orb' }));
+    await screen.findByText('Shared settings saved.');
+    expect(events).toEqual(['relayhall-orb', 'relayhall-orb']);
+    expect(onAdminChanged).toHaveBeenCalledTimes(1);
+  } finally {
+    window.removeEventListener(PLUGIN_SETTINGS_UPDATED_EVENT, listener);
+  }
+});
+
+test('RELAYHAL-45: switching Classic -> RelayHall emits bridge notification without reload, and PUT failures show alert without notifying', async () => {
+  const events: Array<string | undefined> = [];
+  const listener = (e: Event) => events.push((e as CustomEvent<{ pluginName?: string }>).detail?.pluginName);
+  window.addEventListener(PLUGIN_SETTINGS_UPDATED_EVENT, listener);
+  try {
+    const orbSchema: PluginSettingDeclaration[] = [
+      { key: 'design', label: 'Orb design', type: 'enum', scope: 'account_overridable',
+        options: [{ value: 'relayhall', label: 'RelayHall (Nebula)' }, { value: 'classic', label: 'Classic' }] },
+    ];
+    calls.routes['GET /api/plugin-host/choices'] = json({ plugins: [
+      { name: 'relayhall-orb', label: 'Activity Status', state: 'default_on', enabled: true, userControlled: true, revision: 1 },
+    ] });
+    calls.routes['GET /api/plugin-host/relayhall-orb/settings'] = json({ name: 'relayhall-orb', label: 'Activity Status', revision: 1,
+      schema: orbSchema, values: { design: 'classic' },
+      sources: { design: { source: 'account', locked: false } }, stale: [] });
+    calls.routes['PUT /api/plugin-host/relayhall-orb/settings/account'] = json({ success: true, revision: 2, changedKeys: ['design'] });
+
+    const onChanged = vi.fn();
+    render(<MyPluginsPanel onChanged={onChanged} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+    fireEvent.change(await screen.findByLabelText('Orb design'), { target: { value: 'relayhall' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+    await screen.findByText('Your settings are saved.');
+    expect(events).toEqual(['relayhall-orb']);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    calls.routes['GET /api/plugin-admin'] = json({ plugins: [
+      { name: 'relayhall-orb', label: 'Activity Status', description: '', state: 'default_on', revision: 1, settings: 1 },
+    ] });
+    calls.routes['GET /api/plugin-admin/relayhall-orb/settings'] = json({ name: 'relayhall-orb', revision: 1,
+      schema: orbSchema, values: { design: 'classic' }, lockedKeys: [], stale: { keys: [], lockedKeys: [], accountRows: 0 } });
+    calls.routes['PUT /api/plugin-admin/relayhall-orb/settings'] = json({ success: true, revision: 2, changedKeys: ['design'] });
+
+    const onAdminChanged = vi.fn();
+    render(<PluginAdministrationPanel onChanged={onAdminChanged} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage' }));
+    fireEvent.change(await screen.findByLabelText('Orb design'), { target: { value: 'relayhall' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm plugin.admin relayhall-orb' }));
+    await screen.findByText('Shared settings saved.');
+    expect(events).toEqual(['relayhall-orb', 'relayhall-orb']);
+    expect(onAdminChanged).toHaveBeenCalledTimes(1);
+
+    // Failing PUT shows an accurate alert without notifying bridge or parent
+    cleanup();
+    calls.routes['PUT /api/plugin-host/relayhall-orb/settings/account'] = json(
+      { message: 'Orb settings save refused' },
+      500,
+    );
+    const onFailChanged = vi.fn();
+    render(<MyPluginsPanel onChanged={onFailChanged} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+    fireEvent.change(await screen.findByLabelText('Orb design'), { target: { value: 'relayhall' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Orb settings save refused');
+    expect(events).toEqual(['relayhall-orb', 'relayhall-orb']);
+    expect(onFailChanged).not.toHaveBeenCalled();
+  } finally {
+    window.removeEventListener(PLUGIN_SETTINGS_UPDATED_EVENT, listener);
+  }
 });

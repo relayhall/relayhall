@@ -63,10 +63,10 @@ test('ordinary orphan creator receives only exact revocable read/write and can a
   // TRM v1.4 (ratified E1113, design sha 2cf4e8e4 §2.2(2), TASK-ROLE-MODEL-DESIGN-DRAFT-v1.4 line 94; E977): "createTask NEVER writes shepherd_principal_id = actor.principalId. Creating a Task grants creator read/write access only (grantService.createForTaskCreator), not Shepherd authority." Code: TaskManagerDB.ts:2990-2996.
   expect(task.ownerPrincipalId).toBeNull();expect(task.shepherdPrincipalId).toBeNull();
   const view=await call(user,'GET',`/tasks/${task.id}`);expect(view.status).toBe(200);
-  expect(view.body.task.lifecycleAccess.arm.allowed).toBe(true);expect(view.body.task.lifecycleAccess.claim.reason).toBe('TASK_NOT_ARMED');
-  expect((await call(user,'PATCH',`/tasks/${task.id}`,{autoStart:true})).status).toBe(200);
+  expect(view.body.task.lifecycleAccess.arm.allowed).toBe(true);expect(view.body.task.lifecycleAccess.claim).toEqual({allowed:true,reason:null});
   expect((await call(user,'POST',`/tasks/${task.id}/claim`,{})).status).toBe(200);
   expect((await call(user,'GET',`/tasks/${task.id}`)).body.task.ownerPrincipalId).toBe(user.id);
+  expect((await call(user,'PATCH',`/tasks/${task.id}`,{autoStart:true})).status).toBe(200);
 });
 test('unrelated Task and creator-only Shepherd cannot bypass revoked write; reads never heal',async()=>{
   const user=await human('user'),other=await human('user'),task=await created(user);

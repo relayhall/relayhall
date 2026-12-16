@@ -65,7 +65,7 @@ beforeAll(async () => {
   process.env.RELAYHALL_SESSIONS = 'on';
   queryMock.mockImplementation((sql: string) => {
     const text = String(sql);
-    if (text.includes('FROM auth_sessions s')) {
+    if (text.includes('FROM auth_sessions s') && !text.includes('FROM principals')) {
       sessionReads += 1;
       if (failOnce === 'session') {
         failOnce = null;
@@ -84,7 +84,7 @@ beforeAll(async () => {
       return Promise.resolve({ rows: [{ ...principal, status: principalStatus }] });
     }
     if (text.startsWith('UPDATE auth_sessions')) return Promise.resolve({ rows: [], rowCount: 1 });
-    if (text.includes('FROM auth_sessions')) return Promise.resolve({ rows: [] });
+    if (text.includes('FROM auth_sessions') && !text.includes('FROM principals')) return Promise.resolve({ rows: [] });
     return Promise.resolve({ rows: [] });
   });
   // Import after test-only environment and pool script are in place.

@@ -7,6 +7,7 @@ import {
   UNPHASED_BAND,
   aggregateFactsOf,
   aggregateKeyOf,
+  archivedFinishedCountFor,
   bandKeyOf,
   computeDepths,
   convexHull,
@@ -1140,7 +1141,7 @@ export function layoutHorizontalPlane(
           y: phaseTop,
           w: plan.flowW,
           h: contentBottom + padY - phaseTop,
-          facts: aggregateFactsOf(segment.nodes),
+          facts: aggregateFactsOf(segment.nodes, archivedFinishedCountFor(graph, laneKey, segment.bandKey)),
           laneLabel,
         };
         // The chip's CELL is the band's inner width: it is the phase's
@@ -1171,17 +1172,12 @@ export function layoutHorizontalPlane(
     // The lane header is TOP-ALIGNED, not centred on the band stack: a
     // centred header moves whenever the lane's tallest content changes, and
     // clause 6 makes a project's furniture staying put the point.
+    const laneFacts = aggregateFactsOf(laneNodes, archivedFinishedCountFor(graph, laneKey));
     elements.push({
       kind: 'lane',
       id: `lane:${laneKey}`,
       label: laneLabel,
-      taskCount: laneNodes.length,
-      completed: laneNodes.filter(node => node.status === 'completed').length,
-      agentsLive: laneNodes.filter(node => Boolean(node.agent)).length,
-      stuck: laneNodes.filter(node => node.status === 'stuck').length,
-      upNext: laneNodes.filter(
-        node => node.status === 'todo' || node.status === 'ideas').length,
-      progress: aggregateFactsOf(laneNodes).progress,
+      ...laneFacts,
       x: metrics.originX,
       y: laneTop,
       w: headerW,
@@ -1207,7 +1203,7 @@ export function layoutHorizontalPlane(
       y: laneTop - 16,
       w: Math.max(laneRight, metrics.originX + headerW) - metrics.originX + 32,
       h: contentH + 32,
-      facts: aggregateFactsOf(laneNodes),
+      facts: laneFacts,
       taskIds: laneNodes.map(node => node.id),
     };
     elements.push(container);
@@ -1628,6 +1624,20 @@ export function layoutOrganicPlane(graph: MapGraph, sizes: SizeMap,
   const placement = radial ? graph : organicPlaneGraph(graph);
   const base = layoutHorizontalPlane(placement, sizes, anchors, false, false);
   const originals = new Map(graph.nodes.map(node => [node.id, node]));
+  const originalLaneNodes = new Map<string, MapTaskNode[]>();
+  const originalBandNodes = new Map<string, MapTaskNode[]>();
+  if (!radial) {
+    for (const node of graph.nodes) {
+      const l = laneKeyOf(node);
+      const lList = originalLaneNodes.get(l);
+      if (lList) lList.push(node);
+      else originalLaneNodes.set(l, [node]);
+      const bk = `${l}\u0000${bandKeyOf(node)}`;
+      const bList = originalBandNodes.get(bk);
+      if (bList) bList.push(node);
+      else originalBandNodes.set(bk, [node]);
+    }
+  }
   const tiles = new Map(base.elements.filter((e): e is PlacedTile => e.kind === 'tile').map(e => [e.id,e]));
   const bands = new Map(base.elements.filter((e): e is PlacedBand => e.kind === 'band').map(e => [e.id,e]));
   const containers = base.elements.filter((e): e is PlacedContainer => e.kind === 'container');
@@ -1935,18 +1945,51 @@ export function layoutOrganicPlane(graph: MapGraph, sizes: SizeMap,
     at={x:Math.round(at.x),y:Math.round(at.y),w:Math.ceil(at.w),h:Math.ceil(at.h)};
     occupied.push(at);allHomes[project.laneId]=at;
     worldOccupied.push(...[...localBoxes,...extensions].map(b=>({...b,x:b.x+at.x+dx,y:b.y+at.y+dy})));
-    elements.push(...moveElements(local,at.x+dx,at.y+dy),{...project,...at});
+    const projectNodes = !radial ? (originalLaneNodes.get(project.laneId) ?? []) : null;
+    const projectFacts = projectNodes
+      ? aggregateFactsOf(projectNodes, archivedFinishedCountFor(graph, project.laneId))
+      : project.facts;
+    const placedLocal = local.map(e => {
+      if (!radial && e.kind === 'band') {
+        const prefix = `band:${project.laneId}:`;
+        if (e.id.startsWith(prefix)) {
+          const bk = e.id.slice(prefix.length);
+          const bNodes = originalBandNodes.get(`${project.laneId}\u0000${bk}`) ?? [];
+          return { ...e, facts: aggregateFactsOf(bNodes, archivedFinishedCountFor(graph, project.laneId, bk)) };
+        }
+      }
+      return e;
+    });
+    elements.push(...moveElements(placedLocal,at.x+dx,at.y+dy),{...project,...at,facts:projectFacts});
     const header=own.find(e=>e.kind==='lane');
-    if(header) elements.push({...header,x:at.x,y:at.y});
+    if(header) elements.push({...header,...projectFacts,x:at.x,y:at.y});
     const corePort={x:cx+core.w/2*Math.cos(angle),y:cy+core.h/2*Math.sin(angle),w:0,h:0};
     const territory=radial?{x:Math.floor(Math.min(at.x,corePort.x)),y:Math.floor(Math.min(at.y,corePort.y)),
       w:Math.ceil(Math.max(at.x+at.w,corePort.x))-Math.floor(Math.min(at.x,corePort.x)),
       h:Math.ceil(Math.max(at.y+at.h,corePort.y))-Math.floor(Math.min(at.y,corePort.y))}:
       boundsOf([at,corePort,...[...localBoxes,...extensions].map(b=>({...b,x:b.x+at.x+dx,y:b.y+at.y+dy}))]);
     regions.push({laneId:project.laneId,core:false,box:territory,captionBox:at,
-      clusters:[...localBoxes.map((b,i)=>({...b,clusterIndex:i})),...extensions].map(({clusterIndex,...b})=>({...b,x:b.x+at.x+dx,y:b.y+at.y+dy,
-        ...(clusters[clusterIndex].id!=='connectors'?{phaseId:clusters[clusterIndex].content.find((e):e is PlacedTile=>e.kind==='tile')?.node.phaseId ?? undefined}:{}),
-        facts:aggregateFactsOf(clusters[clusterIndex].content.filter((e):e is PlacedTile=>e.kind==='tile').map(e=>e.node))})),
+      clusters:[...localBoxes.map((b,i)=>({...b,clusterIndex:i})),...extensions].map(({clusterIndex,...b})=>{
+        const cluster = clusters[clusterIndex];
+        const clusterTiles = cluster.content.filter((e):e is PlacedTile=>e.kind==='tile');
+        const clusterBandPrefix = `band:${project.laneId}:`;
+        const clusterBandKey = cluster.id.startsWith(clusterBandPrefix)
+          ? cluster.id.slice(clusterBandPrefix.length)
+          : cluster.id === 'connectors'
+            ? (clusterTiles[0] ? bandKeyOf(clusterTiles[0].node) : UNPHASED_BAND)
+            : undefined;
+        const clusterNodes = !radial && clusterBandKey !== undefined
+          ? (originalBandNodes.get(`${project.laneId}\u0000${clusterBandKey}`) ?? [])
+          : clusterTiles.map(e=>e.node);
+        return {
+          ...b,x:b.x+at.x+dx,y:b.y+at.y+dy,
+          ...(cluster.id!=='connectors'?{phaseId:clusterTiles[0]?.node.phaseId ?? undefined}:{}),
+          facts:aggregateFactsOf(
+            clusterNodes,
+            clusterBandKey !== undefined ? archivedFinishedCountFor(graph, project.laneId, clusterBandKey) : 0,
+          ),
+        };
+      }),
       branches:[[cx+core.w/2*Math.cos(angle),cy+core.h/2*Math.sin(angle),at.x+dx,at.y+dy],...localBranches.map(([x1,y1,x2,y2])=>[x1+at.x+dx,y1+at.y+dy,x2+at.x+dx,y2+at.y+dy] as const)]});
   }
   // Translate the world into the positive quadrant. (Before E386 a retained

@@ -105,7 +105,7 @@ export function classifyMapActivityGlow(input: ClassifyMapActivityGlowInput): Ma
   }
 
   // Tier 1 ('working'): active harness session (not bare mcp unless an agentRole is bound)
-  // still focused on this task with fresh task-local recency (or lastSeenAt for envelope_correlation).
+  // still focused on this task with fresh task-local recency, coherent with taskWorkState.
   let bestWorkMs: number | null = null;
   const workingLabels: string[] = [];
   for (const session of sessions) {
@@ -113,11 +113,14 @@ export function classifyMapActivityGlow(input: ClassifyMapActivityGlowInput): Ma
     if (session.linkSource === 'mcp_read') continue;
     if (session.sourceProduct === 'mcp' && session.agentRole === null) continue;
     if (session.isFocusedTask === false) continue;
+    if (status === 'review' && session.agentRole !== 'verifier') continue;
+    if ((status === 'todo' || status === 'ideas' || status === 'stuck')
+      && session.linkSource === 'envelope_correlation'
+      && session.lastWriteAt === null) {
+      continue;
+    }
 
-    const taskLocalMs = parseIsoMs(session.lastTaskActivityAt ?? session.lastSeenAt);
-    const recencyMs = session.linkSource === 'envelope_correlation'
-      ? maxFinite(taskLocalMs, parseIsoMs(session.lastSeenAt))
-      : taskLocalMs;
+    const recencyMs = parseIsoMs(session.lastTaskActivityAt ?? session.lastSeenAt);
     if (!isFresh(recencyMs, LIVE_WORK_GLOW_MS, nowMs)) continue;
 
     if (bestWorkMs === null || recencyMs > bestWorkMs) {
@@ -154,6 +157,7 @@ export function classifyMapActivityGlow(input: ClassifyMapActivityGlowInput): Ma
   let bestWriteLabel: string | null = null;
   for (const session of sessions) {
     if (session.linkSource === 'mcp_read') continue;
+    if (session.linkSource === 'envelope_correlation' && session.lastWriteAt === null) continue;
     const writeMs = parseIsoMs(session.lastWriteAt ?? session.lastTaskActivityAt ?? session.lastSeenAt);
     if (isFresh(writeMs, API_WRITE_GLOW_MS, nowMs) && (bestWriteMs === null || writeMs > bestWriteMs)) {
       bestWriteMs = writeMs;

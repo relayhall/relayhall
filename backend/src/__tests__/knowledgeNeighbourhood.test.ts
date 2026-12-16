@@ -534,4 +534,37 @@ describe('planes (E537): MCP and REST over the same router', () => {
     expect(mcpAnswer.text).toContain('refused');
     expect(dialKnowledgeSource as jest.Mock).not.toHaveBeenCalled();
   });
+
+  it('HTTP door (GET /knowledge-contents/neighbourhood?depth=2) relays source-filtered non-full graphs cleanly without 403/placeholders', async () => {
+    const vaultStart = 'kf:knowledge/shared/centre.md';
+    const vaultPlain = 'kf:knowledge/shared/plain.md';
+    currentDescriptor = v2Block({ categories: ['kf:shared'], notes: { protocol_version: 1, neighbourhood: true, links: true, backlinks: true, list: true } });
+    const h = handle(vaultStart);
+    const filteredDepth2 = {
+      protocol_version: 2,
+      status: 'neighbourhood',
+      start: { ref: vaultStart, title: 'Centre note', contentKind: 'docs', category: 'kf:shared', compartment: { id: COMP, label: 'Shared' }, references: [] },
+      nodes: [{
+        ref: vaultPlain,
+        title: 'Plain neighbour',
+        contentKind: 'docs',
+        category: 'kf:shared',
+        compartment: { id: COMP, label: 'Shared' },
+        depth: 1,
+        linked: true,
+        backlinked: false,
+      }],
+      truncated: false,
+      retrieval: { status: 'complete', reasons: [] },
+    };
+    sourceAnswers(filteredDepth2);
+    const restAnswer = await viaRest({ handle: h, depth: '2' });
+    expect(restAnswer.status).toBe(200);
+    const parsed = JSON.parse(restAnswer.text);
+    expect(parsed).toMatchObject({ ok: true, status: 'neighbourhood', truncated: false, retrieval: { status: 'complete', reasons: [] } });
+    expect(parsed.nodes).toHaveLength(1);
+    expect(parsed.nodes[0].title).toBe('Plain neighbour');
+    expect(restAnswer.text).not.toContain('Topic hub');
+    expect(restAnswer.text).not.toContain(vaultPlain);
+  });
 });

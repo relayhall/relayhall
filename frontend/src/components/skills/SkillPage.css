@@ -127,6 +127,38 @@
   font-size: var(--text-sm);
 }
 
+.skill-page-error:focus {
+  outline: 2px solid var(--text-error);
+  outline-offset: 2px;
+}
+
+.skill-page-save-failed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 auto 0 0;
+  font-size: var(--text-sm);
+  color: var(--text-error);
+}
+
+.skill-page-save-failed a {
+  color: inherit;
+  font-weight: var(--font-semibold);
+  text-decoration: underline;
+}
+
+.skill-page-field-error {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-xs);
+  color: var(--text-error);
+}
+
+.skill-page-form .form-input[aria-invalid='true'],
+.skill-page-form .form-textarea[aria-invalid='true'] {
+  border-color: var(--text-error);
+}
+
 .skill-page-actions {
   display: flex;
   flex-wrap: wrap;
@@ -173,6 +205,21 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+}
+
+.skill-page-form .form-actions {
+  flex-wrap: wrap;
+}
+
+.skill-page-form .form-actions .btn {
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .skill-page-save-failed {
+    flex: 1 0 100%;
+    margin: 0;
+  }
 }
 
 .skill-page-tag-list {

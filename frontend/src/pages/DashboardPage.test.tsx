@@ -31,6 +31,7 @@ vi.mock('../components/dashboard/ConnectAgentCard', () => ({ ConnectAgentCard: (
 // states are pinned in components/approvals/DecisionNotice.test.tsx, and its
 // place on this page by the test below.
 vi.mock('../components/approvals/DecisionNotice', () => ({ DecisionNotice: () => <div data-testid="decision-notice" /> }));
+vi.mock('../components/connections/ConnectorHealthNotice', () => ({ ConnectorHealthNotice: () => <div data-testid="connector-health-notice" /> }));
 
 beforeEach(() => {
   vi.clearAllMocks();

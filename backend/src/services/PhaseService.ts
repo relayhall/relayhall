@@ -58,6 +58,7 @@ export interface Phase extends BlueprintProvenanceFields {
   /** Card 41e24358 (migration 155): the Verifier new cards landing here inherit; written only by PUT /phases/:id/default-verifier. */
   defaultVerifierPrincipalId: string | null;
   defaultShepherdPrincipalId: string | null;
+  defaultWorkerPrincipalId: string | null;
   stallTimeoutMinutes: number | null;
   revision: string;
   createdAt: string;
@@ -118,6 +119,7 @@ function mapRow(row: any): Phase {
     restrictedAccess: Boolean(row.restricted_access),
     defaultVerifierPrincipalId: row.default_verifier_principal_id ?? null,
     defaultShepherdPrincipalId: row.default_shepherd_principal_id ?? null,
+    defaultWorkerPrincipalId: row.default_worker_principal_id ?? null,
     stallTimeoutMinutes: row.stall_timeout_minutes !== undefined && row.stall_timeout_minutes !== null ? Number(row.stall_timeout_minutes) : null,
     revision: row.revision,
     createdAt: row.created_at,

@@ -33,6 +33,19 @@ async function hasIndependentStanding(
 }
 
 /**
+ * Exported wrapper for independent-Verifier standing regardless of parent Task
+ * status (used when an assigned Verifier skips leftover empty subtasks). Runs
+ * under the caller's FOR UPDATE row lock.
+ */
+export async function hasIndependentVerifierStanding(
+  client: PoolClient,
+  current: CompletionTaskRow,
+  actor: TaskActor,
+): Promise<boolean> {
+  return hasIndependentStanding(client, current, actor);
+}
+
+/**
  * Shared independent-Verifier review check (E462 S4b / CC-5 / Q3c): true when
  * the Task is active in `review`, the caller is not the Task owner/claimant,
  * `verifierStanding` holds (exact Verifier or `verifier-agent` of it), and the

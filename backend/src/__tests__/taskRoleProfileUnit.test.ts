@@ -305,4 +305,63 @@ describe('TaskRoleProfileService field mapping and inherited unit_ref re-check (
       'u1',
     ]);
   });
+
+  it('RELAYHAL-87: human owner may name their own Connector in roleProfiles without a separate service:invoke grant, while non-owners stay refused', async () => {
+    const ownerId = '11111111-1111-4111-8111-111111111111';
+    const otherOwnerId = '22222222-2222-4222-8222-222222222222';
+    const ownServiceId = '33333333-3333-4333-8333-333333333333';
+    const otherServiceId = '44444444-4444-4444-8444-444444444444';
+    const ownConnPid = '55555555-5555-4555-8555-555555555555';
+    const otherConnPid = '66666666-6666-4666-8666-666666666666';
+
+    (authorizationRepository.authorizedIds as jest.Mock).mockResolvedValue(new Set());
+    mockValidate.mockImplementation(async (input: any) => ({
+      serviceId: input.serviceId,
+      descriptorVersion: 1,
+      options: {},
+    }));
+
+    const client = {
+      query: jest.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('execution_choices_settings')) {
+          return { rows: [{ execution_choices_enforced: false }] };
+        }
+        if (sql.includes('FROM services') && params?.[0] === ownServiceId) {
+          return { rows: [{ id: ownServiceId, slug: 'mujmok', name: 'MujMak', kind: 'connector', status: 'published', selectability: 'personal', principal_id: ownConnPid }] };
+        }
+        if (sql.includes('FROM services') && params?.[0] === otherServiceId) {
+          return { rows: [{ id: otherServiceId, slug: 'other', name: 'Other', kind: 'connector', status: 'shared', selectability: 'shared', principal_id: otherConnPid }] };
+        }
+        if (sql.includes('WITH RECURSIVE up')) {
+          const pid = params?.[0];
+          if (pid === ownConnPid || pid === ownerId) return { rows: [{ id: ownerId, kind: 'human' }] };
+          if (pid === otherConnPid || pid === otherOwnerId) return { rows: [{ id: otherOwnerId, kind: 'human' }] };
+        }
+        return { rows: [] };
+      }),
+    } as any;
+
+    const ownerActor = { principalId: ownerId, handle: 'dithus', role: 'user', scopes: ['tasks:write', 'services:invoke'], authenticated: true } as any;
+
+    const shep = await validateRoleProfileInput(client, 'shepherd', { serviceId: ownServiceId }, ownerActor, 'roleProfiles.shepherd');
+    expect(shep.serviceId).toBe(ownServiceId);
+    const ver = await validateRoleProfileInput(client, 'verifier', { serviceId: ownServiceId }, ownerActor, 'roleProfiles.verifier');
+    expect(ver.serviceId).toBe(ownServiceId);
+
+    await expect(
+      validateRoleProfileInput(client, 'verifier', { serviceId: otherServiceId }, ownerActor, 'roleProfiles.verifier'),
+    ).rejects.toMatchObject({ status: 403, code: 'SERVICE_INVOKE_REQUIRED' });
+
+    const narrowedDelegatedActor = {
+      principalId: ownConnPid,
+      handle: 'mujmok',
+      role: 'user',
+      scopes: ['tasks:write', 'services:invoke'],
+      authenticated: true,
+      delegation: { links: [{ principalId: ownConnPid, parentPrincipalId: ownerId, kind: 'service', ownExpression: { scopes: 'parent', objects: [{ resourceType: 'task', selectorForm: 'all-of-type', verbs: ['read'] }] } }] },
+    } as any;
+    await expect(
+      validateRoleProfileInput(client, 'shepherd', { serviceId: ownServiceId }, narrowedDelegatedActor, 'roleProfiles.shepherd'),
+    ).rejects.toMatchObject({ status: 403, code: 'SERVICE_INVOKE_REQUIRED' });
+  });
 });

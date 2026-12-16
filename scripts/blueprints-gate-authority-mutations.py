@@ -7,10 +7,8 @@ The live suite applies the full guard before loading any database code.
 Each selected test must pass its baseline before a mutation can count as red.
 """
 import hashlib,json,os,pathlib,shutil,subprocess,sys,tempfile
-root=pathlib.Path(sys.argv[1]).resolve();out=pathlib.Path(sys.argv[2]).resolve();out.mkdir(parents=True,exist_ok=True)
-if not os.environ.get('RELAYHALL_TEST_DB_URL'):raise SystemExit('RELAYHALL_TEST_DB_URL is required; no inherited deployment DB is used.')
-copy=pathlib.Path(tempfile.mkdtemp(prefix='blueprint-gate-copy-',dir=out)).resolve()
-assert copy.parent==out and copy.name.startswith('blueprint-gate-copy-')
+describe='--describe' in sys.argv
+root=pathlib.Path(__file__).resolve().parents[1] if describe else pathlib.Path(sys.argv[1]).resolve()
 inst='backend/src/services/BlueprintInstantiationService.ts';plan='backend/src/services/BlueprintPlanService.ts';registry='backend/src/services/BlueprintRegistryService.ts';task='backend/src/services/TaskManagerDB.ts'
 controls=[
 ('D6-privileged-reference','backend/src/services/BlueprintResolutionService.ts','WHERE ${predicate} AND ${condition.sql} ORDER BY','WHERE ${predicate} AND (${condition.sql} OR TRUE) ORDER BY','D6 invisible Skill'),
@@ -28,6 +26,15 @@ controls=[
 ('D20-draft-disclosure',registry,'if (!read && row.id !== parent.published_version_id) return blueprintNotFound();',"if (!read && row.id !== parent.published_version_id) return { id:parent.id, key:parent.key, version:row.version, ...this.describe(row.document), projection:'use' };",'D20 use-only'),
 ('D14-defensive-layer-dropped',registry,"if (admin && (caller.actor.delegation?.links[0]?.kind === 'agent' || caller.actor.role === 'agent')) throw new BlueprintError(403, 'BLUEPRINT_AGENT_ADMIN_REFUSED', 'Agent-layer principals cannot administer Blueprint publication');",'// mutation: defensive layer guard removed','D14 defensive transition'),
 ]
+for name,file,before,_after,_selector in controls:
+ assert (root/file).read_text().count(before)==1,(name,(root/file).read_text().count(before))
+if describe:
+ print(json.dumps([{'control':name,'file':file} for name,file,*_ in controls],indent=2))
+ sys.exit(0)
+out=pathlib.Path(sys.argv[2]).resolve();out.mkdir(parents=True,exist_ok=True)
+if not os.environ.get('RELAYHALL_TEST_DB_URL'):raise SystemExit('RELAYHALL_TEST_DB_URL is required; no inherited deployment DB is used.')
+copy=pathlib.Path(tempfile.mkdtemp(prefix='blueprint-gate-copy-',dir=out)).resolve()
+assert copy.parent==out and copy.name.startswith('blueprint-gate-copy-')
 results=[]
 def run(name,selector):
     report=out/f'{name}.json';log=out/f'{name}.log'

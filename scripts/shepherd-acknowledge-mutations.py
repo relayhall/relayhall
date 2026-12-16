@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import os
 import pathlib
+from drill_copy import disposable_checkout
 import subprocess
 import sys
 
@@ -134,11 +135,11 @@ def sha256(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def run_suite(suite: str, env: dict) -> subprocess.CompletedProcess:
+def run_suite(work_root: pathlib.Path, suite: str, env: dict) -> subprocess.CompletedProcess:
     if suite == 'cli':
         return subprocess.run(
             ['python3', '-m', 'pytest', '-q', 'test_task_shepherd_ack.py'],
-            cwd=str(CLI),
+            cwd=str(work_root / 'cli'),
             env=env,
             capture_output=True,
             text=True,
@@ -146,7 +147,7 @@ def run_suite(suite: str, env: dict) -> subprocess.CompletedProcess:
         )
     return subprocess.run(
         ['npx', 'jest', '--runInBand', '--testPathIgnorePatterns=/node_modules/', '--runTestsByPath', 'src/__tests__/taskShepherdAckCensus.test.ts', 'src/__tests__/shepherdAcknowledgeLive.test.ts'],
-        cwd=str(BACKEND),
+        cwd=str(work_root / 'backend'),
         env=env,
         capture_output=True,
         text=True,
@@ -173,20 +174,21 @@ def main():
     watched = sorted({REPO / m['file'] for m in MUTANTS})
     before_hashes = {p: sha256(p) for p in watched}
 
-    killed = 0
-    for m in MUTANTS:
-        target = REPO / m['file']
-        orig = target.read_text(encoding='utf-8')
-        try:
-            target.write_text(orig.replace(m['old'], m['new'], 1), encoding='utf-8')
-            proc = run_suite(m['suite'], env)
-            if proc.returncode != 0:
-                killed += 1
-                print(f"[KILLED] {m['id']} (rc={proc.returncode})")
-            else:
-                print(f"[SURVIVED] {m['id']} (rc=0)")
-        finally:
-            target.write_text(orig, encoding='utf-8')
+    with disposable_checkout(REPO, include_cli=True) as work:
+        killed = 0
+        for m in MUTANTS:
+            target = work / m['file']
+            orig = target.read_text(encoding='utf-8')
+            try:
+                target.write_text(orig.replace(m['old'], m['new'], 1), encoding='utf-8')
+                proc = run_suite(work, m['suite'], env)
+                if proc.returncode != 0:
+                    killed += 1
+                    print(f"[KILLED] {m['id']} (rc={proc.returncode})")
+                else:
+                    print(f"[SURVIVED] {m['id']} (rc=0)")
+            finally:
+                target.write_text(orig, encoding='utf-8')
 
     after_hashes = {p: sha256(p) for p in watched}
     if before_hashes != after_hashes:

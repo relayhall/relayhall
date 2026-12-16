@@ -103,7 +103,15 @@ export function sourceTurns(answer: KnowledgeAnswer): Map<string, SourceTurn> {
     turns.set(id, { kind, results: results.get(id) ?? 0, ...(detail ? { detail } : {}) });
   };
   for (const entry of list(cov.skipped)) put(entry.id, 'skipped', entry.reason);
-  const partial = new Map(list(cov.partialSources).map((entry) => [entry.id, list(entry.reasons)]));
+  const partial = new Map(list(cov.partialSources).map((entry) => {
+    const reasons = list(entry.reasons);
+    const annotated = entry.deadlineFired === 'caller_deadline'
+      ? [...reasons, 'caller budget reached']
+      : entry.deadlineFired === 'source_deadline'
+        ? [...reasons, 'source cold/internal budget reached']
+        : reasons;
+    return [entry.id, annotated] as const;
+  }));
   const truncated = new Set(list(cov.truncatedResults));
   const invalid = new Set(list(cov.invalidResults));
   for (const id of list(cov.answered)) {

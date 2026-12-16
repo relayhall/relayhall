@@ -7,9 +7,11 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.request
 import zipfile
@@ -22,7 +24,12 @@ FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 ZIP_FILE_MODE = 0o100644 << 16
 ZIP_EXEC_MODE = 0o100755 << 16
 
-ONE_LINE_CMD_LAUNCHER = '@"%~dp0runtime\\python.exe" -I "%~dp0relayhall-connector.pyz" %*\r\n'
+ONE_LINE_CMD_LAUNCHER = '@"%~dp0runtime\\python.exe" -X utf8 -I "%~dp0relayhall-connector.pyz" %*\r\n'
+ONE_LINE_POSIX_LAUNCHER = (
+    '#!/usr/bin/env sh\n'
+    'HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\n'
+    'exec "$HERE/runtime/bin/python3" -I -B "$HERE/relayhall-connector.pyz" "$@"\n'
+)
 EXCLUDED_CLI_FILES = {
     "connector_testkit.py",
     "connector_fake_harness.py",
@@ -62,9 +69,11 @@ def load_platform_pin(root: Path, platform_key: str) -> dict:
     if platform_key not in platforms:
         raise BundleBuildError(f"unknown platform {platform_key!r}; expected one of {sorted(platforms)}")
     pin = dict(platforms[platform_key])
-    for req in ("platform", "architecture", "runtimeName", "pythonVersion", "archiveFilename", "url", "sha256", "sizeBytes", "stdlibZip"):
+    for req in ("platform", "architecture", "runtimeName", "pythonVersion", "archiveFilename", "url", "sha256", "sizeBytes"):
         if req not in pin:
             raise BundleBuildError(f"pin for {platform_key} missing required key {req!r}")
+    if "stdlibZip" not in pin and "stdlibDir" not in pin:
+        raise BundleBuildError(f"pin for {platform_key} missing required key 'stdlibZip' or 'stdlibDir'")
     return pin
 
 
@@ -91,6 +100,8 @@ def collect_app_inputs(root: Path) -> list[tuple[str, bytes]]:
             entries.append((name, path.read_bytes().replace(b"\r\n", b"\n")))
         elif name in ("connector_trust_policy.json", "connector-publisher-key.json"):
             entries.append((name, path.read_bytes().replace(b"\r\n", b"\n")))
+        elif name in ("relayhall-icon.png", "relayhall-icon.ico"):
+            entries.append((name, path.read_bytes()))
 
     entries.sort(key=lambda item: item[0])
     return entries
@@ -116,6 +127,9 @@ def compute_source_digest(root: Path, platform_key: str, pin: dict, app_inputs: 
             "sizeBytes": int(pin["sizeBytes"]),
             "prunePrefixes": list(pin.get("prunePrefixes", [])),
             "pruneExact": list(pin.get("pruneExact", [])),
+            **({"archiveFormat": pin["archiveFormat"]} if "archiveFormat" in pin else {}),
+            **({"archivePrefix": pin["archivePrefix"]} if "archivePrefix" in pin else {}),
+            **({"stdlibDir": pin["stdlibDir"]} if "stdlibDir" in pin else {}),
         },
         "builderSha256": builder_sha,
     }
@@ -208,7 +222,77 @@ def prune_stdlib_zip(raw_zip: bytes, prefixes: tuple[str, ...], exact: set[str])
     return write_deterministic_zip_bytes(kept), pruned_count
 
 
+def _extract_pruned_tar_gz(runtime_tar_path: Path, pin: dict) -> tuple[list[tuple[str, bytes, bool]], str, int]:
+    prefixes = tuple(pin.get("prunePrefixes", []))
+    exact = set(pin.get("pruneExact", []))
+    strip_prefix = str(pin.get("archivePrefix") or "")
+    stdlib_dir = str(pin.get("stdlibDir") or "lib/python3.13").rstrip("/")
+
+    with tarfile.open(runtime_tar_path, "r:gz") as tf:
+        members_by_raw: dict[str, tarfile.TarInfo] = {}
+        rel_entries: list[tuple[str, tarfile.TarInfo]] = []
+        for member in tf.getmembers():
+            if member.isdir():
+                continue
+            raw_name = member.name.lstrip("./")
+            members_by_raw[raw_name] = member
+            rel = raw_name[len(strip_prefix):] if (strip_prefix and raw_name.startswith(strip_prefix)) else raw_name
+            rel_entries.append((rel, member))
+
+        def resolve_regular(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            cur = member
+            seen = set()
+            while cur.issym() or cur.islnk():
+                cur_raw = cur.name.lstrip("./")
+                if cur_raw in seen:
+                    return None
+                seen.add(cur_raw)
+                if cur.islnk():
+                    target_raw = cur.linkname.lstrip("./")
+                else:
+                    parent = posixpath.dirname(cur_raw)
+                    target_raw = posixpath.normpath(posixpath.join(parent, cur.linkname)).lstrip("./")
+                nxt = members_by_raw.get(target_raw)
+                if nxt is None:
+                    return None
+                cur = nxt
+            return cur if cur.isfile() else None
+
+        runtime_entries: list[tuple[str, bytes, bool]] = []
+        stdlib_hashes: list[tuple[str, str]] = []
+        total_pruned = 0
+
+        for rel, member in sorted(rel_entries, key=lambda item: item[0]):
+            if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                raise BundleBuildError(f"unsafe runtime archive path: {member.name!r}")
+            if _should_prune(rel, prefixes, exact):
+                total_pruned += 1
+                continue
+            target = resolve_regular(member)
+            if target is None:
+                raise BundleBuildError(f"unresolvable runtime link inside {runtime_tar_path}: {member.name!r}")
+            fh = tf.extractfile(target)
+            if fh is None:
+                raise BundleBuildError(f"could not read runtime member: {target.name!r}")
+            data = fh.read()
+            is_exec = bool(target.mode & 0o111) or rel.startswith("bin/") or ".so" in rel or rel.endswith(".dylib")
+            runtime_entries.append((f"runtime/{rel}", data, is_exec))
+            if rel.startswith(stdlib_dir + "/"):
+                stdlib_hashes.append((rel, sha256_bytes(data)))
+
+    if not stdlib_hashes:
+        raise BundleBuildError(f"expected stdlib directory {stdlib_dir!r} inside runtime package")
+    stdlib_digest = sha256_bytes(
+        json.dumps(stdlib_hashes, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    )
+    return runtime_entries, stdlib_digest, total_pruned
+
+
 def extract_pruned_runtime(runtime_zip_path: Path, pin: dict) -> tuple[list[tuple[str, bytes, bool]], str, int]:
+    fmt = str(pin.get("archiveFormat") or "").lower()
+    if fmt == "tar.gz" or str(runtime_zip_path).lower().endswith((".tar.gz", ".tgz")):
+        return _extract_pruned_tar_gz(runtime_zip_path, pin)
+
     prefixes = tuple(pin.get("prunePrefixes", []))
     exact = set(pin.get("pruneExact", []))
     stdlib_name = pin["stdlibZip"]
@@ -243,11 +327,12 @@ def extract_pruned_runtime(runtime_zip_path: Path, pin: dict) -> tuple[list[tupl
 
 
 def build_runtime_notice(pin: dict) -> bytes:
+    license_hint = "runtime/LICENSE.txt" if pin["platform"] == "windows" else "runtime/lib/python3.13/LICENSE.txt"
     lines = [
         f"RelayHall Connector Bundled Runtime Notice ({pin['platform']}-{pin['architecture']})",
         f"Runtime: {pin['runtimeName']} {pin['pythonVersion']} ({pin['archiveFilename']})",
         f"Pinned upstream SHA-256: {pin['sha256']}",
-        "Upstream license text is included in runtime/LICENSE.txt.",
+        f"Upstream license text is included in {license_hint}.",
         "",
         "Bundled components:",
     ]
@@ -351,14 +436,22 @@ def build_bundle(
 
     runtime_zip = resolve_runtime_archive(pin, cache_dir, offline_zip)
     pyz_bytes = build_pyz_bytes(app_inputs)
-    cmd_bytes = ONE_LINE_CMD_LAUNCHER.encode("utf-8")
+    is_windows = pin["platform"] == "windows"
+    launcher_name = "relayhall.cmd" if is_windows else "relayhall"
+    launcher_bytes = (ONE_LINE_CMD_LAUNCHER if is_windows else ONE_LINE_POSIX_LAUNCHER).encode("utf-8")
     notice_bytes = build_runtime_notice(pin)
     runtime_entries, pruned_stdlib_sha, pruned_count = extract_pruned_runtime(runtime_zip, pin)
 
+    icon_entries = [
+        (name, data, False)
+        for name, data in app_inputs
+        if name in ("relayhall-icon.png", "relayhall-icon.ico")
+    ]
     payload_entries: list[tuple[str, bytes, bool]] = [
         ("relayhall-connector.pyz", pyz_bytes, False),
-        ("relayhall.cmd", cmd_bytes, True),
+        (launcher_name, launcher_bytes, True),
         ("NOTICE.runtime.txt", notice_bytes, False),
+        *icon_entries,
         *runtime_entries,
     ]
     payload_entries.sort(key=lambda item: item[0])
@@ -385,9 +478,9 @@ def build_bundle(
             "size": len(pyz_bytes),
         },
         "launcher": {
-            "filename": "relayhall.cmd",
-            "sha256": sha256_bytes(cmd_bytes),
-            "size": len(cmd_bytes),
+            "filename": launcher_name,
+            "sha256": sha256_bytes(launcher_bytes),
+            "size": len(launcher_bytes),
         },
         "protocolVersions": PROTOCOL_VERSIONS,
         "files": [

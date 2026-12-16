@@ -220,7 +220,7 @@ export async function resolvePrincipalRoot(
       LIMIT 1`,
     [principalId],
   );
-  if (!res.rows[0]) return null;
+  if (!res?.rows?.[0]?.id) return null;
   return { rootId: lower(String(res.rows[0].id)), rootKind: String(res.rows[0].kind) };
 }
 
@@ -263,7 +263,7 @@ export async function resolveConnectorService(
     );
     row = res.rows[0];
   }
-  if (!row) return null;
+  if (!row?.id) return null;
   const principalId = row.principal_id ? lower(String(row.principal_id)) : null;
   const owner = principalId ? await resolvePrincipalRoot(q, principalId) : null;
   return {
@@ -279,16 +279,25 @@ export async function resolveConnectorService(
   };
 }
 
+// Point and batched readers share the exact same scope and object checks.
+export async function readableConnectorServiceIds(
+  q: Queryable,
+  actor: AuthorizationActor | null,
+  serviceIds: string[],
+): Promise<Set<string>> {
+  if (!actor || serviceIds.length === 0) return new Set();
+  if (actor.scopes !== null && actor.scopes !== undefined && !scopesSatisfy([...actor.scopes], 'services:read')) {
+    return new Set();
+  }
+  return authorizationRepository.authorizedIds(actor, 'service', serviceIds, 'read', q);
+}
+
 export async function canReadConnectorService(
   q: Queryable,
   actor: AuthorizationActor | null,
   serviceId: string,
 ): Promise<boolean> {
-  if (!actor) return false;
-  if (actor.scopes !== null && actor.scopes !== undefined && !scopesSatisfy([...actor.scopes], 'services:read')) {
-    return false;
-  }
-  const readable = await authorizationRepository.authorizedIds(actor, 'service', [serviceId], 'read', q);
+  const readable = await readableConnectorServiceIds(q, actor, [serviceId]);
   return readable.has(lower(serviceId)) || readable.has(serviceId);
 }
 

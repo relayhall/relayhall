@@ -932,6 +932,12 @@ describe('PIN S2 — MCP schema exclusion, REST + MCP pin status parity (E537), 
         'relayhall_skill_file_get',
         // Card 2bc7b303 Gap C: bulk unarchive MCP tool added after PIN S2.
         'relayhall_task_unarchive_bulk',
+        // Card 1f225c9f: Task review & Stuck control MCP tools added after PIN S2.
+        'relayhall_task_review_controls_get',
+        'relayhall_task_stuck_raise',
+        'relayhall_task_stuck_respond',
+        'relayhall_task_review_allowance_extend',
+        'relayhall_task_resume',
       ].includes(t.name)).map((t) => {
         let desc = t.name === 'relayhall_task_stream_append' ? 'Append an attributed Task stream entry. Oversized entries auto-promote without failing. Reported provenance requires Service authority.' : t.description;
         // Q3c option C (E1417) reworded three completion sentences later; PIN S2 predates it.

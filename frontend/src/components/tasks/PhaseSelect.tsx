@@ -28,6 +28,7 @@ export interface PhaseOption {
   /** Explicit exceptional restriction (owner ruling 44ee41f2). */
   restrictedAccess?: boolean;
   /** Card 41e24358: default Verifier for Tasks landing in this Phase. */
+  defaultWorkerPrincipalId?: string | null;
   defaultVerifierPrincipalId?: string | null;
   defaultShepherdPrincipalId?: string | null;
   stallTimeoutMinutes?: number;
@@ -62,6 +63,8 @@ export function usePhaseOptions(projectId: string | null | undefined): PhaseOpti
           setPhases(data.phases.map((p: any) => ({
             id: p.id, name: p.name, status: p.status, position: p.position,
             restrictedAccess: Boolean(p.restrictedAccess),
+            defaultWorkerPrincipalId: p.defaultWorkerPrincipalId ?? null,
+            defaultShepherdPrincipalId: p.defaultShepherdPrincipalId ?? null,
             defaultVerifierPrincipalId: p.defaultVerifierPrincipalId ?? null,
           })));
         } else {

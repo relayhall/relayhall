@@ -71,8 +71,8 @@ The bootstrap packs say who files new work. A Worker does not create Tasks: left
 
 RelayHall should not rely on a subagent to self-certify its own work as the final acceptance signal. Use these roles deliberately:
 
-- **Assignee** (the implementation subagent): writes code/config/docs, runs local checks, and hands the task to review. The stored identifier for this role is `claimant`/`owner_principal_id`; Assignee is its label.
-- **Verifier** (with orchestrator authority): verifies the result independently, writes a review report, and chooses `pass`, `reject`, or `escalate`. The server refuses self-review: the Assignee can never be the Verifier.
+- **Worker** (the implementation subagent): writes code/config/docs, runs local checks, and hands the task to review. The stored identifier for this role is `claimant`/`owner_principal_id`; Worker is its user-facing label.
+- **Verifier** (with orchestrator authority): verifies the result independently, writes a review report, and chooses `pass`, `reject`, or `escalate`. The server refuses self-review: the Worker can never be the Verifier.
 - **Shepherd**: shepherds exceptions rather than doing the work — force-release, reassignment, parking, and the escalations raised by rejected reviews or stuck tasks. In the ratified model every Task names one, inherited from its Phase at planning time and falling back to the creator; nothing enforces this today — the mechanism ships with the Phase-2 authorisation work (RH-P3.1).
 - **Human owner**: remains the approval boundary for ambiguous, risky, or high-impact changes and for escalations. Owner is the deployment's human authority, never a task role.
 

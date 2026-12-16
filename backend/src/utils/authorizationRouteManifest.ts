@@ -186,6 +186,11 @@ export const PROTECTED_ROUTE_MOUNTS = [
   // handler applies the record family's 404 concealment first. Not
   // ROW_AUTHORIZED, for the same reason as the records.
   '/code-map',
+  // Task 778bb8e5 (BOARD-ADMISSION-DESIGN-v2.md): pilot v2 Board publication
+  // contract, signed decisions, broker point-get, and admin processing route.
+  // PROTECTED, explicit scopeMap rules; per-object/deployment authorization
+  // enforced in BoardPublicationService; inactive by default.
+  '/board-publication',
   '/tasks',
   '/webhooks',
   '/openapi.json',

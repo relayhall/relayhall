@@ -448,7 +448,7 @@ export function BlueprintViewer({ blueprint, onBack }: BlueprintViewerProps) {
                       ) : (
                         <>
                           <InspectedFieldBlock
-                            label={role.roleKey === 'implementer' ? 'Intended Assignee' : role.roleLabel}
+                            label={role.roleKey === 'implementer' ? 'Intended Worker' : role.roleLabel}
                             field={role.identity}
                             emptyFallback="Unassigned"
                           />

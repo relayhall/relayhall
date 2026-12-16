@@ -23,6 +23,7 @@ export interface Queryable {
 
 export const ROLE_PERMISSION_STATES = [
   'under a Warrant',
+  'under auto task access',
   'will ask for approval',
   'cannot run: no Warrant covers this Task',
   'two Warrants cover this Task: pick one',
@@ -44,6 +45,7 @@ export interface RolePermissionWarrantSummary {
   name: string;
   status: string;
   expiresAt: string | null;
+  autoManaged?: boolean;
 }
 
 export type RolePermissionEntry =
@@ -66,6 +68,9 @@ interface CandidateWarrantRecord extends RolePermissionWarrantSummary {
   createdAtMs: number;
   allowsShepherd: boolean;
   allowsVerifier: boolean;
+  autoManaged?: boolean;
+  autoTaskId?: string | null;
+  autoRole?: string | null;
   anchors: Array<{ anchorType: string; anchorId: string }>;
 }
 
@@ -130,6 +135,7 @@ export async function resolveRolePermissionEntry(input: {
         name: input.namedWarrant.name,
         status: input.namedWarrant.status,
         expiresAt: input.namedWarrant.expiresAt,
+        ...(input.namedWarrant.autoManaged ? { autoManaged: true } : {}),
       },
     };
   }
@@ -149,12 +155,13 @@ export async function resolveRolePermissionEntry(input: {
     if (!visible) return { mode: 'auto' };
     return {
       mode: 'auto',
-      state: 'under a Warrant',
+      state: match.autoManaged ? 'under auto task access' : 'under a Warrant',
       warrant: {
         id: match.id,
         name: match.name,
         status: match.status,
         expiresAt: match.expiresAt,
+        ...(match.autoManaged ? { autoManaged: true } : {}),
       },
     };
   }
@@ -315,6 +322,9 @@ export class RolePermissionService {
                 w.expires_at,
                 w.created_at,
                 w.holder_principal_id::text AS holder_principal_id,
+                COALESCE(w.auto_managed, FALSE) AS auto_managed,
+                w.auto_task_id::text AS auto_task_id,
+                w.auto_role,
                 (${shepherdWarrantScopeSql('w')}) AS allows_shepherd,
                 (${verifierWarrantScopeSql('w')}) AS allows_verifier
            FROM warrants w
@@ -375,6 +385,9 @@ export class RolePermissionService {
           createdAtMs: w.created_at ? new Date(w.created_at).getTime() : 0,
           allowsShepherd: w.allows_shepherd === true,
           allowsVerifier: w.allows_verifier === true,
+          autoManaged: w.auto_managed === true,
+          autoTaskId: w.auto_task_id ? lower(String(w.auto_task_id)) : null,
+          autoRole: w.auto_role ? String(w.auto_role) : null,
           anchors: anchorsByWarrant.get(wid) ?? [],
         };
         const list = warrantsByHolder.get(holderId) ?? [];
@@ -415,6 +428,10 @@ export class RolePermissionService {
           ));
 
         const matching = poolWarrants.filter((w) => {
+          if (w.autoManaged) {
+            if (w.autoTaskId !== taskId || w.autoRole !== roleSpec.role) return false;
+            if (w.holderPrincipalId !== roleSpec.connectorPrincipalId) return false;
+          }
           if (!warrantCoversTask(w, taskId, spec.phaseId, spec.projectId)) return false;
           if (roleSpec.role === 'shepherd') {
             return w.holderPrincipalId === roleSpec.connectorPrincipalId && w.allowsShepherd;
@@ -424,6 +441,8 @@ export class RolePermissionService {
           }
           return true;
         });
+        const manualMatching = matching.filter((w) => !w.autoManaged);
+        const preferredMatching = manualMatching.length > 0 ? manualMatching : matching;
 
         const namedWarrant = roleSpec.namedWarrantId
           ? (namedWarrantById.get(roleSpec.namedWarrantId) ?? null)
@@ -432,7 +451,7 @@ export class RolePermissionService {
           role: roleSpec.role,
           connectorPrincipalId: roleSpec.connectorPrincipalId,
           connectorActive: roleSpec.connectorActive,
-          candidates: matching,
+          candidates: preferredMatching,
           canSeeHolder,
           namedWarrant,
         });
@@ -537,6 +556,7 @@ export class RolePermissionService {
               (${verifierWarrantScopeSql('w')}) AS allows_verifier
          FROM warrants w
         WHERE w.holder_principal_id = ANY($1::uuid[])
+          AND COALESCE(w.auto_managed, FALSE) = FALSE
           AND w.status = 'active'
           AND (w.expires_at IS NULL OR w.expires_at > NOW())
           AND EXISTS (
@@ -640,7 +660,25 @@ export class RolePermissionService {
     if (!row || !visible) {
       throw warrantValidationError(404, 'WARRANT_NOT_FOUND', 'No such warrant', field);
     }
-    if (!input.roleConnectorPrincipalId || lower(String(row.holder_principal_id)) !== lower(input.roleConnectorPrincipalId)) {
+    let holderMatches = Boolean(
+      input.roleConnectorPrincipalId
+      && lower(String(row.holder_principal_id)) === lower(input.roleConnectorPrincipalId),
+    );
+    if (!holderMatches && input.role === 'implementer' && input.roleConnectorPrincipalId) {
+      const parentAcct = await q.query(
+        `SELECT acct.id::text AS id
+           FROM principals c
+           JOIN principals acct ON acct.id = c.parent_principal_id
+          WHERE c.id = $1::uuid
+            AND acct.kind = 'service'
+            AND acct.parent_principal_id IS NULL`,
+        [input.roleConnectorPrincipalId],
+      );
+      if (parentAcct.rows[0]?.id && lower(String(parentAcct.rows[0].id)) === lower(String(row.holder_principal_id))) {
+        holderMatches = true;
+      }
+    }
+    if (!holderMatches) {
       throw warrantValidationError(
         409,
         'WARRANT_HOLDER_MISMATCH',

@@ -37,6 +37,7 @@
 .knowledge-overview-scope-badge {
   display: inline-flex;
   align-items: center;
+  gap: var(--space-1);
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-full);
   border: 1px solid var(--border-default);
@@ -673,6 +674,7 @@ td.knowledge-overview-table-num {
 .knowledge-overview-showall-btn {
   display: inline-flex;
   align-items: center;
+  gap: var(--space-1);
   min-height: var(--control-compact);
   padding: 0 var(--space-2);
   border-radius: var(--radius-control);
@@ -724,6 +726,7 @@ td.knowledge-overview-table-num {
 .knowledge-overview-modal {
   width: min(640px, 100%);
   max-height: 82vh;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -770,6 +773,8 @@ td.knowledge-overview-table-num {
 
 .knowledge-overview-modal-body {
   overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
   min-height: 0;
   padding-right: var(--space-1);
 }
@@ -1093,4 +1098,242 @@ td.knowledge-overview-table-detail {
   font-variant-numeric: tabular-nums;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+/* ── Task 72ed3810: Pipeline separation & Unlinked items dialog ───────────────── */
+
+.knowledge-overview-pipeline-meta {
+  display: grid;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  color: var(--text-secondary);
+}
+
+.knowledge-overview-pipeline-meta strong {
+  color: var(--text-primary);
+}
+
+.knowledge-overview-pipeline-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.knowledge-overview-pipeline-lane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  min-width: 0;
+}
+
+.knowledge-overview-pipeline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--text-primary);
+}
+
+.knowledge-overview-modal--wide {
+  width: min(820px, 100%);
+  max-height: 88vh;
+}
+
+.knowledge-overview-unlinked-body {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.knowledge-overview-unlinked-scope {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.knowledge-overview-unlinked-counts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.knowledge-overview-unlinked-stat {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.knowledge-overview-unlinked-stat--estate {
+  border-color: var(--status-warning-strong);
+}
+
+.knowledge-overview-unlinked-stat-label {
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+}
+
+.knowledge-overview-unlinked-stat-value {
+  font-size: var(--text-xl);
+  font-weight: var(--font-bold);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.knowledge-overview-inline-icon {
+  display: inline-block;
+  vertical-align: -2px;
+}
+
+.knowledge-overview-unlinked-rules {
+  display: grid;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  color: var(--text-secondary);
+}
+
+.knowledge-overview-unlinked-rules strong {
+  color: var(--text-primary);
+}
+
+.knowledge-overview-section-subtitle {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+  color: var(--text-primary);
+}
+
+.knowledge-overview-unlinked-reasons,
+.knowledge-overview-unlinked-breakdowns,
+.knowledge-overview-unlinked-list-section {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.knowledge-overview-unlinked-toolbar > * {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.knowledge-overview-unlinked-toolbar [role="radiogroup"] {
+  flex-wrap: wrap;
+}
+
+.knowledge-overview-reason-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: var(--space-2);
+}
+
+.knowledge-overview-reason-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.knowledge-overview-reason-chip strong {
+  color: var(--text-primary);
+}
+
+.knowledge-overview-unlinked-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.knowledge-overview-breakdown-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.knowledge-overview-date-breakdown {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.knowledge-overview-date-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: var(--space-2);
+}
+
+.knowledge-overview-date-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.knowledge-overview-unlinked-empty {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-warning-strong);
+  background: var(--status-warning-soft);
+}
+
+.knowledge-overview-unlinked-more {
+  display: flex;
+  justify-content: center;
+  padding-top: var(--space-1);
+}
+
+@media (max-width: 768px) {
+  .knowledge-overview-pipeline-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .knowledge-overview-modal {
+    padding: var(--space-3);
+  }
+  .knowledge-overview-unlinked-counts,
+  .knowledge-overview-reason-grid,
+  .knowledge-overview-date-list {
+    grid-template-columns: 1fr;
+  }
 }

@@ -7,7 +7,7 @@
  */
 import '@testing-library/jest-dom/vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -16,6 +16,10 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { authenticatedFetch } from '../../utils/auth';
 import type { Task } from '../../types/task';
 import { TaskDependenciesField, TaskDependentsList, dependencyRefusalMessage, type DependencyAccess } from './TaskDependenciesField';
+
+// Search debounces input by 250 ms before React Query fetches; give findBy*/waitFor
+// 5 s instead of Testing Library's 1 s default so CI runner load does not cut it short (2087453).
+configure({ asyncUtilTimeout: 5_000 });
 
 vi.mock('../../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 afterEach(() => { cleanup(); vi.mocked(authenticatedFetch).mockReset(); });

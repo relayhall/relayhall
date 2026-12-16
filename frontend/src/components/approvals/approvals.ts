@@ -97,6 +97,7 @@ export interface CredentialDecision {
 export interface ApprovalsViewer {
   isRoot: boolean;
   isAdministrator: boolean;
+  authorityEditDecidableIds?: string[];
 }
 
 /** A reference the hub resolved: the id always, the title only where this session may read it. */
@@ -532,10 +533,20 @@ export function isCredentialRequest(approval: Pick<ApprovalItem, 'kind' | 'acces
 
 /** Whether this session may decide `approval`, as far as the page knows. An
  * unknown viewer (an older server) reads as "may": the server decides. */
-export function viewerMayDecide(viewer: ApprovalsViewer | null, approval: Pick<ApprovalItem, 'kind' | 'accessRequest'>): boolean {
+export function viewerMayDecide(
+  viewer: ApprovalsViewer | null,
+  approval: Pick<ApprovalItem, 'id' | 'kind' | 'accessRequest' | 'decidable'>,
+): boolean {
   if (!viewer) return true;
   if (viewer.isRoot || viewer.isAdministrator) return true;
-  return !isAccessRequest(approval) && approvalKind(approval) !== 'authority-edit';
+  if (approvalKind(approval) === 'authority-edit') {
+    if (typeof approval.decidable === 'boolean') return approval.decidable;
+    if (Array.isArray(viewer.authorityEditDecidableIds)) {
+      return viewer.authorityEditDecidableIds.includes(approval.id);
+    }
+    return false;
+  }
+  return !isAccessRequest(approval);
 }
 
 /** A kind the page has not learned reads as itself, never as another kind. */

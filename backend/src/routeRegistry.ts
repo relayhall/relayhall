@@ -75,6 +75,7 @@ import { knowledgeContentStatisticsRouter } from './routes/knowledgeContentStati
 import knowledgeDigestionRouter from './routes/knowledgeDigestion';
 import { knowledgeRepositoriesRouter } from './routes/knowledgeRepositories';
 import { codeMapRouter } from './routes/codeMap';
+import { boardPublicationRouter } from './routes/boardPublication';
 
 import reportsRoutes from './routes/reports';
 import litellmAdminRoutes from './routes/litellmAdmin';
@@ -273,6 +274,11 @@ export const PROTECTED_ROUTE_REGISTRATIONS: ProtectedRouteRegistration[] = [
     path: '/code-map',
     router: codeMapRouter,
     note: 'CodeMap v2, slice RM-1b (E961(b), sections 4.3 and 5.6): the CodeMap reads (status, search, neighborhood, path, file) of one repository record. knowledge-repositories:read in the scope map; a record the caller cannot read answers 404 exactly as an unknown id; a readable one is carried to its knowledge Service Guardian, a channel slice RM-5 builds: until then every read answers 503 CODEMAP_EXTENSION_NOT_ENABLED. MCP tools, the dashboard and the CLI come in RM-6.',
+  },
+  {
+    path: '/board-publication',
+    router: boardPublicationRouter,
+    note: 'Task 778bb8e5 (BOARD-ADMISSION-DESIGN-v2.md / Report 21e3ecbe): Board-to-RelayBrain v2 publication capability, signed point decisions, bounded reconciliation, current-reader broker point-get with final egress gate, and administrator item-level processing view; off by default.',
   },
   { path: '/identity-providers', router: identityProvidersRoutes },
   {

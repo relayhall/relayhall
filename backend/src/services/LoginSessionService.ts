@@ -4,6 +4,7 @@ import { pool } from '../db/connection';
 import { encryptCredentialSecret } from '../utils/credentialCrypto';
 import { presenceWriter, PRESENCE_THROTTLE_MS } from '../db/boundedPresenceWrites';
 import { cancelOpenPairingReservationsForPrincipal, cancelOpenPairingReservationsForSession } from '../utils/connectorPairingCancellation';
+import { principalService } from './PrincipalService';
 
 /**
  * Per-Account login sessions — SS-W1 of the SSO design (`d95136d7` §8.1,
@@ -179,6 +180,7 @@ export class LoginSessionService {
         retained?.encryptionKeyId ?? null,
       ],
     );
+    principalService.bumpLastSeen(input.principalId);
     return { token, sessionId: String(result.rows[0].id), expiresAt };
   }
 
@@ -291,12 +293,16 @@ export class LoginSessionService {
    * Returns whether a write was actually STARTED, so the burst gate can tell a
    * real write from a coalesced one without reading the database.
    */
-  touch(sessionId: string): boolean {
-    return presenceWriter.submit(
+  touch(sessionId: string, principalId?: string): boolean {
+    const touched = presenceWriter.submit(
       `session:${sessionId}`,
       () => pool.query('UPDATE auth_sessions SET last_seen_at = now() WHERE id = $1', [sessionId]),
       sessionTouchThrottleMs(),
     );
+    if (principalId) {
+      principalService.bumpLastSeen(principalId);
+    }
+    return touched;
   }
 
   /**

@@ -71,13 +71,13 @@ _Last updated: 2026-08-03. Machine-readable spec: `GET /openapi.json` (auth requ
 
 ## Identity & assignment (Phase 1, board reference 60558599)
 
-Task work separates three server-controlled roles: the Assignee (claimant),
+Task work separates three server-controlled roles: the Worker (claimant),
 the Shepherd and the independent Verifier. `POST /tasks/{id}/claim` and
-`/release` own Assignee changes. `PATCH /tasks/{id}/roles`
+`/release` own Worker changes. `PATCH /tasks/{id}/roles`
 `{shepherdPrincipalId?, verifierPrincipalId?}` is the only generic role
 assignment surface; ordinary Task create/update rejects these identifiers.
 The caller must be the Task's Shepherd or an administrator. The Verifier must
-differ from the Assignee, and assigning a Service Principal as Shepherd also
+differ from the Worker, and assigning a Service Principal as Shepherd also
 requires `services:invoke` (or `root`).
 `GET /tasks/{id}` carries `roleEditAccess` `{shepherd, verifier}`, each
 `{allowed, reason}`: whether this caller may change the Shepherd (which also
@@ -106,8 +106,8 @@ these: see [Task create and edit fields](#task-create-and-edit-fields).
 - `GET /principals` — identity anchor rows (id, kind, handle, role, …; metadata never exposed). `503` until migrations 062/063 apply. **Group principals are left out** (AZ-A12): pass `?kind=group` to list them. `?kind=` takes `human`, `agent`, `service` or `group`; any other value is `400 INVALID_PRINCIPAL_KIND`. `includeHidden=true` never adds Groups.
   **Paging is additive.** Without `limit`, `offset` or `cursor` the answer is the unbounded list it always was. With any of them it is ONE page, ordered by kind then handle, in the envelope `GET /grants` uses for a page: `pagination: { limit, offset, sort, returned, total, hasMore, nextCursor }`. `limit` is 1 to 200 (default 50); pass `offset`, or the previous page's `nextCursor` as `cursor` (not both). The page and `total` are read under the same filter as the unpaged list, so `total` counts only principals this caller may list (hidden compatibility rows only with `includeHidden` and management authority; Groups only with `kind=group`). A malformed value or a cursor the list did not issue is `400 INVALID_QUERY_VALUE`.
 - `GET /principals/me` — the caller's resolved principal, `scopes`, `delegableScopes`, `settingsSurfaces`, and `pluginAdministrator` (`boolean`, matching `GET /plugin-admin` standing); `404` until a principal resolves for the identity (expected for legacy JWTs pre-migration).
-- `GET /tasks?owner=<handle>|mine=true|unassigned=true` — `owner` and `unassigned` filter on the Assignee (`tasks.owner_principal_id`; the identifiers keep their historical names). `mine=true` is My work (owner ruling E826): the Tasks where the caller's principal or any principal under it — an Account's Connectors and their Agents, at any depth; a Connector's own Agents — is the Assignee (or claimant), account owner, creator, Shepherd or Verifier, or whose Group owner the caller holds as owner or manager. It is the rule of the Timeline's `scope=mine`, read in one server-side statement, and the same `mine=true` narrows `GET /tasks/board`, `/tasks/ids`, `/tasks/aggregates` and `/tasks/graph` (so a Map Phase or Project shows when it holds such a Task). A Connector or Agent caller reads its own subtree, never its parent Account's. The filter only narrows Tasks the caller may already read. `mine=true` returns `[]` when the caller has no principal; all three answer `503` pre-migration.
-- `POST /tasks/{id}/claim` / `POST /tasks/{id}/release` — Assignee-set writes. Claim is idempotent for the current Assignee, `409` when another principal is already the Assignee; release requires being the Assignee (orchestrator role may force). A claim's `200` carries `claim.outcome` (`claimed`, or `already_assignee` for the accepted retry); every refusal carries `details.reason` in the vocabulary of the Task's `lifecycleAccess.claim.reason` (`409 TASK_ALREADY_ASSIGNED` when another principal holds it) and writes a Refused `task.claim` audit row. See [who the claimant is](TASK-REPORT-WORKFLOW.md#who-the-claimant-is).
+- `GET /tasks?owner=<handle>|mine=true|unassigned=true` — `owner` and `unassigned` filter on the Worker (`tasks.owner_principal_id`; the identifiers keep their historical names). `mine=true` is My work (owner ruling E826): the Tasks where the caller's principal or any principal under it — an Account's Connectors and their Agents, at any depth; a Connector's own Agents — is the Worker (or claimant), account owner, creator, Shepherd or Verifier, or whose Group owner the caller holds as owner or manager. It is the rule of the Timeline's `scope=mine`, read in one server-side statement, and the same `mine=true` narrows `GET /tasks/board`, `/tasks/ids`, `/tasks/aggregates` and `/tasks/graph` (so a Map Phase or Project shows when it holds such a Task). A Connector or Agent caller reads its own subtree, never its parent Account's. The filter only narrows Tasks the caller may already read. `mine=true` returns `[]` when the caller has no principal; all three answer `503` pre-migration.
+- `POST /tasks/{id}/claim` / `POST /tasks/{id}/release` — Worker-set writes. Claim is idempotent for the current Worker, `409` when another principal is already the Worker; release requires being the Worker (orchestrator role may force). A claim's `200` carries `claim.outcome` (`claimed`, or `already_assignee` for the accepted retry); every refusal carries `details.reason` in the vocabulary of the Task's `lifecycleAccess.claim.reason` (`409 TASK_ALREADY_ASSIGNED` when another principal holds it) and writes a Refused `task.claim` audit row. See [who the claimant is](TASK-REPORT-WORKFLOW.md#who-the-claimant-is).
 - `POST /principals` `{handle, kind, displayName?, purpose?}` — create an **Account**: a parentless human or service principal (A17.1). `kind=group` is refused like any other kind outside `human`/`service`/`agent`, and a handle starting `group:` is refused by name (`400`, "The group: prefix is reserved for Group principals"): Group principals are created only with their Group. `purpose` is **required** for service Accounts (`422 PURPOSE_REQUIRED`); `kind=agent` is refused (`422 AGENT_MINT_ONLY` — Agent identities arrive only through the delegation machinery). Reserved seed handles and anything starting `agent:` are refused (a hand-made `agent:` handle would collide with a spawn principal and capture that task's attribution).
 - **A Group principal is managed only through `/groups`.** Every `/principals/{id}` mutation below — `PATCH /principals/{id}`, `POST /principals/{id}/role`, `POST /principals/{id}/credentials`, `PUT` and `DELETE /principals/{id}/password`, `POST /principals/{id}/terminate` and `PUT /principals/{id}/home-group` — refuses a Group principal with `422 GROUP_PRINCIPAL_MANAGED_BY_GROUPS` before any other check, and records the refusal as a `principal.mutation_refused` audit row (`outcome: denied`, metadata `{refusal, route, targetPrincipalId}`). A person or service id answers exactly as before. The kind is resolved by the id in SQL, so an uppercase id is refused too.
 - `PATCH /principals/{id}` — display name and `status`. **Disabling is the kill switch**, without touching the credential rows: the principal's `rh_` keys stop authenticating on the next request, and its dashboard JWTs stop working too — including on the WebSocket stream, the plugin proxy and the capability-cookie mints. Two caveats worth knowing: the legacy shared env keys (`RELAYHALL_API_KEY` and friends) are *not* affected, because they authenticate by env comparison rather than by principal; and a status change made directly in the database rather than through this endpoint can take up to 60 seconds to bite, because principals are cached for that long. The owner identity (`dashboard_user`) and `system` cannot be disabled through the API at all. A disable also revokes every stored login session of the principal (`disabled_user`) and lapses every pending request naming it as grantee (`GRANTEE_DISABLED`) in the same act, and the `principal.update` row records `sessionsRevoked` and `lapsedApprovalIds`; an approved `identity.status` change request runs the same seam (see *Change requests*).
@@ -257,7 +257,7 @@ dedicated read surface exists, and every `/telemetry` path other than the ingest
 route is unmapped and fails closed to `root`.
 
 A frame that names a `taskId` counts as that Task's activity only when its
-writer is the Task's current Assignee, the Task is `in-progress` and, when the
+writer is the Task's current Worker, the Task is `in-progress` and, when the
 Task names an assigned connector Service, the writer is that Service's
 principal. The receiver stamps such a frame with the current assignment epoch
 (any stamp the caller sent is removed) and stores every other frame unstamped,
@@ -369,7 +369,7 @@ was inferred.
 
 A Group principal **never acts**. It has no credential, no login session, no
 Identity link and no home group; it is never a Group member (no nested
-Groups), never a Connector's or Agent's parent, never an Assignee, Shepherd,
+Groups), never a Connector's or Agent's parent, never a Worker, Shepherd,
 Verifier, creator or Report author, and never a `granteeType: 'principal'`
 grantee or a principal profile assignee — a Group is granted to, and assigned
 profiles, as `granteeType: 'group'` / `assigneeType: 'group'`. Each of these is
@@ -785,7 +785,7 @@ Project `owner` login sessions:
   - **Connected people (`E1264`):** for non-root viewers, person (`account`),
     Connector, and Agent nodes are admitted only when active, non-hidden, and
     connected to the viewer (self/own chain, shared active Group co-members or
-    stewards, or named as Assignee/Shepherd/Verifier/account owner on a readable
+    stewards, or named as Worker/Shepherd/Verifier/account owner on a readable
     Task, owner on a readable Project, or non-erased author on a readable Report).
     Non-connected nodes return the uniform `404 ACCESS_MAP_NODE_NOT_FOUND`;
     `GET /principals` is not narrowed.
@@ -1041,7 +1041,7 @@ verbs allow (`write` allows read, write, claim, finish and release). It is
 evaluated against the requester's chain: its `own()` caps and its Account's
 role, ownership (the Task's account owner, else its Project's owner), grants,
 group grants, Access profile rules, exact Project Grants and read visibility.
-Task roles (Assignee, Shepherd, Verifier, creator) never count, because they
+Task roles (Worker, Shepherd, Verifier, creator) never count, because they
 belong to the acting identity and do not pass down a chain. A rule whose
 selector reaches objects not created yet (`all-of-type`, `all-except`,
 `all-in-project`) is proven from the Account's grant and profile rules and the

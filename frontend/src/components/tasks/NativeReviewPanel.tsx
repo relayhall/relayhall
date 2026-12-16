@@ -4,7 +4,10 @@ import { Link } from 'react-router-dom';
 import { authenticatedFetch } from '../../utils/auth';
 import { useVisibleRefetchInterval } from '../../utils/visibilityPolling';
 import { Button } from '../Button';
-import type { ReviewHistoryEntry } from '../../types/task';
+import { MarkdownHtml } from '../markdown/MarkdownHtml';
+import { renderTaskMarkdown } from './renderTaskMarkdown';
+import type { ReviewEvidenceReportSummary, ReviewHistoryEntry } from '../../types/task';
+import './NativeReviewPanel.css';
 
 const API=import.meta.env.VITE_API_BASE_URL || '/api';
 export interface NativeReview {
@@ -62,6 +65,17 @@ export function latestReviewHistoryEntry(legacy: ReviewHistoryEntry[] | undefine
 }
 
 /**
+ * Formats extracted signal strings as inline Markdown without outer list wrappers
+ * so bold and code spans render cleanly inside bordered signal rows.
+ */
+function formatSignalMarkdown(signal: string): string {
+  return signal
+    .trim()
+    .replace(/^\s*[-*+]\s+/, '')
+    .replace(/^\s*(\d+)\.\s+/, '$1\\. ');
+}
+
+/**
  * Records that `supersedingReportId` supersedes the older failing Report
  * through the one supported link: a Task Reference of kind `report` carrying
  * `metadata.supersedesReportId` (the same route and authority as the CLI, MCP
@@ -112,16 +126,68 @@ function MarkSupersededControl({ taskId, report, candidates }: {
       setState('idle');
     }
   }
-  if (state === 'done') return <p role="status">Supersession recorded. Run the Verifier again to re-evaluate the evidence.</p>;
+  if (state === 'done') return <p className="review-evidence-supersede-status" role="status">Supersession recorded. Run the Verifier again to re-evaluate the evidence.</p>;
   return (
-    <span>
-      {' '}<label htmlFor={selectId}>Superseded by</label>{' '}
+    <span className="review-evidence-supersede">
+      <label htmlFor={selectId}>Superseded by</label>
       <select id={selectId} value={choice} onChange={event => setChoice(event.target.value)}>
         {candidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.title || candidate.id}</option>)}
-      </select>{' '}
-      <Button disabled={state === 'busy' || !choice} onClick={() => void submit()}>Mark superseded</Button>
-      {error && <span role="alert"> {error}</span>}
+      </select>
+      <Button size="compact" variant="secondary" disabled={state === 'busy' || !choice} onClick={() => void submit()}>Mark superseded</Button>
+      {error && <span className="review-evidence-supersede-error" role="alert"> {error}</span>}
     </span>
+  );
+}
+
+function EvidenceReportList({ reports, keyPrefix, showDisposition = false, fallbackReason, taskId, supersedingCandidates }: {
+  reports: ReviewEvidenceReportSummary[];
+  keyPrefix: string;
+  showDisposition?: boolean;
+  fallbackReason?: string;
+  taskId?: string;
+  supersedingCandidates?: ReviewEvidenceReportSummary[];
+}) {
+  if (reports.length === 0) return null;
+  return (
+    <ul className="review-evidence-list">
+      {reports.map(report => {
+        const reason = report.dispositionReason || fallbackReason;
+        const badgeClass = report.disposition === 'current_failure' || report.disposition === 'inaccessible'
+          ? 'review-evidence-disposition review-evidence-disposition--danger'
+          : 'review-evidence-disposition';
+        return (
+          <li key={`${keyPrefix}-${report.id}`} className="review-evidence-report-item">
+            <div className="review-evidence-report-row">
+              <Link className="review-evidence-report-link" to={`/reports/${report.id}`}>{report.title || report.id}</Link>
+              {showDisposition && report.disposition ? (
+                <span className={badgeClass}>{report.disposition.replace(/_/g, ' ')}</span>
+              ) : null}
+            </div>
+            {reason ? <span className="review-evidence-reason">{reason}</span> : null}
+            {taskId && report.disposition === 'current_failure' && supersedingCandidates ? (
+              <MarkSupersededControl
+                taskId={taskId}
+                report={report}
+                candidates={supersedingCandidates.filter(candidate => candidate.id !== report.id)}
+              />
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function EvidenceSignalList({ signals, keyPrefix }: { signals: string[]; keyPrefix: string }) {
+  if (signals.length === 0) return null;
+  return (
+    <ul className="review-evidence-list">
+      {signals.map((signal, idx) => (
+        <li key={`${keyPrefix}-${idx}`} className="review-evidence-signal-item">
+          <MarkdownHtml className="review-evidence-signal-md" html={renderTaskMarkdown(formatSignalMarkdown(signal))} />
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -147,58 +213,71 @@ export function ReviewEvidenceBreakdown({ reviewHistory, taskId }: { reviewHisto
 
   if (!hasUnresolved && !hasCurrentPass && !hasResolved) return null;
 
+  const currentPassCountParts = [
+    currentPassReports.length ? `${currentPassReports.length} ${currentPassReports.length === 1 ? 'report' : 'reports'}` : '',
+    currentSignals.length ? `${currentSignals.length} ${currentSignals.length === 1 ? 'signal' : 'signals'}` : '',
+  ].filter(Boolean);
+
+  const resolvedCountParts = [
+    resolvedReports.length ? `${resolvedReports.length} ${resolvedReports.length === 1 ? 'report' : 'reports'}` : '',
+    resolvedSignals.length ? `${resolvedSignals.length} ${resolvedSignals.length === 1 ? 'signal' : 'signals'}` : '',
+  ].filter(Boolean);
+
   return (
-    <div>
+    <div className="review-evidence-breakdown">
       {hasUnresolved ? (
-        <div role="region" aria-label="Current unresolved failures">
-          <h3>Current unresolved failures</h3>
-          <ul>
-            {errorFindings.map((finding, idx) => (
-              <li key={`err-${idx}`}>{finding.message}</li>
-            ))}
-            {unresolvedReports.map(report => (
-              <li key={`rep-fail-${report.id}`}>
-                <Link to={`/reports/${report.id}`}>{report.title || report.id}</Link>
-                {report.disposition ? ` (${report.disposition.replace(/_/g, ' ')})` : ''}
-                {report.dispositionReason ? ` — ${report.dispositionReason}` : ''}
-                {taskId && report.disposition === 'current_failure'
-                  ? <MarkSupersededControl taskId={taskId} report={report} candidates={currentPassReports.filter(candidate => candidate.id !== report.id)} />
-                  : null}
-              </li>
-            ))}
-          </ul>
+        <div className="review-evidence-card review-evidence-card--danger" role="region" aria-label="Current unresolved failures">
+          <div className="review-evidence-head">
+            <h3>Current unresolved failures</h3>
+            <span className="review-evidence-count">{errorFindings.length + unresolvedReports.length}</span>
+          </div>
+          {errorFindings.length > 0 ? (
+            <ul className="review-evidence-list">
+              {errorFindings.map((finding, idx) => (
+                <li key={`err-${idx}`} className="review-evidence-finding-item">{finding.message}</li>
+              ))}
+            </ul>
+          ) : null}
+          <EvidenceReportList
+            reports={unresolvedReports}
+            keyPrefix="rep-fail"
+            showDisposition
+            taskId={taskId}
+            supersedingCandidates={currentPassReports}
+          />
         </div>
       ) : null}
       {hasCurrentPass ? (
-        <div role="region" aria-label="Current verification evidence">
-          <h3>Current verification evidence</h3>
-          <ul>
-            {currentPassReports.map(report => (
-              <li key={`rep-pass-${report.id}`}>
-                <Link to={`/reports/${report.id}`}>{report.title || report.id}</Link>
-                {report.dispositionReason ? ` — ${report.dispositionReason}` : ''}
-              </li>
-            ))}
-            {currentSignals.map((signal, idx) => (
-              <li key={`sig-pass-${idx}`}>{signal}</li>
-            ))}
-          </ul>
+        <div className="review-evidence-card review-evidence-card--pass" role="region" aria-label="Current verification evidence">
+          <div className="review-evidence-head">
+            <h3>Current verification evidence</h3>
+            <span className="review-evidence-count">{currentPassCountParts.join(' · ')}</span>
+          </div>
+          {currentPassReports.length > 0 ? (
+            <details className="review-evidence-disclosure" open={currentPassReports.length <= 5}>
+              <summary>Linked passing reports ({currentPassReports.length})</summary>
+              <EvidenceReportList reports={currentPassReports} keyPrefix="rep-pass" />
+            </details>
+          ) : null}
+          {currentSignals.length > 0 ? (
+            <details className="review-evidence-disclosure" open={currentSignals.length <= 3}>
+              <summary>Extracted verification signals ({currentSignals.length})</summary>
+              <EvidenceSignalList signals={currentSignals} keyPrefix="sig-pass" />
+            </details>
+          ) : null}
         </div>
       ) : null}
       {hasResolved ? (
-        <div role="region" aria-label="Resolved historical evidence">
-          <h3>Resolved historical evidence</h3>
-          <ul>
-            {resolvedReports.map(report => (
-              <li key={`rep-hist-${report.id}`}>
-                <Link to={`/reports/${report.id}`}>{report.title || report.id}</Link>
-                {report.dispositionReason ? ` — ${report.dispositionReason}` : ' — Preserved historical report'}
-              </li>
-            ))}
-            {resolvedSignals.map((signal, idx) => (
-              <li key={`sig-hist-${idx}`}>{signal}</li>
-            ))}
-          </ul>
+        <div className="review-evidence-card review-evidence-card--historical" role="region" aria-label="Resolved historical evidence">
+          <div className="review-evidence-head">
+            <h3>Resolved historical evidence</h3>
+            <span className="review-evidence-count">{resolvedCountParts.join(' · ')}</span>
+          </div>
+          <details className="review-evidence-disclosure">
+            <summary>Show resolved historical items ({resolvedReports.length + resolvedSignals.length})</summary>
+            <EvidenceReportList reports={resolvedReports} keyPrefix="rep-hist" fallbackReason="Preserved historical report" />
+            <EvidenceSignalList signals={resolvedSignals} keyPrefix="sig-hist" />
+          </details>
         </div>
       ) : null}
     </div>
@@ -221,16 +300,16 @@ export function NativeReviewPanel({taskId,verifierPrincipalId,status}:{taskId:st
     } catch(value) { setError(value instanceof Error?value.message:'Review request failed; inspect requests before trying again.'); }
     finally {setBusy(false);}
   }
-  return <section aria-labelledby="native-review-heading"><h3 id="native-review-heading">Native verification</h3>
+  return <section className="native-review-panel" aria-labelledby="native-review-heading"><h3 id="native-review-heading">Native verification</h3>
     <p>The assigned Verifier reviews this Task without taking the implementation assignment.</p>
-    {query.isPending?<p role="status">Loading verification requests…</p>:query.error?<p role="alert">Verification requests could not be read.</p>:query.data?.length?<ul>{query.data.map(review=>{
+    {query.isPending?<p role="status">Loading verification requests…</p>:query.error?<p className="native-review-error" role="alert">Verification requests could not be read.</p>:query.data?.length?<ul className="native-review-list">{query.data.map(review=>{
       const path=nativeSessionPath(review.session);
-      return <li key={review.id}>Verification {review.state}. Scope: {review.reviewScope?.kind || 'unavailable'}. {review.verdict?.result && <span>Task status: {review.verdict.result.status}.</span>} {['passed','rejected'].includes(review.state) && !review.verdict && <span> Evidence details restricted.</span>} {path?<Link to={path}>View reported native session</Link>:<span>Session {review.session.state}.</span>}
-        {['pending','expired'].includes(review.state) && <Button onClick={()=>void read(`/tasks/${taskId}/native-reviews/${review.id}/cancel`,{inputDigest:(review as NativeReview & {inputDigest:string}).inputDigest}).then(()=>cache.invalidateQueries({queryKey:['native-reviews',taskId]})).catch(()=>setError('Cancellation refused; inspect current request.'))}>Cancel unstarted review</Button>}
+      return <li className="native-review-item" key={review.id}>Verification {review.state}. Scope: {review.reviewScope?.kind || 'unavailable'}. {review.verdict?.result && <span>Task status: {review.verdict.result.status}.</span>} {['passed','rejected'].includes(review.state) && !review.verdict && <span> Evidence details restricted.</span>} {path?<Link to={path}>View reported native session</Link>:<span>Session {review.session.state}.</span>}
+        {['pending','expired'].includes(review.state) && <Button size="compact" variant="secondary" onClick={()=>void read(`/tasks/${taskId}/native-reviews/${review.id}/cancel`,{inputDigest:(review as NativeReview & {inputDigest:string}).inputDigest}).then(()=>cache.invalidateQueries({queryKey:['native-reviews',taskId]})).catch(()=>setError('Cancellation refused; inspect current request.'))}>Cancel unstarted review</Button>}
         {review.verdict?.reportId && <Link to={`/reports/${review.verdict.reportId}`}>Review evidence</Link>}
       </li>;
     })}</ul>:<p>No native verification requested.</p>}
-    {status==='review' && (capability.data?<Button disabled={busy || query.data?.some(item=>['pending','leased','attested','uncertain'].includes(item.state))} onClick={()=>void request()}>Request native verification</Button>:<p>The assigned Verifier has no available native review capability.</p>)}
-    {error && <p role="alert">{error}</p>}
+    {status==='review' && (capability.data?<Button size="compact" variant="primary" disabled={busy || query.data?.some(item=>['pending','leased','attested','uncertain'].includes(item.state))} onClick={()=>void request()}>Request native verification</Button>:<p>The assigned Verifier has no available native review capability.</p>)}
+    {error && <p className="native-review-error" role="alert">{error}</p>}
   </section>;
 }

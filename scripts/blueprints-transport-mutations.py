@@ -1,6 +1,7 @@
 """Bounded source controls; exact source restore even on failed probe."""
 import hashlib,json,pathlib,subprocess,sys
-root=pathlib.Path(sys.argv[1]).resolve();out=pathlib.Path(sys.argv[2]).resolve();out.mkdir(parents=True,exist_ok=True)
+describe='--describe' in sys.argv
+root=pathlib.Path(__file__).resolve().parents[1] if describe else pathlib.Path(sys.argv[1]).resolve()
 registry='backend/src/mcp/registry.ts';cli='cli/relayhall_blueprints.py'
 cases=[
 ('D26-four-registrations',cli,"for verb in ['submit', 'withdraw', 'reject', 'publish', 'retire']:","for verb in ['retire']:",'cli','test_lifecycle_registered_dispatcher',4),
@@ -13,6 +14,12 @@ cases=[
 ('CLI-confirmation-bypass',cli,"if input('Type instantiate to confirm this exact preview: ') != 'instantiate':","if False:",'cli','test_interactive_confirmation_is_not_global_yes',1),
 ('CLI-pattern-bypass',cli,"if rules.get('pattern') and not matches_pattern(rules['pattern'],text):","if False:",'cli','test_bounded_pattern_and_typed_constraints',1),
 ]
+for name,path,old,_new,_kind,_selector,_minfailed in cases:
+ assert (root/path).read_text().count(old)==1,(name,(root/path).read_text().count(old))
+if describe:
+ print(json.dumps([{'control':name,'file':path} for name,path,*_ in cases],indent=2))
+ sys.exit(0)
+out=pathlib.Path(sys.argv[2]).resolve();out.mkdir(parents=True,exist_ok=True)
 results=[]
 for name,path,old,new,kind,selector,minfailed in cases:
     if len(sys.argv)>3 and name not in sys.argv[3:]:continue

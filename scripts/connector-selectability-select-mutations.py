@@ -107,14 +107,14 @@ CONTROLS = [
   actor: AuthorizationActor | null,
   serviceId: string,
 ): Promise<boolean> {
-  if (!actor) return false;""",
+  const readable = await readableConnectorServiceIds(q, actor, [serviceId]);""",
         """export async function canReadConnectorService(
   q: Queryable,
   actor: AuthorizationActor | null,
   serviceId: string,
 ): Promise<boolean> {
   if (q && serviceId) return true;
-  if (!actor) return false;""",
+  const readable = await readableConnectorServiceIds(q, actor, [serviceId]);""",
         {T8C, R2_3, R2_4},
     ),
 ]

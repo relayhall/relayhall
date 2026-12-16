@@ -284,6 +284,16 @@ async function burst(paths: string[]): Promise<BurstOutcome> {
   return { answers, peakTouchBackends: peak, samples };
 }
 
+async function waitForPresenceIdle(timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (presenceWriter.counters().inFlight > 0) {
+    if (Date.now() >= deadline) {
+      throw new Error('Timed out waiting for presenceWriter in-flight writes to settle');
+    }
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 describe('a burst of authenticated requests from one session', () => {
   let outcome: BurstOutcome;
   let before: Date;
@@ -302,8 +312,7 @@ describe('a burst of authenticated requests from one session', () => {
     }
     outcome = await burst(paths);
     counters = presenceWriter.counters();
-    // Let any in-flight bookkeeping land before the column is read back.
-    await new Promise((r) => setTimeout(r, 500));
+    await waitForPresenceIdle();
     after = await lastSeenAt();
   });
 
@@ -353,9 +362,13 @@ describe('a burst of authenticated requests from one session', () => {
     // Past the coalescing window, so the second burst is entitled to write.
     presenceWriter.reset();
     const second = await burst(new Array(BURST).fill(`/tasks/${TASK_ID}`));
+    const secondCounters = presenceWriter.counters();
     expect(second.answers.filter((a) => a.status !== 200)).toEqual([]);
-    expect(second.peakTouchBackends).toBeLessThanOrEqual(PRESENCE_MAX_IN_FLIGHT);
-    await new Promise((r) => setTimeout(r, 500));
+    // Deterministic writer-level check instead of timing-dependent pg_stat_activity polling (2087391).
+    expect(secondCounters.peakInFlight).toBeLessThanOrEqual(PRESENCE_MAX_IN_FLIGHT);
+    expect(secondCounters.started).toBeGreaterThanOrEqual(1);
+    expect(secondCounters.started).toBeLessThanOrEqual(4);
+    await waitForPresenceIdle();
     const end = await lastSeenAt();
     expect(end.getTime()).toBeGreaterThanOrEqual(middle.getTime());
   });

@@ -413,11 +413,12 @@ describe('1-3: the ceiling admits what the live predicate admits (request, appro
 describe('4: no authority on X refuses at FILING, and decide refuses with the same words', () => {
   it('REST: 403 MINT_EXCEEDS_REQUESTER naming the rule, no Approval row, an audited denial', async () => {
     const outsider = await account('user');
+    const filingTarget = await task(await project(outsider), { accountOwner: outsider });
     const taskId = await task(await project(STRANGER));
     const connector = await connectorOf(outsider);
     const rule = exact(taskId, ['read', 'write']);
 
-    const refused = await file(connector, taskId, [rule]);
+    const refused = await file(connector, filingTarget, [rule]);
     expect([refused.status, refused.json?.code]).toEqual([403, 'MINT_EXCEEDS_REQUESTER']);
     expect(String(refused.json?.message)).toContain(named(rule));
     expect(await approvalRows(connector.principalId)).toBe(0);
@@ -430,6 +431,7 @@ describe('4: no authority on X refuses at FILING, and decide refuses with the sa
 
   it('MCP relayhall_agent_mint: the same refusal, through the same route', async () => {
     const outsider = await account('user');
+    const filingTarget = await task(await project(outsider), { accountOwner: outsider });
     const taskId = await task(await project(STRANGER));
     // The tool needs principals:read; bootstrapping is the session brief.
     const connector = await connectorOf(outsider, 'parent', [...FOUR_SCOPES, 'principals:read']);
@@ -439,7 +441,7 @@ describe('4: no authority on X refuses at FILING, and decide refuses with the sa
 
     const mark = dispatched.length;
     const refused = await mcpCall(connector.token, 'relayhall_agent_mint', {
-      action: 'request', task: taskId, via: 'approval', requestedScopes: FOUR_SCOPES,
+      action: 'request', task: filingTarget, via: 'approval', requestedScopes: FOUR_SCOPES,
       requestedRules: [rule], idempotencyKey: key('mcp'),
     });
     expect(answersSince(mark, 'POST', /^\/delegation\/agent-mints$/)).toEqual([403]);
@@ -451,6 +453,7 @@ describe('4: no authority on X refuses at FILING, and decide refuses with the sa
 
   it('DECIDE: authority withdrawn after filing refuses with the filing refusal\'s exact code and words', async () => {
     const holder = await account('user');
+    const filingTarget = await task(await project(holder), { accountOwner: holder });
     const taskId = await task(await project(STRANGER));
     const connector = await connectorOf(holder);
     const approver = await sessionFor(holder);
@@ -462,7 +465,9 @@ describe('4: no authority on X refuses at FILING, and decide refuses with the sa
     const approvalId = String(filed.json.approval.id);
 
     await pool.query('DELETE FROM grants WHERE id = $1', [temporary]);
-    const atFiling = await file(connector, taskId, [rule]);
+    const hiddenAtFiling = await file(connector, taskId, [rule]);
+    expect([hiddenAtFiling.status, hiddenAtFiling.json?.code]).toEqual([404, 'TASK_NOT_FOUND']);
+    const atFiling = await file(connector, filingTarget, [rule]);
     const atDecide = await approve(approver, approvalId);
     expect([atDecide.status, atDecide.json?.code]).toEqual([403, 'MINT_EXCEEDS_REQUESTER']);
     expect([atFiling.status, atFiling.json?.code, atFiling.json?.message])
@@ -497,8 +502,8 @@ const SHAPES: Array<{ shape: Shape; verbs: string[] }> = [
 
 interface Cell {
   source: string;
-  /** Builds the cell's Account authority; returns the Connector that files and the Task X. */
-  build(): Promise<{ connector: Caller; taskId: string }>;
+  /** Builds the cell's Account authority; returns the Connector that files, the Task X, and an optional independently readable filing target. */
+  build(): Promise<{ connector: Caller; taskId: string; filingTargetId?: string }>;
   /** The written expectation for [read], [write], [read, write]. */
   expected: [boolean, boolean, boolean];
 }
@@ -513,7 +518,11 @@ const CELLS: Cell[] = [
     expected: NONE,
     async build() {
       const subject = await account();
-      return { connector: await connectorOf(subject), taskId: await task(await project(STRANGER)) };
+      return {
+        connector: await connectorOf(subject),
+        taskId: await task(await project(STRANGER)),
+        filingTargetId: await task(await project(subject), { accountOwner: subject }),
+      };
     },
   },
   {
@@ -601,7 +610,11 @@ const CELLS: Cell[] = [
       const subject = await account();
       const projectId = await project(STRANGER);
       await grant(subject, 'project', projectId, 'write');
-      return { connector: await connectorOf(subject), taskId: await task(projectId, { restricted: true }) };
+      return {
+        connector: await connectorOf(subject),
+        taskId: await task(projectId, { restricted: true }),
+        filingTargetId: await task(projectId),
+      };
     },
   },
   {
@@ -642,7 +655,11 @@ const CELLS: Cell[] = [
     async build() {
       const subject = await account();
       const connector = await connectorOf(subject);
-      return { connector, taskId: await task(await project(STRANGER), { claimant: connector.principalId }) };
+      return {
+        connector,
+        taskId: await task(await project(STRANGER), { claimant: connector.principalId }),
+        filingTargetId: await task(await project(subject), { accountOwner: subject }),
+      };
     },
   },
   {
@@ -651,8 +668,13 @@ const CELLS: Cell[] = [
     async build() {
       const subject = await account();
       const taskId = await task(await project(STRANGER));
+      const filingTargetId = await task(await project(subject), { accountOwner: subject });
       await grant(subject, 'task', taskId, 'write');
-      return { connector: await connectorOf(subject, [exact(ANCHOR, ['read', 'write'])]), taskId };
+      return {
+        connector: await connectorOf(subject, [exact(ANCHOR, ['read', 'write']), exact(filingTargetId, ['read'])]),
+        taskId,
+        filingTargetId,
+      };
     },
   },
   {
@@ -689,11 +711,11 @@ describe('5: PARITY: the filing verdict equals what the minted rule can do live,
 
   beforeAll(async () => {
     for (const cell of CELLS) {
-      const { connector, taskId } = await cell.build();
+      const { connector, taskId, filingTargetId } = await cell.build();
       for (const { shape, verbs } of SHAPES) {
         const rule = exact(taskId, verbs);
 
-        const answer = await file(connector, taskId, [rule]);
+        const answer = await file(connector, filingTargetId ?? taskId, [rule]);
         if (!(answer.status === 202 || (answer.status === 403 && answer.json?.code === 'MINT_EXCEEDS_REQUESTER'))) {
           throw new Error(`${cell.source} / ${shape}: filing answered ${answer.status} ${String(answer.json?.code)}`);
         }

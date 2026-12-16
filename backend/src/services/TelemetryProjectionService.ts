@@ -287,7 +287,28 @@ export interface TelemetrySourceRow {
   errorCount: number;
 }
 
+export interface TelemetryReportedUsage {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedReadTokens: number | null;
+  cachedWriteTokens: number | null;
+  reasoningTokens: number | null;
+  toolTokens: number | null;
+  totalTokens: number | null;
+  allTokens: number | null;
+  allTokensUnknownConvention: number | null;
+  allTokensUnknownConventionEvents: number;
+  modelCallDurationMs: number | null;
+  tokenEvents: number;
+  completeBaseTokenEvents: number;
+  observedEvents: number;
+  models: string[];
+  requestedModels: string[];
+  modelsTruncated: boolean;
+}
+
 export interface TelemetryPresenceRow extends TelemetrySourceRow {
+  reportedUsage?: TelemetryReportedUsage;
   /** The SHIPPED chip vocabulary, derived from the envelope observation. */
   state: TelemetryPresenceState;
   /**
@@ -322,6 +343,7 @@ export interface TelemetryPresenceRow extends TelemetrySourceRow {
 }
 
 export interface TelemetrySessionRow {
+  reportedUsage?: TelemetryReportedUsage;
   sessionRef: string;
   connectorId: string;
   connectorHandle: string | null;
@@ -413,6 +435,7 @@ export interface TelemetryTimelineEvent {
   phase: string | null;
   modelProvider: string | null;
   modelResolved: string | null;
+  modelRequested?: string | null;
   operation: string | null;
   /** Slice S-D2: the effort this row stated, from the closed 1.1 list; null when it stated none. */
   reasoningEffort: TelemetryReasoningEffort | null;
@@ -421,9 +444,15 @@ export interface TelemetryTimelineEvent {
   durationMs: number | null;
   inputTokens: number | null;
   outputTokens: number | null;
+  cachedReadTokens?: number | null;
+  cachedWriteTokens?: number | null;
+  reasoningTokens?: number | null;
+  toolTokens?: number | null;
+  totalTokens?: number | null;
   /** Slice S-D2: null when the row reported no token figure at all. */
   allTokens: number | null;
   allTokensUnknownConvention: number | null;
+  allTokensConventionUnknown?: boolean;
   contextUtilization: number | null;
 }
 
@@ -976,14 +1005,40 @@ const ADAPTER = "e.payload->'source'->>'adapter'";
 const CACHE_IN_INPUT_ADAPTERS = ALL_TOKENS_CACHE_IN_INPUT_TRANSLATIONS.map((t) => `'${t}'`).join(', ');
 const CACHE_ADDITIVE_ADAPTERS = ALL_TOKENS_CACHE_ADDITIVE_ADAPTERS.map((t) => `'${t}'`).join(', ');
 const KNOWN_PROVIDERS = ALL_TOKENS_KNOWN_PROVIDERS.map((p) => `'${p}'`).join(', ');
-const IN_PLUS_OUT = `COALESCE(${USAGE('input_tokens')}, 0) + COALESCE(${USAGE('output_tokens')}, 0)`;
-const ALL_TOKENS = `(CASE WHEN ${ADAPTER} IN (${CACHE_IN_INPUT_ADAPTERS})
-                     THEN ${IN_PLUS_OUT}
-                     WHEN ${PROVIDER} = 'anthropic' OR ${ADAPTER} IN (${CACHE_ADDITIVE_ADAPTERS})
-                     THEN ${IN_PLUS_OUT} + COALESCE(${USAGE('cached_read_tokens')}, 0) + COALESCE(${USAGE('cached_write_tokens')}, 0)
-                     ELSE ${IN_PLUS_OUT} END)`;
-const ALL_TOKENS_UNKNOWN = `(CASE WHEN ${ADAPTER} IN (${CACHE_IN_INPUT_ADAPTERS}, ${CACHE_ADDITIVE_ADAPTERS}) OR ${PROVIDER} IN (${KNOWN_PROVIDERS})
-                     THEN 0 ELSE ${IN_PLUS_OUT} END)`;
+function tokenCountingSql(input: string, output: string, readCache: string, writeCache: string, adapter: string, provider: string) {
+  const base = `COALESCE(${input}, 0) + COALESCE(${output}, 0)`;
+  const all = `(CASE WHEN ${adapter} IN (${CACHE_IN_INPUT_ADAPTERS})
+                     THEN ${base}
+                     WHEN ${provider} = 'anthropic' OR ${adapter} IN (${CACHE_ADDITIVE_ADAPTERS})
+                     THEN ${base} + COALESCE(${readCache}, 0) + COALESCE(${writeCache}, 0)
+                     ELSE ${base} END)`;
+  const unknown = `(CASE WHEN ${adapter} IN (${CACHE_IN_INPUT_ADAPTERS}, ${CACHE_ADDITIVE_ADAPTERS}) OR ${provider} IN (${KNOWN_PROVIDERS})
+                     THEN 0 ELSE ${base} END)`;
+  const reportedCache = `CASE WHEN ${adapter} IN (${CACHE_IN_INPUT_ADAPTERS}) THEN NULL
+    WHEN ${provider} = 'anthropic' OR ${adapter} IN (${CACHE_ADDITIVE_ADAPTERS})
+    THEN COALESCE(${readCache}, ${writeCache}) END`;
+  const reportedAll = `COALESCE(${input}, ${output}, ${reportedCache}) IS NOT NULL`;
+  const conventionUnknown = `CASE
+    WHEN COALESCE(${input}, ${output}, ${readCache}, ${writeCache}) IS NULL THEN FALSE
+    WHEN ${adapter} IN (${CACHE_IN_INPUT_ADAPTERS}, ${CACHE_ADDITIVE_ADAPTERS})
+      OR ${provider} IN (${KNOWN_PROVIDERS}) THEN FALSE
+    ELSE TRUE END`;
+  return {
+    all, unknown, conventionUnknown,
+    reportedTotal: `CASE WHEN COALESCE(${input}, ${output}) IS NOT NULL THEN ${base} END`,
+    reportedAll: `CASE WHEN ${reportedAll} THEN ${all} END`,
+    reportedUnknown: `CASE WHEN ${reportedAll} THEN ${unknown} END`,
+  };
+}
+
+const TOKEN_INPUT = USAGE('input_tokens');
+const TOKEN_OUTPUT = USAGE('output_tokens');
+const CACHE_READ = USAGE('cached_read_tokens');
+const CACHE_WRITE = USAGE('cached_write_tokens');
+const REASONING = USAGE('reasoning_tokens');
+const TOOL_TOKENS = USAGE('tool_tokens');
+const eventTokens = tokenCountingSql(TOKEN_INPUT, TOKEN_OUTPUT, CACHE_READ, CACHE_WRITE, ADAPTER, PROVIDER);
+const { all: ALL_TOKENS, unknown: ALL_TOKENS_UNKNOWN } = eventTokens;
 /** A row's stated duration (`timing.duration_ms`), or NULL. Summed, never averaged. */
 const DURATION_MS = jsonNumber("e.payload->'timing'->>'duration_ms'");
 /** The bound on each `connectorUsageRollup` breakdown (design v3 section 3.4 (4)). */
@@ -1012,9 +1067,97 @@ export async function runBoundedConcurrency<T>(
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
   return results;
 }
-/** A row that reported no token figure at all has no All tokens figure either: null, never 0. */
-const ANY_TOKEN_FIGURE = `COALESCE(${USAGE('input_tokens')}, ${USAGE('output_tokens')}, `
-  + `${USAGE('cached_read_tokens')}, ${USAGE('cached_write_tokens')}) IS NOT NULL`;
+/** Optional read evidence preserves absent values separately from reported zero. */
+const MODEL_RESOLVED = "NULLIF(e.payload->'model'->>'resolved', '')";
+const MODEL_REQUESTED = "NULLIF(e.payload->'model'->>'requested', '')";
+const REPORTED_MODEL_LIMIT = 64;
+const REPORTED_USAGE_STATEMENT_MS = 650;
+export const REPORTED_USAGE_DEADLINE_MS = 900;
+const MAX_CONCURRENT_REPORTED_USAGE = 2;
+const SOURCE_USAGE_PAGE_ROWS = 1_500;
+
+// Materialize each point's scalar counters once, rather than repeatedly
+// reading and validating the same JSONB values for every added aggregate.
+const REPORTED_USAGE_VALUES = `
+  ${TOKEN_INPUT} AS input_tokens, ${TOKEN_OUTPUT} AS output_tokens,
+  ${CACHE_READ} AS cached_read_tokens, ${CACHE_WRITE} AS cached_write_tokens,
+  ${REASONING} AS reasoning_tokens, ${TOOL_TOKENS} AS tool_tokens,
+  ${PROVIDER} AS provider, ${ADAPTER} AS adapter,
+  ${MODEL_RESOLVED} AS model_resolved, ${MODEL_REQUESTED} AS model_requested,
+  CASE WHEN e.event_kind = 'model_call' THEN ${DURATION_MS} END AS call_duration_ms`;
+
+// Stored numeric scalars can be read as numbers directly. Keep the existing
+// safe text conversion for older values without expanding what is counted.
+function reportedNumber(value: string): string {
+  return `CASE jsonb_typeof(${value})
+    WHEN 'number' THEN (${value})::numeric
+    WHEN 'string' THEN ${jsonNumber(`(${value}) #>> '{}'`)}
+  END`;
+}
+
+const SOURCE_USAGE_VALUES = `
+  ${reportedNumber("body.usage->'input_tokens'")} AS input_tokens,
+  ${reportedNumber("body.usage->'output_tokens'")} AS output_tokens,
+  ${reportedNumber("body.usage->'cached_read_tokens'")} AS cached_read_tokens,
+  ${reportedNumber("body.usage->'cached_write_tokens'")} AS cached_write_tokens,
+  ${reportedNumber("body.usage->'reasoning_tokens'")} AS reasoning_tokens,
+  ${reportedNumber("body.usage->'tool_tokens'")} AS tool_tokens,
+  body.model->>'provider' AS provider, body.source->>'adapter' AS adapter,
+  NULLIF(body.model->>'resolved', '') AS model_resolved,
+  NULLIF(body.model->>'requested', '') AS model_requested,
+  CASE WHEN e.event_kind = 'model_call' THEN ${reportedNumber("body.timing->'duration_ms'")} END AS call_duration_ms`;
+const aggregateTokens = tokenCountingSql('input_tokens', 'output_tokens', 'cached_read_tokens', 'cached_write_tokens', 'adapter', 'provider');
+const REPORTED_USAGE_AGGREGATES = `
+  COUNT(*) AS observed_events,
+  COUNT(*) FILTER (WHERE COALESCE(input_tokens, output_tokens, cached_read_tokens, cached_write_tokens, reasoning_tokens, tool_tokens) IS NOT NULL) AS token_events,
+  COUNT(*) FILTER (WHERE input_tokens IS NOT NULL AND output_tokens IS NOT NULL) AS complete_base_token_events,
+  SUM(input_tokens) AS reported_input_tokens,
+  SUM(output_tokens) AS reported_output_tokens,
+  SUM(cached_read_tokens) AS reported_cached_read_tokens,
+  SUM(cached_write_tokens) AS reported_cached_write_tokens,
+  SUM(reasoning_tokens) AS reported_reasoning_tokens,
+  SUM(tool_tokens) AS reported_tool_tokens,
+  SUM(${aggregateTokens.reportedTotal}) AS reported_total_tokens,
+  SUM(${aggregateTokens.reportedAll}) AS reported_all_tokens,
+  SUM(${aggregateTokens.reportedUnknown}) AS reported_all_unknown,
+  COUNT(*) FILTER (WHERE ${aggregateTokens.conventionUnknown}) AS unknown_all_convention_events,
+  SUM(call_duration_ms) AS model_call_duration_ms,
+  (ARRAY_AGG(DISTINCT model_resolved ORDER BY model_resolved) FILTER (WHERE model_resolved IS NOT NULL))[1:${REPORTED_MODEL_LIMIT + 1}] AS reported_models,
+  (ARRAY_AGG(DISTINCT model_requested ORDER BY model_requested) FILTER (WHERE model_resolved IS NULL AND model_requested IS NOT NULL))[1:${REPORTED_MODEL_LIMIT + 1}] AS requested_models`;
+
+type TelemetryUsageKey = Pick<TelemetrySessionKey, 'connectorId' | 'sourceProduct'> & { sessionRef?: string };
+
+export function telemetryUsageKeyString(key: TelemetryUsageKey): string {
+  return key.sessionRef === undefined
+    ? `${key.connectorId}:${key.sourceProduct}`
+    : telemetrySessionKeyString({ ...key, sessionRef: key.sessionRef });
+}
+
+function reportedUsageOf(row: Record<string, unknown>): TelemetryReportedUsage {
+  const strings = (value: unknown): string[] => Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0) : [];
+  const models = strings(row.reported_models);
+  const requested = strings(row.requested_models);
+  return {
+    observedEvents: num(row.observed_events),
+    tokenEvents: num(row.token_events),
+    completeBaseTokenEvents: num(row.complete_base_token_events),
+    inputTokens: numOrNull(row.reported_input_tokens),
+    outputTokens: numOrNull(row.reported_output_tokens),
+    cachedReadTokens: numOrNull(row.reported_cached_read_tokens),
+    cachedWriteTokens: numOrNull(row.reported_cached_write_tokens),
+    reasoningTokens: numOrNull(row.reported_reasoning_tokens),
+    toolTokens: numOrNull(row.reported_tool_tokens),
+    totalTokens: numOrNull(row.reported_total_tokens),
+    allTokens: numOrNull(row.reported_all_tokens),
+    allTokensUnknownConvention: numOrNull(row.reported_all_unknown),
+    allTokensUnknownConventionEvents: num(row.unknown_all_convention_events),
+    modelCallDurationMs: numOrNull(row.model_call_duration_ms),
+    models: models.slice(0, REPORTED_MODEL_LIMIT),
+    requestedModels: requested.slice(0, REPORTED_MODEL_LIMIT),
+    modelsTruncated: models.length > REPORTED_MODEL_LIMIT || requested.length > REPORTED_MODEL_LIMIT,
+  };
+}
 
 /**
  * THE ONLY PLACE THIS MODULE READS `session_events`, and the reason an
@@ -1460,6 +1603,9 @@ function buildMonthSpanGrid(fromDay: Date, todayDay: Date): { buckets: string[];
 }
 
 export class TelemetryProjectionService {
+  private optionalUsageInFlight = 0;
+  private optionalUsageAcquiring = 0;
+
   constructor(private readonly pool: Pool = defaultPool) {}
 
   /**
@@ -1490,6 +1636,190 @@ export class TelemetryProjectionService {
       return legacy;
     }
     return this.presenceLegacy(scope, options);
+  }
+
+  /** Read retained evidence only for keys admitted by the existing presence or paged session read. */
+  async reportedUsage(
+    scope: TelemetryReadScope,
+    keys: readonly TelemetryUsageKey[],
+    windowStart: Date | string | null,
+  ): Promise<Map<string, TelemetryReportedUsage> | null> {
+    if (keys.length === 0) return new Map();
+    const params: unknown[] = [
+      JSON.stringify(keys.map((key) => ({
+        connector_id: key.connectorId, source_product: key.sourceProduct, session_ref: key.sessionRef ?? null,
+      }))),
+      windowStart,
+    ];
+    const narrowing = renderTelemetryScopeSql(scope, 'e.account_id', params.length + 1);
+    params.push(...narrowing.params);
+    const sourcesOnly = keys.every((key) => key.sessionRef === undefined);
+    // A nullable predicate makes PostgreSQL scan the entire source for each
+    // session. Keep the fallback for mixed lookups that need pair semantics.
+    const sessionMatch = keys.every(({ sessionRef }) => typeof sessionRef === 'string' && sessionRef.length > 0)
+      ? 'e.session_ref = k.session_ref'
+      : '(k.session_ref IS NULL OR e.session_ref = k.session_ref)';
+    const sql = sourcesOnly
+      ? `WITH keys AS (
+           SELECT DISTINCT connector_id, source_product
+             FROM jsonb_to_recordset($1::jsonb) AS k(connector_id uuid, source_product text)
+         )
+         SELECT k.connector_id, k.source_product, NULL::text AS session_ref, u.*
+           FROM keys k
+           CROSS JOIN LATERAL (
+             SELECT ${REPORTED_USAGE_AGGREGATES}
+               FROM (
+                 SELECT ${SOURCE_USAGE_VALUES}
+                   FROM (
+                     SELECT e.event_kind, e.payload
+                     ${envelopeRead(narrowing, windowStart === null ? '$2::timestamptz IS NULL' : 'e.observed_at >= $2::timestamptz',
+    'e.connector_id = k.connector_id', 'e.source_product = k.source_product')}
+                   ) e
+                   LEFT JOIN LATERAL jsonb_to_record(CASE WHEN jsonb_typeof(e.payload) = 'object' THEN e.payload END)
+                     AS body(usage jsonb, model jsonb, source jsonb, timing jsonb) ON TRUE
+                  OFFSET 0
+               ) measurements
+           ) u`
+      : `SELECT k.connector_id, k.source_product, k.session_ref, u.*
+         FROM jsonb_to_recordset($1::jsonb) AS k(connector_id uuid, source_product text, session_ref text)
+         CROSS JOIN LATERAL (
+           WITH measurements AS MATERIALIZED (
+             SELECT ${REPORTED_USAGE_VALUES}
+             ${envelopeRead(narrowing, '($2::timestamptz IS NULL OR e.observed_at >= $2)', 'e.connector_id = k.connector_id',
+    'e.source_product = k.source_product', sessionMatch)}
+           )
+           SELECT ${REPORTED_USAGE_AGGREGATES} FROM measurements
+         ) u`;
+    const usage = await this.withReportedUsageBudget((client) => client.query(sql, params));
+    if (!usage) return null;
+    return new Map(usage.rows.map((row) => [
+      telemetryUsageKeyString({
+        connectorId: String(row.connector_id),
+        sourceProduct: String(row.source_product),
+        sessionRef: text(row.session_ref) ?? undefined,
+      }),
+      reportedUsageOf(row),
+    ]));
+  }
+
+  /** Exact half-open page boundary for one authorized source recovery window. */
+  async reportedSourceUsagePage(
+    scope: TelemetryReadScope,
+    key: Omit<TelemetryUsageKey, 'sessionRef'>,
+    windowStart: Date,
+    anchor: string,
+    before: string,
+    signal?: AbortSignal,
+  ): Promise<{ reportedUsage: TelemetryReportedUsage; nextBefore: string | null } | null> {
+    const params: unknown[] = [key.connectorId, key.sourceProduct, windowStart, anchor, before];
+    const narrowing = renderTelemetryScopeSql(scope, 'e.account_id', params.length + 1);
+    params.push(...narrowing.params);
+    const page = await this.withReportedUsageBudget((client) => client.query(
+      `WITH eligible AS MATERIALIZED (
+           SELECT e.observed_at, e.event_kind, e.payload
+           ${envelopeRead(narrowing, 'e.connector_id = $1', 'e.source_product = $2',
+    'e.observed_at >= $3', 'e.ingested_at <= $4', 'e.observed_at <= $5')}
+            ORDER BY e.observed_at DESC, e.event_id DESC
+            LIMIT ${SOURCE_USAGE_PAGE_ROWS + 1}
+         ), boundary AS (
+           SELECT CASE WHEN COUNT(*) > ${SOURCE_USAGE_PAGE_ROWS} THEN MIN(observed_at) END AS next_at
+             FROM eligible
+         )
+         SELECT u.*, to_char(b.next_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS next_before
+           FROM boundary b
+           CROSS JOIN LATERAL (
+             SELECT ${REPORTED_USAGE_AGGREGATES}
+               FROM (
+                 SELECT ${SOURCE_USAGE_VALUES}
+                   FROM eligible e
+                   LEFT JOIN LATERAL jsonb_to_record(CASE WHEN jsonb_typeof(e.payload) = 'object' THEN e.payload END)
+                     AS body(usage jsonb, model jsonb, source jsonb, timing jsonb) ON TRUE
+                  WHERE b.next_at IS NULL OR e.observed_at > b.next_at
+                  OFFSET 0
+               ) measurements
+           ) u`,
+      params,
+    ), signal);
+    const row = page?.rows[0];
+    // An empty scope, a shed read or a full page sharing one timestamp cannot
+    // establish a usable prefix. No result from any of them is labeled complete.
+    if (!row || num(row.observed_events) === 0) return null;
+    return { reportedUsage: reportedUsageOf(row), nextBefore: text(row.next_before) };
+  }
+
+  private async withReportedUsageBudget<T>(work: (client: PoolClient) => Promise<T>, signal?: AbortSignal): Promise<T | null> {
+    // Use a spare connection, including room to open one in a cold pool.
+    // Yield to queued foreground reads, and bound new acquisitions too.
+    if (signal?.aborted || typeof this.pool.connect !== 'function' || this.pool.waitingCount > 0) return null;
+    const poolLimit = this.pool.options?.max ?? 0;
+    const usageLimit = Math.max(1, Math.min(MAX_CONCURRENT_REPORTED_USAGE, Math.floor(poolLimit / 2)));
+    const available = this.pool.idleCount + Math.max(0, poolLimit - this.pool.totalCount);
+    if (this.optionalUsageInFlight >= usageLimit || available <= this.optionalUsageAcquiring) return null;
+
+    this.optionalUsageInFlight += 1;
+    this.optionalUsageAcquiring += 1;
+    let active: PoolClient | undefined;
+    let expired = false;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let cancel: () => void = () => undefined;
+    const read = async (): Promise<T | null> => {
+      try {
+        let client: PoolClient;
+        try { client = await this.pool.connect(); } finally { this.optionalUsageAcquiring -= 1; }
+        if (expired) {
+          client.release();
+          return null;
+        }
+        active = client;
+        let discard = false;
+        try {
+          await client.query('BEGIN READ ONLY');
+          if (expired) return null;
+          await client.query(`SET LOCAL statement_timeout = '${REPORTED_USAGE_STATEMENT_MS}ms'; SET LOCAL jit = off`);
+          if (expired) return null;
+          const result = await work(client);
+          if (expired) return null;
+          await client.query('COMMIT');
+          return result;
+        } catch (error) {
+          if (expired) return null;
+          try { await client.query('ROLLBACK'); } catch { discard = true; }
+          if ((error as { code?: string })?.code !== '57014') {
+            logCaughtFailure('[TelemetryProjectionService] Optional usage read failed:', error);
+          }
+          return null;
+        } finally {
+          if (active === client) {
+            active = undefined;
+            client.release(discard);
+          }
+        }
+      } catch (error) {
+        if (!expired) logCaughtFailure('[TelemetryProjectionService] Optional usage acquisition failed:', error);
+        return null;
+      } finally {
+        this.optionalUsageInFlight -= 1;
+      }
+    };
+
+    const timeout = new Promise<null>((resolve) => {
+      cancel = () => {
+        expired = true;
+        // A stalled socket must not later return an open transaction to the pool.
+        const client = active;
+        active = undefined;
+        if (client) client.release(true);
+        resolve(null);
+      };
+      deadline = setTimeout(cancel, REPORTED_USAGE_DEADLINE_MS);
+      signal?.addEventListener('abort', cancel, { once: true });
+    });
+    try {
+      return await Promise.race([read(), timeout]);
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      clearTimeout(deadline);
+    }
   }
 
   private async presenceLegacy(
@@ -2583,6 +2913,7 @@ export class TelemetryProjectionService {
               e.payload->>'phase'                          AS phase,
               e.payload->'model'->>'provider'              AS model_provider,
               e.payload->'model'->>'resolved'              AS model_resolved,
+              ${MODEL_REQUESTED}                           AS model_requested,
               e.payload->'model'->>'operation'             AS operation,
               ${EFFORT}                                    AS reasoning_effort,
               e.payload->'outcome'->>'status'              AS outcome_status,
@@ -2590,8 +2921,14 @@ export class TelemetryProjectionService {
               ${jsonNumber("e.payload->'timing'->>'duration_ms'")}    AS duration_ms,
               ${USAGE('input_tokens')}                                AS input_tokens,
               ${USAGE('output_tokens')}                               AS output_tokens,
-              CASE WHEN ${ANY_TOKEN_FIGURE} THEN ${ALL_TOKENS} END         AS all_tokens,
-              CASE WHEN ${ANY_TOKEN_FIGURE} THEN ${ALL_TOKENS_UNKNOWN} END AS all_tokens_unknown_convention,
+              ${CACHE_READ}                                        AS cached_read_tokens,
+              ${CACHE_WRITE}                                       AS cached_write_tokens,
+              ${REASONING}                                         AS reasoning_tokens,
+              ${TOOL_TOKENS}                                       AS tool_tokens,
+              ${eventTokens.reportedTotal}                             AS total_tokens,
+              ${eventTokens.reportedAll}                               AS all_tokens,
+              ${eventTokens.reportedUnknown}                             AS all_tokens_unknown_convention,
+              ${eventTokens.conventionUnknown}                     AS all_tokens_convention_unknown,
               ${jsonNumber("e.payload->'context'->>'utilization'")}   AS context_utilization
          ${envelopeRead(eventNarrowing,
     'e.session_ref = $1',
@@ -2604,10 +2941,14 @@ export class TelemetryProjectionService {
 
     const truncated = events.rows.length > eventLimit;
     const rows = truncated ? events.rows.slice(0, eventLimit) : events.rows;
-    const actionLog = await this.sessionActions(scope, key, eventLimit);
+    const [actionLog, usage] = await Promise.all([
+      this.sessionActions(scope, key, eventLimit),
+      this.reportedUsage(scope, [key], null),
+    ]);
+    const reportedUsage = usage?.get(telemetryUsageKeyString(key));
 
     return {
-      session: this.toSessionRow(row, now.getTime()),
+      session: { ...this.toSessionRow(row, now.getTime()), ...(reportedUsage ? { reportedUsage } : {}) },
       truncated,
       actions: actionLog.actions,
       actionsTruncated: actionLog.truncated,
@@ -2619,6 +2960,7 @@ export class TelemetryProjectionService {
         phase: text(event.phase),
         modelProvider: text(event.model_provider),
         modelResolved: text(event.model_resolved),
+        modelRequested: text(event.model_requested),
         operation: text(event.operation),
         reasoningEffort: statedEffort(event.reasoning_effort),
         outcomeStatus: text(event.outcome_status),
@@ -2626,8 +2968,14 @@ export class TelemetryProjectionService {
         durationMs: numOrNull(event.duration_ms),
         inputTokens: numOrNull(event.input_tokens),
         outputTokens: numOrNull(event.output_tokens),
+        cachedReadTokens: numOrNull(event.cached_read_tokens),
+        cachedWriteTokens: numOrNull(event.cached_write_tokens),
+        reasoningTokens: numOrNull(event.reasoning_tokens),
+        toolTokens: numOrNull(event.tool_tokens),
+        totalTokens: numOrNull(event.total_tokens),
         allTokens: numOrNull(event.all_tokens),
         allTokensUnknownConvention: numOrNull(event.all_tokens_unknown_convention),
+        allTokensConventionUnknown: event.all_tokens_convention_unknown === true,
         contextUtilization: numOrNull(event.context_utilization),
       })),
     };

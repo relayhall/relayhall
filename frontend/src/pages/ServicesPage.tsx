@@ -2,6 +2,7 @@ import { Server } from 'lucide-react';
 import { KnowledgeSourceRegistrationPanel } from '../components/services/KnowledgeSourceRegistrationPanel';
 import { GatewayBorderPanel } from '../components/services/GatewayBorderPanel';
 import { PublishedServiceDescriptorsPanel } from '../components/services/PublishedServiceDescriptorsPanel';
+import { ConnectorDeviceInventoryPanel } from '../components/services/ConnectorDeviceInventoryPanel';
 import { ConnectorSelectabilitySwitchPanel } from '../components/services/ConnectorSelectabilitySwitchPanel';
 import { ExecutionChoicesSwitchPanel } from '../components/services/ExecutionChoicesSwitchPanel';
 import { HelpTip } from '../components/ui/HelpTip';
@@ -37,6 +38,7 @@ export function ServicesPage() {
       </div>
       <KnowledgeSourceRegistrationPanel />
       <PublishedServiceDescriptorsPanel />
+      <ConnectorDeviceInventoryPanel />
 
       <details className="admin-page-disclosure" data-testid="services-advanced-switches">
         <summary className="admin-page-disclosure-summary">

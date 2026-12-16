@@ -22,6 +22,7 @@ import { registerProtectedRoutes } from '../routeRegistry';
 import { principalService } from '../services/PrincipalService';
 import { toolRegistryService } from '../services/ToolRegistryService';
 import { apiErrorHandler } from '../utils/apiErrors';
+import { readTelemetrySetupForConnector } from '../services/ConnectorClientStateService';
 
 const CONNECTOR_ID = '11111111-1111-4111-8111-111111111111';
 const OWNER_ID = '22222222-2222-4222-8222-222222222222';
@@ -199,6 +200,29 @@ describe('LC-L5 connector setup & client-state full app mount', () => {
       telemetryTier: tier,
       reporting: { mode, allowed, defaultOn, products: ['vscode'] },
     });
+  });
+
+  it('readTelemetrySetupForConnector emits telemetrySetup only for published vscode connectors with reporting allowed', async () => {
+    const queryFn = jest.fn();
+    queryFn.mockResolvedValueOnce({
+      rows: [{ id: 'svc-1', status: 'published', telemetry_tier: 'presence', decision_wake_enabled: false, descriptor: { telemetry: { tier: 'presence', products: ['vscode'] } } }],
+    });
+    await expect(readTelemetrySetupForConnector({ query: queryFn }, CONNECTOR_ID)).resolves.toEqual({
+      transport: 'loopback',
+      signal: 'metrics',
+      temporality: 'delta',
+      requiresConsent: true,
+      command: 'relayhall connector telemetry on',
+    });
+
+    for (const row of [
+      { id: 'svc-1', status: 'draft', telemetry_tier: 'full', decision_wake_enabled: false, descriptor: { telemetry: { tier: 'full', products: ['vscode'] } } },
+      { id: 'svc-1', status: 'published', telemetry_tier: 'none', decision_wake_enabled: false, descriptor: { telemetry: { tier: 'none', products: ['vscode'] } } },
+      { id: 'svc-1', status: 'published', telemetry_tier: 'full', decision_wake_enabled: false, descriptor: { telemetry: { tier: 'full', products: ['claude-code'] } } },
+    ]) {
+      queryFn.mockResolvedValueOnce({ rows: [row] });
+      await expect(readTelemetrySetupForConnector({ query: queryFn }, CONNECTOR_ID)).resolves.toBeUndefined();
+    }
   });
 
   it('stores validated client-state report and rejects secret tokens or unknown components', async () => {

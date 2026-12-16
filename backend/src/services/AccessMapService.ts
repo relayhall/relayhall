@@ -159,7 +159,28 @@ export const ACCESS_MAP_PATH_MAX_DEPTH = MAX_HOPS;
 export const ACCESS_MAP_PATH_NEIGHBOUR_CAP = 500;
 export const ACCESS_MAP_PATH_MAX_ADMITTED_EXPANSIONS = 500;
 export const ACCESS_MAP_PATH_LIMIT = 5;
+export const ACCESS_MAP_PATH_SOFT_TIME_BUDGET_MS = 3_000;
 export const ACCESS_MAP_NO_VISIBLE_CONNECTION_MESSAGE = 'No connection you can see';
+
+const PRINCIPAL_FORWARD_STRUCTURAL_EDGES: ReadonlySet<MapEdgeKind> = new Set([
+  'member-of',
+  'profile-assignee',
+  'minted-under',
+  'parent',
+  'holds-grant',
+  'board-wide',
+  'steward-of',
+]);
+
+/** Explorer targets whose `mode === 'access'` and symmetric `mode === 'relation'` edges are emitted from both endpoints. */
+const SYMMETRIC_EXPLORER_TARGETS: ReadonlySet<MapNodeKind> = new Set([
+  'project',
+  'phase',
+  'task',
+  'report',
+  'skill',
+  'blueprint',
+]);
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BLANK_SIMULATION_CANDIDATE_ID = '00000000-0000-4000-8000-000000000000';
@@ -3098,6 +3119,7 @@ export class AccessMapService {
     pageHint: { afterKey: string | null; windowLimit: number; direction?: MapBranchDirection | null; targetKind?: MapNodeKind | null } = { afterKey: null, windowLimit: ACCESS_MAP_CATEGORY_LIMIT + 1 },
   ): Promise<void> {
     const { viewer } = ctx;
+    const wantDir = (d: MapBranchDirection): boolean => !pageHint.direction || pageHint.direction === d;
 
     // 1. Principal seeds: account | connector | agent
     if (seed.kind === 'account' || seed.kind === 'connector' || seed.kind === 'agent') {
@@ -3105,18 +3127,20 @@ export class AccessMapService {
       const disclose = await mayDiscloseMapAuthority(viewer, pid);
 
       if (want('parent')) {
-        const children = await principalService.listPrincipals(viewer.manage === true, undefined, { parentPrincipalId: pid });
-        for (const child of children) {
-          if (child.status !== 'active') continue;
-          const childKind = principalKindToMapKind(child.kind);
-          await pushWithEndpoint(
-            { id: `parent:${seed.nodeId}->${childKind}:${child.id}`, kind: 'parent', from: seed.nodeId, to: `${childKind}:${child.id}`, attrs: {} },
-            childKind,
-            child.id,
-          );
+        if (wantDir('out')) {
+          const children = await principalService.listPrincipals(viewer.manage === true, undefined, { parentPrincipalId: pid });
+          for (const child of children) {
+            if (child.status !== 'active') continue;
+            const childKind = principalKindToMapKind(child.kind);
+            await pushWithEndpoint(
+              { id: `parent:${seed.nodeId}->${childKind}:${child.id}`, kind: 'parent', from: seed.nodeId, to: `${childKind}:${child.id}`, attrs: {} },
+              childKind,
+              child.id,
+            );
+          }
         }
         const parentId = typeof seedNode.attrs.parentPrincipalId === 'string' ? seedNode.attrs.parentPrincipalId : null;
-        if (parentId) {
+        if (parentId && wantDir('in')) {
           const parentRows = await principalService.listPrincipals(viewer.manage === true, undefined, { principalIds: [parentId] });
           if (parentRows[0] && parentRows[0].status === 'active') {
             const pKind = principalKindToMapKind(parentRows[0].kind);
@@ -3129,7 +3153,7 @@ export class AccessMapService {
         }
       }
 
-      if (want('holds-grant') && disclose) {
+      if (want('holds-grant') && wantDir('out') && disclose) {
         const grants = await pool.query(
           `SELECT id::text AS id, resource_type, resource_id::text AS resource_id, verb
              FROM grants
@@ -3152,7 +3176,7 @@ export class AccessMapService {
         }
       }
 
-      if (want('minted-under') && (await this.warrantHolderVisible(viewer, pid))) {
+      if (want('minted-under') && wantDir('out') && (await this.warrantHolderVisible(viewer, pid))) {
         if (seed.kind === 'agent' && typeof seedNode.attrs.mintedUnderWarrantId === 'string') {
           const wid = seedNode.attrs.mintedUnderWarrantId;
           await pushWithEndpoint(
@@ -3176,7 +3200,7 @@ export class AccessMapService {
       }
 
       if (seed.kind === 'account') {
-        if (want('member-of')) {
+        if (want('member-of') && wantDir('out')) {
           const mems = await pool.query(
             `SELECT gm.group_id::text AS group_id, gm.source
                FROM group_members gm
@@ -3192,7 +3216,7 @@ export class AccessMapService {
             );
           }
         }
-        if (want('steward-of')) {
+        if (want('steward-of') && wantDir('out')) {
           const stews = await pool.query(
             `SELECT s.group_id::text AS group_id, s.role
                FROM (${liveStewardRows({ group: null, account: '$1::uuid', roles: "ARRAY['owner', 'manager']::text[]" })}) s
@@ -3207,7 +3231,7 @@ export class AccessMapService {
             );
           }
         }
-        if (want('home-group')) {
+        if (want('home-group') && wantDir('out')) {
           const hg = await pool.query(
             `SELECT ahg.group_id::text AS home_group_id
                FROM account_home_groups ahg
@@ -3224,13 +3248,13 @@ export class AccessMapService {
             );
           }
         }
-        if (want('owns')) {
+        if (want('owns') && wantDir('out')) {
           await this.collectOwnedObjects(viewer.actor, seed.nodeId, pid, pushWithEndpoint, pageHint);
         }
-        if (want('tool-audience') && disclose) {
+        if (want('tool-audience') && wantDir('out') && disclose) {
           await this.collectToolAudienceForAccount(viewer.actor, seed.nodeId, pid, pushWithEndpoint, pageHint);
         }
-        if (want('object-role') && disclose) {
+        if (want('object-role') && wantDir('out') && disclose) {
           const roleSpec = this.subjectObjectRoleArmSpecs(
             viewer.actor,
             'account',
@@ -3247,7 +3271,7 @@ export class AccessMapService {
             }
           }
         }
-        if (want('knowledge-attached')) {
+        if (want('knowledge-attached') && wantDir('out')) {
           // Group knowledge writers where viewer is root session or active member/live steward of that Group
           const gkw = await pool.query(
             `SELECT gkw.group_id::text AS group_id, gkw.granted_by::text AS granted_by, gkw.reason
@@ -3277,18 +3301,20 @@ export class AccessMapService {
         }
       }
 
-      if (seed.kind === 'agent' && want('inherits') && typeof seedNode.attrs.boundTaskId === 'string') {
-        const boundTaskId = seedNode.attrs.boundTaskId;
-        if (hasObjectPageReadScope(viewer.actor, 'task')) {
-          await pushWithEndpoint(
-            { id: `inherits:${seed.nodeId}->task:${boundTaskId}`, kind: 'inherits', from: seed.nodeId, to: `task:${boundTaskId}`, attrs: { role: 'bound-task-context' }, bases: ['bound-task-context'] },
-            'task',
-            boundTaskId,
-          );
+      if (wantDir('out')) {
+        if (seed.kind === 'agent' && want('inherits') && typeof seedNode.attrs.boundTaskId === 'string') {
+          const boundTaskId = seedNode.attrs.boundTaskId;
+          if (hasObjectPageReadScope(viewer.actor, 'task')) {
+            await pushWithEndpoint(
+              { id: `inherits:${seed.nodeId}->task:${boundTaskId}`, kind: 'inherits', from: seed.nodeId, to: `task:${boundTaskId}`, attrs: { role: 'bound-task-context' }, bases: ['bound-task-context'] },
+              'task',
+              boundTaskId,
+            );
+          }
         }
       }
 
-      if (want('profile-assignee') && disclose) {
+      if (want('profile-assignee') && wantDir('out') && disclose) {
         const assigns = await pool.query(
           `SELECT apa.id::text AS assignment_id, ap.id::text AS profile_id
              FROM access_profile_assignments apa
@@ -3314,7 +3340,7 @@ export class AccessMapService {
       const canMemberAuth = canAuth || (await this.canSeeGroupGrantRoleProfile(viewer, gid));
       const canArea = await this.canSeeGroupToolAreaAudience(viewer, gid);
 
-      if (want('member-of')) {
+      if (want('member-of') && wantDir('in')) {
         const members = await pool.query(
           `SELECT gm.account_principal_id::text AS account_id, gm.source
              FROM group_members gm
@@ -3337,7 +3363,7 @@ export class AccessMapService {
         }
       }
 
-      if (want('steward-of')) {
+      if (want('steward-of') && wantDir('in')) {
         const stews = await pool.query(
           `SELECT gm.account_principal_id::text AS account_id, sr.role
              FROM group_members gm
@@ -3360,14 +3386,14 @@ export class AccessMapService {
         }
       }
 
-      if (want('owns')) {
+      if (want('owns') && wantDir('out')) {
         await this.collectOwnedObjects(viewer.actor, seed.nodeId, gid, pushWithEndpoint, pageHint);
       }
-      if (want('tool-audience') && (canAuth || canArea)) {
+      if (want('tool-audience') && wantDir('out') && (canAuth || canArea)) {
         await this.collectToolAudienceForGroup(ctx, seed.nodeId, gid, pushWithEndpoint, pageHint, canArea, canAuth);
       }
 
-      if (want('holds-grant') && canMemberAuth) {
+      if (want('holds-grant') && wantDir('out') && canMemberAuth) {
         const grants = await pool.query(
           `SELECT id::text AS id, resource_type, resource_id::text AS resource_id, verb
              FROM grants
@@ -3384,7 +3410,7 @@ export class AccessMapService {
         }
       }
 
-      if (want('object-role') && canMemberAuth) {
+      if (want('object-role') && wantDir('out') && canMemberAuth) {
         const roleSpec = this.subjectObjectRoleArmSpecs(
           viewer.actor,
           'group',
@@ -3402,7 +3428,7 @@ export class AccessMapService {
         }
       }
 
-      if (want('profile-assignee') && canMemberAuth) {
+      if (want('profile-assignee') && wantDir('out') && canMemberAuth) {
         const assigns = await pool.query(
           `SELECT apa.id::text AS assignment_id, ap.id::text AS profile_id
              FROM access_profile_assignments apa
@@ -3420,7 +3446,7 @@ export class AccessMapService {
         }
       }
 
-      if (want('linked-to')) {
+      if (want('linked-to') && wantDir('out')) {
         // Mirror directory-group-references rule strictly through DirectoryCarriageService
         const refs = await directoryCarriageService.listReferences(this.projectionScopeOf(viewer));
         for (const ref of refs) {
@@ -3445,57 +3471,61 @@ export class AccessMapService {
 
       if (want('knowledge-attached')) {
         // group_knowledge_writers
-        const kwAccess = await this.canSeeGroupKnowledgeWriters(ctx, gid);
-        if (kwAccess.admitted) {
-          const writers = await pool.query(
-            `SELECT gkw.account_id::text AS account_id, gkw.granted_by::text AS granted_by, gkw.reason
-               FROM group_knowledge_writers gkw
-               JOIN group_members gm ON gm.group_id = gkw.group_id AND gm.account_principal_id = gkw.account_id
-               JOIN principals p ON p.id = gkw.account_id AND p.kind = 'human' AND p.status = 'active' AND p.parent_principal_id IS NULL
-              WHERE gkw.group_id = $1::uuid AND (gkw.expires_at IS NULL OR gkw.expires_at > NOW())`,
-            [gid],
-          );
-          for (const w of writers.rows) {
-            await pushWithEndpoint(
-              {
-                id: `knowledge-attached:group-writer:account:${w.account_id}->${seed.nodeId}`,
-                kind: 'knowledge-attached',
-                from: `account:${w.account_id}`,
-                to: seed.nodeId,
-                attrs: {
-                  edgeRole: 'knowledge-writer',
-                  ...(kwAccess.showProvenance ? { grantedBy: w.granted_by ?? null, reason: w.reason } : {}),
-                },
-              },
-              'account',
-              String(w.account_id),
+        if (wantDir('in')) {
+          const kwAccess = await this.canSeeGroupKnowledgeWriters(ctx, gid);
+          if (kwAccess.admitted) {
+            const writers = await pool.query(
+              `SELECT gkw.account_id::text AS account_id, gkw.granted_by::text AS granted_by, gkw.reason
+                 FROM group_knowledge_writers gkw
+                 JOIN group_members gm ON gm.group_id = gkw.group_id AND gm.account_principal_id = gkw.account_id
+                 JOIN principals p ON p.id = gkw.account_id AND p.kind = 'human' AND p.status = 'active' AND p.parent_principal_id IS NULL
+                WHERE gkw.group_id = $1::uuid AND (gkw.expires_at IS NULL OR gkw.expires_at > NOW())`,
+              [gid],
             );
+            for (const w of writers.rows) {
+              await pushWithEndpoint(
+                {
+                  id: `knowledge-attached:group-writer:account:${w.account_id}->${seed.nodeId}`,
+                  kind: 'knowledge-attached',
+                  from: `account:${w.account_id}`,
+                  to: seed.nodeId,
+                  attrs: {
+                    edgeRole: 'knowledge-writer',
+                    ...(kwAccess.showProvenance ? { grantedBy: w.granted_by ?? null, reason: w.reason } : {}),
+                  },
+                },
+                'account',
+                String(w.account_id),
+              );
+            }
           }
         }
         // knowledge_public_group_writers -> knowledge-source
-        const pubSources = await pool.query(
-          `SELECT gw.source_id::text AS source_id, gw.added_by::text AS added_by, gw.approval_id::text AS approval_id, gw.reason
-             FROM knowledge_public_group_writers gw
-            WHERE gw.group_id = $1::uuid AND (gw.expires_at IS NULL OR gw.expires_at > NOW())`,
-          [gid],
-        );
-        for (const s of pubSources.rows) {
-          const standing = await this.resolveKnowledgeSourceStanding(ctx, String(s.source_id));
-          if (!standing) continue;
-          await pushWithEndpoint(
-            {
-              id: `knowledge-attached:public-group-writer:${seed.nodeId}->knowledge-source:${s.source_id}`,
-              kind: 'knowledge-attached',
-              from: seed.nodeId,
-              to: `knowledge-source:${s.source_id}`,
-              attrs: {
-                edgeRole: 'knowledge-writer',
-                ...(standing.tier === 'root' ? { addedBy: s.added_by ?? null, approvalId: s.approval_id ?? null, reason: s.reason } : {}),
-              },
-            },
-            'knowledge-source',
-            String(s.source_id),
+        if (wantDir('out')) {
+          const pubSources = await pool.query(
+            `SELECT gw.source_id::text AS source_id, gw.added_by::text AS added_by, gw.approval_id::text AS approval_id, gw.reason
+               FROM knowledge_public_group_writers gw
+              WHERE gw.group_id = $1::uuid AND (gw.expires_at IS NULL OR gw.expires_at > NOW())`,
+            [gid],
           );
+          for (const s of pubSources.rows) {
+            const standing = await this.resolveKnowledgeSourceStanding(ctx, String(s.source_id));
+            if (!standing) continue;
+            await pushWithEndpoint(
+              {
+                id: `knowledge-attached:public-group-writer:${seed.nodeId}->knowledge-source:${s.source_id}`,
+                kind: 'knowledge-attached',
+                from: seed.nodeId,
+                to: `knowledge-source:${s.source_id}`,
+                attrs: {
+                  edgeRole: 'knowledge-writer',
+                  ...(standing.tier === 'root' ? { addedBy: s.added_by ?? null, approvalId: s.approval_id ?? null, reason: s.reason } : {}),
+                },
+              },
+              'knowledge-source',
+              String(s.source_id),
+            );
+          }
         }
       }
       return;
@@ -3511,24 +3541,26 @@ export class AccessMapService {
       const g = gRes.rows[0];
       if (!g) return;
       if (want('holds-grant')) {
-        if (g.grantee_type === 'group') {
-          await pushWithEndpoint(
-            { id: `holds-grant:group:${g.grantee_id}->${seed.nodeId}`, kind: 'holds-grant', from: `group:${g.grantee_id}`, to: seed.nodeId, attrs: { verb: g.verb } },
-            'group',
-            String(g.grantee_id),
-          );
-        } else if (g.grantee_type === 'principal') {
-          const pRow = (await pool.query(`SELECT kind FROM principals WHERE id = $1::uuid`, [g.grantee_id])).rows[0];
-          if (pRow) {
-            const pKind = principalKindToMapKind(String(pRow.kind));
+        if (wantDir('in')) {
+          if (g.grantee_type === 'group') {
             await pushWithEndpoint(
-              { id: `holds-grant:${pKind}:${g.grantee_id}->${seed.nodeId}`, kind: 'holds-grant', from: `${pKind}:${g.grantee_id}`, to: seed.nodeId, attrs: { verb: g.verb } },
-              pKind,
+              { id: `holds-grant:group:${g.grantee_id}->${seed.nodeId}`, kind: 'holds-grant', from: `group:${g.grantee_id}`, to: seed.nodeId, attrs: { verb: g.verb } },
+              'group',
               String(g.grantee_id),
             );
+          } else if (g.grantee_type === 'principal') {
+            const pRow = (await pool.query(`SELECT kind FROM principals WHERE id = $1::uuid`, [g.grantee_id])).rows[0];
+            if (pRow) {
+              const pKind = principalKindToMapKind(String(pRow.kind));
+              await pushWithEndpoint(
+                { id: `holds-grant:${pKind}:${g.grantee_id}->${seed.nodeId}`, kind: 'holds-grant', from: `${pKind}:${g.grantee_id}`, to: seed.nodeId, attrs: { verb: g.verb } },
+                pKind,
+                String(g.grantee_id),
+              );
+            }
           }
         }
-        if (g.resource_id && isExplorerObjectKind(String(g.resource_type) as MapNodeKind)) {
+        if (wantDir('out') && g.resource_id && isExplorerObjectKind(String(g.resource_type) as MapNodeKind)) {
           const rType = String(g.resource_type) as ExplorerObjectType;
           await pushWithEndpoint(
             { id: `holds-grant:${seed.nodeId}->${rType}:${g.resource_id}`, kind: 'holds-grant', from: seed.nodeId, to: `${rType}:${g.resource_id}`, attrs: { verb: g.verb } },
@@ -3549,37 +3581,41 @@ export class AccessMapService {
       const w = wRes.rows[0];
       if (!w) return;
       if (want('minted-under')) {
-        const holderRow = (await pool.query(`SELECT kind FROM principals WHERE id = $1::uuid`, [w.holder_id])).rows[0];
-        if (holderRow) {
-          const hKind = principalKindToMapKind(String(holderRow.kind));
-          await pushWithEndpoint(
-            { id: `minted-under:${hKind}:${w.holder_id}->${seed.nodeId}`, kind: 'minted-under', from: `${hKind}:${w.holder_id}`, to: seed.nodeId, attrs: { role: 'holder' } },
-            hKind,
-            String(w.holder_id),
+        if (wantDir('in')) {
+          const holderRow = (await pool.query(`SELECT kind FROM principals WHERE id = $1::uuid`, [w.holder_id])).rows[0];
+          if (holderRow) {
+            const hKind = principalKindToMapKind(String(holderRow.kind));
+            await pushWithEndpoint(
+              { id: `minted-under:${hKind}:${w.holder_id}->${seed.nodeId}`, kind: 'minted-under', from: `${hKind}:${w.holder_id}`, to: seed.nodeId, attrs: { role: 'holder' } },
+              hKind,
+              String(w.holder_id),
+            );
+          }
+          const agents = await pool.query(
+            `SELECT id::text AS id FROM principals WHERE minted_under_warrant_id = $1::uuid AND status = 'active'`,
+            [seed.rawId],
           );
+          for (const a of agents.rows) {
+            await pushWithEndpoint(
+              { id: `minted-under:agent:${a.id}->${seed.nodeId}`, kind: 'minted-under', from: `agent:${a.id}`, to: seed.nodeId, attrs: { role: 'minted' } },
+              'agent',
+              String(a.id),
+            );
+          }
         }
-        const agents = await pool.query(
-          `SELECT id::text AS id FROM principals WHERE minted_under_warrant_id = $1::uuid AND status = 'active'`,
-          [seed.rawId],
-        );
-        for (const a of agents.rows) {
-          await pushWithEndpoint(
-            { id: `minted-under:agent:${a.id}->${seed.nodeId}`, kind: 'minted-under', from: `agent:${a.id}`, to: seed.nodeId, attrs: { role: 'minted' } },
-            'agent',
-            String(a.id),
+        if (wantDir('out')) {
+          const anchors = await pool.query(
+            `SELECT anchor_type, anchor_id::text AS anchor_id FROM warrant_anchors WHERE warrant_id = $1::uuid`,
+            [seed.rawId],
           );
-        }
-        const anchors = await pool.query(
-          `SELECT anchor_type, anchor_id::text AS anchor_id FROM warrant_anchors WHERE warrant_id = $1::uuid`,
-          [seed.rawId],
-        );
-        for (const anc of anchors.rows) {
-          const aType = String(anc.anchor_type) as ExplorerObjectType;
-          await pushWithEndpoint(
-            { id: `minted-under:${seed.nodeId}->${aType}:${anc.anchor_id}`, kind: 'minted-under', from: seed.nodeId, to: `${aType}:${anc.anchor_id}`, attrs: { role: 'anchor' } },
-            aType,
-            String(anc.anchor_id),
-          );
+          for (const anc of anchors.rows) {
+            const aType = String(anc.anchor_type) as ExplorerObjectType;
+            await pushWithEndpoint(
+              { id: `minted-under:${seed.nodeId}->${aType}:${anc.anchor_id}`, kind: 'minted-under', from: seed.nodeId, to: `${aType}:${anc.anchor_id}`, attrs: { role: 'anchor' } },
+              aType,
+              String(anc.anchor_id),
+            );
+          }
         }
       }
       return;
@@ -3588,61 +3624,65 @@ export class AccessMapService {
     // 5. Access-Profile seed
     if (seed.kind === 'access-profile') {
       if (want('profile-assignee')) {
-        const assigns = await pool.query(
-          `SELECT apa.id::text AS assignment_id, apa.assignee_type, apa.assignee_id::text AS assignee_id
-             FROM access_profile_assignments apa WHERE apa.profile_id = $1::uuid`,
-          [seed.rawId],
-        );
-        for (const a of assigns.rows) {
-          if (a.assignee_type === 'group') {
-            const editOk = await this.canSeeGroupAuthority(viewer, String(a.assignee_id));
-            const memOk = editOk || ((await this.canSeeGroupGrantRoleProfile(viewer, String(a.assignee_id))) && (await this.profileVisibleViaMemberRules(ctx, seed.rawId)));
-            if (!memOk) continue;
-            await pushWithEndpoint(
-              { id: `profile-assignee:group:${a.assignee_id}->${seed.nodeId}`, kind: 'profile-assignee', from: `group:${a.assignee_id}`, to: seed.nodeId, attrs: { assignmentId: a.assignment_id } },
-              'group',
-              String(a.assignee_id),
-            );
-          } else {
-            if (!(await mayDiscloseMapAuthority(viewer, String(a.assignee_id)))) continue;
-            const pRow = (await pool.query(`SELECT kind FROM principals WHERE id = $1::uuid`, [a.assignee_id])).rows[0];
-            if (!pRow) continue;
-            const pKind = principalKindToMapKind(String(pRow.kind));
-            await pushWithEndpoint(
-              { id: `profile-assignee:${pKind}:${a.assignee_id}->${seed.nodeId}`, kind: 'profile-assignee', from: `${pKind}:${a.assignee_id}`, to: seed.nodeId, attrs: { assignmentId: a.assignment_id } },
-              pKind,
-              String(a.assignee_id),
-            );
+        if (wantDir('in')) {
+          const assigns = await pool.query(
+            `SELECT apa.id::text AS assignment_id, apa.assignee_type, apa.assignee_id::text AS assignee_id
+               FROM access_profile_assignments apa WHERE apa.profile_id = $1::uuid`,
+            [seed.rawId],
+          );
+          for (const a of assigns.rows) {
+            if (a.assignee_type === 'group') {
+              const editOk = await this.canSeeGroupAuthority(viewer, String(a.assignee_id));
+              const memOk = editOk || ((await this.canSeeGroupGrantRoleProfile(viewer, String(a.assignee_id))) && (await this.profileVisibleViaMemberRules(ctx, seed.rawId)));
+              if (!memOk) continue;
+              await pushWithEndpoint(
+                { id: `profile-assignee:group:${a.assignee_id}->${seed.nodeId}`, kind: 'profile-assignee', from: `group:${a.assignee_id}`, to: seed.nodeId, attrs: { assignmentId: a.assignment_id } },
+                'group',
+                String(a.assignee_id),
+              );
+            } else {
+              if (!(await mayDiscloseMapAuthority(viewer, String(a.assignee_id)))) continue;
+              const pRow = (await pool.query(`SELECT kind FROM principals WHERE id = $1::uuid`, [a.assignee_id])).rows[0];
+              if (!pRow) continue;
+              const pKind = principalKindToMapKind(String(pRow.kind));
+              await pushWithEndpoint(
+                { id: `profile-assignee:${pKind}:${a.assignee_id}->${seed.nodeId}`, kind: 'profile-assignee', from: `${pKind}:${a.assignee_id}`, to: seed.nodeId, attrs: { assignmentId: a.assignment_id } },
+                pKind,
+                String(a.assignee_id),
+              );
+            }
           }
         }
-        const rules = await pool.query(
-          `SELECT apr.resource_type, apr.selector_form, apr.selector_ids, apr.verbs
-             FROM access_profiles ap
-             JOIN access_profile_rules apr ON apr.version_id = ap.published_version_id
-            WHERE ap.id = $1::uuid AND ap.published_version_id IS NOT NULL`,
-          [seed.rawId],
-        );
-        for (const rule of rules.rows) {
-          const rType = String(rule.resource_type);
-          const ids: string[] = Array.isArray(rule.selector_ids) ? rule.selector_ids.map(String) : [];
-          if (rule.selector_form === 'exact' && isExplorerObjectKind(rType as MapNodeKind)) {
-            for (const tid of ids) {
-              await pushWithEndpoint(
-                { id: `profile-assignee:${seed.nodeId}->${rType}:${tid}`, kind: 'profile-assignee', from: seed.nodeId, to: `${rType}:${tid}`, attrs: { selectorForm: 'exact', verbs: rule.verbs } },
-                rType as ExplorerObjectType,
-                tid,
-              );
-            }
-          } else if (rule.selector_form === 'all-in-project') {
-            if (isExplorerObjectKind(rType as MapNodeKind) && !hasObjectPageReadScope(viewer.actor, rType as ExplorerObjectType)) {
-              continue;
-            }
-            for (const pid of ids) {
-              await pushWithEndpoint(
-                { id: `profile-assignee:${seed.nodeId}->project:${pid}`, kind: 'profile-assignee', from: seed.nodeId, to: `project:${pid}`, attrs: { selectorForm: 'all-in-project', targetResourceType: rType, verbs: rule.verbs } },
-                'project',
-                pid,
-              );
+        if (wantDir('out')) {
+          const rules = await pool.query(
+            `SELECT apr.resource_type, apr.selector_form, apr.selector_ids, apr.verbs
+               FROM access_profiles ap
+               JOIN access_profile_rules apr ON apr.version_id = ap.published_version_id
+              WHERE ap.id = $1::uuid AND ap.published_version_id IS NOT NULL`,
+            [seed.rawId],
+          );
+          for (const rule of rules.rows) {
+            const rType = String(rule.resource_type);
+            const ids: string[] = Array.isArray(rule.selector_ids) ? rule.selector_ids.map(String) : [];
+            if (rule.selector_form === 'exact' && isExplorerObjectKind(rType as MapNodeKind)) {
+              for (const tid of ids) {
+                await pushWithEndpoint(
+                  { id: `profile-assignee:${seed.nodeId}->${rType}:${tid}`, kind: 'profile-assignee', from: seed.nodeId, to: `${rType}:${tid}`, attrs: { selectorForm: 'exact', verbs: rule.verbs } },
+                  rType as ExplorerObjectType,
+                  tid,
+                );
+              }
+            } else if (rule.selector_form === 'all-in-project') {
+              if (isExplorerObjectKind(rType as MapNodeKind) && !hasObjectPageReadScope(viewer.actor, rType as ExplorerObjectType)) {
+                continue;
+              }
+              for (const pid of ids) {
+                await pushWithEndpoint(
+                  { id: `profile-assignee:${seed.nodeId}->project:${pid}`, kind: 'profile-assignee', from: seed.nodeId, to: `project:${pid}`, attrs: { selectorForm: 'all-in-project', targetResourceType: rType, verbs: rule.verbs } },
+                  'project',
+                  pid,
+                );
+              }
             }
           }
         }
@@ -3653,7 +3693,7 @@ export class AccessMapService {
     // 6. directory-group-ref seed
     if (seed.kind === 'directory-group-ref') {
       if (want('linked-to')) {
-        if (typeof seedNode.attrs.boundGroupId === 'string') {
+        if (wantDir('in') && typeof seedNode.attrs.boundGroupId === 'string') {
           const gid = seedNode.attrs.boundGroupId;
           await pushWithEndpoint(
             { id: `linked-to:group:${gid}->${seed.nodeId}`, kind: 'linked-to', from: `group:${gid}`, to: seed.nodeId, attrs: {} },
@@ -3661,7 +3701,7 @@ export class AccessMapService {
             gid,
           );
         }
-        if (isRootLoginSession(viewer) && typeof seedNode.attrs.identityProviderId === 'string') {
+        if (wantDir('out') && isRootLoginSession(viewer) && typeof seedNode.attrs.identityProviderId === 'string') {
           const idpId = seedNode.attrs.identityProviderId;
           await pushWithEndpoint(
             { id: `linked-to:${seed.nodeId}->identity-provider:${idpId}`, kind: 'linked-to', from: seed.nodeId, to: `identity-provider:${idpId}`, attrs: {} },
@@ -3676,7 +3716,7 @@ export class AccessMapService {
     // 7. identity-provider seed (isRootLoginSession ONLY)
     if (seed.kind === 'identity-provider') {
       if (!isRootLoginSession(viewer)) return;
-      if (want('linked-to')) {
+      if (want('linked-to') && wantDir('in')) {
         const refs = await directoryCarriageService.listReferences(this.projectionScopeOf(viewer));
         for (const ref of refs) {
           if (ref.identityProviderId.toLowerCase() === seed.rawId) {
@@ -3708,62 +3748,66 @@ export class AccessMapService {
       const standing = await this.resolveKnowledgeSourceStanding(ctx, seed.rawId);
       if (!standing) return;
       if (want('knowledge-attached')) {
-        const compSql = standing.tier === 'root'
-          ? `SELECT DISTINCT kcg.project_id::text AS project_id FROM knowledge_compartment_grants kcg WHERE kcg.source_id = $1::uuid AND (kcg.expires_at IS NULL OR kcg.expires_at > NOW())`
-          : `SELECT DISTINCT kcg.project_id::text AS project_id FROM knowledge_compartment_grants kcg WHERE kcg.source_id = $1::uuid AND kcg.project_id = ANY($2::uuid[]) AND (kcg.expires_at IS NULL OR kcg.expires_at > NOW())`;
-        const compParams = standing.tier === 'root' ? [seed.rawId] : [seed.rawId, standing.ownedProjectIds];
-        const comps = await pool.query(compSql, compParams);
-        for (const c of comps.rows) {
-          await pushWithEndpoint(
-            { id: `knowledge-attached:${seed.nodeId}->knowledge-compartment:${c.project_id}`, kind: 'knowledge-attached', from: seed.nodeId, to: `knowledge-compartment:${c.project_id}`, attrs: { edgeRole: 'compartment' } },
-            'knowledge-compartment',
-            String(c.project_id),
-          );
+        if (wantDir('out')) {
+          const compSql = standing.tier === 'root'
+            ? `SELECT DISTINCT kcg.project_id::text AS project_id FROM knowledge_compartment_grants kcg WHERE kcg.source_id = $1::uuid AND (kcg.expires_at IS NULL OR kcg.expires_at > NOW())`
+            : `SELECT DISTINCT kcg.project_id::text AS project_id FROM knowledge_compartment_grants kcg WHERE kcg.source_id = $1::uuid AND kcg.project_id = ANY($2::uuid[]) AND (kcg.expires_at IS NULL OR kcg.expires_at > NOW())`;
+          const compParams = standing.tier === 'root' ? [seed.rawId] : [seed.rawId, standing.ownedProjectIds];
+          const comps = await pool.query(compSql, compParams);
+          for (const c of comps.rows) {
+            await pushWithEndpoint(
+              { id: `knowledge-attached:${seed.nodeId}->knowledge-compartment:${c.project_id}`, kind: 'knowledge-attached', from: seed.nodeId, to: `knowledge-compartment:${c.project_id}`, attrs: { edgeRole: 'compartment' } },
+              'knowledge-compartment',
+              String(c.project_id),
+            );
+          }
         }
         // Public group writers & shared writers (provenance restricted to root login session)
-        const groupWriters = await pool.query(
-          `SELECT gw.group_id::text AS group_id, gw.added_by::text AS added_by, gw.approval_id::text AS approval_id, gw.reason
-             FROM knowledge_public_group_writers gw
-            WHERE gw.source_id = $1::uuid AND (gw.expires_at IS NULL OR gw.expires_at > NOW())`,
-          [seed.rawId],
-        );
-        for (const gw of groupWriters.rows) {
-          await pushWithEndpoint(
-            {
-              id: `knowledge-attached:public-group-writer:group:${gw.group_id}->${seed.nodeId}`,
-              kind: 'knowledge-attached',
-              from: `group:${gw.group_id}`,
-              to: seed.nodeId,
-              attrs: {
-                edgeRole: 'knowledge-writer',
-                ...(standing.tier === 'root' ? { addedBy: gw.added_by ?? null, approvalId: gw.approval_id ?? null, reason: gw.reason } : {}),
-              },
-            },
-            'group',
-            String(gw.group_id),
+        if (wantDir('in')) {
+          const groupWriters = await pool.query(
+            `SELECT gw.group_id::text AS group_id, gw.added_by::text AS added_by, gw.approval_id::text AS approval_id, gw.reason
+               FROM knowledge_public_group_writers gw
+              WHERE gw.source_id = $1::uuid AND (gw.expires_at IS NULL OR gw.expires_at > NOW())`,
+            [seed.rawId],
           );
-        }
-        const sharedWriters = await pool.query(
-          `SELECT w.account_id::text AS account_id, w.added_by::text AS added_by, w.approval_id::text AS approval_id, w.reason
-             FROM knowledge_shared_writers w
-            WHERE w.source_id = $1::uuid AND (w.expires_at IS NULL OR w.expires_at > NOW())`,
-          [seed.rawId],
-        );
-        for (const sw of sharedWriters.rows) {
-          await pushWithEndpoint(
-            {
-              id: `knowledge-attached:shared-writer:account:${sw.account_id}->${seed.nodeId}`,
-              kind: 'knowledge-attached',
-              from: `account:${sw.account_id}`,
-              to: seed.nodeId,
-              attrs: {
-                edgeRole: 'knowledge-writer',
-                ...(standing.tier === 'root' ? { addedBy: sw.added_by ?? null, approvalId: sw.approval_id ?? null, reason: sw.reason } : {}),
+          for (const gw of groupWriters.rows) {
+            await pushWithEndpoint(
+              {
+                id: `knowledge-attached:public-group-writer:group:${gw.group_id}->${seed.nodeId}`,
+                kind: 'knowledge-attached',
+                from: `group:${gw.group_id}`,
+                to: seed.nodeId,
+                attrs: {
+                  edgeRole: 'knowledge-writer',
+                  ...(standing.tier === 'root' ? { addedBy: gw.added_by ?? null, approvalId: gw.approval_id ?? null, reason: gw.reason } : {}),
+                },
               },
-            },
-            'account',
-            String(sw.account_id),
+              'group',
+              String(gw.group_id),
+            );
+          }
+          const sharedWriters = await pool.query(
+            `SELECT w.account_id::text AS account_id, w.added_by::text AS added_by, w.approval_id::text AS approval_id, w.reason
+               FROM knowledge_shared_writers w
+              WHERE w.source_id = $1::uuid AND (w.expires_at IS NULL OR w.expires_at > NOW())`,
+            [seed.rawId],
           );
+          for (const sw of sharedWriters.rows) {
+            await pushWithEndpoint(
+              {
+                id: `knowledge-attached:shared-writer:account:${sw.account_id}->${seed.nodeId}`,
+                kind: 'knowledge-attached',
+                from: `account:${sw.account_id}`,
+                to: seed.nodeId,
+                attrs: {
+                  edgeRole: 'knowledge-writer',
+                  ...(standing.tier === 'root' ? { addedBy: sw.added_by ?? null, approvalId: sw.approval_id ?? null, reason: sw.reason } : {}),
+                },
+              },
+              'account',
+              String(sw.account_id),
+            );
+          }
         }
       }
       return;
@@ -3787,7 +3831,7 @@ export class AccessMapService {
         const seenSources = new Set<string>();
         for (const row of grants.rows) {
           const sid = String(row.source_id);
-          if (!seenSources.has(sid)) {
+          if (wantDir('in') && !seenSources.has(sid)) {
             seenSources.add(sid);
             await pushWithEndpoint(
               { id: `knowledge-attached:knowledge-source:${sid}->${seed.nodeId}`, kind: 'knowledge-attached', from: `knowledge-source:${sid}`, to: seed.nodeId, attrs: { edgeRole: 'compartment' } },
@@ -3795,6 +3839,7 @@ export class AccessMapService {
               sid,
             );
           }
+          if (!wantDir('out')) continue;
           const op: 'read' | 'write' = row.operation === 'write' ? 'write' : 'read';
           if (rootSession) {
             const subKind: MapNodeKind = row.subject_type === 'group' ? 'group' : 'account';
@@ -3840,7 +3885,7 @@ export class AccessMapService {
 
     // 10. class:<root|admin|authenticated> seed (non-verdict batched board-wide §2.4)
     if (seed.kind === 'tool-area') {
-      if (want('tool-audience')) {
+      if (want('tool-audience') && wantDir('in')) {
         const area = seed.rawId as ToolArea;
         const audienceMode = seedNode.attrs.audienceMode === 'restricted' ? 'restricted' : 'everyone';
         if (audienceMode === 'everyone') {
@@ -5479,7 +5524,9 @@ export class AccessMapService {
     }
     const pathLimit = parseLimit(rawQuery.limit, ACCESS_MAP_PATH_LIMIT, 3);
     const startedAt = Date.now();
-    const hardDeadline = startedAt + (options.hardBudgetMs ?? options.budgetMs ?? ACCESS_MAP_HARD_TIME_BUDGET_MS);
+    const hardBudgetMs = options.hardBudgetMs ?? options.budgetMs ?? ACCESS_MAP_HARD_TIME_BUDGET_MS;
+    const hardDeadline = startedAt + hardBudgetMs;
+    const softDeadline = startedAt + Math.min(ACCESS_MAP_PATH_SOFT_TIME_BUDGET_MS, hardBudgetMs);
     const overBudget = (): boolean => Date.now() > hardDeadline;
 
     const [fromNode, toNode] = await Promise.all([
@@ -5491,6 +5538,18 @@ export class AccessMapService {
     }
 
     const isPrincipalKind = (k: MapNodeKind): boolean => k === 'account' || k === 'connector' || k === 'agent';
+    const backwardFirstAccess = mode === 'access' && isPrincipalKind(fromParsed.kind) && !isPrincipalKind(toParsed.kind);
+    const backwardCleanStopEligible = mode === 'access' && SYMMETRIC_EXPLORER_TARGETS.has(toParsed.kind);
+    const relationPrincipalToSymmetricTarget =
+      mode === 'relation' && isPrincipalKind(fromParsed.kind) && SYMMETRIC_EXPLORER_TARGETS.has(toParsed.kind);
+    const preferBackward =
+      backwardFirstAccess || (mode === 'relation' && isPrincipalKind(fromParsed.kind) && !isPrincipalKind(toParsed.kind));
+    const forwardCleanStopEligible =
+      !isPrincipalKind(fromParsed.kind)
+      && SYMMETRIC_EXPLORER_TARGETS.has(fromParsed.kind)
+      && (mode === 'access' || SYMMETRIC_EXPLORER_TARGETS.has(toParsed.kind));
+    let forwardTruncated = false;
+    let backwardTruncated = false;
     if (mode === 'access') {
       if (isPrincipalKind(fromParsed.kind) && !(await mayDiscloseMapAuthority(ctx.viewer, fromParsed.rawId))) {
         throw new AccessMapError(404, 'ACCESS_MAP_NODE_NOT_FOUND', 'Node not found');
@@ -5604,18 +5663,56 @@ export class AccessMapService {
       }
     };
 
-    const nodeCache = new Map<string, MapNodeDTO>([[fromNode.id, fromNode], [toNode.id, toNode]]);
-    const adjCache = new Map<string, Array<{ edge: MapEdgeDTO; peer: MapNodeDTO }>>();
+    type TraversalDir = 'forward' | 'backward' | 'both';
+    const wantForPath = (kind: MapEdgeKind): boolean => {
+      if (mode === 'relation') return true;
+      switch (kind) {
+        case 'member-of':
+        case 'owns':
+        case 'profile-assignee':
+        case 'inherits':
+        case 'tool-audience':
+        case 'minted-under':
+        case 'board-wide':
+        case 'object-role':
+        case 'holds-grant':
+        case 'steward-of':
+          return true;
+        case 'report-of':
+          return reportsProjectReadEnabled;
+        case 'parent':
+          return toParsed.kind !== 'account' && isPrincipalKind(toParsed.kind);
+        case 'knowledge-attached':
+          return toParsed.kind === 'knowledge-source' || toParsed.kind === 'knowledge-compartment';
+        default:
+          return false;
+      }
+    };
 
-    const expandAdmittedNode = async (node: MapNodeDTO): Promise<Array<{ edge: MapEdgeDTO; peer: MapNodeDTO }>> => {
-      const cached = adjCache.get(node.id);
+    const nodeCache = new Map<string, MapNodeDTO>([[fromNode.id, fromNode], [toNode.id, toNode]]);
+    const adjCache = new Map<string, { edges: Array<{ edge: MapEdgeDTO; peer: MapNodeDTO }>; truncated: boolean }>();
+    const foundPaths: AccessMapPathItem[] = [];
+    const overSoftBudget = (): boolean => foundPaths.length >= 1 && Date.now() > softDeadline;
+
+    const expandAdmittedNode = async (
+      node: MapNodeDTO,
+      dir: TraversalDir,
+      side: 'fwd' | 'bwd',
+      priorityTargets: ReadonlySet<string>,
+      endpointTargetId: string,
+    ): Promise<{ edges: Array<{ edge: MapEdgeDTO; peer: MapNodeDTO }>; truncated: boolean }> => {
+      const seed = parseNodeId(node.id);
+      const restrictPrincipalForward = backwardFirstAccess && side === 'fwd' && isPrincipalKind(seed.kind) && !backwardTruncated;
+      const cacheKey = `${side}:${dir}:${restrictPrincipalForward ? 'restricted' : 'full'}:${node.id}`;
+      const cached = adjCache.get(cacheKey);
       if (cached) return cached;
+      if (overSoftBudget()) return { edges: [], truncated: true };
       if (overBudget()) throw accessMapTimeout();
 
-      const seed = parseNodeId(node.id);
       type PathCandidate = {
         edge: MapEdgeDTO;
         key: string;
+        peerId: string;
         peer: MapNodeDTO | null;
         pending: { kind: MapNodeKind; rawId: string } | null;
         admitted: boolean;
@@ -5623,7 +5720,68 @@ export class AccessMapService {
       };
       const keyOf = (edge: MapEdgeDTO): string => `${edge.kind}|${edge.from}|${edge.to}|${edge.id}`;
       const candidates: PathCandidate[] = [];
-      const want = (_kind: MapEdgeKind): boolean => true;
+      const seenCandidateEdges = new Set<string>();
+      let suppressedByGuard = false;
+      let rawCandidateCount = 0;
+
+      const isKnowledgeOrToolTarget =
+        toParsed.kind === 'tool'
+        || toParsed.kind === 'tool-area'
+        || toParsed.kind === 'knowledge-source'
+        || toParsed.kind === 'knowledge-compartment';
+      const wantForExpand = (kind: MapEdgeKind): boolean => {
+        if (!wantForPath(kind)) return false;
+        if (!restrictPrincipalForward) return true;
+        if (kind === 'contains' || kind === 'report-of' || kind === 'skill-attached') {
+          suppressedByGuard = true;
+          return false;
+        }
+        if (kind === 'inherits') {
+          if (seed.kind === 'agent') return true;
+          suppressedByGuard = true;
+          return false;
+        }
+        if (kind === 'owns' || kind === 'object-role' || kind === 'tool-audience' || kind === 'knowledge-attached') {
+          if (isKnowledgeOrToolTarget || backwardTruncated) return true;
+          suppressedByGuard = true;
+          return false;
+        }
+        return true;
+      };
+
+      const prefilterEdge = (edge: MapEdgeDTO): { peerId: string; peerKind: MapNodeKind; peerRawId: string } | null => {
+        const matchesDir = dir === 'forward'
+          ? edge.from === node.id
+          : dir === 'backward'
+            ? edge.to === node.id
+            : (edge.from === node.id || edge.to === node.id);
+        if (!matchesDir) return null;
+        if (side === 'bwd' && edge.kind === 'tool-audience' && edge.attrs?.mode === 'everyone' && edge.to !== toNode.id) {
+          return null;
+        }
+        if (!isAuthorityEdgeAllowed(edge)) return null;
+        let parsedFrom: ReturnType<typeof parseNodeId>;
+        let parsedTo: ReturnType<typeof parseNodeId>;
+        try {
+          parsedFrom = parseNodeId(edge.from);
+          parsedTo = parseNodeId(edge.to);
+        } catch {
+          return null;
+        }
+        const parsedPeer = edge.from === node.id ? parsedTo : parsedFrom;
+        if (parsedPeer.kind === 'class' && parsedPeer.nodeId !== toNode.id && !(dir === 'backward' && parsedPeer.nodeId === fromNode.id)) {
+          return null;
+        }
+        if (restrictPrincipalForward) {
+          const isAgentBoundTask = seed.kind === 'agent' && edge.kind === 'inherits';
+          const matchesTargetOrBackward = edge.to === toNode.id || priorityTargets.has(edge.to);
+          if (!PRINCIPAL_FORWARD_STRUCTURAL_EDGES.has(edge.kind) && !isAgentBoundTask && !matchesTargetOrBackward) {
+            suppressedByGuard = true;
+            return null;
+          }
+        }
+        return { peerId: parsedPeer.nodeId, peerKind: parsedPeer.kind, peerRawId: parsedPeer.rawId };
+      };
 
       const pushEdgeWithEndpoint = async (
         edge: MapEdgeDTO,
@@ -5631,10 +5789,34 @@ export class AccessMapService {
         peerRawId: string,
         sqlAdmitted = false,
       ): Promise<void> => {
+        rawCandidateCount += 1;
+        if (overSoftBudget()) {
+          suppressedByGuard = true;
+          return;
+        }
         if (overBudget()) throw accessMapTimeout();
+        const valid = prefilterEdge(edge);
+        if (!valid) return;
+        if (seenCandidateEdges.has(edge.id)) return;
+        seenCandidateEdges.add(edge.id);
+
+        const cachedPeer = nodeCache.get(valid.peerId);
+        if (cachedPeer) {
+          candidates.push({
+            edge,
+            key: keyOf(edge),
+            peerId: valid.peerId,
+            peer: cachedPeer,
+            pending: null,
+            admitted: true,
+          });
+          return;
+        }
+
         candidates.push({
           edge,
           key: keyOf(edge),
+          peerId: valid.peerId,
           peer: null,
           pending: { kind: peerKind, rawId: peerRawId },
           admitted: false,
@@ -5644,14 +5826,20 @@ export class AccessMapService {
 
       const pushStandaloneEdge = (edge: MapEdgeDTO, peer: MapNodeDTO | null = null): void => {
         if (!peer) return;
-        candidates.push({ edge, key: keyOf(edge), peer, pending: null, admitted: true });
+        rawCandidateCount += 1;
+        const valid = prefilterEdge(edge);
+        if (!valid) return;
+        if (seenCandidateEdges.has(edge.id)) return;
+        seenCandidateEdges.add(edge.id);
+        candidates.push({ edge, key: keyOf(edge), peerId: peer.id, peer, pending: null, admitted: true });
       };
 
-      await this.collectNeighbours(ctx, seed, node, want, pushEdgeWithEndpoint, pushStandaloneEdge, {
+      await this.collectNeighbours(ctx, seed, node, wantForExpand, pushEdgeWithEndpoint, pushStandaloneEdge, {
         afterKey: null,
         windowLimit: ACCESS_MAP_PATH_NEIGHBOUR_CAP,
+        direction: dir === 'forward' ? 'out' : dir === 'backward' ? 'in' : null,
       });
-      if (mode === 'access' && (seed.kind === 'project' || seed.kind === 'phase')) {
+      if (mode === 'access' && dir !== 'backward' && !backwardFirstAccess && (seed.kind === 'project' || seed.kind === 'phase')) {
         await this.collectDownwardInheritsForPath(
           ctx.viewer.actor,
           seed.kind,
@@ -5661,47 +5849,103 @@ export class AccessMapService {
           ACCESS_MAP_PATH_NEIGHBOUR_CAP,
         );
       }
-      if (overBudget()) throw accessMapTimeout();
+      if (!overSoftBudget() && overBudget()) throw accessMapTimeout();
 
-      candidates.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      candidates.sort((a, b) => {
+        const aTier = a.peerId === endpointTargetId ? 0 : priorityTargets.has(a.peerId) ? 1 : 2;
+        const bTier = b.peerId === endpointTargetId ? 0 : priorityTargets.has(b.peerId) ? 1 : 2;
+        if (aTier !== bTier) return aTier - bTier;
+        return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+      });
 
       const admittedOut: Array<{ edge: MapEdgeDTO; peer: MapNodeDTO }> = [];
       const seenEdgeIds = new Set<string>();
+      const isDepthZeroSeed = node.id === toNode.id || node.id === fromNode.id;
+      let tier0ScannedCount = 0;
+      if (isDepthZeroSeed && candidates.length > 0 && candidates[0].peerId === endpointTargetId) {
+        const tier0Out: Array<{ edge: MapEdgeDTO; peer: MapNodeDTO }> = [];
+        for (const entry of candidates) {
+          if (entry.peerId !== endpointTargetId) break;
+          tier0ScannedCount += 1;
+          if (!entry.admitted || !entry.peer) continue;
+          if (seenEdgeIds.has(entry.edge.id)) continue;
+          seenEdgeIds.add(entry.edge.id);
+          nodeCache.set(entry.peer.id, entry.peer);
+          tier0Out.push({ edge: entry.edge, peer: entry.peer });
+          if (tier0Out.length >= pathLimit) break;
+        }
+        const nextAfterTier0 = candidates[tier0ScannedCount];
+        const hasTier1Candidate = Boolean(nextAfterTier0 && priorityTargets.has(nextAfterTier0.peerId));
+        if (tier0Out.length >= pathLimit || (tier0Out.length >= 1 && !hasTier1Candidate)) {
+          const result = {
+            edges: tier0Out,
+            truncated: suppressedByGuard || rawCandidateCount >= ACCESS_MAP_PATH_NEIGHBOUR_CAP || candidates.length > tier0Out.length,
+          };
+          adjCache.set(cacheKey, result);
+          return result;
+        }
+      }
+
+      let examinedCandidates = 0;
+      let softBudgetCut = false;
       for (let i = 0; i < candidates.length && admittedOut.length < ACCESS_MAP_PATH_NEIGHBOUR_CAP; i += ACCESS_MAP_ADMISSION_CHUNK) {
+        if (overSoftBudget()) {
+          softBudgetCut = true;
+          break;
+        }
         if (overBudget()) throw accessMapTimeout();
         const chunk = candidates.slice(i, i + ACCESS_MAP_ADMISSION_CHUNK);
-        await Promise.all(chunk.map(async (entry) => {
+        const stopAtTier2ForTier0 = isDepthZeroSeed
+          && admittedOut.some((item) => item.peer.id === endpointTargetId);
+        const toAdmit = stopAtTier2ForTier0
+          ? chunk.filter((entry) => entry.peerId === endpointTargetId || priorityTargets.has(entry.peerId))
+          : chunk;
+        if (toAdmit.length === 0) {
+          suppressedByGuard = true;
+          break;
+        }
+        examinedCandidates += toAdmit.length;
+        await Promise.all(toAdmit.map(async (entry) => {
           if (!entry.pending) return;
+          const cachedPeer = nodeCache.get(entry.peerId);
+          if (cachedPeer) {
+            entry.peer = cachedPeer;
+            entry.admitted = true;
+            return;
+          }
           if (entry.sqlAdmitted && isExplorerObjectKind(entry.pending.kind)) {
             entry.peer = await this.confirmAndLoadSqlAdmittedObject(ctx, entry.pending.kind, entry.pending.rawId);
             entry.admitted = true;
+            if (entry.peer) nodeCache.set(entry.peer.id, entry.peer);
             return;
           }
           entry.peer = await this.loadAdmittedNode(ctx, entry.pending.kind, entry.pending.rawId);
           entry.admitted = entry.peer !== null;
+          if (entry.peer) nodeCache.set(entry.peer.id, entry.peer);
         }));
-        for (const entry of chunk) {
+        for (const entry of toAdmit) {
           if (!entry.admitted || !entry.peer) continue;
           if (seenEdgeIds.has(entry.edge.id)) continue;
-          if (entry.peer.kind === 'class' && entry.peer.id !== toNode.id) continue;
-          if (mode === 'access' && entry.edge.from !== node.id) continue;
-          if (mode === 'relation' && entry.edge.from !== node.id && entry.edge.to !== node.id) continue;
-          if (!isAuthorityEdgeAllowed(entry.edge)) continue;
-          try {
-            parseNodeId(entry.edge.from);
-            parseNodeId(entry.edge.to);
-          } catch {
-            continue;
-          }
           seenEdgeIds.add(entry.edge.id);
           nodeCache.set(entry.peer.id, entry.peer);
           admittedOut.push({ edge: entry.edge, peer: entry.peer });
           if (admittedOut.length >= ACCESS_MAP_PATH_NEIGHBOUR_CAP) break;
         }
+        if (stopAtTier2ForTier0 && toAdmit.length < chunk.length) {
+          suppressedByGuard = true;
+          break;
+        }
       }
 
-      adjCache.set(node.id, admittedOut);
-      return admittedOut;
+      const truncated =
+        suppressedByGuard
+        || softBudgetCut
+        || rawCandidateCount >= ACCESS_MAP_PATH_NEIGHBOUR_CAP
+        || (admittedOut.length >= ACCESS_MAP_PATH_NEIGHBOUR_CAP && candidates.length > examinedCandidates)
+        || candidates.length > examinedCandidates;
+      const result = { edges: admittedOut, truncated };
+      adjCache.set(cacheKey, result);
+      return result;
     };
 
     type SearchState = {
@@ -5711,58 +5955,213 @@ export class AccessMapService {
       visited: Set<string>;
     };
 
-    const queue: SearchState[] = [{
+    const forwardDir: TraversalDir = mode === 'access' ? 'forward' : 'both';
+    const backwardDir: TraversalDir = mode === 'access' ? 'backward' : 'both';
+
+    let forwardLayer: SearchState[] = [{
       node: fromNode,
       nodes: [fromNode],
       edges: [],
       visited: new Set([fromNode.id]),
     }];
-    const foundPaths: AccessMapPathItem[] = [];
+    let backwardLayer: SearchState[] = [{
+      node: toNode,
+      nodes: [toNode],
+      edges: [],
+      visited: new Set([toNode.id]),
+    }];
+    const forwardByNode = new Map<string, SearchState[]>([[fromNode.id, [forwardLayer[0]]]]);
+    const backwardByNode = new Map<string, SearchState[]>([[toNode.id, [backwardLayer[0]]]]);
+    const visitCountsFwd = new Map<string, number>([[fromNode.id, 1]]);
+    const visitCountsBwd = new Map<string, number>([[toNode.id, 1]]);
     const seenSignatures = new Set<string>();
-    const visitCounts = new Map<string, number>([[fromNode.id, 1]]);
     let expandedAdmittedNodes = 0;
 
-    while (queue.length > 0 && foundPaths.length < pathLimit) {
+    const stitchPaths = (left: SearchState, right: SearchState, meetNodeId: string): void => {
+      if (left.edges.length + right.edges.length > ACCESS_MAP_PATH_MAX_DEPTH) return;
+      for (const id of right.visited) {
+        if (id !== meetNodeId && left.visited.has(id)) return;
+      }
+      const stitchedNodes = [...left.nodes, ...right.nodes.slice(0, -1).reverse()];
+      const stitchedEdges = [...left.edges, ...[...right.edges].reverse()];
+      const sig = stitchedEdges.map((e) => e.id).join('|');
+      if (seenSignatures.has(sig)) return;
+      seenSignatures.add(sig);
+      foundPaths.push({
+        nodes: stitchedNodes,
+        edges: stitchedEdges,
+        length: stitchedEdges.length,
+        hops: stitchedEdges.map((edge) => describeAccessMapPathHop(edge, { reportsProjectReadEnabled })),
+        ...(allowedActions ? { actions: allowedActions } : {}),
+      });
+    };
+
+    const checkRelationPrincipalAsymmetricFromStart = async (): Promise<void> => {
+      if (fromParsed.kind !== 'account') return;
+      const startState = forwardByNode.get(fromNode.id)?.[0];
+      if (!startState) return;
+      const matched: Array<{ edge: MapEdgeDTO; peerId: string }> = [];
+      const seen = new Set<string>();
+      const pushAsym = async (edge: MapEdgeDTO, _peerKind: MapNodeKind, _peerRawId: string): Promise<void> => {
+        if (edge.from !== fromNode.id) return;
+        if (edge.kind !== 'home-group' && edge.kind !== 'knowledge-attached') return;
+        if (!backwardByNode.has(edge.to)) return;
+        if (seen.has(edge.id)) return;
+        seen.add(edge.id);
+        matched.push({ edge, peerId: edge.to });
+      };
+      await this.collectNeighbours(
+        ctx,
+        fromParsed,
+        fromNode,
+        (kind) => kind === 'home-group' || kind === 'knowledge-attached',
+        pushAsym,
+        (edge) => {
+          void pushAsym(edge, 'group', '');
+        },
+        {
+          afterKey: null,
+          windowLimit: ACCESS_MAP_PATH_NEIGHBOUR_CAP,
+          direction: 'out',
+        },
+      );
+      for (const { edge, peerId } of matched) {
+        const oppStates = backwardByNode.get(peerId);
+        const peerNode = nodeCache.get(peerId);
+        if (!oppStates || !peerNode) continue;
+        const nextVisited = new Set(startState.visited);
+        nextVisited.add(peerNode.id);
+        const fwdState: SearchState = {
+          node: peerNode,
+          nodes: [...startState.nodes, peerNode],
+          edges: [...startState.edges, edge],
+          visited: nextVisited,
+        };
+        const orderedOpp = oppStates.length > 1
+          ? [...oppStates].sort((a, b) => a.edges.length - b.edges.length)
+          : oppStates;
+        for (const oppState of orderedOpp) {
+          stitchPaths(fwdState, oppState, peerId);
+        }
+      }
+    };
+
+    while ((forwardLayer.length > 0 || backwardLayer.length > 0) && foundPaths.length < pathLimit) {
+      if (overSoftBudget()) break;
       if (overBudget()) throw accessMapTimeout();
-      const current = queue.shift()!;
-      if (current.edges.length >= ACCESS_MAP_PATH_MAX_DEPTH) continue;
-      if (!adjCache.has(current.node.id)) {
-        if (expandedAdmittedNodes >= ACCESS_MAP_PATH_MAX_ADMITTED_EXPANSIONS) {
+      const expandBackwardSide = backwardLayer.length > 0 && (
+        forwardLayer.length === 0
+        || preferBackward
+        || backwardLayer.length <= forwardLayer.length
+      );
+
+      const activeLayer = expandBackwardSide ? backwardLayer : forwardLayer;
+      const nextLayer: SearchState[] = [];
+      const activeSide: 'fwd' | 'bwd' = expandBackwardSide ? 'bwd' : 'fwd';
+      const activeDir = expandBackwardSide ? backwardDir : forwardDir;
+      const ownByNode = expandBackwardSide ? backwardByNode : forwardByNode;
+      const oppositeByNode = expandBackwardSide ? forwardByNode : backwardByNode;
+      const ownVisitCounts = expandBackwardSide ? visitCountsBwd : visitCountsFwd;
+      const oppositeTargetId = expandBackwardSide ? fromNode.id : toNode.id;
+      const markActiveTruncated = (): void => {
+        if (expandBackwardSide) backwardTruncated = true;
+        else forwardTruncated = true;
+      };
+
+      for (const current of activeLayer) {
+        if (overSoftBudget()) {
+          markActiveTruncated();
           break;
         }
-        expandedAdmittedNodes += 1;
-      }
-
-      const neighbours = await expandAdmittedNode(current.node);
-      for (const { edge, peer } of neighbours) {
-        if (current.visited.has(peer.id)) continue;
-        const nextNodes = [...current.nodes, peer];
-        const nextEdges = [...current.edges, edge];
-        if (peer.id === toNode.id) {
-          const sig = nextEdges.map((e) => e.id).join('|');
-          if (!seenSignatures.has(sig)) {
-            seenSignatures.add(sig);
-            foundPaths.push({
-              nodes: nextNodes,
-              edges: nextEdges,
-              length: nextEdges.length,
-              hops: nextEdges.map((edge) => describeAccessMapPathHop(edge, { reportsProjectReadEnabled })),
-              ...(allowedActions ? { actions: allowedActions } : {}),
-            });
-            if (foundPaths.length >= pathLimit) break;
-          }
+        if (overBudget()) throw accessMapTimeout();
+        if (foundPaths.length >= pathLimit && activeLayer.length > 50) {
+          markActiveTruncated();
+          break;
+        }
+        if (current.edges.length >= ACCESS_MAP_PATH_MAX_DEPTH) {
+          markActiveTruncated();
           continue;
         }
-        if (nextEdges.length < ACCESS_MAP_PATH_MAX_DEPTH) {
-          const cnt = visitCounts.get(peer.id) ?? 0;
-          if (cnt < pathLimit) {
-            visitCounts.set(peer.id, cnt + 1);
-            const nextVisited = new Set(current.visited);
-            nextVisited.add(peer.id);
-            queue.push({ node: peer, nodes: nextNodes, edges: nextEdges, visited: nextVisited });
+
+        const restrictSeedForward = backwardFirstAccess && activeSide === 'fwd' && isPrincipalKind(parseNodeId(current.node.id).kind) && !backwardTruncated;
+        const cacheKey = `${activeSide}:${activeDir}:${restrictSeedForward ? 'restricted' : 'full'}:${current.node.id}`;
+        if (!adjCache.has(cacheKey)) {
+          if (expandedAdmittedNodes >= ACCESS_MAP_PATH_MAX_ADMITTED_EXPANSIONS) {
+            markActiveTruncated();
+            break;
+          }
+          expandedAdmittedNodes += 1;
+        }
+
+        const priorityTargets = new Set<string>(oppositeByNode.keys());
+        const { edges: neighbours, truncated: nodeTruncated } = await expandAdmittedNode(
+          current.node,
+          activeDir,
+          activeSide,
+          priorityTargets,
+          oppositeTargetId,
+        );
+        if (nodeTruncated) markActiveTruncated();
+
+        for (const { edge, peer } of neighbours) {
+          if (current.visited.has(peer.id)) continue;
+          const nextNodes = [...current.nodes, peer];
+          const nextEdges = [...current.edges, edge];
+          const nextVisited = new Set(current.visited);
+          nextVisited.add(peer.id);
+          const nextState: SearchState = { node: peer, nodes: nextNodes, edges: nextEdges, visited: nextVisited };
+
+          const oppStates = oppositeByNode.get(peer.id);
+          if (oppStates) {
+            const orderedOpp = oppStates.length > 1
+              ? [...oppStates].sort((a, b) => a.edges.length - b.edges.length)
+              : oppStates;
+            for (const oppState of orderedOpp) {
+              if (expandBackwardSide) {
+                stitchPaths(oppState, nextState, peer.id);
+              } else {
+                stitchPaths(nextState, oppState, peer.id);
+              }
+            }
+          }
+
+          if (peer.id !== oppositeTargetId && nextEdges.length < ACCESS_MAP_PATH_MAX_DEPTH) {
+            const cnt = ownVisitCounts.get(peer.id) ?? 0;
+            if (cnt < pathLimit) {
+              ownVisitCounts.set(peer.id, cnt + 1);
+              const bucket = ownByNode.get(peer.id);
+              if (bucket) bucket.push(nextState);
+              else ownByNode.set(peer.id, [nextState]);
+              nextLayer.push(nextState);
+            }
           }
         }
       }
+
+      if (expandBackwardSide) backwardLayer = nextLayer;
+      else forwardLayer = nextLayer;
+      if (foundPaths.length >= 1) break;
+      if (expandedAdmittedNodes >= ACCESS_MAP_PATH_MAX_ADMITTED_EXPANSIONS) break;
+      if (expandBackwardSide && backwardLayer.length === 0 && !backwardTruncated) {
+        if (backwardCleanStopEligible) break;
+        if (relationPrincipalToSymmetricTarget) {
+          await checkRelationPrincipalAsymmetricFromStart();
+          break;
+        }
+      }
+      if (!expandBackwardSide && forwardLayer.length === 0 && forwardCleanStopEligible && !forwardTruncated) {
+        break;
+      }
+    }
+
+    foundPaths.sort((a, b) => {
+      if (a.length !== b.length) return a.length - b.length;
+      const sigA = a.edges.map((e) => e.id).join('|');
+      const sigB = b.edges.map((e) => e.id).join('|');
+      return sigA < sigB ? -1 : sigA > sigB ? 1 : 0;
+    });
+    if (foundPaths.length > pathLimit) {
+      foundPaths.length = pathLimit;
     }
 
     // P1 complete-or-nothing contract: only complete chains ending at toNode are ever returned.

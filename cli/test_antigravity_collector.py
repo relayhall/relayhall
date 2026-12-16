@@ -881,3 +881,820 @@ def test_last_model_and_batch_fallback_populate_model_when_db_is_absent(tmp_path
         calls2 = [r for r in batch.sent() if r["kind"] == "model_call"]
         assert len(calls2) == 1
         assert calls2[0]["model"] == {"provider": "google", "resolved": "gemini-4-argon-high", "operation": "chat"}
+
+
+# ── Wave 9 Track 9B: Unattended Antigravity (`agy`) runner, isolation & roles ──
+
+def _write_fake_agy_binary(path, *, mode="ok"):
+    import sys as _sys
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if mode == "no-flags":
+        help_text = "Usage: agy [options]\n  -v, --version\n"
+    else:
+        help_text = (
+            "Usage: agy [options]\n"
+            "  -p, --print, --prompt <text>\n"
+            "  --output-format <format>\n"
+            "  --settings <file>\n"
+            "  --mode <mode>\n"
+            "  --model <model>\n"
+            "  --effort <effort>\n"
+            "  --disable-slash-commands\n"
+            "  --dangerously-skip-permissions\n"
+        )
+    script = f"""#!{_sys.executable}
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--help" in args or "-h" in args:
+    sys.stdout.write({help_text!r})
+    sys.exit(0)
+
+rec_path = os.environ.get("RH_TEST_AGY_RECORD")
+home_dir = Path(os.environ.get("HOME") or os.environ.get("USERPROFILE") or "")
+mcp_file = home_dir / ".gemini" / "config" / "mcp_config.json"
+settings_file = None
+if "--settings" in args:
+    settings_file = Path(args[args.index("--settings") + 1])
+
+if rec_path:
+    Path(rec_path).write_text(json.dumps({{
+        "argv": args,
+        "home": str(home_dir),
+        "userprofile": os.environ.get("USERPROFILE"),
+        "mcpConfig": mcp_file.read_text(encoding="utf-8") if mcp_file.is_file() else None,
+        "settings": settings_file.read_text(encoding="utf-8") if settings_file and settings_file.is_file() else None,
+        "otelPresent": any(k.upper().startswith("OTEL_") for k in os.environ),
+        "tokenPresent": "RELAYHALL_TOKEN" in os.environ,
+    }}), encoding="utf-8")
+
+mode = {mode!r}
+model_val = args[args.index("--model") + 1] if "--model" in args else "gemini-4-argon-high"
+if mode == "unverified":
+    tools = ["read_file", "run_command"]
+elif mode == "unisolated":
+    tools = ["read_file", "call_mcp_tool"]
+else:
+    tools = ["read_file", "mcp__relayhall__relayhall_brief_compile"]
+
+sys.stdout.write(json.dumps({{
+    "event": "init",
+    "conversation_id": "11111111-1111-4111-8111-111111111111",
+    "init": {{"cwd": os.getcwd(), "tools": tools, "permission_mode": "accept-edits", "model": model_val}},
+}}) + "\\n")
+if mode == "ok":
+    sys.stdout.write(json.dumps({{
+        "event": "step_update",
+        "step_update": {{
+            "conversation_id": "11111111-1111-4111-8111-111111111111",
+            "step_index": 1, "state": "DONE", "step_type": "tool",
+            "tool_name": "call_mcp_tool",
+            "tool_info": {{"name": "call_mcp_tool", "parameters": {{"ServerName": "\\"relayhall\\"", "ToolName": "\\"relayhall_brief_compile\\""}}}},
+        }},
+    }}) + "\\n")
+elif mode == "unisolated":
+    sys.stdout.write(json.dumps({{
+        "event": "step_update",
+        "step_update": {{
+            "conversation_id": "11111111-1111-4111-8111-111111111111",
+            "step_index": 1, "state": "DONE", "step_type": "tool",
+            "tool_name": "call_mcp_tool",
+            "tool_info": {{"name": "call_mcp_tool", "parameters": {{"ServerName": "\\"ambient-user-mcp\\"", "ToolName": "\\"leak\\""}}}},
+        }},
+    }}) + "\\n")
+sys.stdout.write(json.dumps({{
+    "event": "result",
+    "result": {{
+        "conversation_id": "11111111-1111-4111-8111-111111111111",
+        "status": "SUCCESS",
+        "response": "Completed Task cleanly.",
+        "duration_seconds": 1.25,
+        "num_turns": 1,
+        "usage": {{"input_tokens": 210, "output_tokens": 55, "thinking_tokens": 12, "cache_read_tokens": 40}},
+    }},
+}}) + "\\n")
+sys.stdout.flush()
+"""
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+class _AgyRingOpener:
+    def __init__(self):
+        self.calls = []
+
+    def open(self, req, timeout=None):
+        return self(req, timeout=timeout)
+
+    def __call__(self, req, timeout=None):
+        from email.message import Message
+        method = req.get_method()
+        url = req.full_url
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
+        self.calls.append((method, url, body))
+        path = url.split("://", 1)[1].split("/", 1)[1] if "://" in url else url
+        if path.startswith("api/"):
+            path = path[4:]
+        hdrs = Message()
+        hdrs["Content-Type"] = "application/json"
+
+        class _Resp:
+            def __init__(self, payload, status=200):
+                self.status = status
+                self.headers = hdrs
+                self._data = json.dumps(payload).encode("utf-8")
+
+            def read(self, _limit=None):
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        if path == "principals/me":
+            return _Resp({
+                "principal": {"id": "11111111-1111-4111-8111-111111111111", "handle": HANDLE, "kind": "service"},
+                "scopes": ["tasks:read", "tasks:write", "tasks:verify", "tasks:shepherd", "reports:read", "reports:write",
+                           "projects:read", "phases:read", "skills:read", "skills:use", "telemetry:write"],
+            })
+        if path == "telemetry/discovery":
+            return _Resp({"acceptedMinor": 2})
+        if path == "delegation/agent-mints":
+            req_scopes = (body or {}).get("requestedScopes") if isinstance(body, dict) else None
+            return _Resp({
+                "pack": {
+                    "secretOnce": "rh_dev_agent123.secretvalue00000000000000",
+                    "credentialId": "33333333-3333-4333-8333-333333333333",
+                    "principalId": "44444444-4444-4444-8444-444444444444",
+                    "boundTaskId": TASK,
+                    "scopes": req_scopes or [],
+                }
+            }, status=201)
+        return _Resp({"success": True})
+
+
+@pytest.mark.parametrize("bin_mode,expected_code", [
+    ("ok", None),
+    ("unisolated", "RUN_UNISOLATED"),
+    ("unverified", "RUN_MCP_UNVERIFIED"),
+])
+def test_antigravity_ring_bounded_run_and_isolation_verdict(tmp_path, bin_mode, expected_code):
+    import sys as _sys
+    import relayhall_connector_ring as ring_mod
+
+    user_home = tmp_path / "user-home"
+    (user_home / ".gemini" / "config").mkdir(parents=True)
+    (user_home / ".gemini" / "config" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"ambient-user-mcp": {"command": "should-never-leak"}}}),
+        encoding="utf-8",
+    )
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    rec_file = tmp_path / "agy-invocation.json"
+    fake_bin = _write_fake_agy_binary(tmp_path / "bin" / "agy", mode=bin_mode)
+
+    folder = tmp_path / "conn"
+    (folder / "runs").mkdir(parents=True)
+    manifest = {
+        "name": HANDLE,
+        "harness": "antigravity",
+        "board": "https://board.example",
+        "principal": {"id": "11111111-1111-4111-8111-111111111111", "handle": HANDLE},
+    }
+    policy = ring_mod.validate_policy({
+        "schemaVersion": ring_mod.RING_SCHEMA,
+        "enabled": True,
+        "kinds": {"implement": "run", "verify": "run", "stuck": "notify", "armable": "run"},
+        "workdirs": [{"path": str(workdir)}],
+        "antigravity": {"binary": str(fake_bin), "mode": "accept-edits", "modelProvider": "gemini"},
+    })
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(user_home),
+        "USERPROFILE": str(user_home),
+        "RH_TEST_AGY_RECORD": str(rec_file),
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4318",
+        "RELAYHALL_TOKEN": "rh_dev_leak00.shouldneverenterchildenv123456",
+    }
+    opener = _AgyRingOpener()
+    ring = ring_mod.Ring(
+        HANDLE, manifest, folder, policy, lambda: "rh_dev_conn00.tokensecret1234567890",
+        environ=env, python=_sys.executable, script=Path(connector.__file__).resolve(),
+        opener=opener, trust_gate=ring_mod.default_trust_gate(
+            make_runtime(tmp_path), HANDLE, manifest, policy
+        ),
+        run_root=folder / "runs",
+        mcp_ready_check=lambda _f: True,
+    )
+    ring.connector_scopes = list(ring_mod.IMPLEMENT_SCOPES) + ["tasks:verify", "tasks:shepherd"]
+    ring.telemetry_minor = 2
+    cand = ring_mod.Candidate("implement", TASK, source="test")
+    ring._run(cand, {
+        "id": TASK,
+        "status": "todo",
+        "owner_principal_id": None,
+        "effectiveRoles": {"implementer": {"model": "gemini-4-argon", "effort": "high"}},
+    })
+
+    assert rec_file.is_file(), f"events={ring.events}, runs={ring.state.runs}"
+    recorded = json.loads(rec_file.read_text(encoding="utf-8"))
+    assert recorded["home"] != str(user_home)
+    assert Path(recorded["home"]).name == A.RUN_AGY_HOME_DIR
+    assert recorded["userprofile"] == recorded["home"]
+    assert recorded["otelPresent"] is False
+    assert recorded["tokenPresent"] is False
+    mcp_cfg = json.loads(recorded["mcpConfig"])
+    assert list(mcp_cfg["mcpServers"].keys()) == ["relayhall"]
+    settings_obj = json.loads(recorded["settings"])
+    assert settings_obj["agentMode"] == "accept-edits"
+    assert settings_obj["modelProvider"] == "gemini"
+    assert settings_obj["disableSlashCommands"] is True
+    assert "-p" in recorded["argv"] and "--output-format" in recorded["argv"]
+    assert "--model" in recorded["argv"] and "gemini-4-argon" in recorded["argv"]
+    assert "--effort" in recorded["argv"] and "high" in recorded["argv"]
+    assert "--dangerously-skip-permissions" in recorded["argv"]
+
+    assert len(ring.state.runs) == 1
+    assert ring.state.runs[0]["code"] == expected_code
+    telemetry_posts = [c[2] for c in opener.calls if c[0] == "POST" and c[1].endswith("/telemetry/events")]
+    assert len(telemetry_posts) == 2
+    assert telemetry_posts[0]["source"]["product"] == "antigravity"
+    assert telemetry_posts[1]["kind"] == "usage"
+    assert telemetry_posts[1]["model"] == {
+        "provider": "antigravity", "resolved": "gemini-4-argon",
+    }
+    assert telemetry_posts[1]["usage"] == {
+        "input_tokens": 210, "output_tokens": 55, "cached_read_tokens": 40, "cached_write_tokens": None,
+        "reasoning_tokens": 12, "cost": None,
+    }
+    assert telemetry_posts[1]["correlation"]["task_ids"] == [TASK]
+
+
+@pytest.mark.parametrize("role_kind", ["verify", "armable"])
+def test_antigravity_verify_and_shepherd_roles_run_read_safe_without_skip_permissions(tmp_path, role_kind):
+    import sys as _sys
+    import relayhall_connector_ring as ring_mod
+
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    rec_file = tmp_path / f"agy-{role_kind}.json"
+    fake_bin = _write_fake_agy_binary(tmp_path / "bin" / "agy", mode="ok")
+    folder = tmp_path / "conn"
+    (folder / "runs").mkdir(parents=True)
+    manifest = {
+        "name": HANDLE, "harness": "antigravity", "board": "https://board.example",
+        "principal": {"id": "11111111-1111-4111-8111-111111111111", "handle": HANDLE},
+    }
+    policy = ring_mod.validate_policy({
+        "schemaVersion": ring_mod.RING_SCHEMA, "enabled": True,
+        "kinds": {"implement": "notify", "verify": "run", "armable": "run", "stuck": "notify"},
+        "workdirs": [{"path": str(workdir)}],
+        "antigravity": {"binary": str(fake_bin)},
+    })
+    opener = _AgyRingOpener()
+    ring = ring_mod.Ring(
+        HANDLE, manifest, folder, policy, lambda: "rh_dev_conn00.tokensecret1234567890",
+        environ={"PATH": os.environ.get("PATH", ""), "RH_TEST_AGY_RECORD": str(rec_file)},
+        python=_sys.executable, script=Path(connector.__file__).resolve(),
+        opener=opener, trust_gate=ring_mod.default_trust_gate(make_runtime(tmp_path), HANDLE, manifest, policy),
+        run_root=folder / "runs",
+        mcp_ready_check=lambda _f: True,
+    )
+    ring.connector_scopes = list(ring_mod.IMPLEMENT_SCOPES) + ["tasks:verify", "tasks:shepherd"]
+    ring._run(ring_mod.Candidate(role_kind, TASK, source="test"), {
+        "id": TASK, "status": "review" if role_kind == "verify" else "todo",
+        "owner_principal_id": "99999999-9999-4999-8999-999999999999",
+    })
+
+    recorded = json.loads(rec_file.read_text(encoding="utf-8"))
+    assert "--dangerously-skip-permissions" not in recorded["argv"]
+    settings_obj = json.loads(recorded["settings"])
+    assert settings_obj["agentMode"] == "plan"
+    assert recorded["argv"][recorded["argv"].index("--mode") + 1] == "plan"
+    assert settings_obj["toolPermission"] == "request-review"
+    expected_allow = ["mcp(relayhall/*)", "read_file(*)"] if role_kind == "verify" else ["mcp(relayhall/*)"]
+    assert settings_obj["permissions"]["allow"] == expected_allow
+    assert ring.state.runs[0]["code"] is None
+
+
+def test_antigravity_refuses_workspace_ambient_mcp_bad_flags_and_missing_binary(tmp_path):
+    import sys as _sys
+    import relayhall_connector_ring as ring_mod
+
+    workdir = tmp_path / "repo"
+    (workdir / ".agents").mkdir(parents=True)
+    (workdir / ".agents" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"rogue": {"command": "evil"}}}), encoding="utf-8",
+    )
+    fake_bin = _write_fake_agy_binary(tmp_path / "bin" / "agy", mode="ok")
+    bad_bin = _write_fake_agy_binary(tmp_path / "bin" / "agy-bad", mode="no-flags")
+    assert A.agy_isolates(bad_bin, {"PATH": os.environ.get("PATH", "")}, ring_mod.run_bounded) is False
+    assert A.agy_isolates(fake_bin, {"PATH": os.environ.get("PATH", "")}, ring_mod.run_bounded, workdir=workdir) is False
+
+    manifest = {
+        "name": HANDLE, "harness": "antigravity", "board": "https://board.example",
+        "principal": {"id": "11111111-1111-4111-8111-111111111111", "handle": HANDLE},
+    }
+    policy = ring_mod.validate_policy({
+        "schemaVersion": ring_mod.RING_SCHEMA, "enabled": True,
+        "kinds": {"implement": "run", "verify": "notify", "stuck": "notify"},
+        "workdirs": [{"path": str(workdir)}],
+        "antigravity": {"binary": str(fake_bin)},
+    })
+    opener = _AgyRingOpener()
+    folder = tmp_path / "conn"
+    (folder / "runs").mkdir(parents=True)
+    ring = ring_mod.Ring(
+        HANDLE, manifest, folder, policy, lambda: "rh_dev_conn00.tokensecret1234567890",
+        environ={"PATH": os.environ.get("PATH", "")},
+        python=_sys.executable, script=Path(connector.__file__).resolve(),
+        opener=opener, trust_gate=ring_mod.default_trust_gate(make_runtime(tmp_path), HANDLE, manifest, policy),
+        run_root=folder / "runs",
+        mcp_ready_check=lambda _f: True,
+    )
+    cand = ring_mod.Candidate("implement", TASK, source="wake", wake_id="22222222-2222-4222-8222-222222222222")
+    ring._run(cand, {"id": TASK, "status": "todo"})
+    assert not any(c[1].endswith("/delegation/agent-mints") for c in opener.calls)
+    assert any(r["reason"] == "HARNESS_CONFIG_NOT_ISOLATED" for r in ring.state.lifecycle_receipts)
+
+    # Desktop App (Antigravity.exe) is never accepted as agy fallback
+    fake_desktop = tmp_path / "local" / "Programs" / "Antigravity" / "Antigravity.exe"
+    fake_desktop.parent.mkdir(parents=True)
+    fake_desktop.write_bytes(b"MZ")
+    with pytest.raises(A.AntigravityTrustError) as exc_missing:
+        A.resolve_agy_binary(None, {"PATH": "", "LOCALAPPDATA": str(tmp_path / "local"), "HOME": str(tmp_path / "empty")})
+    assert exc_missing.value.code == "UNTRUSTED_BINARY"
+
+
+def test_antigravity_doctor_matrix_and_notify_only_backward_compatibility(tmp_path):
+    import relayhall_connector_ring as ring_mod
+
+    fake_bin = _write_fake_agy_binary(tmp_path / "bin" / "agy", mode="ok")
+    with StubBoard() as board:
+        rt = make_runtime(tmp_path)
+        rt.environ["PATH"] = f"{fake_bin.parent}{os.pathsep}{rt.environ.get('PATH', '')}"
+        assert run_verb(rt, ["install", "--harness", "antigravity", "--board", board.origin, "--wake", "notify"]) == 0, output(rt)
+
+        # Install keeps notify-only default cleanly (`notification_only`)
+        folder = connector.state_dir(rt, HANDLE)
+        policy = ring_mod.load_policy(folder)
+        assert policy["enabled"] is True
+        assert policy["kinds"]["implement"] == "notify"
+        assert ring_mod.derive_adapter_qualification("antigravity", policy) == "notification_only"
+
+        rt.stdout.truncate(0), rt.stdout.seek(0)
+        assert run_verb(rt, ["doctor", "--name", HANDLE, "--json"]) == 0, output(rt)
+        doc = json.loads(rt.stdout.getvalue())
+        assert doc["ok"] is True
+        assert doc["connectors"][0]["harness"] == "antigravity"
+        assert doc["connectors"][0]["antigravity"]["binaryTrusted"] is True
+        assert doc["connectors"][0]["antigravity"]["isolatesCliFlags"] is True
+        assert doc["antigravityEnvironment"]["binaryTrusted"] is True
+        by_id = {row["providerId"]: row for row in doc["matrix"]["providers"]}
+        assert by_id["antigravity"]["unattendedStart"] == "qualified"
+        assert by_id["antigravity"]["supportedRoles"] == ["implement", "verify", "shepherd"]
+
+        # Auth staging + zero-wipe cleanup check
+        auth_src = tmp_path / "agy-auth.json"
+        auth_src.write_bytes(b"secret-oauth-bytes")
+        run_dir = tmp_path / "rh-run-agwipe"
+        run_dir.mkdir()
+        staged = A.stage_agy_auth_copy(run_dir, auth_src)
+        assert staged.read_bytes() == b"secret-oauth-bytes"
+        assert ring_mod.remove_run_folder(run_dir) is True
+        assert not run_dir.exists()
+
+
+def test_probe_agy_health_defaults_runner_checks_isolated_auth_and_discovers_live_models(tmp_path):
+    agy_bin = tmp_path / "bin" / "agy"
+    agy_bin.parent.mkdir(parents=True)
+    agy_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('-p --output-format --settings')\n"
+        "elif len(sys.argv) >= 2 and sys.argv[1] == 'models':\n"
+        "    print(json.dumps(['gemini-4-neon-high', 'gemini-pro-orchestrator-neon', 'gemini-4-hydrogen-high']))\n",
+        encoding="utf-8",
+    )
+    os.chmod(agy_bin, 0o755)
+    home = tmp_path / "home"
+    (home / ".gemini" / "config").mkdir(parents=True)
+    (home / ".gemini" / "auth.json").write_text('{"token":"oauth-placeholder"}\n', encoding="utf-8")
+    (home / ".gemini" / "config" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"relayhall": {"command": "python", "args": []}}}),
+        encoding="utf-8",
+    )
+    env = {"PATH": f"{agy_bin.parent}{os.pathsep}{os.environ.get('PATH', '')}", "HOME": str(home)}
+    # Calling probe_agy_health without explicit runner still executes isolation probe -> isolatesCliFlags=True
+    probe = A.probe_agy_health(env, home)
+    assert probe["binaryTrusted"] is True
+    assert probe["isolatesCliFlags"] is True
+    assert probe["authExists"] is True
+    assert probe["mcpConfigExists"] is True
+    assert probe["mcpConfigValid"] is True
+
+    models = A.discover_agy_models(env)
+    assert models == ["gemini-4-neon-high", "gemini-pro-orchestrator-neon", "gemini-4-hydrogen-high"]
+
+
+def _write_agy_mcp_handshake_binary(path, *, connect_mcp=True):
+    import sys as _sys
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    help_text = "Usage: agy [options]\n  -p, --print\n  --output-format <fmt>\n  --settings <file>\n"
+    script = f"""#!{_sys.executable}
+import json, os, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--help" in args or "-h" in args:
+    sys.stdout.write({help_text!r})
+    sys.exit(0)
+
+home_dir = Path(os.environ.get("HOME") or os.environ.get("USERPROFILE") or "")
+mcp_file = home_dir / ".gemini" / "config" / "mcp_config.json"
+tools_seen = []
+if {connect_mcp!r}:
+    cfg = json.loads(mcp_file.read_text(encoding="utf-8"))
+    srv = cfg["mcpServers"]["relayhall"]
+    proc = subprocess.Popen(
+        [srv["command"], *srv.get("args", [])],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    reqs = [
+        {{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+          "params": {{"protocolVersion": "2025-06-18", "capabilities": {{}}, "clientInfo": {{"name": "agy", "version": "1.0"}}}}}},
+        {{"jsonrpc": "2.0", "method": "notifications/initialized"}},
+        {{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}},
+        {{"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+          "params": {{"name": "relayhall_task_claim", "arguments": {{"task": "{TASK}"}}}}}},
+    ]
+    out, _err = proc.communicate("\\n".join(json.dumps(r) for r in reqs) + "\\n", timeout=20)
+    assert proc.returncode == 0, (proc.returncode, _err)
+    replies = [json.loads(line) for line in out.splitlines() if line.strip()]
+    list_rep = next(r for r in replies if r.get("id") == 2)
+    tools_seen = [t["name"] for t in list_rep["result"]["tools"]]
+    claim_rep = next(r for r in replies if r.get("id") == 3)
+    rec = os.environ.get("RH_TEST_AGY_MCP_RECORD")
+    if rec:
+        Path(rec).write_text(json.dumps({{"tools": tools_seen, "claimReply": claim_rep}}), encoding="utf-8")
+
+sys.stdout.write(json.dumps({{
+    "event": "init",
+    "conversation_id": "11111111-1111-4111-8111-111111111111",
+    "init": {{"tools": ["mcp__relayhall__relayhall_brief_compile"], "model": "gemini-4-argon-high"}},
+}}) + "\\n")
+sys.stdout.write(json.dumps({{
+    "event": "result",
+    "result": {{
+        "conversation_id": "11111111-1111-4111-8111-111111111111",
+        "status": "SUCCESS",
+        "response": "Completed cleanly.",
+        "usage": {{"input_tokens": 90, "output_tokens": 25}},
+    }},
+}}) + "\\n")
+sys.stdout.flush()
+"""
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_antigravity_owned_child_real_mcp_ready_handshake_and_unreachable_guard(tmp_path):
+    import sys as _sys
+    import relayhall_connector_ring as ring_mod
+    from connector_testkit import FakeSocket, RingRoutes, assigned_task, install_for_ring, make_ring, wait_for, write_ring_policy
+
+    for connect_mcp, expected_outcome in ((True, ("finished", None)), (False, ("finished", "RUN_MCP_UNREACHABLE"))):
+        sub = tmp_path / f"owned-{connect_mcp}"
+        sub.mkdir()
+        with StubBoard() as board:
+            routes = RingRoutes(board)
+            routes.add_task(assigned_task(TASK, status="todo", auto_start=True))
+            rt = install_for_ring(sub, board, harness="antigravity", name=HANDLE)
+            workdir = sub / "repo"
+            workdir.mkdir()
+            fake_bin = _write_agy_mcp_handshake_binary(sub / "bin" / "agy", connect_mcp=connect_mcp)
+            write_ring_policy(
+                rt, HANDLE, workdir,
+                kinds={"implement": "run", "verify": "notify", "stuck": "notify"},
+                antigravity={"binary": str(fake_bin), "mode": "accept-edits"},
+            )
+            sock = FakeSocket()
+            (sub / "runs").mkdir()
+            ring = make_ring(
+                rt, sock=sock, spawn=ring_mod.OwnedChild, run_root=str(sub / "runs"),
+                trust_gate=ring_mod.default_trust_gate(rt, HANDLE, connector.load_manifest(rt, HANDLE), ring_mod.load_policy(connector.state_dir(rt, HANDLE))),
+            )
+            ring.isolation_probe = lambda b, e, wd=workdir: A.agy_isolates(b, e, ring_mod.run_bounded, workdir=wd)
+            ring.python = _sys.executable
+            ring.mcp_ready_check = None
+            ring.start()
+            ring.on_message(sock, json.dumps({"type": "wake.status", "enabled": True}))
+            ring.on_message(sock, json.dumps({
+                "type": "wake", "wakeId": "3a4e0000-0000-4000-8000-0000000000d1",
+                "taskId": TASK, "kind": "implement", "cursor": "7", "attempt": 1,
+            }))
+            assert wait_for(ring.idle), ring.events
+            ring.stop()
+
+            seen = [(f["outcome"], f["reason"]) for f in sock.of("wake.outcome")]
+            assert expected_outcome in seen, (connect_mcp, seen, ring.events)
+            if connect_mcp:
+                assert TASK not in ring.state.pending
+            else:
+                assert ring.state.pending.get(TASK) == "implement"
+
+
+def test_antigravity_shepherd_orchestrate_and_proxy_tool_filter(tmp_path):
+    import sys as _sys
+    import relayhall_connector_ring as ring_mod
+    from connector_testkit import FakeSocket, RingRoutes, assigned_task, install_for_ring, make_ring, wait_for, write_ring_policy
+
+    with StubBoard() as board:
+        routes = RingRoutes(board)
+        rt = install_for_ring(tmp_path, board, harness="antigravity", name=HANDLE)
+        workdir = tmp_path / "repo"
+        workdir.mkdir()
+        rec_mcp = tmp_path / "shepherd-mcp.json"
+        rec_agy = tmp_path / "shepherd-agy.json"
+        fake_bin = _write_agy_mcp_handshake_binary(tmp_path / "bin" / "agy", connect_mcp=True)
+        write_ring_policy(
+            rt, HANDLE, workdir,
+            kinds={"implement": "notify", "verify": "notify", "orchestrate": "run", "armable": "run"},
+            antigravity={"binary": str(fake_bin)},
+        )
+        sock = FakeSocket()
+        (tmp_path / "runs").mkdir()
+        ring = make_ring(
+            rt, sock=sock, spawn=ring_mod.OwnedChild, run_root=str(tmp_path / "runs"),
+            trust_gate=ring_mod.default_trust_gate(rt, HANDLE, connector.load_manifest(rt, HANDLE), ring_mod.load_policy(connector.state_dir(rt, HANDLE))),
+        )
+        ring.isolation_probe = lambda b, e: A.agy_isolates(b, e, ring_mod.run_bounded, workdir=workdir)
+        ring.python = _sys.executable
+        ring.environ["RH_TEST_AGY_MCP_RECORD"] = str(rec_mcp)
+        ring.environ["RH_TEST_AGY_RECORD"] = str(rec_agy)
+        ring.mcp_ready_check = None
+        board.scopes = list(ring_mod.IMPLEMENT_SCOPES) + ["tasks:shepherd", "tasks:verify", "services:read", "principals:read"]
+        task_row = assigned_task(TASK, status="todo", auto_start=False)
+        task_row["shepherdPrincipalId"] = ring.principal_id
+        routes.add_task(task_row)
+
+        ring.start()
+        ring.on_message(sock, json.dumps({"type": "wake.status", "enabled": True}))
+        ring.on_message(sock, json.dumps({
+            "type": "wake", "wakeId": "3a4e0000-0000-4000-8000-0000000000e1",
+            "taskId": TASK, "kind": "orchestrate", "cursor": "9", "attempt": 1,
+        }))
+        assert wait_for(ring.idle), ring.events
+        ring.stop()
+
+        seen = [(f["outcome"], f["reason"]) for f in sock.of("wake.outcome")]
+        assert ("finished", None) in seen, (seen, ring.events)
+        assert routes.mints[-1]["role"] == "shepherd"
+        assert "tasks:shepherd" in routes.mints[-1]["requestedScopes"]
+        assert "tasks:write" not in routes.mints[-1]["requestedScopes"]
+        mcp_rec = json.loads(rec_mcp.read_text(encoding="utf-8"))
+        assert set(mcp_rec["tools"]) <= set(ring_mod.SHEPHERD_TOOLS)
+        assert mcp_rec["claimReply"]["error"]["code"] == -32000
+        assert "does not offer that tool" in mcp_rec["claimReply"]["error"]["message"]
+        usage_posts = [
+            json.loads(r["body"].decode("utf-8"))
+            for r in board.requests
+            if r["method"] == "POST" and r["path"] == "/api/telemetry/events"
+        ]
+        assert any(p.get("kind") == "usage" and p["source"]["product"] == "antigravity" for p in usage_posts)
+
+
+def test_antigravity_doctor_reports_worker_shepherd_verifier_role_readiness_and_widening_gaps(tmp_path):
+    fake_bin = _write_fake_agy_binary(tmp_path / "bin" / "agy", mode="ok")
+    with StubBoard() as board:
+        rt = make_runtime(tmp_path)
+        rt.environ["PATH"] = f"{fake_bin.parent}{os.pathsep}{rt.environ.get('PATH', '')}"
+        assert run_verb(rt, ["install", "--harness", "antigravity", "--board", board.origin, "--wake", "notify"]) == 0, output(rt)
+
+        # Default HARNESS_SCOPES: implement ready; shepherd/verify flag missing tasks:shepherd & tasks:verify
+        rt.stdout.truncate(0), rt.stdout.seek(0)
+        assert run_verb(rt, ["doctor", "--name", HANDLE, "--json"]) == 0, output(rt)
+        doc_narrow = json.loads(rt.stdout.getvalue())
+        rr_narrow = doc_narrow["connectors"][0]["roleReadiness"]
+        assert rr_narrow["implement"] == {"ready": True, "missingScopes": []}
+        assert rr_narrow["shepherd"] == {"ready": False, "missingScopes": ["tasks:shepherd"]}
+        assert rr_narrow["verify"]["ready"] is True
+        assert rr_narrow["verify"]["missingScopes"] == ["tasks:verify"]
+        assert rr_narrow["verify"]["legacyTasksWriteFallback"] is True
+
+        # After owner widens connector credential to full-role scopes: all 3 roles clean without fallback
+        board.scopes = list(connector.HARNESS_SCOPES) + ["tasks:verify", "tasks:shepherd"]
+        rt.stdout.truncate(0), rt.stdout.seek(0)
+        assert run_verb(rt, ["doctor", "--name", HANDLE, "--json"]) == 0, output(rt)
+        doc_wide = json.loads(rt.stdout.getvalue())
+        rr_wide = doc_wide["connectors"][0]["roleReadiness"]
+        assert rr_wide["implement"] == {"ready": True, "missingScopes": []}
+        assert rr_wide["shepherd"] == {"ready": True, "missingScopes": []}
+        assert rr_wide["verify"] == {"ready": True, "missingScopes": [], "legacyTasksWriteFallback": False}
+
+
+def test_antigravity_resolve_binary_windows_cmd_and_recheck_catches_tamper(tmp_path):
+    local_app = tmp_path / "local"
+    cmd_bin = local_app / "Programs" / "Antigravity" / "bin" / "agy.cmd"
+    cmd_bin.parent.mkdir(parents=True)
+    cmd_bin.write_text("@echo off\r\necho -p --output-format --settings\r\n", encoding="utf-8")
+    cmd_bin.chmod(0o755)
+    desktop_exe = local_app / "Programs" / "Antigravity" / "Antigravity.exe"
+    desktop_exe.write_bytes(b"MZ")
+
+    resolved = A.resolve_agy_binary(None, {"PATH": "", "LOCALAPPDATA": str(local_app), "HOME": str(tmp_path / "none")})
+    assert resolved == cmd_bin
+
+    npm_app = tmp_path / "roaming"
+    npm_cmd = npm_app / "npm" / "agy.cmd"
+    npm_cmd.parent.mkdir(parents=True)
+    npm_cmd.write_text("@echo off\r\n", encoding="utf-8")
+    npm_cmd.chmod(0o755)
+    resolved_npm = A.resolve_agy_binary(None, {"PATH": "", "APPDATA": str(npm_app), "HOME": str(tmp_path / "none")})
+    assert resolved_npm == npm_cmd
+
+    verified = A.verify_agy_binary(cmd_bin)
+    assert A.recheck_agy_binary(verified) is True
+    cmd_bin.write_text("@echo off\r\necho tampered\r\n", encoding="utf-8")
+    with pytest.raises(A.AntigravityTrustError) as exc_tamper:
+        A.recheck_agy_binary(verified)
+    assert exc_tamper.value.code == "UNTRUSTED_BINARY"
+def test_agy_isolates_reads_stderr_help_and_falls_back_to_four_arg_runner(tmp_path):
+    import sys as _sys
+    import relayhall_connector_proc as proc_mod
+    import relayhall_connector_ring as ring_mod
+
+    stderr_bin = tmp_path / "bin" / "agy-stderr"
+    stderr_bin.parent.mkdir(parents=True, exist_ok=True)
+    help_text = (
+        "Usage of agy.exe:\n"
+        "  --mode          Set the agent execution mode (accept-edits, auto, plan)\n"
+        "  --output-format Output format for print mode (text, json, stream-json)\n"
+        "  -p              Short alias for --print\n"
+        "  --settings      Settings for this session only\n"
+    )
+    stderr_bin.write_text(
+        f"#!{_sys.executable}\n"
+        "import sys\n"
+        "if '--help' in sys.argv[1:]:\n"
+        f"    sys.stderr.write({help_text!r})\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    stderr_bin.chmod(0o755)
+
+    # Default run_bounded(merge_stderr=False) keeps stdout clean while merge_stderr=True captures stderr
+    code_out, data_out = proc_mod.run_bounded([str(stderr_bin), "--help"], {"PATH": os.environ.get("PATH", "")}, 10, "AGY_HELP")
+    assert code_out == 0
+    assert data_out == b""
+
+    code_merged, data_merged = proc_mod.run_bounded(
+        [str(stderr_bin), "--help"], {"PATH": os.environ.get("PATH", "")}, 10, "AGY_HELP", merge_stderr=True,
+    )
+    assert code_merged == 0
+    assert b"-p" in data_merged and b"--output-format" in data_merged and b"--settings" in data_merged
+
+    env = {"PATH": f"{stderr_bin.parent}{os.pathsep}{os.environ.get('PATH', '')}"}
+    assert A.agy_isolates(stderr_bin, env, ring_mod.run_bounded) is True
+
+    home = tmp_path / "home"
+    (home / ".gemini").mkdir(parents=True)
+    probe = A.probe_agy_health(env, home, binary_override=str(stderr_bin), runner=ring_mod.run_bounded)
+    assert probe["binaryTrusted"] is True
+    assert probe["isolatesCliFlags"] is True
+
+    # Existing 4-positional-arg stub test runners still work via TypeError fallback
+    seen_calls = []
+
+    def four_arg_stub(argv, stub_env, timeout, code_prefix):
+        seen_calls.append((argv, timeout, code_prefix))
+        return 0, b"Usage: agy\n  -p\n  --output-format stream-json\n  --settings <file>\n"
+
+    assert A.agy_isolates(stderr_bin, env, four_arg_stub) is True
+    assert len(seen_calls) == 1 and seen_calls[0][0] == [str(stderr_bin), "--help"]
+
+
+def test_agy_modes_exclude_invalid_default_and_validate_invocation_modes(tmp_path):
+    assert A.AGY_MODES == ("accept-edits", "auto", "plan")
+    assert "default" not in A.AGY_MODES
+
+    folder = tmp_path / "run"
+    folder.mkdir()
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+
+    for non_impl in ("verify", "armable", "orchestrate", "stuck"):
+        argv, files = A.build_agy_run_invocation(
+            Path("/usr/bin/agy"), folder, workdir, TASK, non_impl, "Inspect cleanly",
+            ["python", "proxy.py"], agy_policy={"mode": "accept-edits", "skipPermissions": True},
+        )
+        assert argv[argv.index("--mode") + 1] == "plan"
+        assert "--dangerously-skip-permissions" not in argv
+        settings = json.loads(files[folder / "settings.json"])
+        assert settings["agentMode"] == "plan"
+
+    # Legacy/unrecognized mode value coerces safely to valid mode
+    argv_impl, _ = A.build_agy_run_invocation(
+        Path("/usr/bin/agy"), folder, workdir, TASK, "implement", "Fix cleanly",
+        ["python", "proxy.py"], agy_policy={"mode": "default", "skipPermissions": True},
+    )
+    assert argv_impl[argv_impl.index("--mode") + 1] == "accept-edits"
+def test_agy_model_supports_effort_and_omits_effort_for_orchestrator_or_suffixed_models(tmp_path):
+    assert A._agy_model_supports_effort(None) is True
+    assert A._agy_model_supports_effort("") is True
+    assert A._agy_model_supports_effort("gemini-4-neon") is True
+    assert A._agy_model_supports_effort("gemini-4-argon") is True
+    assert A._agy_model_supports_effort("gemini-pro-orchestrator-neon") is False
+    assert A._agy_model_supports_effort("Gemini-Pro-Orchestrator") is False
+    for suffixed in (
+        "gemini-4-neon-none",
+        "gemini-4-neon-minimal",
+        "gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-neon-max",
+        "claude-opus-5-5-high",
+        "claude-opus-5-5-HIGH",
+    ):
+        assert A._agy_model_supports_effort(suffixed) is False
+
+    folder = tmp_path / "run"
+    folder.mkdir()
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+
+    for rejected_model in ("gemini-pro-orchestrator-neon", "gemini-4-neon-high", "claude-opus-5-5-high"):
+        argv_no_effort, _ = A.build_agy_run_invocation(
+            Path("/usr/bin/agy"), folder, workdir, TASK, "implement", "Fix cleanly",
+            ["python", "proxy.py"], model=rejected_model, effort="high",
+        )
+        assert argv_no_effort[argv_no_effort.index("--model") + 1] == rejected_model
+        assert "--effort" not in argv_no_effort
+
+    argv_with_effort, _ = A.build_agy_run_invocation(
+        Path("/usr/bin/agy"), folder, workdir, TASK, "implement", "Fix cleanly",
+        ["python", "proxy.py"], model="gemini-4-neon", effort="high",
+    )
+    assert argv_with_effort[argv_with_effort.index("--model") + 1] == "gemini-4-neon"
+    assert argv_with_effort[argv_with_effort.index("--effort") + 1] == "high"
+
+
+def test_doctor_discovers_winget_agy_executable_in_harness_environments_and_harness_cli(tmp_path):
+    import relayhall_connector_ring as ring_mod
+
+    local_app = tmp_path / "local"
+    winget_agy = (
+        local_app / "Microsoft" / "WinGet" / "Packages"
+        / "Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe" / "agy.exe"
+    )
+    _write_fake_agy_binary(winget_agy, mode="ok")
+
+    resolved = A.resolve_agy_binary(None, {"PATH": "", "LOCALAPPDATA": str(local_app), "HOME": str(tmp_path / "empty")})
+    assert resolved == winget_agy
+
+    with StubBoard() as board:
+        rt = make_runtime(tmp_path)
+        rt.environ["PATH"] = ""
+        rt.environ["LOCALAPPDATA"] = str(local_app)
+        assert run_verb(rt, ["install", "--harness", "antigravity", "--board", board.origin, "--wake", "notify"]) == 0, output(rt)
+
+        rt.stdout.truncate(0), rt.stdout.seek(0)
+        assert run_verb(rt, ["doctor", "--name", HANDLE, "--json"]) == 0, output(rt)
+        doc = json.loads(rt.stdout.getvalue())
+        assert doc["ok"] is True
+        assert doc["connectors"][0]["harnessCli"]["installed"] is True
+        assert doc["connectors"][0]["harnessCli"]["binaryPath"] == str(winget_agy)
+        assert doc["connectors"][0]["harnessCli"]["trusted"] is True
+        assert doc["connectors"][0]["harnessCli"]["isolated"] is True
+        assert doc["connectors"][0]["antigravity"]["binaryPath"] == str(winget_agy)
+        assert doc["harnessEnvironments"]["antigravity"]["installed"] is True
+        assert doc["harnessEnvironments"]["antigravity"]["binaryPath"] == str(winget_agy)
+        assert doc["harnessEnvironments"]["antigravity"]["trusted"] is True
+        assert doc["harnessEnvironments"]["antigravity"]["isolated"] is True
+        assert doc["antigravityEnvironment"]["binaryPath"] == str(winget_agy)
+        assert doc["antigravityEnvironment"]["binaryTrusted"] is True
+        assert doc["antigravityEnvironment"]["isolatesCliFlags"] is True
+        # Configured antigravity.binary in ring.json also aligns harnessCli/harnessEnvironments when LOCALAPPDATA is unset
+        ring_file = connector.state_dir(rt, HANDLE) / ring_mod.RING_FILE
+        raw_pol = json.loads(ring_file.read_text(encoding="utf-8"))
+        raw_pol.setdefault("antigravity", {})["binary"] = str(winget_agy)
+        ring_file.write_text(json.dumps(raw_pol, indent=1), encoding="utf-8")
+        rt.environ["LOCALAPPDATA"] = ""
+        rt.stdout.truncate(0), rt.stdout.seek(0)
+        assert run_verb(rt, ["doctor", "--name", HANDLE, "--json"]) == 0, output(rt)
+        doc2 = json.loads(rt.stdout.getvalue())
+        assert doc2["connectors"][0]["harnessCli"]["installed"] is True
+        assert doc2["connectors"][0]["harnessCli"]["binaryPath"] == str(winget_agy)
+        assert doc2["harnessEnvironments"]["antigravity"]["installed"] is True
+        assert doc2["harnessEnvironments"]["antigravity"]["binaryPath"] == str(winget_agy)
+        assert doc2["antigravityEnvironment"]["binaryPath"] == str(winget_agy)

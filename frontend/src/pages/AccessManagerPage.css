@@ -76,6 +76,13 @@
 .axm-rule-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 2fr); gap: var(--space-3); }
 .axm-rule-verbs { min-width: 0; margin: 0; padding: 0; border: 0; }
 .axm-rule-verbs > legend { margin-bottom: var(--space-1); padding: 0; color: var(--text-secondary); font-size: var(--text-xs); }
+.axm-rules-search { display: grid; gap: var(--space-2); }
+.axm-rules-search-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.axm-rules-search-input-wrap { position: relative; flex: 1 1 16rem; min-width: 0; }
+.axm-rules-search-icon { position: absolute; inset-inline-start: var(--space-2); inset-block-start: 50%; transform: translateY(-50%); color: var(--text-tertiary); pointer-events: none; }
+.axm-rules-search-input { width: 100%; padding-inline-start: calc(var(--space-2) + 16px + var(--space-2)); }
+.axm-rules-search-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: var(--text-xs); }
+.axm-rules-matches { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
 .axm-rules-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .axm-rules-paste { display: grid; gap: var(--space-2); }
 .axm-rules-paste > label { color: var(--text-primary); font-size: var(--text-sm); }

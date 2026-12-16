@@ -1114,6 +1114,8 @@ export class AccessVehicleService {
     );
     for (const row of roles.rows) await this.detachRole(client, String(row.task_id),
       row.role as TaskGrantRole, actor, reason, principalId);
+    const { autoTaskRoleWarrantService } = require('./AutoTaskRoleWarrantService') as typeof import('./AutoTaskRoleWarrantService');
+    await autoTaskRoleWarrantService.revokeHolderAutoWarrants(client as PoolClient, principalId, reason, actor);
   }
 
   /** An Agent's role links expire with its live credential. Lease extension
@@ -1510,8 +1512,13 @@ export class AccessVehicleService {
     const role = holder.role as TaskGrantRole;
     const landedOn = String(holder.landed_on_principal_id);
     const assigneePrincipalId = String(holder.assignee_principal_id);
+    let conferralSkipReason: string | null = null;
+    let originalAssigner: AuthorizationActor | null = null;
     // The task row was written by the assigning act. A later linker may
     // confer only what BOTH that assigner and the linker currently hold.
+    // When a historical assigner or a holder/warrant is no longer live or
+    // within authority/ceiling, fail closed on new conferral (audit and skip)
+    // rather than aborting legitimate link edits on the Task.
     const taskGrantors = await client.query(
       `SELECT DISTINCT l.created_by_principal_id AS id
          FROM access_vehicle_links l JOIN grants g ON g.id = l.target_id
@@ -1522,21 +1529,35 @@ export class AccessVehicleService {
     );
     const grantorId = taskGrantors.rows.length === 1 && taskGrantors.rows[0].id
       ? String(taskGrantors.rows[0].id) : null;
-    if (!grantorId) throw err(409, 'ROLE_ASSIGNER_UNKNOWN',
-      `the ${role} task row has no provable assigning principal`);
-    const grantorChain = await delegationService.resolveChain(grantorId, client);
-    if (!grantorChain.alive) throw err(403, 'ROLE_EXCEEDS_ASSIGNER',
-      `the ${role} task row's assigner is no longer live`);
-    const originalAssigner: AuthorizationActor = {
-      principalId: grantorId, handle: '', role: grantorChain.links[0].role,
-      scopes: null, authenticated: true,
-      delegation: grantorChain.links.length > 1 ? { links: grantorChain.links } : null,
-    };
-    const selfVerb = role === 'implementer' ? 'write' : 'read';
-    if (!(await authorizationRepository.authorizedIds(
-      originalAssigner, 'task', [taskId], selfVerb, client,
-    )).has(taskId)) throw err(403, 'ROLE_EXCEEDS_ASSIGNER',
-      `the ${role} bound task row exceeds the original assigner's current ${selfVerb} authority`);
+    if (!grantorId) {
+      conferralSkipReason = `AZ-A10: the ${role} task row has no provable assigning principal`;
+    } else {
+      const grantorChain = await delegationService.resolveChain(grantorId, client).catch(() => null);
+      if (!grantorChain || !grantorChain.alive) {
+        conferralSkipReason = `AZ-A10: the ${role} task row's assigner is no longer live`;
+      } else {
+        const candidateAssigner: AuthorizationActor = {
+          principalId: grantorId, handle: '', role: grantorChain.links[0].role,
+          scopes: null, authenticated: true,
+          delegation: grantorChain.links.length > 1 ? { links: grantorChain.links } : null,
+        };
+        const selfVerb = role === 'implementer' ? 'write' : 'read';
+        if (!(await authorizationRepository.authorizedIds(
+          candidateAssigner, 'task', [taskId], selfVerb, client,
+        )).has(taskId)) {
+          conferralSkipReason = `AZ-A10: the ${role} bound task row exceeds the original assigner's current ${selfVerb} authority`;
+        } else {
+          originalAssigner = candidateAssigner;
+        }
+      }
+    }
+    const holderRow = (await client.query(
+      `SELECT status FROM principals WHERE id = $1`,
+      [assigneePrincipalId],
+    )).rows[0];
+    if (!holderRow || String(holderRow.status) !== 'active') {
+      conferralSkipReason = conferralSkipReason ?? `AZ-A10: the ${role} holder is not active`;
+    }
     // A warrant is pinned at mint. Read that version on this transaction;
     // a later profile publication or an authorized linker cannot widen it.
     const warrant = (await client.query(
@@ -1546,12 +1567,17 @@ export class AccessVehicleService {
         WHERE p.id = $1 AND p.minted_under_warrant_id IS NOT NULL`,
       [assigneePrincipalId],
     )).rows[0];
-    if (warrant && (warrant.status !== 'active'
-      || (warrant.expires_at && new Date(warrant.expires_at).getTime() <= Date.now())
-      || !warrant.ceiling_profile_version_id)) {
-      throw err(403, 'CEILING_EXCEEDED', `the ${role} holder's pinned warrant is unavailable`);
+    const warrantUnavailable = Boolean(
+      warrant && (
+        warrant.status !== 'active'
+        || (warrant.expires_at && new Date(warrant.expires_at).getTime() <= Date.now())
+        || !warrant.ceiling_profile_version_id
+      ),
+    );
+    if (warrantUnavailable) {
+      conferralSkipReason = conferralSkipReason ?? `AZ-A10: the ${role} holder's pinned warrant is unavailable`;
     }
-    const ceilingSources = warrant ? sourcesFromRules((await client.query(
+    const ceilingSources = warrant && !warrantUnavailable ? sourcesFromRules((await client.query(
       `SELECT resource_type, selector_form, selector_ids, verbs
          FROM access_profile_rules WHERE version_id = $1`,
       [warrant.ceiling_profile_version_id],
@@ -1566,17 +1592,19 @@ export class AccessVehicleService {
         ? JSON.parse(warrant.own_expression) : warrant.own_expression;
       const requested = Array.isArray(own?.objects) ? own.objects as ProfileRule[] : [];
       const requestCheck = await rulesCoveredWithCoordinates(client, ceilingSources, requested);
-      if (!requestCheck.covered) throw err(403, 'CEILING_EXCEEDED',
-        `the Agent's requested rules exceed its pinned warrant ceiling: ${JSON.stringify(requestCheck.failing)}`);
+      if (!requestCheck.covered) {
+        conferralSkipReason = conferralSkipReason ?? `AZ-A10: the Agent's requested rules exceed its pinned warrant ceiling`;
+      }
     }
-    const withinCeiling = async (resourceType: GrantResourceType, resourceId: string, verb: GrantVerb) =>
-      !ceilingSources || (await rulesCoveredWithCoordinates(client, ceilingSources, [{
+    const withinCeiling = async (resourceType: GrantResourceType, resourceId: string, verb: GrantVerb) => {
+      if (warrantUnavailable) return false;
+      return !ceilingSources || (await rulesCoveredWithCoordinates(client, ceilingSources, [{
         resourceType, selectorForm: 'exact', selectorIds: [resourceId], verbs: [verb],
       }])).covered;
+    };
     for (const verb of (role === 'implementer' ? ['read', 'write'] : ['read']) as GrantVerb[]) {
-      if (!(await withinCeiling('task', taskId, verb))) {
-        throw err(403, 'CEILING_EXCEEDED',
-          `the ${role} bound task row exceeds the pinned warrant ceiling: task/${taskId}/${verb}`);
+      if (!warrantUnavailable && !(await withinCeiling('task', taskId, verb))) {
+        conferralSkipReason = conferralSkipReason ?? `AZ-A10: the ${role} bound task row exceeds the pinned warrant ceiling: task/${taskId}/${verb}`;
       }
     }
     const current = await client.query(
@@ -1591,10 +1619,12 @@ export class AccessVehicleService {
     for (const row of current.rows) {
       const key = `${row.resource_type}:${row.resource_id}`;
       currentKeys.add(key);
-      const covered = await withinCeiling(row.resource_type as GrantResourceType,
-        String(row.resource_id), row.verb as GrantVerb);
-      const assignerCovered = row.resource_type === 'task' || await this.assignerCovers(
-        client, originalAssigner, row.resource_type as GrantResourceType, String(row.resource_id));
+      const covered = warrantUnavailable
+        ? true
+        : await withinCeiling(row.resource_type as GrantResourceType, String(row.resource_id), row.verb as GrantVerb);
+      const assignerCovered = row.resource_type === 'task'
+        || !originalAssigner
+        || await this.assignerCovers(client, originalAssigner, row.resource_type as GrantResourceType, String(row.resource_id));
       if (stillReferenced.has(key) && covered && assignerCovered) continue;
       const removalReason = !covered ? 'AZ-A10 recompute: row exceeds pinned warrant ceiling'
         : !assignerCovered ? 'AZ-A10 recompute: row exceeds original assigner authority'
@@ -1627,6 +1657,13 @@ export class AccessVehicleService {
     const expiresAt: string | null = holder.expires_at ? new Date(holder.expires_at).toISOString() : null;
     for (const reference of desired) {
       if (currentKeys.has(`${reference.resourceType}:${reference.resourceId}`)) continue;
+      if (conferralSkipReason || !originalAssigner || !grantorId) {
+        await auditService.record({ action: 'grant.reference_skipped', actor,
+          resourceType: reference.resourceType, resourceId: reference.resourceId,
+          metadata: { taskId, role, assigneePrincipalId, reason: conferralSkipReason ?? 'AZ-A10: assigner authority unavailable' },
+        }, client as PoolClient);
+        continue;
+      }
       if (!(await this.assignerCovers(client, originalAssigner, reference.resourceType, reference.resourceId))) {
         await auditService.record({ action: 'grant.reference_skipped', actor,
           resourceType: reference.resourceType, resourceId: reference.resourceId,
@@ -1637,7 +1674,7 @@ export class AccessVehicleService {
       if (!(await withinCeiling(reference.resourceType, reference.resourceId, VEHICLE_VERB))) {
         await auditService.record({ action: 'grant.reference_skipped', actor,
           resourceType: reference.resourceType, resourceId: reference.resourceId,
-          metadata: { taskId, role, assigneePrincipalId, warrantId: String(warrant.id),
+          metadata: { taskId, role, assigneePrincipalId, warrantId: warrant?.id ? String(warrant.id) : null,
             reason: 'AZ-A10: reference exceeds pinned warrant ceiling' },
         }, client as PoolClient);
         continue;

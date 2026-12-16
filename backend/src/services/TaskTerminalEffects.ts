@@ -20,19 +20,27 @@ import type { PoolClient } from 'pg';
 import type { AuditActor } from './AuditService';
 import { accessVehicleService } from './AccessVehicleService';
 import { reapAccessRequestsAtTerminal, type AccessRequestTerminalSubject } from '../utils/accessRequestTerminal';
+import { autoTaskRoleWarrantService } from './AutoTaskRoleWarrantService';
 
 export async function runTaskTerminalEffects(client: PoolClient, input: {
   taskId: string;
   to: 'completed' | 'archived';
   via: AccessRequestTerminalSubject['via'];
   actor: AuditActor;
-  /** False when the caller's vehicle swap already detached at this transition. */
+  /** False when the caller's own vehicle swap already detached at this transition. */
   detachVehicle: boolean;
 }): Promise<void> {
   if (input.detachVehicle) {
     await accessVehicleService.detach(client, input.taskId, input.actor,
       'AZ-S7: the task reached a terminal status');
   }
+  await autoTaskRoleWarrantService.revokeTaskAutoWarrants(
+    client,
+    input.taskId,
+    `task transitioned to ${input.to}`,
+    input.actor,
+    { skipVehicleDetach: true },
+  );
   await reapAccessRequestsAtTerminal(client, {
     type: 'task', id: input.taskId, to: input.to, via: input.via,
   }, input.actor);

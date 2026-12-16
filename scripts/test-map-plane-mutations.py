@@ -15,6 +15,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from drill_copy import disposable_checkout
+
 # Every control below matches vitest's plain summary ('Tests  1 failed'). The
 # workflows set CI, and with CI set vitest colours its output, so the summary
 # carries escape codes, the match never succeeds and a control that went red
@@ -160,25 +162,28 @@ def main():
     s.mkdir(parents=True, exist_ok=True)
     fingerprints = {str(p.relative_to(root)): hashlib.sha256(b).hexdigest() for p, b in originals.items()}
     cases = []
-    try:
+    with disposable_checkout(root, include_frontend=True) as work:
+        w = lambda p: work / p.relative_to(root)
+        w_model = w(model)
+        w_view = w(view)
         with (s / 'baseline.log').open('w') as out:
             subprocess.run(
                 ['node_modules/.bin/vitest', 'run', 'src/components/map/mapPlaneModel.test.ts', 'src/components/map/MapView.render.test.tsx', 'src/components/map/MapView.a7a.test.tsx', '--no-file-parallelism'],
-                cwd=root / 'frontend', stdout=out, stderr=subprocess.STDOUT, check=True,
+                cwd=work / 'frontend', stdout=out, stderr=subprocess.STDOUT, check=True,
             )
         for control, pattern in [('first-measure', '\\(a\\) a tile measured'), ('filter', '\\(b\\) FILTER'), ('reload', '\\(c\\) RELOAD'), ('session', '\\(d\\) NEW SESSION'), ('creation', '\\(e\\) LIVE CREATION'), ('size-map', '\\(f\\) THE CLASS')]:
             text = originals[model].decode()
             for anchor, replacement in SIZE_MAP_CELL:
                 assert text.count(anchor) == 1, (control, anchor)
                 text = text.replace(anchor, replacement)
-            model.write_text(text)
+            w_model.write_text(text)
             log = s / (control + '.log')
             with log.open('w') as out:
-                result = subprocess.run(['node_modules/.bin/vitest', 'run', 'src/components/map/mapPlaneModel.test.ts', '--no-file-parallelism', '-t', pattern], cwd=root / 'frontend', stdout=out, stderr=subprocess.STDOUT)
+                result = subprocess.run(['node_modules/.bin/vitest', 'run', 'src/components/map/mapPlaneModel.test.ts', '--no-file-parallelism', '-t', pattern], cwd=work / 'frontend', stdout=out, stderr=subprocess.STDOUT)
             output = log.read_text()
             assert result.returncode != 0 and 'AssertionError' in output and re.search(r'Tests\s+1 failed', output), control
             cases.append({'control': control, 'red': True})
-            model.write_bytes(originals[model])
+            w_model.write_bytes(originals[model])
         for name, replacement in [('dim-withdrawn', '=> 1;'), ('dim-override', '=> (chain ? (isLit ? 1 : dim / 0.5) : 1);')]:
             text = originals[view].decode()
             assert text.count(DIM_WITHDRAWN_OLD) == 1
@@ -187,32 +192,30 @@ def main():
             else:
                 assert text.count(FADED_CONTAINER_SINK) == 1, (name, FADED_CONTAINER_SINK)
                 text = text.replace(FADED_CONTAINER_SINK, '(planeChain && !planeChain.has(entry.id) ? CHAIN_DIM.node : entry.alpha)')
-            view.write_text(text)
+            w_view.write_text(text)
             with (s / (name + '.log')).open('w') as out:
-                result = subprocess.run(['node_modules/.bin/vitest', 'run', 'src/components/map/MapView.render.test.tsx', '--no-file-parallelism', '-t', 'multiplies every container'], cwd=root / 'frontend', stdout=out, stderr=subprocess.STDOUT)
+                result = subprocess.run(['node_modules/.bin/vitest', 'run', 'src/components/map/MapView.render.test.tsx', '--no-file-parallelism', '-t', 'multiplies every container'], cwd=work / 'frontend', stdout=out, stderr=subprocess.STDOUT)
             output = (s / (name + '.log')).read_text()
             assert result.returncode != 0 and 'AssertionError' in output and re.search(r'Tests\s+2 failed', output), name
             cases.append({'control': name, 'red': True})
-            view.write_bytes(originals[view])
+            w_view.write_bytes(originals[view])
         for name, path, old, new, test, pattern in EXTRA_CONTROLS:
             text = originals[path].decode()
             assert text.count(old) == 1, (name, text.count(old))
-            path.write_text(text.replace(old, new))
+            w_path = w(path)
+            w_path.write_text(text.replace(old, new))
             with (s / (name + '.log')).open('w') as out:
-                result = subprocess.run(['node_modules/.bin/vitest', 'run', 'src/components/map/' + test, '--no-file-parallelism', '-t', pattern], cwd=root / 'frontend', stdout=out, stderr=subprocess.STDOUT)
+                result = subprocess.run(['node_modules/.bin/vitest', 'run', 'src/components/map/' + test, '--no-file-parallelism', '-t', pattern], cwd=work / 'frontend', stdout=out, stderr=subprocess.STDOUT)
             output = (s / (name + '.log')).read_text()
             assert result.returncode != 0 and 'AssertionError' in output and re.search(r'Tests\s+1 failed', output), name
             cases.append({'control': name, 'red': True})
-            path.write_bytes(originals[path])
-    finally:
-        for p, b in originals.items():
-            p.write_bytes(b)
-    assert all(p.read_bytes() == b for p, b in originals.items()), 'Source restoration mismatch'
-    with (s / 'restored.log').open('w') as out:
-        subprocess.run(
-            ['node_modules/.bin/vitest', 'run', 'src/components/map/mapPlaneModel.test.ts', 'src/components/map/MapView.render.test.tsx', 'src/components/map/MapView.a7a.test.tsx', '--no-file-parallelism'],
-            cwd=root / 'frontend', stdout=out, stderr=subprocess.STDOUT, check=True,
-        )
+            w_path.write_bytes(originals[path])
+        with (s / 'restored.log').open('w') as out:
+            subprocess.run(
+                ['node_modules/.bin/vitest', 'run', 'src/components/map/mapPlaneModel.test.ts', 'src/components/map/MapView.render.test.tsx', 'src/components/map/MapView.a7a.test.tsx', '--no-file-parallelism'],
+                cwd=work / 'frontend', stdout=out, stderr=subprocess.STDOUT, check=True,
+            )
+    assert all(p.read_bytes() == b for p, b in originals.items()), 'Source changed during disposable copy drill'
     assert len(cases) == 6 + 2 + len(EXTRA_CONTROLS), ('a control did not run', len(cases))
     (s / 'result.json').write_text(json.dumps({'controls': cases, 'retired': [{'control': n, 'reason': r} for n, r in RETIRED]}, indent=2))
     (s / 'source-fingerprints.json').write_text(json.dumps({'before': fingerprints, 'restored': {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in originals}}, indent=2))

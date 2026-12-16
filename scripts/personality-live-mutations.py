@@ -26,7 +26,12 @@ CASES=[
 ]
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def main():
- parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output-dir',required=True);args=parser.parse_args()
+ parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output-dir');parser.add_argument('--describe',action='store_true');args=parser.parse_args()
+ for label,rel,old,_new,_selector in CASES:
+  assert (ROOT/rel).read_text().count(old)==1,(label,'anchor')
+ if args.describe:
+  print(json.dumps([{'name':label,'file':rel,'selector':selector} for label,rel,_,_,selector in CASES],indent=2));return
+ if not args.output_dir:parser.error('--output-dir is required unless --describe is set')
  raw=os.environ.get('RELAYHALL_TEST_DB_URL','');url=urllib.parse.urlparse(raw);db=url.path.lstrip('/')
  if not (url.hostname in ['127.0.0.1','localhost'] or (url.hostname=='postgres' and os.environ.get('CI')=='true')) or not (re.fullmatch(r'personality_contract_[a-z0-9_]+',db) or (db=='relayhall_ci' and os.environ.get('CI')=='true' and url.hostname=='postgres')):raise RuntimeError('Explicit contract baseline required')
  out=Path(args.output_dir).resolve();out.mkdir(mode=0o700,parents=True,exist_ok=False)

@@ -634,6 +634,37 @@ test('archiving a Project hides Tasks, Reports, Knowledge, and execution while p
 
     // Silence unused-var lint on connPrincipalId
     expect(connPrincipalId).toBeTruthy();
+
+    // 6c3afaf2 live PG16 contract: active project with archived-completed + archived-abandoned tasks
+    // keeps archived tiles hidden on default /tasks/graph while returning authorized archivedFinished counts.
+    const archNeedle = `archfin-${tag()}`;
+    const liveProjRes = await call(ownerHeaders, 'POST', '/projects', { name: `Map Arch Coher ${tag()}` });
+    expect(liveProjRes.status).toBe(201);
+    const liveProjId = String(liveProjRes.json.project.id);
+    const liveProjName = String(liveProjRes.json.project.name);
+
+    const tDoneArch = await createTask({ title: `${archNeedle} Arch Done`, status: 'todo', project: liveProjId });
+    await pool.query("UPDATE tasks SET status = 'archived', archive_disposition = 'completed', completed_at = NOW() WHERE id = $1", [tDoneArch.id]);
+    const tAbandArch = await createTask({ title: `${archNeedle} Arch Aband`, status: 'todo', project: liveProjId });
+    await pool.query("UPDATE tasks SET status = 'archived', archive_disposition = 'abandoned' WHERE id = $1", [tAbandArch.id]);
+    const tActive = await createTask({ title: `${archNeedle} Active`, status: 'in-progress', project: liveProjId });
+
+    const defaultMap = await call(ownerHeaders, 'GET', `/tasks/graph?q=${encodeURIComponent(archNeedle)}`);
+    expect(defaultMap.status).toBe(200);
+    expect(defaultMap.json.nodes.map((n: any) => n.id)).toEqual([tActive.id]);
+    expect(defaultMap.json.archivedFinished).toEqual([{ project: liveProjName, phaseId: null, count: 1 }]);
+
+    const withArchMap = await call(
+      ownerHeaders,
+      'GET',
+      `/tasks/graph?includeArchived=true&statuses=ideas,todo,in-progress,review,stuck,completed,archived&q=${encodeURIComponent(archNeedle)}`,
+    );
+    expect(withArchMap.status).toBe(200);
+    expect(withArchMap.json.archivedFinished).toBeUndefined();
+    const archDoneNode = withArchMap.json.nodes.find((n: any) => n.id === tDoneArch.id);
+    const archAbandNode = withArchMap.json.nodes.find((n: any) => n.id === tAbandArch.id);
+    expect(archDoneNode?.archiveDisposition).toBe('completed');
+    expect(archAbandNode?.archiveDisposition).toBe('abandoned');
   } finally {
     ws.terminate();
   }

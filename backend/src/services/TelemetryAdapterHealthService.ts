@@ -436,11 +436,12 @@ export class TelemetryAdapterHealthService {
     );
     const quotas = await this.readPool.query(
       `SELECT q.connector_id::text AS connector_id, q.provider,
+              q.snapshot->>'sourceProduct' AS source_product,
               q.snapshot->>'status' AS status, q.snapshot->>'errorCode' AS error_code,
               q.snapshot->>'checkedAt' AS checked_at, q.received_at
          FROM usage_quota_snapshots q
         WHERE q.connector_id = ANY($1::uuid[])
-          AND q.snapshot->>'errorCode' IS NOT NULL
+          AND (q.snapshot->>'errorCode' IS NOT NULL OR q.snapshot->>'status' = 'reported')
         ORDER BY q.connector_id, q.provider`,
       [ids],
     );
@@ -457,9 +458,42 @@ export class TelemetryAdapterHealthService {
       const ms = at === null ? Number.NaN : new Date(at).getTime();
       return Number.isFinite(ms) && now.getTime() - ms < TELEMETRY_COLLECTOR_STALE_MS;
     };
+    const timestampMs = (at: string | null): number => {
+      if (!at) return Number.NaN;
+      const ms = Date.parse(at);
+      return Number.isFinite(ms) ? ms : Number.NaN;
+    };
+    const productMatchesQuota = (product: string, q: { sourceProduct: string | null; provider: string }): boolean => {
+      if (q.sourceProduct && q.sourceProduct === product) return true;
+      if (q.provider === product) return true;
+      if (q.provider === 'anthropic' && product === 'claude-code') return true;
+      if (q.provider === 'openai' && product === 'codex') return true;
+      return false;
+    };
     return connectors.rows.map((row): TelemetryConnectorHealth => {
       const connectorId = String(row.connector_id);
-      const adapters = health.rows.filter((h) => String(h.source_instance) === connectorId).map((h) => {
+      const connectorQuotaRows = quotas.rows.filter((q) => String(q.connector_id) === connectorId);
+      const freshHealthyQuotas: Array<{ sourceProduct: string | null; provider: string; atMs: number }> = [];
+      let hasFreshQuotaError = false;
+      for (const q of connectorQuotaRows) {
+        const stated = textOf(q.checked_at);
+        const datedAt = stated !== null && Number.isFinite(Date.parse(stated)) ? stated : isoOrNull(q.received_at);
+        if (!fresh(datedAt)) continue;
+        if (textOf(q.error_code) !== null) {
+          hasFreshQuotaError = true;
+        } else if (textOf(q.status) === 'reported') {
+          const atMs = timestampMs(datedAt);
+          if (Number.isFinite(atMs)) {
+            freshHealthyQuotas.push({
+              sourceProduct: textOf(q.source_product),
+              provider: String(q.provider ?? ''),
+              atMs,
+            });
+          }
+        }
+      }
+
+      const rawAdapters = health.rows.filter((h) => String(h.source_instance) === connectorId).map((h) => {
         const details = (h.safe_details && typeof h.safe_details === 'object' ? h.safe_details : {}) as Record<string, unknown>;
         const lastErrorAt = textOf(details.lastErrorAt);
         const productsIn = (details.products && typeof details.products === 'object' ? details.products : {}) as Record<string, Record<string, unknown>>;
@@ -513,6 +547,52 @@ export class TelemetryAdapterHealthService {
           counts,
         };
       });
+
+      const latestHealthyTelemetryMs = rawAdapters.reduce((best, adapter) => {
+        if (adapter.source === TELEMETRY_ADAPTER_SOURCES.collector || adapter.status !== 'healthy') return best;
+        const successMs = timestampMs(adapter.lastSuccessAt ?? adapter.checkedAt);
+        return Number.isFinite(successMs) && successMs > best ? successMs : best;
+      }, Number.NEGATIVE_INFINITY);
+
+      const adapters = rawAdapters.map((adapter) => {
+        if (adapter.source !== TELEMETRY_ADAPTER_SOURCES.collector || adapter.status !== 'degraded') return adapter;
+        const collectorErrorMs = timestampMs(adapter.lastErrorAt ?? adapter.checkedAt);
+        // Resolve product entries superseded by a newer fresh healthy local-quota snapshot.
+        const updatedProducts: Record<string, CollectorProductHealth> = { ...adapter.products };
+        for (const [product, entry] of Object.entries(updatedProducts)) {
+          if (entry.status !== 'degraded') continue;
+          const productErrMs = timestampMs(entry.lastErrorAt ?? (entry.checkedAt || null)) || collectorErrorMs;
+          const supersededByQuota = freshHealthyQuotas.some(
+            (q) => productMatchesQuota(product, q) && (!Number.isFinite(productErrMs) || q.atMs >= productErrMs),
+          );
+          if (supersededByQuota) {
+            updatedProducts[product] = { ...entry, status: 'healthy', reasonCode: null };
+          }
+        }
+        const productEntries = Object.values(updatedProducts);
+        const remainingDegradedProduct = productEntries.find((entry) => entry.status === 'degraded');
+        const hasNewerHealthyQuota = !hasFreshQuotaError && freshHealthyQuotas.some(
+          (q) => !Number.isFinite(collectorErrorMs) || q.atMs >= collectorErrorMs,
+        );
+        if (productEntries.length > 0 && !remainingDegradedProduct) {
+          return { ...adapter, status: 'healthy', reasonCode: null, products: updatedProducts };
+        }
+        if (productEntries.length === 0 && hasNewerHealthyQuota) {
+          return { ...adapter, status: 'healthy', reasonCode: null, products: updatedProducts };
+        }
+        // If legacy collector.json emitted a generic COLLECTOR_ERROR and was later turned off
+        // while active OTLP/native telemetry keeps succeeding cleanly across a full collector cycle (>= 5 min),
+        // retire the stale fault without masking same-batch/fresh collector failures.
+        if (
+          adapter.reasonCode === 'COLLECTOR_ERROR'
+          && !hasFreshQuotaError
+          && Number.isFinite(collectorErrorMs)
+          && latestHealthyTelemetryMs - collectorErrorMs >= 5 * 60 * 1000
+        ) {
+          return { ...adapter, status: 'stale', reasonCode: null, products: updatedProducts };
+        }
+        return { ...adapter, products: updatedProducts };
+      });
       const collector = adapters.find((a) => a.source === TELEMETRY_ADAPTER_SOURCES.collector);
       const quotaCollection: TelemetryConnectorHealth['quotaCollection'] = !collector ? 'none'
         : collector.status === COLLECTOR_NOT_COLLECTED ? 'not-collected'
@@ -520,11 +600,11 @@ export class TelemetryAdapterHealthService {
       // Card 802d42a3: a snapshot error keeps naming the Connector only while it is
       // fresh and quota is still collected; a declared-off or silent collector's
       // last error is history, not a live degradation.
-      const quotaRows = quotaCollection === 'not-collected' ? [] : quotas.rows
+      const quotaRows = quotaCollection === 'not-collected' ? [] : connectorQuotaRows
         // `checkedAt` is optional in a snapshot: without a readable one, the server's
         // own received time dates the error, so it still shows while it is fresh.
         .filter((q) => {
-          if (String(q.connector_id) !== connectorId) return false;
+          if (textOf(q.error_code) === null) return false;
           const stated = textOf(q.checked_at);
           return fresh(stated !== null && Number.isFinite(Date.parse(stated)) ? stated : isoOrNull(q.received_at));
         })

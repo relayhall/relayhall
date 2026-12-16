@@ -11,7 +11,7 @@ import {
   chosenAuthoritySentence, connectableScopes, connectorDescriptorFor, defaultAuthoritySentence,
   defaultScopesFor, detectDefaultComputerOs, harnessAuthoritySentence, harnessDelegationWarning,
   harnessScopesMissing, holdsRoot, installLineFor, installNoteFor, isHarnessTemplate,
-  lostCredentialRecovery, recommendedScopesFor, scopeCeilingFor, servablePlatformForOs,
+  lostCredentialRecovery, recommendedScopesFor, resolveActiveBoardOrigin, scopeCeilingFor, servablePlatformForOs,
   connectionRefusalMessage, slugForName, slugIsLegal, slugRefusal,
 } from '../../types/connections';
 import {
@@ -139,6 +139,7 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
   const [pairingConnected, setPairingConnected] = useState(false);
   const [manualSecretShown, setManualSecretShown] = useState(false);
   const [closeGuard, setCloseGuard] = useState<'token' | 'unpaired' | null>(null);
+  const [discardingDraft, setDiscardingDraft] = useState(false);
   /** "Confirm each new device", as the board answered; null while unread or unreadable. */
   const [confirmNewDevice, setConfirmNewDevice] = useState<boolean | null>(null);
   const [policyLoading, setPolicyLoading] = useState(true);
@@ -296,6 +297,32 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [step, onClose, closeGuard, handleCloseRequest]);
+
+  const activeBoardOrigin = resolveActiveBoardOrigin();
+
+  const discardUnpairedDraftAndClose = async () => {
+    const pid = pairingState?.connectorPrincipalId;
+    if (!pid) {
+      setCloseGuard(null);
+      onClose?.();
+      return;
+    }
+    setDiscardingDraft(true);
+    try {
+      await authenticatedFetch(`${API_BASE}/connectors/${pid}/pairing`, { method: 'DELETE' }).catch(() => null);
+      await authenticatedFetch(`${API_BASE}/principals/me/connectors/${pid}/retire`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }).catch(() => null);
+      setPairingState(null);
+      setCloseGuard(null);
+      onCreated?.();
+      onClose?.();
+    } finally {
+      setDiscardingDraft(false);
+    }
+  };
 
   const create = async () => {
     if (!template || !nameIsUsable) return;
@@ -677,7 +704,7 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
           <PairingSetupPane
             mode="wizard"
             data={pairingState}
-            origin={typeof window !== 'undefined' ? window.location.origin : ''}
+            origin={activeBoardOrigin}
             onPairedChange={setPairingConnected}
             onSecretShown={setManualSecretShown}
           />
@@ -698,11 +725,11 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
           </p>
           <div className="conn-bootstrap">
             <SetupStep number={1} title="Make a one-time token" where={WHERE.makeToken(name.trim())} startHere />
-            {setupPlaceFor(template, computerOs) === 'harness-windows' && installLineFor(template, `${window.location.origin}/api`) ? (
+            {setupPlaceFor(template, computerOs) === 'harness-windows' && activeBoardOrigin && installLineFor(template, `${activeBoardOrigin}/api`) ? (
               <>
                 <SetupStep number={2} title="Run the install line in a terminal" where={WHERE.installLine}>
                   <pre className="conn-install-body" data-testid="install-line">
-                    <code>{installLineFor(template, `${window.location.origin}/api`)}</code>
+                    <code>{installLineFor(template, `${activeBoardOrigin}/api`)}</code>
                   </pre>
                 </SetupStep>
                 <SetupStep number={3} title="Give the installer its token" where={WHERE.installerToken}>
@@ -763,11 +790,26 @@ export const ConnectAgentWizard: React.FC<ConnectAgentWizardProps> = ({ onCreate
       {closeGuard === 'unpaired' && (
         <ConfirmationModal
           title="Your computer has not connected yet"
-          message={UNPAIRED_CLOSE_REMINDER}
+          message={(
+            <>
+              <p>{UNPAIRED_CLOSE_REMINDER}</p>
+              <div className="conn-actions">
+                <Button
+                  variant="secondary"
+                  size="compact"
+                  disabled={discardingDraft}
+                  onClick={() => { void discardUnpairedDraftAndClose(); }}
+                >
+                  {discardingDraft ? 'Discarding draft…' : 'Discard draft & close'}
+                </Button>
+              </div>
+            </>
+          )}
           cancelLabel="Stay here"
           confirmLabel="Close anyway"
-          onCancel={() => setCloseGuard(null)}
+          onCancel={() => { if (!discardingDraft) setCloseGuard(null); }}
           onConfirm={() => {
+            if (discardingDraft) return;
             setCloseGuard(null);
             onClose?.();
           }}

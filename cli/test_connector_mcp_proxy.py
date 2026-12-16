@@ -308,3 +308,84 @@ def test_the_cli_verb_refuses_an_uninstalled_name(tmp_path):
     rt = make_runtime(tmp_path)
     assert run_verb(rt, ["mcp", "--name", "nobody"]) == 1
     assert "not installed" in rt.stderr.getvalue()
+
+
+def test_ready_file_waits_for_successful_tools_list_and_stays_absent_on_error(tmp_path):
+    ready = tmp_path / "mcp-ready.json"
+    with StubBoard(mcp_status=500) as failing_board:
+        proxy = McpProxy(TOKEN, mcp_url_for(failing_board.origin), stdout=io.BytesIO(), stderr=io.StringIO(),
+                         ready_file=ready, timeout=10)
+        assert proxy.serve(io.BytesIO(lines(INIT, INITIALIZED, LIST))) == 0
+        assert not ready.exists()
+    with StubBoard() as ok_board:
+        proxy = McpProxy(TOKEN, mcp_url_for(ok_board.origin), stdout=io.BytesIO(), stderr=io.StringIO(),
+                         ready_file=ready, timeout=10)
+        assert proxy.serve(io.BytesIO(lines(INIT, INITIALIZED))) == 0
+        assert not ready.exists()
+        assert proxy.serve(io.BytesIO(lines(LIST))) == 0
+        assert json.loads(ready.read_text()) == {"schemaVersion": 1, "ready": True, "toolCalls": 0}
+        assert proxy.serve(io.BytesIO(lines(CALL))) == 0
+        assert json.loads(ready.read_text()) == {"schemaVersion": 1, "ready": True, "toolCalls": 1}
+
+
+def test_ready_file_rejects_empty_tools_list_and_tracks_only_ok_tool_calls(tmp_path):
+    class EmptyToolsBoard(StubBoard):
+        pass
+
+    ready = tmp_path / "mcp-ready.json"
+    # Even if allowed_tools filters every returned tool out, tools/list must NOT write mcp-ready.json.
+    with StubBoard() as ok_board:
+        filtered_proxy = McpProxy(
+            TOKEN, mcp_url_for(ok_board.origin), stdout=io.BytesIO(), stderr=io.StringIO(),
+            allowed_tools=frozenset({"nonexistent_tool"}), ready_file=ready, timeout=10,
+        )
+        assert filtered_proxy.serve(io.BytesIO(lines(INIT, INITIALIZED, LIST))) == 0
+        assert not ready.exists()
+
+        # Non-empty tools/list sets ready=True, toolCalls=0; failed tools/call (disallowed) keeps toolCalls=0.
+        proxy = McpProxy(
+            TOKEN, mcp_url_for(ok_board.origin), stdout=io.BytesIO(), stderr=io.StringIO(),
+            allowed_tools=frozenset({"relayhall_principal_whoami"}), ready_file=ready, timeout=10,
+        )
+        assert proxy.serve(io.BytesIO(lines(INIT, INITIALIZED, LIST))) == 0
+        assert json.loads(ready.read_text()) == {"schemaVersion": 1, "ready": True, "toolCalls": 0}
+        bad_call = {"jsonrpc": "2.0", "id": "bad", "method": "tools/call", "params": {"name": "relayhall_task_claim", "arguments": {}}}
+        assert proxy.serve(io.BytesIO(lines(bad_call))) == 0
+        assert json.loads(ready.read_text()) == {"schemaVersion": 1, "ready": True, "toolCalls": 0}
+        assert proxy.serve(io.BytesIO(lines(CALL, CALL))) == 0
+        assert json.loads(ready.read_text()) == {"schemaVersion": 1, "ready": True, "toolCalls": 2}
+
+    # Direct empty tools/list reply from board also keeps mcp-ready.json absent.
+    import http.server
+
+    class EmptyHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            msg = json.loads(body)
+            payload = {"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": []}}
+            data = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EmptyHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        empty_ready = tmp_path / "empty-mcp-ready.json"
+        empty_err = io.StringIO()
+        proxy_empty = McpProxy(
+            TOKEN, f"http://127.0.0.1:{srv.server_address[1]}/api/mcp",
+            stdout=io.BytesIO(), stderr=empty_err, ready_file=empty_ready, timeout=10,
+        )
+        assert proxy_empty.serve(io.BytesIO(lines(LIST))) == 0
+        assert not empty_ready.exists()
+        assert "tools/list returned 0 tools" in empty_err.getvalue()
+    finally:
+        srv.shutdown()
+        srv.server_close()

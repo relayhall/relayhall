@@ -42,6 +42,7 @@ import {
   readBoardContentStatistics,
   type BoardOverviewKpis,
   type BoardOverviewStats,
+  type BoardPublicationStatus,
   type BoardSearchCoverage,
   type BoardSearchCoverageCompartment,
 } from './KnowledgeBoardStatistics';
@@ -49,6 +50,7 @@ import {
 export type {
   BoardOverviewKpis,
   BoardOverviewStats,
+  BoardPublicationStatus,
   BoardSearchCoverage,
   BoardSearchCoverageCompartment,
 };
@@ -284,6 +286,8 @@ export interface NativeEstateStats {
     casObjects: number;
     casBytes: number;
   };
+  graphPredicateVersion?: string;
+  connectivityFilterSupported?: boolean;
   growth?: KnowledgeGrowthSeries | null;
 }
 
@@ -298,6 +302,8 @@ export interface OwnReadableStats {
   byTier: Partial<Record<OwnTierKey, number>> | null;
   /** RelayBrain native PG `stats_version: 2`/`3` breakdown by note type (e.g. `note`, `moc`, `document`). */
   byNoteType?: Record<string, number>;
+  graphPredicateVersion?: string;
+  connectivityFilterSupported?: boolean;
   growth?: KnowledgeGrowthSeries | null;
 }
 
@@ -762,6 +768,7 @@ const COMPARTMENT_KIND_SET = new Set(['project', 'personal', 'base', 'shared', '
 const NATIVE_STORE_V3_KEYS = [
   'available', 'asOf', 'notes', 'mocs', 'documents', 'wikilinkEdges', 'orphans',
   'compartments', 'byTier', 'byNoteType', 'storage', 'vectors', 'growth',
+  'graphPredicateVersion', 'connectivityFilterSupported',
 ] as const;
 const NATIVE_STORE_V3_VECTOR_KEYS = [
   'activeGeneration', 'modelId', 'dimensions', 'metric', 'indexed',
@@ -928,6 +935,9 @@ export function adaptNativeStoreV3(raw: unknown): NativeEstateStats | null {
 
   const growth = validateGrowthSeries(raw.growth);
   if (growth === INVALID) return null;
+  const graphPredicateVersion = optNullableStr(raw.graphPredicateVersion, 64);
+  if (graphPredicateVersion === INVALID || (graphPredicateVersion !== null && !SLUG_RE.test(graphPredicateVersion))) return null;
+  if (raw.connectivityFilterSupported !== undefined && typeof raw.connectivityFilterSupported !== 'boolean') return null;
 
   return {
     available: true,
@@ -954,6 +964,8 @@ export function adaptNativeStoreV3(raw: unknown): NativeEstateStats | null {
       coverageRatio,
     },
     ...(storage ? { storage } : {}),
+    ...(graphPredicateVersion !== null ? { graphPredicateVersion } : {}),
+    ...(raw.connectivityFilterSupported !== undefined ? { connectivityFilterSupported: raw.connectivityFilterSupported } : {}),
     ...(growth !== null ? { growth } : {}),
   };
 }
@@ -1206,6 +1218,7 @@ export function validateOwnStatsResponse(
     if (!isPlainObject(r) || !onlyAllowedKeys(r, [
       'notes', 'mocs', 'documents', 'wikilinkEdges', 'orphans',
       'compartments', 'byTier', 'byNoteType', 'growth',
+      'graphPredicateVersion', 'connectivityFilterSupported',
     ])) return null;
     const notes = reqNonNegInt(r.notes);
     const mocs = reqNonNegInt(r.mocs);
@@ -1250,6 +1263,9 @@ export function validateOwnStatsResponse(
 
     const growth = validateGrowthSeries(r.growth);
     if (growth === INVALID) return null;
+    const graphPredicateVersion = optNullableStr(r.graphPredicateVersion, 64);
+    if (graphPredicateVersion === INVALID || (graphPredicateVersion !== null && !SLUG_RE.test(graphPredicateVersion))) return null;
+    if (r.connectivityFilterSupported !== undefined && typeof r.connectivityFilterSupported !== 'boolean') return null;
 
     return {
       audience: 'own',
@@ -1264,6 +1280,8 @@ export function validateOwnStatsResponse(
         ...(compartments !== undefined ? { compartments } : {}),
         byTier,
         ...(byNoteType !== undefined ? { byNoteType } : {}),
+        ...(graphPredicateVersion !== null ? { graphPredicateVersion } : {}),
+        ...(r.connectivityFilterSupported !== undefined ? { connectivityFilterSupported: r.connectivityFilterSupported } : {}),
         ...(growth !== null ? { growth } : {}),
       },
       digestion,

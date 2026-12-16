@@ -140,3 +140,18 @@ test('accepted archive-specific bands never inherit members original phase capti
   expect(captions).toHaveLength(2); expect(captions.every(e => e.label === 'Archived history' && e.goal === null)).toBe(true);
   expect(pending.graph.nodes).toHaveLength(3);
 });
+
+test('Organic pending-frame projection retains original project and phase facts when archived tiles sit in ORGANIC_CORE', () => {
+  const prior = graph();
+  prior.nodes[1].status = 'archived'; // 'b' belongs to Project / phase2 but sits in ORGANIC_CORE
+  const accepted = layout(prior, 'organic');
+  const current = structuredClone(prior);
+  current.nodes[0] = { ...current.nodes[0], title: 'Updated active title' };
+  const pending = projectPendingPlane(accepted, prior, current);
+  const container = pending.layout.elements.find(e => e.kind === 'container' && e.laneId === 'Project');
+  const lane = pending.layout.elements.find(e => e.kind === 'lane' && e.id === 'lane:Project');
+  expect(container && container.kind === 'container' ? container.facts.taskCount : -1).toBe(2);
+  expect(container && container.kind === 'container' ? container.facts.archived : -1).toBe(1);
+  expect(lane && lane.kind === 'lane' ? lane.taskCount : -1).toBe(2);
+  expect(lane && lane.kind === 'lane' ? lane.archived : -1).toBe(1);
+});

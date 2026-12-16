@@ -613,8 +613,8 @@ describe('(B) connector.invoker_disclosure (B2)', () => {
     const id = String(filed.json.approval.id);
     await pool.query(`UPDATE services SET invoker_push_enabled = FALSE WHERE id = $1`, [fresh.serviceId]);
     const decided = await decide(OPERATOR, id);
-    expect(decided.status).not.toBe(200);
-    expect(await statusOf(id)).not.toBe('approved');
+    expect([decided.status, decided.json?.code]).toEqual([409, 'EDIT_STALE']);
+    expect(await statusOf(id)).toBe('lapsed');
     expect(await disclosureOf(fresh.serviceId)).toEqual({ groupIds: [], subjectMode: 'pairwise', handleDisclosed: false, pushEnabled: false });
   });
 
@@ -871,8 +871,10 @@ describe('(D) the A-7 direct doors: GET and PUT /services/:id/invoker-disclosure
     });
     expect(filed.status).toBe(202);
     expect((await call(OWNER, 'PUT', door(fresh.serviceId), { pushEnabled: false })).status).toBe(200);
-    const decided = await decide(OPERATOR, String(filed.json.approval.id));
-    expect(decided.status).not.toBe(200);
+    const approvalId = String(filed.json.approval.id);
+    const decided = await decide(OPERATOR, approvalId);
+    expect([decided.status, decided.json?.code]).toEqual([409, 'EDIT_STALE']);
+    expect(await statusOf(approvalId)).toBe('lapsed');
     expect(await disclosureOf(fresh.serviceId)).toEqual({ ...DEFAULTS, pushEnabled: false });
   });
 });

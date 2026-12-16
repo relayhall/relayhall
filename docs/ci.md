@@ -728,16 +728,16 @@ failed.
 
 ## Running a full-tier job locally
 
-`scripts/ci-local.py` runs ONE job of either workflow on your machine, step by
+`scripts/ci-local.py` runs ONE job of any workflow (`ci-full.yml`, `ci-drills.yml`, or `ci.yml`) on your machine, step by
 step, in the workflow's order, with the workflow's own commands and `env:`
 values. It is how a branch proves the job it touched before its one push, and how
 a red full-tier job is reproduced and repaired. It is not THE GUARD: a promotion
 still needs a full-tier green on the exact SHA.
 
 ```bash
-python3 scripts/ci-local.py list                       # jobs of both workflows
+python3 scripts/ci-local.py list                       # jobs of all three workflows
 python3 scripts/ci-local.py run --job scale_load --out tmp/ci-local/scale_load
-python3 scripts/ci-local.py run --job live_gates --out tmp/ci-local/live --from-step 22
+python3 scripts/ci-local.py run --job live_gates_a --out tmp/ci-local/live --from-step 22
 ```
 
 What `run` does:
@@ -788,15 +788,18 @@ name) and renames the job database to the one name all of them admit. The rename
 keeps the rows earlier steps wrote, so the chain stays the chain CI runs.
 `python3 scripts/ci-local.py map` prints the current list:
 
-| Step (job `live_gates` unless named) | Guard | Local database |
+| Step (job `live_gates_a` / `live_gates_b` / named job) | Guard | Local database |
 | --- | --- | --- |
-| Current authority preview against the live evaluator (P2-D), and its mutation controls | 127.0.0.1 or localhost, a name starting `relayhall_p2d_test` | `relayhall_p2d_test` |
-| The password act (the charter approval audit suite and drill); Standalone Report atomic creation and sponsor authority | `backend/src/__tests__/support/standaloneReportTestTarget.ts`: 127.0.0.1 and exactly `relayhall_report_sponsor_test` | `relayhall_report_sponsor_test` |
-| Skill draft provenance against the creator kind | `skill_provenance_<suffix>` | `skill_provenance_ci_local_test` |
-| Immutable Personality versions and production API contract | `personality_contract_<suffix>` | `personality_contract_ci_local` |
-| Native verification evidence, authority and session correlation, and its session privacy mutation controls; MCP Task history readers | a loopback host and exactly `relayhall_native_review_test` | `relayhall_native_review_test` |
-| `mutation_controls_interface`: Task activity mutation controls | 127.0.0.1 or localhost and exactly `relayhall_task_activity_test` | `relayhall_task_activity_test` |
-| `blueprint_controls`: canonical runtime and gate controls; three clean installations | the step passes `--profile ci`, which admits only the CI service | recorded `env-unmet`; run the script with `--profile local` instead |
+| `live_gates_a`: Current authority preview against the live evaluator (P2-D); `live_gates_drills`: Authority preview mutation controls (P2-D) | 127.0.0.1 or localhost, a name starting `relayhall_p2d_test` | `relayhall_p2d_test` |
+| `live_gates_a`: Telemetry projection authorization and replay, The password act; `live_gates_b`: Standalone Report atomic creation and sponsor authority; `live_gates_drills`: Charter approval audit mutation drill | `backend/src/__tests__/support/standaloneReportTestTarget.ts`: 127.0.0.1 and exactly `relayhall_report_sponsor_test` | `relayhall_report_sponsor_test` |
+| `live_gates_a`: Skill draft provenance against the creator kind, live (`f87776ad`) | `skill_provenance_<suffix>` | `skill_provenance_ci_local_test` |
+| `live_gates_a`: Skill ownership and owner-scoped drafts, live (`d67e6990`) | `skill_ownership_<suffix>` | `skill_ownership_ci_local_test` |
+| `live_gates_b`: Immutable Personality versions and production API contract; `live_gates_drills`: Personality live mutation controls | `personality_contract_<suffix>` | `personality_contract_ci_local` |
+| `live_gates_b`: Native verification evidence, authority and session correlation, MCP Task history readers; `live_gates_drills`: Native verification session privacy mutation controls | a loopback host and exactly `relayhall_native_review_test` | `relayhall_native_review_test` |
+| `authority_edit_controls`: Grants list paging and origin, live (`ff410dc4`) | 127.0.0.1 or localhost and exactly `relayhall_grants_list_test` | `relayhall_grants_list_test` |
+| `mutation_controls_interface`: Task activity mutation controls (`b595b3b0`) | 127.0.0.1 or localhost and exactly `relayhall_task_activity_test` | `relayhall_task_activity_test` |
+| `live_gates_drills`: Task agent writes mutation controls (`62fc7bef`) | 127.0.0.1 or localhost and exactly `relayhall_task_agent_writes_test` | `relayhall_task_agent_writes_test` |
+| `blueprint_controls`: Three clean Blueprint installations and portability; `blueprint_drills`: Blueprint canonical runtime and gate real-red controls (`7e202fca`) | the step passes `--profile ci`, which admits only the CI service | recorded `env-unmet`; run the script with `--profile local` instead |
 
 With `--db env` a guarded step whose name your database does not satisfy is
 recorded `env-unmet` with the name it needs, not run and reported red for the
@@ -833,14 +836,14 @@ would share, and a renamed database is visible to the step under its local name.
 `python3 scripts/ci-local.py self-test` runs the tool against a stub workflow
 with no database.
 
-## What each full-tier step needs locally
+## What each full-tier and drill-tier step needs locally
 
-A local reproduction of a full-tier job must
+A local reproduction of a full-tier or drill-tier job must
 not trip a guard the step never meets in CI. The table below names, for every
-gate step of `ci-full.yml`, what its suites and scripts ask of a local run. It
-was built from the steps' `env:` blocks and from the guard lines of every file
-each step reaches (the same census `scripts/ci-local.py map` and `check`
-perform), not from the step names.
+gate step of `ci-full.yml` (and the drill jobs moved to `ci-drills.yml`), what
+its suites and scripts ask of a local run. It was built from the steps' `env:`
+blocks and from the guard lines of every file each step reaches (the same census
+`scripts/ci-local.py map` and `check` perform), not from the step names.
 
 How to read it:
 
@@ -942,6 +945,12 @@ loosened to pass on a busy host; run it again when the host is quiet.
 | `connector_ring_controls` | Connector ring mutation controls (E462 S5) | none | - | pytest; edits a private copy of `cli/`; the source tree is fingerprinted before and after |
 | `blueprint_drills` | Blueprint canonical runtime and gate real-red controls (7e202fca) | CI service only (`--profile ci`); locally run the script with `--profile local` and its own fixture database | `CI=true` | fixed `/tmp/blueprint-*-proof` paths (one run at a time) |
 | `blueprint_drills` | Blueprint MCP real-red controls in isolated source (7e202fca) | none | - | frontend `npm ci`; a fixed `/tmp/blueprint-mcp-proof` path |
+| `compiled_process_drills` | Group owner hub against the compiled process (a9b1e69c) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above) |
+| `compiled_process_drills` | Access Explorer against the compiled process (1e56dbef) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above) |
+| `compiled_process_drills` | Notifications and Timeline against the compiled process (5854f0d6) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above) |
+| `authority_edit_controls` | Grants list paging and origin, live (ff410dc4) | exactly `relayhall_grants_list_test` on 127.0.0.1 or localhost | `CI=true` | - |
+| `authority_edit_controls` | Grants writer, bulk revoke and single delete, live (E413) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `blueprint_controls` | Blueprint descriptor and setup, live (7e202fca) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `blueprint_controls` | Three clean Blueprint installations and portability (7e202fca) | CI service only (`--profile ci`); locally run the script with `--profile local` and its own fixture database | `CI=true` | a fixed `/tmp/blueprint-examples-proof` path |
 | `assignment_coupling_controls` | S7 assignment-access coupling, live (500fedaa) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `assignment_coupling_drills` | Role-grant-expiry mutation controls (500fedaa, absorbs 699b1f0b) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
@@ -990,9 +999,76 @@ loosened to pass on a busy host; run it again when the host is quiet.
 | `live_gates_a` | Default Verifier per Project and Phase, live (41e24358) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates_a` | Group ownership transfer act, live (311229fd) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates_a` | Connector holds, live (E492 H1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | a FRESH database (or an uncapped Action Center `decision` kind for an administrator, or `requireUncappedDecisions` stops with `NEEDS A FRESH DATABASE`) |
+| `live_gates_a` | My requests chain, live (aa3f2a58) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | OTLP receivers against PostgreSQL (dac2ca71) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Migration 163 exact-predecessor drill (dac2ca71) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | CLI hand-off schema, live (E560 CS-1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | CLI hand-off routes and act session, live (E560 CS-2) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Connector pairing reservation and single-use exchange, live (E1324 LC-L3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Step-up grace window and batch approval, live (W95 0ea090b2) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Step-up batch credential and Warrant approval, live (E1425 S5) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Skill ownership and owner-scoped drafts, live (d67e6990) | `skill_ownership_<suffix>` (`skill_ownership_ci_local_test`) | `CI=true` | - |
+| `live_gates_a` | Finish dry run parity with execution, live (19dd180c) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Verification modes per Task, live (E462 S4b) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Task authorization planner cost at board size, live (9b761f09) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Quota overrides, live (F7-QUOTA S2) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Runner invoker identity, live (runner identity S1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Connector client state, live (E1324 L5) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Group owner hub class, owner fields and feed fan-out, live (a9b1e69c) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Access Explorer read model, live (1e56dbef) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Permission Map v1.4, live (E1084) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Steward grant arm, live (2085756) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Notifications and Timeline, live (5854f0d6) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Build the backend the compiled-build gates read | none | - | builds `backend/dist` for the compiled-build steps below |
+| `live_gates_b` | Action Center queue for agents, live (E467) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | a FRESH database (no pre-existing active items violating queue expectations) |
 | `live_gates_b` | Knowledge write door through the router and MCP, live (b796067e) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates_b` | Knowledge default search scope through the router and MCP, live (40e0e542) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates_b` | Shared-area writer list, live and mutation controls (549cc51f) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Shared-area writer list, live (549cc51f) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_drills` | Shared-area writer list mutation controls (549cc51f) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Knowledge search console door, live (F14 1fd5de08) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Knowledge Sources tab reads, live (F14-3a) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Deployment digestion settings, live (ATT-B5) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_b` | Knowledge Access tab read, live (F14-3b) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Knowledge recorded figures read, live (F14-3c) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Phase reorder over REST, MCP and the CLI, live (c3853d59) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Keyed bulk archive retry and read-back, live (2bc7b303) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Keyed tasks batch update retry and resumption, live (E1546 M2) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Map Reports display: per-Account counts and the stored mode, live (742fae98) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Plugin availability and settings, live (bedf50cc) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Example plugin contract proof, live (bedf50cc) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Knowledge source registration, live (08792425) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Knowledge repositories, live (9c73ea38) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Task agent writes, live (62fc7bef) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Task session linkage, live (dac2ca71) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | `Reviewer supersession link, verify act and Report read, live (3ed090df)` | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Task Report link door, soft unlink and evidence protection, live (f3322b25) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Task Report link migration 191 and release drain preflight, live (f3322b25) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Unified sharing and delegated object roles, live (fce79f19) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_b` | Project-derived knowledge source coverage, live (PAK M K2) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_b` | Messaging gateway core/plugin border and attribution, live (F8) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_b` | Task role profile cross-role guard, live (E1190 S5) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | Bulk change requests: E1083 live PG16 slice 1 | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_targets` | Universal change requests: identity and object targets, live (e97e65ea T2) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_targets` | F2-MAIN S0: standard refusal and audit rows, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | F2-MAIN S1: tranche one targets and guards, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | F2-MAIN S2: Main resolver and readers, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | F2-MAIN S3: Main narrowing, revert and rotation, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | F2-MAIN S4: Main role, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | F2-MAIN S5: OAuth Main transition, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | F2-MAIN S6: Main disclosure, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | RF-4 Main key seeding, live (93b9683b) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | F2-MAIN T2a: Task targets, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | F2-MAIN T2b: registry targets, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | F2-MAIN T3a: identity targets, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | F2-MAIN T3b: configuration targets, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | F2-MAIN T3c: REST targets, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` (or `relayhall_test`) | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | F2-MAIN T3d: E716 targets, live (RF-3) | loopback, name containing `test`, `contract` or `fixture` (or `relayhall_test`) | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | Knowledge note erasure target, live (c1694c88) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | Knowledge document erasure target, live (7caff884) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | D1 Option A1: Connector object authority via Account chain, live (33329326, E744) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | K8s multi-replica PG LISTEN/NOTIFY /ws fan-out & migration lock, live (eeb383da) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | K8s two-process PG16 multi-replica smoke, live (eeb383da) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
+| `live_gates_targets` | D1 Option A2: Connector per-object cap and OAuth default, live (33329326, E945) | loopback, name containing `test`, `contract` or `fixture` | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | - |
 | `live_gates_targets` | Universal change requests: model, standing and decide, live (e97e65ea T1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `change_request_drills` | Universal change requests: mutation controls (e97e65ea T1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates_b` | MCP action log through the router and MCP, live (ab8f78e9) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
@@ -1020,6 +1096,7 @@ loosened to pass on a busy host; run it again when the host is quiet.
 | `feata_drills` | FEAT-A backend red proofs (7d38a6e0) | loopback, name containing `test`, `contract` or `fixture` | - | - |
 | `feata_drills` | FEAT-A MCP receipt and schema red proofs | none | - | - |
 | `scale_load` | Report list, search and count compile no JIT code (2086773) | loopback, or the CI service database | `CI=true` | a server built with JIT support (its vacuity control compiles on purpose) |
+| `scale_load` | Report search reads each matching body once (2086755) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `scale_load` | Task read paths under load at estate scale (590e88cc) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | a FRESH database: the estate sizes are measured against an empty one |
 | `completion_reference_lifecycle` | Completion reference lifecycle storage regressions | 127.0.0.1, an explicit non-default high port, `mixed_cleanup_test_*`, user `fixture` (its entry guard) | `CI=true`, `NODE_OPTIONS=...`, `RELAYHALL_OWNED_FIXTURE=completion-reference` | its own `node:22.23.4-bookworm` container, pinned by digest, in CI (not reproduced locally) |
 

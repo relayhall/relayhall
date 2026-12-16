@@ -9,7 +9,8 @@ import { Select } from '../ui/Select';
 import { IdentityPicker } from '../principals/IdentityPicker';
 import ExecutionProfileEditor, { DescriptorFieldControl } from './ExecutionProfileEditor';
 import { ConnectorTreePicker } from './ConnectorTreePicker';
-import AccessVehiclePicker, { type WarrantSuggestion } from './AccessVehiclePicker';
+import { TaskCreateRoleTile } from './TaskCreateRoleProfiles';
+import { EMPTY_ROLE_PROFILE_DRAFT, type RoleProfileDraft, type RoleProfileDrafts } from './roleProfiles';
 import { ReportSearchPicker, type ReportCandidate } from './TaskReportLinksField';
 import { taskDetailSectionsFor } from './taskDetailSectionRegistry';
 import { PhaseSelect, type PhaseOption } from './PhaseSelect';
@@ -25,6 +26,7 @@ import {
   TaskSectionShell,
   ThinkingSelect,
 } from './taskFieldEditors';
+import type { WarrantSuggestion } from './AccessVehiclePicker';
 
 export type TaskFormMode = 'task' | 'blueprint';
 
@@ -70,6 +72,9 @@ export interface TaskFormValue {
   thinking: string;
   executionProfile: TaskExecutionProfile | null;
   executionWarrantId: string | null;
+  shepherdWarrantId?: string | null;
+  verifierWarrantId?: string | null;
+  roleProfiles?: RoleProfileDrafts;
   subtasks: TaskFormDraftSubtask[];
   links: TaskFormDraftLink[];
   blockedReason: string;
@@ -305,19 +310,6 @@ export function TaskForm({
     () => principals.filter(p => p.status === 'active' && p.kind !== 'agent' && Boolean(p.handle) && p.handle.length <= MAX_BLUEPRINT_HANDLE_LEN),
     [principals],
   );
-
-  const activeConnector = useMemo(() => {
-    if (mode === 'blueprint') {
-      return connectors.find(
-        c => c.name === value.implementerServiceName || c.slug === value.implementerServiceName,
-      ) ?? null;
-    }
-    return connectors.find(c => c.id === value.executionProfile?.serviceId) ?? null;
-  }, [mode, connectors, value.implementerServiceName, value.executionProfile?.serviceId]);
-
-  const hasConnector = mode === 'blueprint'
-    ? Boolean(value.implementerServiceName || value.executionProfile?.serviceId)
-    : Boolean(value.executionProfile?.serviceId);
 
   const excludeReportIds = useMemo(
     () => reportIdsInLinks ? new Set(reportIdsInLinks) : new Set(splitTaskFormReportLinks(value.links).reportIds),
@@ -943,170 +935,314 @@ export function TaskForm({
         </div>
       </section>
     ),
-    people: mode === 'task' ? (
-      <section className="task-detail-rail-group">
-        <h3>People</h3>
-        <div className="task-create-rail-fields">
-          <label>Shepherd
-            <IdentityPicker
-              aria-label="Shepherd"
-              value={value.shepherdPrincipalId ?? ''}
-              disabled={isLocked('shepherdPrincipalId')}
-              onChange={next => onChange({ ...value, shepherdPrincipalId: next || null })}
-              leadingOptions={[{ value: '', label: 'Default (inherit Phase/Project or none)' }]}
-              candidates={principals.filter(p => p.status === 'active' && (p.kind === 'human' || p.kind === 'service'))}
-              context={principals}
-              labelFor={principal => `${principalDisplayLabel(principal, principal.id)} (@${principal.handle})`}
-            />
-            {renderFieldExtras('shepherdPrincipalId')}
-          </label>
-          <label>Intended Assignee
-            <IdentityPicker
-              aria-label="Intended Assignee"
-              value={value.intendedAssigneePrincipalId ?? ''}
-              disabled={isLocked('intendedAssigneePrincipalId')}
-              onChange={next => onChange({ ...value, intendedAssigneePrincipalId: next || null })}
-              leadingOptions={[{ value: '', label: 'Anyone who may take it' }]}
-              candidates={principals.filter(p => p.status === 'active' && p.kind === 'human')}
-              context={principals}
-              labelFor={principal => `${principalDisplayLabel(principal, principal.id)} (@${principal.handle})`}
-            />
-            {renderFieldExtras('intendedAssigneePrincipalId')}
-          </label>
-          <label>Verifier
-            <IdentityPicker
-              aria-label="Verifier"
-              value={taskVerifierSelectValue}
-              disabled={isLocked('verifierPrincipalId')}
-              leadingOptions={[{ value: '', label: inheritedDefaultLabel }]}
-              candidates={taskDefaultVerifierCandidates}
-              context={principals}
-              labelFor={principal => taskDefaultVerifierLabels.get(principal.id) ?? principal.handle}
-              trailingOptions={[{ value: VERIFICATION_NONE_SENTINEL, label: 'No verification (finish completes Task)' }]}
-              onChange={next => {
-                if (next === VERIFICATION_NONE_SENTINEL) {
-                  onChange({ ...value, verificationNone: true, verifierPrincipalId: null });
-                } else if (next === '') {
-                  onChange({ ...value, verificationNone: false, verifierPrincipalId: null });
-                } else {
-                  onChange({ ...value, verificationNone: false, verifierPrincipalId: next });
-                }
-              }}
-            />
-            {renderFieldExtras('verifierPrincipalId')}
-          </label>
-          <dl>
-            <div className="task-detail-field">
-              <dt>Implementer</dt>
-              <dd className="task-detail-read-only">
-                {activeConnector?.name ?? (value.executionProfile?.serviceId || (value.intendedAssigneePrincipalId ? 'Intended Person' : 'Anyone who may take it'))}
-              </dd>
-            </div>
-          </dl>
-        </div>
-      </section>
-    ) : null,
-    execution: mode === 'task' ? (
-      <section className="task-detail-rail-group">
-        <h3>Execution</h3>
-        <div className="task-create-rail-fields">
-          <ExecutionProfileEditor
-            value={value.executionProfile}
-            onChange={executionProfile => onChange({ ...value, executionProfile })}
+    people: null,
+    execution: null,
+    ...(mode === 'task' ? {
+      'role-assignee': (() => {
+        const currentConnectorPrincipal = value.executionProfile?.serviceId
+          ? connectors.find(c => c.id === value.executionProfile?.serviceId)?.principalId ?? ''
+          : '';
+        const workerValue = currentConnectorPrincipal || (value.intendedAssigneePrincipalId ?? '');
+        const baseDraft: RoleProfileDraft = value.roleProfiles?.implementer ?? {
+          ...EMPTY_ROLE_PROFILE_DRAFT,
+          execution: value.executionProfile,
+          unitRef: value.executionProfile?.unitRef ?? '',
+          unitInputs: value.executionProfile?.unitInputs ?? {},
+          model: value.model,
+          effort: value.thinking,
+          personalityId: value.personalityId,
+        };
+        const workerDraft: RoleProfileDraft = {
+          ...baseDraft,
+          execution: value.executionProfile ?? baseDraft.execution,
+        };
+        return (
+          <TaskCreateRoleTile
+            role="implementer"
+            hint="Executes the task and produces deliverables"
+            executorValue={workerValue}
+            onExecutorChange={(nextId, resolution) => {
+              if (resolution.kind === 'connector' && resolution.connector) {
+                const conn = resolution.connector;
+                const nextExecution: TaskExecutionProfile = {
+                  serviceId: conn.id,
+                  ...(typeof conn.currentDescriptorVersion === 'number'
+                    ? { descriptorVersion: conn.currentDescriptorVersion }
+                    : {}),
+                  options: {},
+                };
+                onChange({
+                  ...value,
+                  intendedAssigneePrincipalId: null,
+                  executionProfile: nextExecution,
+                  executionWarrantId: null,
+                  model: '',
+                  thinking: '',
+                  personalityId: '',
+                  roleProfiles: {
+                    ...(value.roleProfiles || {}),
+                    implementer: {
+                      ...EMPTY_ROLE_PROFILE_DRAFT,
+                      execution: nextExecution,
+                    },
+                  },
+                });
+              } else {
+                const nextRoleProfiles = { ...(value.roleProfiles || {}) };
+                delete nextRoleProfiles.implementer;
+                onChange({
+                  ...value,
+                  intendedAssigneePrincipalId: nextId || null,
+                  executionProfile: null,
+                  executionWarrantId: null,
+                  model: '',
+                  thinking: '',
+                  personalityId: '',
+                  roleProfiles: nextRoleProfiles,
+                });
+              }
+            }}
+            principals={principals}
             connectors={connectors}
-            connectorsLoading={options.connectorsLoading}
-            connectorsError={options.connectorsError}
+            viewerPrincipal={options.viewerPrincipal ?? null}
+            allowGroups
+            leadingOptions={[{ value: '', label: 'Anyone who may take it' }]}
+            executorDisabled={isLocked('intendedAssigneePrincipalId') || isLocked('defaults.executionProfile')}
+            draft={workerDraft}
+            onDraftChange={(nextDraft) => {
+              onChange({
+                ...value,
+                executionProfile: nextDraft.execution,
+                model: nextDraft.model,
+                thinking: nextDraft.effort,
+                personalityId: nextDraft.personalityId,
+                roleProfiles: {
+                  ...(value.roleProfiles || {}),
+                  implementer: nextDraft,
+                },
+              });
+            }}
+            personalities={personalities}
             descriptor={options.descriptor}
             descriptorLoading={options.descriptorLoading}
             descriptorError={options.descriptorError}
+            warrantId={value.executionWarrantId}
+            onWarrantChange={(nextWarrantId) => {
+              onChange({ ...value, executionWarrantId: nextWarrantId });
+            }}
+            warrantSuggestions={(options.warrantSuggestions || []).map(w => ({
+              id: w.id,
+              name: w.name,
+              status: w.status,
+              expiresAt: w.expiresAt,
+              holderHandle: w.holderHandle,
+            }))}
+            warrantSuggestionsLoading={options.warrantSuggestionsLoading}
+          />
+        );
+      })(),
+      'role-shepherd': (() => {
+        const shepherdDraft = value.roleProfiles?.shepherd ?? EMPTY_ROLE_PROFILE_DRAFT;
+        return (
+          <TaskCreateRoleTile
+            role="shepherd"
+            hint="Guides progress and clears blockers"
+            executorValue={value.shepherdPrincipalId ?? ''}
+            onExecutorChange={(nextId, resolution) => {
+              if (resolution.kind === 'connector' && resolution.connector) {
+                const conn = resolution.connector;
+                const nextDraft: RoleProfileDraft = {
+                  ...EMPTY_ROLE_PROFILE_DRAFT,
+                  execution: {
+                    serviceId: conn.id,
+                    ...(typeof conn.currentDescriptorVersion === 'number'
+                      ? { descriptorVersion: conn.currentDescriptorVersion }
+                      : {}),
+                    options: {},
+                  },
+                };
+                onChange({
+                  ...value,
+                  shepherdPrincipalId: nextId,
+                  shepherdWarrantId: null,
+                  roleProfiles: {
+                    ...(value.roleProfiles || {}),
+                    shepherd: nextDraft,
+                  },
+                });
+              } else {
+                const nextRoleProfiles = { ...(value.roleProfiles || {}) };
+                delete nextRoleProfiles.shepherd;
+                onChange({
+                  ...value,
+                  shepherdPrincipalId: nextId || null,
+                  shepherdWarrantId: null,
+                  roleProfiles: nextRoleProfiles,
+                });
+              }
+            }}
             principals={principals}
+            connectors={connectors}
             viewerPrincipal={options.viewerPrincipal ?? null}
-            hideServiceSelect={false}
-            disabled={isLocked('defaults.executionProfile')}
+            allowGroups={false}
+            leadingOptions={[{ value: '', label: 'Default (inherit Phase/Project or none)' }]}
+            executorDisabled={isLocked('shepherdPrincipalId')}
+            draft={shepherdDraft}
+            onDraftChange={(nextDraft) => {
+              onChange({
+                ...value,
+                roleProfiles: {
+                  ...(value.roleProfiles || {}),
+                  shepherd: nextDraft,
+                },
+              });
+            }}
+            personalities={personalities}
+            warrantId={value.shepherdWarrantId ?? null}
+            onWarrantChange={(nextWarrantId) => {
+              const curr = value.roleProfiles?.shepherd ?? EMPTY_ROLE_PROFILE_DRAFT;
+              onChange({
+                ...value,
+                shepherdWarrantId: nextWarrantId,
+                roleProfiles: {
+                  ...(value.roleProfiles || {}),
+                  shepherd: { ...curr, warrantId: nextWarrantId },
+                },
+              });
+            }}
           />
-          <AccessVehiclePicker
-            phaseId={value.phaseId || null}
-            assigned={Boolean(value.executionProfile?.serviceId)}
-            value={value.executionWarrantId}
-            onChange={executionWarrantId => onChange({ ...value, executionWarrantId })}
-            suggestions={options.warrantSuggestions}
-            loading={options.warrantSuggestionsLoading}
-            unavailable={options.warrantSuggestionsUnavailable}
+        );
+      })(),
+      'role-verifier': (() => {
+        const verifierDraft = value.roleProfiles?.verifier ?? EMPTY_ROLE_PROFILE_DRAFT;
+        return (
+          <TaskCreateRoleTile
+            role="verifier"
+            hint="Checks completed work before acceptance"
+            executorValue={taskVerifierSelectValue}
+            onExecutorChange={(nextId, resolution) => {
+              if (nextId === VERIFICATION_NONE_SENTINEL) {
+                const nextRoleProfiles = { ...(value.roleProfiles || {}) };
+                delete nextRoleProfiles.verifier;
+                onChange({
+                  ...value,
+                  verificationNone: true,
+                  verifierPrincipalId: null,
+                  verifierWarrantId: null,
+                  roleProfiles: nextRoleProfiles,
+                });
+              } else if (resolution.kind === 'connector' && resolution.connector) {
+                const conn = resolution.connector;
+                const nextDraft: RoleProfileDraft = {
+                  ...EMPTY_ROLE_PROFILE_DRAFT,
+                  execution: {
+                    serviceId: conn.id,
+                    ...(typeof conn.currentDescriptorVersion === 'number'
+                      ? { descriptorVersion: conn.currentDescriptorVersion }
+                      : {}),
+                    options: {},
+                  },
+                };
+                onChange({
+                  ...value,
+                  verificationNone: false,
+                  verifierPrincipalId: nextId,
+                  verifierWarrantId: null,
+                  roleProfiles: {
+                    ...(value.roleProfiles || {}),
+                    verifier: nextDraft,
+                  },
+                });
+              } else {
+                const nextRoleProfiles = { ...(value.roleProfiles || {}) };
+                delete nextRoleProfiles.verifier;
+                onChange({
+                  ...value,
+                  verificationNone: false,
+                  verifierPrincipalId: nextId || null,
+                  verifierWarrantId: null,
+                  roleProfiles: nextRoleProfiles,
+                });
+              }
+            }}
+            principals={principals}
+            connectors={connectors}
+            viewerPrincipal={options.viewerPrincipal ?? null}
+            candidates={taskDefaultVerifierCandidates}
+            allowGroups={false}
+            leadingOptions={[{ value: '', label: inheritedDefaultLabel }]}
+            trailingOptions={[{ value: VERIFICATION_NONE_SENTINEL, label: 'No verification (finish completes Task)' }]}
+            labelFor={principal => taskDefaultVerifierLabels.get(principal.id) ?? (principal.displayName || principal.handle)}
+            executorDisabled={isLocked('verifierPrincipalId')}
+            draft={verifierDraft}
+            onDraftChange={(nextDraft) => {
+              onChange({
+                ...value,
+                roleProfiles: {
+                  ...(value.roleProfiles || {}),
+                  verifier: nextDraft,
+                },
+              });
+            }}
+            personalities={personalities}
+            warrantId={value.verifierWarrantId ?? null}
+            onWarrantChange={(nextWarrantId) => {
+              const curr = value.roleProfiles?.verifier ?? EMPTY_ROLE_PROFILE_DRAFT;
+              onChange({
+                ...value,
+                verifierWarrantId: nextWarrantId,
+                roleProfiles: {
+                  ...(value.roleProfiles || {}),
+                  verifier: { ...curr, warrantId: nextWarrantId },
+                },
+              });
+            }}
           />
-          <div className="task-detail-ai-field">
-            <label htmlFor="task-create-max-run-retries">Max run retries</label>
-            <input
-              id="task-create-max-run-retries"
-              type="number"
-              min={0}
-              max={20}
-              placeholder="3"
-              value={value.maxRunRetries ?? ''}
-              disabled={isLocked('maxRunRetries')}
-              onChange={event => {
-                const raw = event.target.value;
-                if (raw === '') {
-                  onChange({ ...value, maxRunRetries: undefined });
-                  return;
-                }
-                const num = Number(raw);
-                onChange({ ...value, maxRunRetries: Number.isFinite(num) ? Math.min(20, Math.max(0, Math.round(num))) : 3 });
-              }}
-            />
+        );
+      })(),
+      advanced: (
+        <section className="task-detail-rail-group">
+          <h3>Advanced</h3>
+          <div className="task-create-rail-fields">
+            <div className="task-detail-ai-field">
+              <label htmlFor="task-create-max-run-retries">Max run retries</label>
+              <input
+                id="task-create-max-run-retries"
+                type="number"
+                min={0}
+                max={20}
+                placeholder="3"
+                value={value.maxRunRetries ?? ''}
+                disabled={isLocked('maxRunRetries')}
+                onChange={event => {
+                  const raw = event.target.value;
+                  if (raw === '') {
+                    onChange({ ...value, maxRunRetries: undefined });
+                    return;
+                  }
+                  const num = Number(raw);
+                  onChange({ ...value, maxRunRetries: Number.isFinite(num) ? Math.min(20, Math.max(0, Math.round(num))) : 3 });
+                }}
+              />
+            </div>
           </div>
-          {!hasConnector && (
-            <>
-              <div className="task-detail-ai-field">
-                <label>Personality (optional)
-                  <PersonalitySelect
-                    personalities={personalities}
-                    value={value.personalityId}
-                    valueKey="id"
-                    disabled={isLocked('defaults.personality')}
-                    onChange={personalityId => onChange({ ...value, personalityId })}
-                  />
-                </label>
-                {renderFieldExtras('defaults.personality')}
-              </div>
-              <div className="task-detail-ai-field">
-                <label>Model
-                  <ModelInput
-                    value={value.model}
-                    disabled={isLocked('defaults.model')}
-                    onChange={model => onChange({ ...value, model })}
-                  />
-                </label>
-                {renderFieldExtras('defaults.model')}
-              </div>
-              <div className="task-detail-ai-field">
-                <label>Thinking
-                  <ThinkingSelect
-                    value={value.thinking}
-                    disabled={isLocked('thinking')}
-                    onChange={thinking => onChange({ ...value, thinking })}
-                  />
-                </label>
-                {renderFieldExtras('thinking')}
-              </div>
-            </>
-          )}
-        </div>
-      </section>
-    ) : null,
+        </section>
+      ),
+    } : {}),
     ...(mode === 'blueprint' ? {
       'role-execution': (
         <section className="task-detail-rail-group task-role-profiles" aria-labelledby="bp-role-execution-heading">
           <h3 id="bp-role-execution-heading">Execution &amp; Roles</h3>
           {renderBlueprintRoleCard({
             roleKey: 'implementer',
-            heading: 'Assignee',
+            heading: 'Worker',
             hint: 'Executes the task and produces deliverables',
             emptyConnectorLabel: 'Basic (no Connector)',
             identityExtrasKey: 'roles.intendedAssignee',
             identityControl: (
-              <label>Assignee
+              <label>Worker
                 <IdentityPicker
-                  aria-label="Assignee"
+                  aria-label="Worker"
                   value={value.intendedAssigneeHandle ?? ''}
                   disabled={isLocked('roles.intendedAssignee') || isPlaceholder(value.intendedAssigneeHandle)}
                   onChange={next => onChange({ ...value, intendedAssigneeHandle: next })}

@@ -159,3 +159,104 @@ test('legitimate task-bound Agent creation sponsors only its human Account, not 
  expect(query[1]).toEqual([credentialId,principalId,[principalId,connectorId]]);
  expect(query[0]).toContain('live.expires_at > clock_timestamp()');
 });
+
+test('TaskLifecycleAccess allows unarmed claim for humans, intended Workers, and bound implementer Agents, while gating unrequested services', async () => {
+  const { authorizationRepository } = require('../services/AuthorizationRepository');
+  const { taskLifecycleAccess } = require('../services/TaskLifecycleAccess');
+  const spy = jest.spyOn(authorizationRepository, 'authorizedIds').mockResolvedValue(new Set([projectId]));
+  try {
+    const humanAccess = await taskLifecycleAccess(
+      authorization,
+      { id: projectId, status: 'todo', autoStart: false, ownerPrincipalId: null, verifierPrincipalId: null },
+      false,
+    );
+    expect(humanAccess.claim).toEqual({ allowed: true, reason: null });
+
+    const boundAgentAuth: AuthorizationActor = {
+      principalId: 'eeeeeeee-2222-4333-8444-555555555555',
+      handle: 'bound-worker-agent',
+      role: 'agent',
+      scopes: ['tasks:read', 'tasks:write'],
+      authenticated: true,
+      delegation: {
+        links: [
+          {
+            principalId: 'eeeeeeee-2222-4333-8444-555555555555',
+            kind: 'agent',
+            role: 'agent',
+            status: 'active',
+            parentPrincipalId: sponsorId,
+            boundTaskId: projectId,
+            boundTaskRole: 'implementer',
+            legacyIdentity: false,
+            ownExpression: null,
+          } as any,
+          {
+            principalId: sponsorId,
+            kind: 'human',
+            role: 'user',
+            status: 'active',
+            parentPrincipalId: null,
+            boundTaskId: null,
+            legacyIdentity: false,
+            ownExpression: null,
+          } as any,
+        ],
+      },
+    };
+    const agentAccess = await taskLifecycleAccess(
+      boundAgentAuth,
+      { id: projectId, status: 'todo', autoStart: false, ownerPrincipalId: null, verifierPrincipalId: null },
+      false,
+    );
+    expect(agentAccess.claim).toEqual({ allowed: true, reason: null });
+
+    const unrequestedServiceAuth: AuthorizationActor = {
+      principalId: 'ffffffff-2222-4333-8444-555555555555',
+      handle: 'unrequested-connector',
+      role: 'service',
+      scopes: ['tasks:read', 'tasks:write'],
+      authenticated: true,
+      delegation: {
+        links: [
+          {
+            principalId: 'ffffffff-2222-4333-8444-555555555555',
+            kind: 'service',
+            role: 'service',
+            status: 'active',
+            parentPrincipalId: sponsorId,
+            boundTaskId: null,
+            legacyIdentity: false,
+            ownExpression: null,
+          } as any,
+          {
+            principalId: sponsorId,
+            kind: 'human',
+            role: 'user',
+            status: 'active',
+            parentPrincipalId: null,
+            boundTaskId: null,
+            legacyIdentity: false,
+            ownExpression: null,
+          } as any,
+        ],
+      },
+    };
+    (pool.query as jest.Mock).mockResolvedValueOnce({ rows: [] });
+    const serviceAccess = await taskLifecycleAccess(
+      unrequestedServiceAuth,
+      { id: projectId, status: 'todo', autoStart: false, ownerPrincipalId: null, verifierPrincipalId: null },
+      false,
+    );
+    expect(serviceAccess.claim).toEqual({ allowed: false, reason: 'TASK_NOT_ARMED' });
+
+    const intendedServiceAccess = await taskLifecycleAccess(
+      { principalId, handle: 'intended', role: 'service', scopes: ['tasks:write'], authenticated: true },
+      { id: projectId, status: 'todo', autoStart: false, ownerPrincipalId: null, intendedAssigneePrincipalId: principalId, verifierPrincipalId: null },
+      false,
+    );
+    expect(intendedServiceAccess.claim).toEqual({ allowed: true, reason: null });
+  } finally {
+    spy.mockRestore();
+  }
+});

@@ -2,7 +2,7 @@
 Never installs, touches a host mount or reads deployment credentials.
 """
 from pathlib import Path
-import subprocess, os, json, re, hashlib
+import subprocess, os, json, re, hashlib, sys
 
 root = Path(__file__).resolve().parents[1]
 service = root / 'src/services/AuthorizationService.ts'
@@ -35,6 +35,12 @@ mutations = [
     ('chain-liveness', preview, lambda s: s.replace('const alive = chain.alive &&', 'const alive = (chain.alive || true) &&'), 'credential selection'),
     ('transport-disclosure', preview, lambda s: s.replace("transport: selected?.transport ?? (presenting", "transport: selected ? 'any' : (presenting"), 'credential selection'),
 ]
+for name, path, transform, _test in mutations:
+    base = original[path].decode('utf-8')
+    if transform(base) == base: raise RuntimeError('Mutation did not apply: ' + name)
+if '--describe' in sys.argv:
+    print(json.dumps([{'name': name, 'file': str(path.relative_to(root.parent)), 'test': test} for name, path, _transform, test in mutations], indent=2))
+    raise SystemExit(0)
 env = dict(os.environ)
 if not env.get('RELAYHALL_TEST_DB_URL'): raise SystemExit('Explicit disposable RELAYHALL_TEST_DB_URL required')
 try:

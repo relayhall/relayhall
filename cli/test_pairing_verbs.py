@@ -598,10 +598,37 @@ def test_pair_refuses_malformed_board_origin_before_reserving(bad_board):
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("platform", ["darwin-arm64", "linux-x64"])
-def test_pair_refuses_non_windows_platforms_until_custody_exists(platform):
+@pytest.mark.parametrize("platform", ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"])
+def test_pair_supports_macos_and_linux_platforms(platform):
+    status_payload = {
+        "configured": True,
+        "instanceKeyFingerprint": FP,
+        "platforms": [{"platform": platform, "servable": True, "archiveFilename": f"relayhall-connector-1.9.0-{platform}.zip", "archiveSha256": SHA}],
+    }
+    board = Board({
+        ("GET", f"/connectors/client/status?platform={platform}"): (200, status_payload),
+        ("POST", f"/connectors/{CONNECTOR}/pairing"): (201, {
+            "success": True,
+            "reservation": {
+                "id": RESERVATION,
+                "connectorPrincipalId": CONNECTOR,
+                "pairingCode": CODE,
+                "clientPlatform": platform,
+                "confirmNewDevice": True,
+            },
+        }),
+    })
+    out, err, code = run_pair(board, platform=platform)
+    assert code == 0, err
+    expected_tool = "shasum -a 256" if platform.startswith("darwin") else "sha256sum"
+    assert expected_tool in out
+    assert "<folder>/relayhall connector install" in out
+    assert CODE in out
+
+
+def test_pair_refuses_unsupported_platforms():
     board = Board()
-    _, err, code = run_pair(board, platform=platform)
+    _, err, code = run_pair(board, platform="freebsd13-x64")
     assert code == 5
     assert board.calls == []
-    assert "Windows DPAPI" in err
+    assert "Unsupported client platform" in err

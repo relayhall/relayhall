@@ -141,4 +141,77 @@ describe('verdict() sends the resolved timeout to PostgreSQL', () => {
     process.env[VERDICT_TEST_TIMEOUT_ENV] = "30000'; RESET statement_timeout; --";
     expect(await sentSettings()).toEqual(["SET LOCAL jit=off; SET LOCAL statement_timeout='5000ms'"]);
   });
+
+  it('skips the source pass when every action is denied', async () => {
+    const queries: string[] = [];
+    const client = {
+      query: jest.fn(async (text: string) => {
+        queries.push(text);
+        return { rows: [{}] };
+      }),
+      release: jest.fn(),
+    };
+    jest.spyOn(pool, 'connect').mockImplementation((async () => client) as any);
+    expect(await accessExplorerService.verdict(actor, 'task', objectId)).toEqual([]);
+    const selects = queries.filter((sql) => sql.startsWith('SELECT '));
+    expect(selects).toHaveLength(1);
+    expect(selects[0]).not.toContain('CROSS JOIN LATERAL');
+  });
+
+  it('factors delegation-chain gates once per allowed action via LATERAL in pass 2', async () => {
+    const delegatedActor: AuthorizationActor = {
+      principalId: '00000000-0000-4000-8000-000000000003',
+      handle: 'delegated-probe',
+      role: 'user',
+      scopes: [],
+      authenticated: true,
+      delegation: {
+        links: [
+          {
+            principalId: '00000000-0000-4000-8000-000000000003',
+            kind: 'service',
+            role: 'user',
+            parentPrincipalId: '00000000-0000-4000-8000-000000000001',
+            boundTaskId: null,
+            boundTaskRole: null,
+            legacyIdentity: false,
+            ownExpression: { scopes: 'parent', objects: 'parent' },
+          },
+          {
+            principalId: '00000000-0000-4000-8000-000000000001',
+            kind: 'human',
+            role: 'user',
+            parentPrincipalId: null,
+            boundTaskId: null,
+            boundTaskRole: null,
+            legacyIdentity: false,
+            ownExpression: null,
+          },
+        ],
+      },
+    };
+    const queries: string[] = [];
+    const client = {
+      query: jest.fn(async (text: string) => {
+        queries.push(text);
+        if (text.includes('AS decision_0') && !text.includes('CROSS JOIN LATERAL')) {
+          return { rows: [{ decision_0: true }] };
+        }
+        if (text.includes('CROSS JOIN LATERAL')) {
+          return { rows: [{ source_0: true, source_2: true }] };
+        }
+        return { rows: [{}] };
+      }),
+      release: jest.fn(),
+    };
+    jest.spyOn(pool, 'connect').mockImplementation((async () => client) as any);
+    const result = await accessExplorerService.verdict(delegatedActor, 'task', objectId);
+    expect(result).toEqual([{ action: 'read', sources: ['claimant', 'verifier'] }]);
+    const selects = queries.filter((sql) => sql.startsWith('SELECT '));
+    expect(selects).toHaveLength(2);
+    expect(selects[0]).not.toContain('CROSS JOIN LATERAL');
+    expect(selects[1]).toContain('CROSS JOIN LATERAL');
+    expect((selects[1].match(/_gates\._g_0/g) ?? []).length).toBeGreaterThan(1);
+    expect((selects[1].match(/AS _g_0\b/g) ?? []).length).toBe(1);
+  });
 });

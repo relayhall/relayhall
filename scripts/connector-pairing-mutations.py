@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from drill_copy import disposable_checkout
+
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE = ROOT / "backend" / "src" / "services" / "ConnectorPairingService.ts"
 
@@ -66,7 +68,7 @@ MUTANTS = [
 ]
 
 
-def run_suite(test_pattern: str) -> subprocess.CompletedProcess[str]:
+def run_suite(work_root: Path, test_pattern: str) -> subprocess.CompletedProcess[str]:
     cmd = [
         "npx",
         "jest",
@@ -77,7 +79,7 @@ def run_suite(test_pattern: str) -> subprocess.CompletedProcess[str]:
         "-t",
         test_pattern,
     ]
-    return subprocess.run(cmd, cwd=ROOT / "backend", capture_output=True, text=True, check=False)
+    return subprocess.run(cmd, cwd=work_root / "backend", capture_output=True, text=True, check=False)
 
 
 def main() -> int:
@@ -102,31 +104,33 @@ def main() -> int:
         print("RELAYHALL_TEST_DB_URL must be set to run live mutation proof", file=sys.stderr)
         return 2
 
-    baseline = run_suite("")
-    if baseline.returncode != 0:
-        print(baseline.stdout)
-        print(baseline.stderr, file=sys.stderr)
-        print("Baseline live suite failed!", file=sys.stderr)
-        return 1
+    with disposable_checkout(ROOT) as work:
+        baseline = run_suite(work, "")
+        if baseline.returncode != 0:
+            print(baseline.stdout)
+            print(baseline.stderr, file=sys.stderr)
+            print("Baseline live suite failed!", file=sys.stderr)
+            return 1
 
-    killed = 0
-    for name, path, edits, pat in MUTANTS:
-        original = path.read_text(encoding="utf-8")
-        try:
-            mutated = original
-            for old, new in edits:
-                mutated = mutated.replace(old, new, 1)
-            path.write_text(mutated, encoding="utf-8")
-            res = run_suite(pat)
-            if res.returncode == 0 or 'Tests:       0 total' in (res.stdout + res.stderr) or ' failed,' not in (res.stdout + res.stderr):
-                print(f"SURVIVED or 0 TESTS: {name} (rc={res.returncode}, expected failure on {pat!r})", file=sys.stderr)
-                print(res.stdout[-1500:], file=sys.stderr)
-                print(res.stderr[-1500:], file=sys.stderr)
-                return 1
-            killed += 1
-            print(f"KILLED {name} (exit={res.returncode})")
-        finally:
-            path.write_text(original, encoding="utf-8")
+        killed = 0
+        for name, orig_path, edits, pat in MUTANTS:
+            path = work / orig_path.relative_to(ROOT)
+            original = path.read_text(encoding="utf-8")
+            try:
+                mutated = original
+                for old, new in edits:
+                    mutated = mutated.replace(old, new, 1)
+                path.write_text(mutated, encoding="utf-8")
+                res = run_suite(work, pat)
+                if res.returncode == 0 or 'Tests:       0 total' in (res.stdout + res.stderr) or ' failed,' not in (res.stdout + res.stderr):
+                    print(f"SURVIVED or 0 TESTS: {name} (rc={res.returncode}, expected failure on {pat!r})", file=sys.stderr)
+                    print(res.stdout[-1500:], file=sys.stderr)
+                    print(res.stderr[-1500:], file=sys.stderr)
+                    return 1
+                killed += 1
+                print(f"KILLED {name} (exit={res.returncode})")
+            finally:
+                path.write_text(original, encoding="utf-8")
 
     print(f"Mutation proof passed: {killed}/{len(MUTANTS)} mutants killed.")
     return 0

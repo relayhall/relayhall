@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from drill_copy import disposable_checkout
+
 ROOT = Path(__file__).resolve().parents[1]
 UPDATE_MOD = ROOT / "cli" / "relayhall_connector_update.py"
 LAYOUT_MOD = ROOT / "cli" / "relayhall_connector_layout.py"
@@ -157,13 +159,13 @@ MUTANTS = [
 ]
 
 
-def run_check(spec: tuple[str, str, str]) -> subprocess.CompletedProcess[str]:
+def run_check(work_root: Path, spec: tuple[str, str, str]) -> subprocess.CompletedProcess[str]:
     kind, target, filt = spec
     if kind == "pytest":
         cmd = ["python3", "-m", "pytest", "-q", target, "-k", filt]
-        return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+        return subprocess.run(cmd, cwd=work_root, capture_output=True, text=True, check=False)
     cmd = ["npx", "jest", "--runInBand", "--runTestsByPath", target, "-t", filt]
-    return subprocess.run(cmd, cwd=ROOT / "backend", capture_output=True, text=True, check=False)
+    return subprocess.run(cmd, cwd=work_root / "backend", capture_output=True, text=True, check=False)
 
 
 def main() -> int:
@@ -188,44 +190,46 @@ def main() -> int:
         print(f"all {len(MUTANTS)} anchors found exactly once")
         return 0
 
-    for spec in [("pytest", "cli/test_connector_signing.py", ""), ("jest", "src/__tests__/connectorClientFullAppMount.test.ts", "")]:
-        cmd = (
-            ["python3", "-m", "pytest", "-q", spec[1]]
-            if spec[0] == "pytest"
-            else ["npx", "jest", "--runInBand", "--runTestsByPath", spec[1]]
-        )
-        cwd = ROOT if spec[0] == "pytest" else ROOT / "backend"
-        base = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
-        if base.returncode != 0:
-            print(base.stdout)
-            print(base.stderr, file=sys.stderr)
-            print(f"Baseline suite failed: {spec[1]}", file=sys.stderr)
-            return 1
-
-    killed = 0
-    for name, edits, spec in MUTANTS:
-        backups: dict[Path, str] = {}
-        try:
-            for path, old, new in edits:
-                if path not in backups:
-                    backups[path] = path.read_text(encoding="utf-8")
-                cur = path.read_text(encoding="utf-8")
-                path.write_text(cur.replace(old, new, 1), encoding="utf-8")
-            res = run_check(spec)
-            combined = res.stdout + res.stderr
-            if res.returncode == 0 or ("deselected" in combined and "failed" not in combined.lower()) or "Tests:       0 total" in combined:
-                print(f"SURVIVED or 0 TESTS: {name} (rc={res.returncode})", file=sys.stderr)
-                print(res.stdout[-1200:], file=sys.stderr)
-                print(res.stderr[-1200:], file=sys.stderr)
+    with disposable_checkout(ROOT, include_cli=True) as work:
+        for spec in [("pytest", "cli/test_connector_signing.py", ""), ("jest", "src/__tests__/connectorClientFullAppMount.test.ts", "")]:
+            cmd = (
+                ["python3", "-m", "pytest", "-q", spec[1]]
+                if spec[0] == "pytest"
+                else ["npx", "jest", "--runInBand", "--runTestsByPath", spec[1]]
+            )
+            cwd = work if spec[0] == "pytest" else work / "backend"
+            base = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
+            if base.returncode != 0:
+                print(base.stdout)
+                print(base.stderr, file=sys.stderr)
+                print(f"Baseline suite failed: {spec[1]}", file=sys.stderr)
                 return 1
-            killed += 1
-            print(f"KILLED {name} (exit={res.returncode})")
-        finally:
-            for path, orig in backups.items():
-                path.write_text(orig, encoding="utf-8")
 
-    print(f"Mutation proof passed: {killed}/{len(MUTANTS)} mutants killed.")
-    return 0
+        killed = 0
+        for name, edits, spec in MUTANTS:
+            backups: dict[Path, str] = {}
+            try:
+                for orig_path, old, new in edits:
+                    path = work / orig_path.relative_to(ROOT)
+                    if path not in backups:
+                        backups[path] = path.read_text(encoding="utf-8")
+                    cur = path.read_text(encoding="utf-8")
+                    path.write_text(cur.replace(old, new, 1), encoding="utf-8")
+                res = run_check(work, spec)
+                combined = res.stdout + res.stderr
+                if res.returncode == 0 or ("deselected" in combined and "failed" not in combined.lower()) or "Tests:       0 total" in combined:
+                    print(f"SURVIVED or 0 TESTS: {name} (rc={res.returncode})", file=sys.stderr)
+                    print(res.stdout[-1200:], file=sys.stderr)
+                    print(res.stderr[-1200:], file=sys.stderr)
+                    return 1
+                killed += 1
+                print(f"KILLED {name} (exit={res.returncode})")
+            finally:
+                for path, orig in backups.items():
+                    path.write_text(orig, encoding="utf-8")
+
+        print(f"Mutation proof passed: {killed}/{len(MUTANTS)} mutants killed.")
+        return 0
 
 
 if __name__ == "__main__":

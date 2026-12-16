@@ -540,6 +540,7 @@ knowledgeNotesRouter.get('/', async (req: AuthRequest, res: Response): Promise<v
         category: req.query.category,
         type: req.query.type,
         group: req.query.group,
+        connectivity: req.query.connectivity,
         order: req.query.order,
         after: req.query.after,
         clustersOnly: req.query.clustersOnly,

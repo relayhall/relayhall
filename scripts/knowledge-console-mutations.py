@@ -660,8 +660,8 @@ CENSUS_CONTROLS = [
      {'source and answer text in the console is shown as text (review round 3c) a category in the categories chip is shown as text'}),
     # c-disclosure: "Searching ..." source names
     ('render the "Searching ..." source names as markup', PAGE,
-     "<span>Searching {sources.filter(s=>allSources||selected.includes(s.id)).map(s=>s.name).join(', ')||'none'}</span>",
-     "<span dangerouslySetInnerHTML={{ __html: `Searching ${sources.filter(s=>allSources||selected.includes(s.id)).map(s=>s.name).join(', ')||'none'}` }} />",
+     "<span>{boardSearch?'Original search sources:':'Searching'} {sources.filter(s=>allSources||selected.includes(s.id)).map(s=>s.name).join(', ')||'none'}</span>",
+     "<span dangerouslySetInnerHTML={{ __html: `${boardSearch?'Original search sources:':'Searching'} ${sources.filter(s=>allSources||selected.includes(s.id)).map(s=>s.name).join(', ')||'none'}` }} />",
      {'source and answer text in the console is shown as text (review round 3c) the searched sources are named as text'}),
     # c-error: search error text
     ('render the search error text as markup', PAGE,

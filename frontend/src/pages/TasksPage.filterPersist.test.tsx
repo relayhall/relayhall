@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { authenticatedFetch } from '../utils/auth';
 import { TasksPage } from './TasksPage';
+import { chooseIdentityValue } from '../components/principals/identityPickerTestUtils';
 
 // A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
 // axe walk, with no clock in them. On a loaded runner every test here slows by the same
@@ -123,7 +124,7 @@ const requested = (view: 'board' | 'map') => {
 const stored = () => JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}');
 const mineToggle = () => screen.getByRole('button', { name: /^Mine$/ });
 const verifierToggle = () => screen.getByRole('button', { name: 'Without a usable Verifier' });
-const assigneeSelect = () => screen.getByLabelText('Filter by Assignee') as HTMLSelectElement;
+const workerPicker = () => screen.getByRole('button', { name: /Filter by worker/i });
 const projectsOpen = (view: 'board' | 'map') => `/tasks?view=${view}&projects=Storefront`;
 
 beforeEach(() => {
@@ -171,11 +172,11 @@ describe.each(['board', 'map'] as const)('on the %s', view => {
 
   test('the Assignee handle is kept across a navigation', async () => {
     await renderTasksPage(projectsOpen(view));
-    fireEvent.change(assigneeSelect(), { target: { value: 'alice' } });
+    chooseIdentityValue(workerPicker(), 'alice');
     await flushRequests();
 
     await navigateAwayAndBack(view);
-    expect(assigneeSelect().value).toBe('alice');
+    expect(workerPicker()).toHaveTextContent('alice');
     expect(addressBar().get('assignee')).toBe('alice');
     expect(requested(view).owner).toBe('alice');
     expect(stored().owner).toBe('alice');
@@ -183,11 +184,11 @@ describe.each(['board', 'map'] as const)('on the %s', view => {
 
   test('"Unassigned" is kept across a navigation', async () => {
     await renderTasksPage(projectsOpen(view));
-    fireEvent.change(assigneeSelect(), { target: { value: '__unassigned__' } });
+    chooseIdentityValue(workerPicker(), '__unassigned__');
     await flushRequests();
 
     await navigateAwayAndBack(view);
-    expect(assigneeSelect().value).toBe('__unassigned__');
+    expect(workerPicker()).toHaveTextContent('Unassigned');
     expect(requested(view).unassigned).toBe(true);
   });
 
@@ -225,7 +226,7 @@ describe.each(['board', 'map'] as const)('on the %s', view => {
       searchQuery: '', priorities: [], tags: [], projects: ['Storefront'], phases: [], statuses: [], owner: 'departed',
     }));
     await renderTasksPage(`/tasks?view=${view}`);
-    expect(assigneeSelect().value).toBe('');
+    expect(workerPicker()).toHaveTextContent('Any worker');
     expect(addressBar().get('assignee')).toBeNull();
     expect(requested(view).owner).toBeNull();
     expect(stored().owner).toBeNull();

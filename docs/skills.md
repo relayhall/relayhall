@@ -88,7 +88,7 @@ REST adds metadata and full-content separation:
 - lifecycle routes ending in `submit-review`, `reject`, `publish`, `retire`
 - `PUT|DELETE /projects/{project}/skills/{skill}` for exact pins
 
-The old `/tools` family remains retired. MCP exposes the read-only
+Legacy Skill-alias `/tools` endpoints remain retired (Skill operations live under `/skills`; see [tools.md](tools.md) for the runnable Tools surface). MCP exposes the read-only
 `relayhall_skill_list` and `relayhall_skill_get`; the latter accepts an exact
 Version and can fetch full content.
 

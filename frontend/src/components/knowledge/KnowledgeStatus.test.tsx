@@ -231,4 +231,21 @@ describe('the panel', () => {
     expect(within(files).getByText('No longer among the sources you can search.')).toBeTruthy();
     expect(within(files).queryByText('Protocol')).toBeNull();
   });
+
+  test('sourceTurns distinguishes caller_deadline vs source_deadline when deadlineFired is present', () => {
+    const turns = sourceTurns({
+      coverage: cov({
+        consulted: [A, B],
+        answered: [A, B],
+        partialSources: [
+          { id: A, reasons: ['deadline'], deadlineFired: 'caller_deadline' },
+          { id: B, reasons: ['deadline'], deadlineFired: 'source_deadline' },
+        ],
+      }),
+      groups: [],
+      auditRef: 'ka_' + 'd'.repeat(32),
+    });
+    expect(turns.get(A)).toEqual({ kind: 'partial', results: 0, detail: 'deadline, caller budget reached' });
+    expect(turns.get(B)).toEqual({ kind: 'partial', results: 0, detail: 'deadline, source cold/internal budget reached' });
+  });
 });

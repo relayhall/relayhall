@@ -84,13 +84,22 @@ const CONDITION_6_EXEMPT_STATEMENT = "UPDATE access_surfaces SET menu_path = '/a
   + " WHERE key = 'settings.access-grants' AND menu_path = '/settings/access'\n"
   + "   AND origin = 'core' AND retired_at IS NULL;";
 const CONDITION_6_EXEMPT_SHA256 = '71b2497772b79808358a0e26bab1018fa8f28cffccfa6f7ec180350a89bffdf7';
+const CONDITION_6_246_TRIGGER_FILE = '246_board_publication_pilot.sql';
+const CONDITION_6_246_TRIGGER_STATEMENT = "CREATE TRIGGER trg_bp_authz_grants\n"
+  + "  AFTER INSERT OR UPDATE OR DELETE ON grants\n"
+  + "  FOR EACH STATEMENT EXECUTE FUNCTION bump_board_publication_authz_generation();";
+const CONDITION_6_246_TRIGGER_SHA256 = '6b236adfe8c0ee0d90429a3ad3008e36ea1341e956018a180ecc5950980a07c4';
 
-/** Condition 6 on one migration file: the two unchanged patterns on its raw text, minus the one exemption. */
+/** Condition 6 on one migration file: the two unchanged patterns on its raw text, minus the exact reviewed exemptions. */
 function namesGrantsMutation(file: string, sql: string): boolean {
   let text = sql;
   if (file === CONDITION_6_EXEMPT_FILE) {
     if (text.split(CONDITION_6_EXEMPT_STATEMENT).length !== 2) return true;
     text = text.replace(CONDITION_6_EXEMPT_STATEMENT, '');
+  }
+  if (file === CONDITION_6_246_TRIGGER_FILE) {
+    if (text.split(CONDITION_6_246_TRIGGER_STATEMENT).length !== 2) return true;
+    text = text.replace(CONDITION_6_246_TRIGGER_STATEMENT, '');
   }
   return GRANTS_MUTATION_DIRECT.test(text) || GRANTS_MUTATION_ANYWHERE.test(text);
 }
@@ -772,6 +781,21 @@ describe('D1 Option A1 (E744) -- Condition (6): GrantEffectService bypasses raw 
       '240_appearance_orb_branding.sql',
       '241_drop_dead_notification_tables.sql',
       '242_task_batch_idempotency.sql',
+      '243_action_seen_expiry_stale_alerts.sql',
+      '244_action_seen_adjust_holders.sql',
+      '245_session_cross_channel_links.sql',
+      '246_board_publication_pilot.sql',
+      '247_task_review_controls.sql',
+      '248_task_shepherd_recovery.sql',
+      '249_connector_device_bindings.sql',
+      '250_model_pricing_and_usage_attribution.sql',
+      '251_task_verify_dispatch.sql',
+      '252_action_queue_reconciliation.sql',
+      '253_connector_agnostic_verify_dispatch.sql',
+      '254_auto_task_role_warrants.sql',
+      '255_default_worker_role.sql',
+      '256_connector_health_notice_dismissals.sql',
+      '257_auto_warrant_task_delete_fix.sql',
     ]);
     expect(above196.filter((file) => namesGrantsMutation(file, fs.readFileSync(path.join(migrationsDir, file), 'utf8')))).toEqual([]);
   });
@@ -859,5 +883,16 @@ describe('D1 Option A1 (E744) -- Condition (6): GrantEffectService bypasses raw 
     for (const file of ['109_access_surfaces.sql', CONDITION_6_EXEMPT_FILE]) {
       expect([file, namesGrantsMutation(file, fs.readFileSync(path.join(migrationsDir, file), 'utf8'))]).toEqual([file, false]);
     }
+  });
+
+  it('246 trigger exemption is exact, read-only on grants, and fails closed', () => {
+    const migrationsDir = path.join(__dirname, '..', 'migrations');
+    const real246 = fs.readFileSync(path.join(migrationsDir, CONDITION_6_246_TRIGGER_FILE), 'utf8');
+    expect(crypto.createHash('sha256').update(CONDITION_6_246_TRIGGER_STATEMENT).digest('hex')).toBe(CONDITION_6_246_TRIGGER_SHA256);
+    expect(real246.split(CONDITION_6_246_TRIGGER_STATEMENT).length).toBe(2);
+    expect(namesGrantsMutation(CONDITION_6_246_TRIGGER_FILE, real246)).toBe(false);
+    expect(namesGrantsMutation('247_other.sql', `${CONDITION_6_246_TRIGGER_STATEMENT}\n`)).toBe(true);
+    expect(namesGrantsMutation(CONDITION_6_246_TRIGGER_FILE, `${real246}\nUPDATE grants SET verb = 'read';\n`)).toBe(true);
+    expect(namesGrantsMutation(CONDITION_6_246_TRIGGER_FILE, `${real246}\n${CONDITION_6_246_TRIGGER_STATEMENT}\n`)).toBe(true);
   });
 });

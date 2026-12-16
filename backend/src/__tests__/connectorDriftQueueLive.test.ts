@@ -54,6 +54,8 @@ const { apiErrorHandler } = require('../utils/apiErrors');
 const { jsonBodyOptions } = require('../utils/jsonBodyTypes');
 const { principalService } = require('../services/PrincipalService');
 const { serviceRegistry } = require('../services/ServiceRegistry');
+const { executionChoicesSettingsService } = require('../services/ExecutionChoicesSettingsService');
+const { connectorDriftQueueService } = require('../services/ConnectorDriftQueueService');
 const { loginSessionService, SESSION_COOKIE_NAME } = require('../services/LoginSessionService');
 const mcpRoutes = require('../mcp/httpRoute').default;
 const { MCP_ROUTE_PATH } = require('../mcp/httpRoute');
@@ -537,5 +539,229 @@ describe('OL-3 live: the Affected assignments queue', () => {
     expect((bobActions.body.items as any[]).filter((i) => i.kind === 'adjust')).toEqual([]);
     const bobMcp = await mcpCall(bob.bearer, 'relayhall_action_items_list', {});
     for (const blob of [bobActions.text, bobMcp.text]) for (const f of [w.serviceId, w.name]) expect(blob).not.toContain(f);
+  });
+
+  it('adjust uses the owner’s private mark but only the bearer’s own counts, including concurrent polls and revocations', async () => {
+    const key = `adjust:${w.serviceId}`;
+    const previousTtl = process.env.RELAYHALL_POLL_CACHE_TTL_MS;
+    const previousRule = (await pool.query('SELECT own_expression FROM principals WHERE id = $1', [carol.callerPrincipalId])).rows[0].own_expression;
+    process.env.RELAYHALL_POLL_CACHE_TTL_MS = '10000';
+    const own = () => rest(carol.cookieHeader, 'GET', '/notifications/actions');
+    const owner = () => rest(carol.bearer, 'GET', '/notifications/actions/owner');
+    const get = (response: Awaited<ReturnType<typeof rest>>) => {
+      expect(response.status).toBe(200);
+      for (const value of [...readable, hidden, projectId, blueprintId, 'w-old', 'CHOICE_WITHDRAWN']) {
+        expect(response.text).not.toContain(value);
+      }
+      expect(response.text).not.toMatch(/digest|adjustMembers|members|holder|taskKey|private draft/i);
+      return response.body.items.find((item: any) => item.key === key);
+    };
+    const revoke = (who: string, ids: string[]) => pool.query(
+      `DELETE FROM grants WHERE grantee_type = 'principal' AND grantee_id = $1
+         AND resource_type = 'task' AND resource_id = ANY($2::uuid[]) AND verb = 'write'`, [who, ids]);
+    try {
+      const mark = await rest(carol.cookieHeader, 'POST', '/notifications/actions/seen', { keys: [key] });
+      expect(get(mark).seen).toBe(true);
+      const [person, narrower, agent, concealed] = await Promise.all([
+        own(), owner(), rest(carol.bearer, 'GET', '/notifications/actions'),
+        rest(dave.bearer, 'GET', '/notifications/actions/owner'),
+      ]);
+      expect(get(person).detail.counts.total).toBe(3);
+      expect(get(narrower)).toMatchObject({ waitingOn: 'both', seen: true, detail: { counts: { total: 2 } } });
+      expect(get(agent)).toMatchObject({ seen: false, detail: { counts: { total: 2 } } });
+      expect(get(concealed)).toBeUndefined();
+      expect(concealed.text).not.toContain(w.serviceId);
+      expect(concealed.text).not.toContain(w.name);
+
+      // No HTTP write invalidation: a background revocation must take effect even within the normal poll TTL.
+      // Limit the credential itself because its owning person still has write.
+      await pool.query('UPDATE principals SET own_expression = $2::jsonb WHERE id = $1', [carol.callerPrincipalId,
+        { scopes: 'parent', objects: [{ resourceType: 'service', selectorForm: 'exact', selectorIds: [w.serviceId], verbs: ['read'] }] }]);
+      const accountOnly = get(await owner());
+      expect(accountOnly).toMatchObject({ waitingOn: 'account', seen: true });
+      expect(accountOnly.detail).toEqual({});
+      await grant([carol.id], 'task', readable[2], ['write'], admin.id);
+      const [updated, projected] = await Promise.all([own(), owner()]);
+      expect(get(updated)).toMatchObject({ seen: false, detail: { counts: { total: 4 } } });
+      expect(get(projected)).toMatchObject({ waitingOn: 'account', seen: false });
+      expect(get(projected).detail).toEqual({});
+      await revoke(carol.id, [readable[2]]);
+      expect(get(await own())).toMatchObject({ seen: true, detail: { counts: { total: 3 } } });
+    } finally {
+      if (previousTtl === undefined) delete process.env.RELAYHALL_POLL_CACHE_TTL_MS;
+      else process.env.RELAYHALL_POLL_CACHE_TTL_MS = previousTtl;
+      await pool.query('UPDATE principals SET own_expression = $2::jsonb WHERE id = $1', [carol.callerPrincipalId, previousRule]);
+      await revoke(carol.id, [readable[2]]);
+    }
+  });
+
+  it('a warm poll reflects a newly blocking NEVER_OFFERED role without publishing a descriptor', async () => {
+    const key = `adjust:${w.serviceId}`;
+    // Simulate a setting read only; leave the database setting untouched.
+    const enforcement = jest.spyOn(executionChoicesSettingsService, 'isEnforced').mockResolvedValue(false);
+    const read = async () => (await rest(carol.cookieHeader, 'GET', '/notifications/actions')).body.items
+      .find((item: any) => item.key === key);
+    const model = (value: string) => pool.query(
+      "UPDATE task_role_profiles SET model = $2 WHERE task_id = $1 AND role = 'implementer'", [readable[1], value]);
+    try {
+      await model('never-in-catalog');
+      await rest(carol.cookieHeader, 'POST', '/notifications/actions/seen', { keys: [key] });
+      const first = await read();
+      expect(first).toMatchObject({ seen: true, detail: { counts: { total: 2 } } });
+      enforcement.mockClear().mockResolvedValue(true);
+      expect(await read()).toMatchObject({ since: first.since, seen: false, detail: { counts: { total: 3 } } });
+      expect(enforcement).toHaveBeenCalledTimes(1);
+      enforcement.mockResolvedValue(false);
+      expect(await read()).toMatchObject({ seen: true, detail: { counts: { total: 2 } } });
+    } finally {
+      enforcement.mockRestore();
+      await model('w-old');
+    }
+  });
+
+  it('a transaction sees each of its profile changes without contaminating concurrent pool reads', async () => {
+    const actor = {
+      principalId: carol.id, role: 'user', handle: carol.handle, authenticated: true,
+      scopes: ['tasks:read', 'tasks:write', 'services:read', 'projects:read'],
+    };
+    const client = await pool.connect();
+    const total = async (db: typeof pool) => (await connectorDriftQueueService.adjustSummaries(db, actor))
+      .find((item: { serviceId: string }) => item.serviceId === w.serviceId).counts.total;
+    try {
+      expect(await total(pool)).toBe(3);
+      await client.query('BEGIN');
+      for (const model of ['w-new', 'w-old', 'w-new']) {
+        await client.query("UPDATE task_role_profiles SET model = $2 WHERE task_id = $1 AND role = 'implementer'",
+          [readable[0], model]);
+        expect(await total(client)).toBe(model === 'w-old' ? 3 : 2);
+      }
+      expect(await total(pool)).toBe(3);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+    }
+    expect(await total(pool)).toBe(3);
+  });
+
+  it('migration 244: legacy and malformed marks fail closed, re-mark replaces membership, equal-size replacements resurface', async () => {
+    const key = `adjust:${w.serviceId}`;
+    const read = async (request?: { keys: string[] } | { all: true }) => {
+      const response = request
+        ? await rest(carol.cookieHeader, 'POST', '/notifications/actions/seen', request)
+        : await rest(carol.cookieHeader, 'GET', '/notifications/actions');
+      expect(response.status).toBe(200);
+      expect(response.text).not.toMatch(/digest|members|holder|taskKey|CHOICE_WITHDRAWN/i);
+      return response.body.items.find((item: any) => item.key === key);
+    };
+    const saved = async (): Promise<Buffer> => {
+      const { rows } = await pool.query(
+        'SELECT adjust_holder_digests AS packed FROM notification_action_seen WHERE principal_id = $1 AND item_key = $2',
+        [carol.id, key]);
+      expect(rows).toHaveLength(1);
+      return rows[0].packed;
+    };
+    const model = (id: string, value: string) => pool.query(
+      "UPDATE task_role_profiles SET model = $2 WHERE task_id = $1 AND role = 'implementer'", [id, value]);
+    const initial = await read({ keys: [key] });
+    const original = await saved();
+    expect(original).toHaveLength(3 * 32);
+    for (const invalid of [null, Buffer.alloc(0), original.subarray(1), Buffer.concat([original, original])]) {
+      await pool.query('UPDATE notification_action_seen SET adjust_holder_digests = $3 WHERE principal_id = $1 AND item_key = $2',
+        [carol.id, key, invalid]);
+      expect((await read()).seen).toBe(false);
+    }
+    expect((await read({ all: true })).seen).toBe(true);
+    expect((await saved()).equals(original)).toBe(true);
+    await pool.query("UPDATE tasks SET title = title || ' edited' WHERE id = $1", [readable[0]]);
+    expect((await read()).seen).toBe(true);
+
+    // A member that returns before re-marking is the same holder. A new one is not.
+    await model(readable[0], 'w-new');
+    expect(await read()).toMatchObject({ seen: true, detail: { counts: { total: 2 } } });
+    await model(readable[0], 'w-old');
+    expect((await read()).seen).toBe(true);
+    await grant([carol.id], 'task', clean, ['write'], admin.id);
+    await model(readable[0], 'w-new');
+    await model(clean, 'w-old');
+    expect(await read()).toMatchObject({ seen: false, since: initial.since, detail: { counts: { total: 3 } } });
+    expect((await read({ all: true })).seen).toBe(true);
+    expect((await saved()).equals(original)).toBe(false);
+    await model(clean, 'w-new');
+    expect((await read()).seen).toBe(true);
+    await model(readable[0], 'w-old');
+    expect((await read()).seen).toBe(false);
+    await read({ keys: [key] });
+    expect((await saved()).equals(original)).toBe(true);
+    expect((await read()).seen).toBe(true);
+
+    const next = { ...W_V2, options: W_V2.options.map(option => ({ ...option, label: option.label + ' (updated)' })) };
+    expect(await publish(w.serviceId, next, admin.id)).toBe(3);
+    const changed = await read();
+    expect(changed.since).not.toBe(initial.since);
+    expect(changed.seen).toBe(false);
+  });
+
+  it('a rolled-back version cannot hide the adjustment for a different committed descriptor at the same number', async () => {
+    const person = await makeHuman('user', 'rollback', ['tasks:read', 'tasks:write', 'services:read']);
+    const connector = await makeConnector(admin, 'rollback', W_V1, CONNECTOR_SCOPES);
+    const task = await workerTask(admin, connector, 'w-old', `${marker} rollback`);
+    await grant([person.id], 'task', task, ['read', 'write'], admin.id);
+    const actor = {
+      principalId: person.id, role: 'user', handle: person.handle, authenticated: true,
+      scopes: ['tasks:read', 'tasks:write', 'services:read'],
+    };
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const proposed = JSON.stringify({ ...W_V1, units: [] }); // Still offers the held model.
+      await client.query(
+        `INSERT INTO service_descriptor_versions (service_id, version, descriptor, content_hash)
+         VALUES ($1, 2, $2::jsonb, $3)`,
+        [connector.serviceId, proposed, crypto.createHash('sha256').update(proposed).digest('hex')]);
+      await client.query('UPDATE services SET current_descriptor_version = 2 WHERE id = $1', [connector.serviceId]);
+      expect(await connectorDriftQueueService.adjustSummaries(client, actor)).toEqual([]);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+    }
+    expect(await publish(connector.serviceId, W_V2, admin.id)).toBe(2); // Withdraws the held model.
+    for (let i = 0; i < 2; i++) {
+      const response = await rest(person.cookieHeader, 'GET', '/notifications/actions');
+      expect(response.status).toBe(200);
+      expect(response.body.items.filter((item: any) => item.kind === 'adjust')).toEqual([
+        expect.objectContaining({ key: `adjust:${connector.serviceId}`, seen: false, detail: {
+          counts: { task: 1, projectDefault: 0, phaseDefault: 0, blueprintDraft: 0, total: 1 },
+        } }),
+      ]);
+    }
+  });
+
+  it('a warm adjustment stays present and acknowledged when another Connector loads 1,024 versions', async () => {
+    const person = await makeHuman('user', 'history', ['tasks:read', 'tasks:write', 'services:read']);
+    const early = await makeConnector(admin, 'early', W_V1, CONNECTOR_SCOPES);
+    const other = await makeConnector(admin, 'many', W_V1, CONNECTOR_SCOPES);
+    const earlyTask = await workerTask(admin, early, 'w-old', `${marker} early`);
+    const otherTask = await workerTask(admin, other, 'w-old', `${marker} many`);
+    await grant([person.id], 'task', earlyTask, ['read', 'write'], admin.id);
+    expect(await publish(early.serviceId, W_V2, admin.id)).toBe(2);
+    const mark = await rest(person.cookieHeader, 'POST', '/notifications/actions/seen', { keys: [`adjust:${early.serviceId}`] });
+    expect(mark.body.marked).toBe(1);
+    await pool.query(
+      `INSERT INTO service_descriptor_versions (service_id, version, descriptor, content_hash)
+       SELECT $1, n, body, encode(sha256(convert_to(body::text, 'UTF8')), 'hex')
+         FROM (SELECT n, jsonb_set($2::jsonb, '{options,0,label}', to_jsonb('Model ' || n::text)) AS body
+                 FROM generate_series(2, 1024) AS n) versions`, [other.serviceId, JSON.stringify(W_V2)]);
+    await pool.query('UPDATE services SET current_descriptor_version = 1024 WHERE id = $1', [other.serviceId]);
+    await grant([person.id], 'task', otherTask, ['read', 'write'], admin.id);
+
+    for (let i = 0; i < 2; i++) {
+      const response = await rest(person.cookieHeader, 'GET', '/notifications/actions');
+      expect(response.status).toBe(200);
+      expect(response.body.counts.adjust).toBe(2);
+      for (const connector of [early, other]) {
+        const item = response.body.items.find((it: any) => it.key === `adjust:${connector.serviceId}`);
+        expect(item).toMatchObject({ seen: connector === early, detail: { counts: { total: 1, task: 1 } } });
+      }
+    }
   });
 });

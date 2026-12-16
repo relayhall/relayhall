@@ -14,7 +14,7 @@ import { auditService } from '../services/AuditService';
 import { logCaughtFailure, logCaughtWarning } from '../utils/secretSafeLog';
 import { RequestFaultError, NotFoundFault, ForbiddenFault, ConflictFault, InvalidRequestFault, ProjectTargetNotFoundFault, ParentTargetNotFoundFault } from '../utils/httpErrors';
 import { executionDriftService } from '../services/ExecutionDriftService';
-import { taskRoleProfileService, type DefaultRoleProfileUnitWarning } from '../services/TaskRoleProfileService';
+import { actorCanInvokeConnectorService, taskRoleProfileService, type DefaultRoleProfileUnitWarning } from '../services/TaskRoleProfileService';
 import { rolePermissionService, type WarrantCallerContext } from '../services/RolePermissionService';
 import {
   taskContentConsentService,
@@ -38,6 +38,7 @@ import {
 } from '../services/ConnectorSelectabilityService';
 import { connectorSelectabilitySettingsService } from '../services/ConnectorSelectabilitySettingsService';
 import { stepUpService, stepUpRequiredError, StepUpError } from '../services/StepUpService';
+import { emitWakeTrigger } from '../utils/wakeTriggerBus';
 import { serviceRegistry } from '../services/ServiceRegistry';
 import { isLoginSessionKind } from '../utils/administratorSession';
 // tasks.ts - API endpoints for task management
@@ -56,6 +57,9 @@ import {
 } from '../utils/promptTemplate';
 import { CharterLookupError } from '../services/CharterService';
 import { taskReviewerService } from '../services/TaskReviewerService';
+import { taskReviewControlService, type ReviewControlActor } from '../services/TaskReviewControlService';
+import { taskShepherdRecoveryService, type RecoveryActor } from '../services/TaskShepherdRecoveryService';
+import { taskVerifyDispatchService, type VerifyDispatchActor } from '../services/TaskVerifyDispatchService';
 import { taskOrchestrationService, OrchestrationConflictError } from '../services/TaskOrchestrationService';
 import { discordThreadService } from '../services/DiscordThreadService';
 import { unifiedTaskTimeline, decodeCursor, type TimelineFilter } from '../services/UnifiedTaskTimeline';
@@ -99,7 +103,7 @@ import {
   assigningActExpiry, carryAssigningActExpiry, normalizeRoleGrantExpiresAtWrite, ROLE_GRANT_EXPIRY_FIELD,
   ROLE_GRANT_EXPIRY_UNLIMITED, type RoleGrantExpiryRequest,
 } from '../utils/roleGrantExpiry';
-import { buildBoardOwnershipFilters } from '../utils/boardFilters';
+import { buildBoardOwnershipFilters, parseBoardSortParams } from '../utils/boardFilters';
 import {
   sendVerifierProfileMismatch, verifierChangeActorOf,
   type DefaultVerifierProfileWarning, type VerifierProfileFollowRequest,
@@ -497,22 +501,56 @@ async function reportLinkAccessHint(req: AuthRequest, taskId: string): Promise<{
  * MCP, the Project/Phase default Verifier rule. Any failure denies.
  */
 const ROLE_EDIT_SHEPHERD_DESCRIPTION = 'Changing Task Shepherd or clearing Verifier';
-export async function taskRoleEditAccess(req: AuthRequest, taskId: string): Promise<{ shepherd: DisplayActDecision; verifier: DisplayActDecision }> {
+export async function taskRoleEditAccess(req: AuthRequest, taskId: string): Promise<{
+  implementer: DisplayActDecision;
+  shepherd: DisplayActDecision;
+  verifier: DisplayActDecision;
+}> {
   const deny = (reason: string): DisplayActDecision => ({ allowed: false, reason });
   const path = `/tasks/${encodeURIComponent(taskId)}/roles`;
   try {
-    const [shepherdStage, verifierStage, automation] = await Promise.all([
+    const [implementerStage, shepherdStage, verifierStage, automation] = await Promise.all([
+      displayActDecision(req, 'PATCH', path, { implementerPrincipalId: DEPENDENCY_ACCESS_PROBE_ID }),
       displayActDecision(req, 'PATCH', path, { shepherdPrincipalId: DEPENDENCY_ACCESS_PROBE_ID }),
       displayActDecision(req, 'PATCH', path, { verifierPrincipalId: DEPENDENCY_ACCESS_PROBE_ID }),
       ensureCallerAutomationMark(req),
     ]);
-    if (automation) return { shepherd: deny('OWNER_OR_ADMIN_REQUIRED'), verifier: deny('OWNER_OR_ADMIN_REQUIRED') };
+    let implementer = implementerStage;
+    if (implementer.allowed) {
+      const stateRes = await pool.query(
+        `SELECT t.status, t.owner_principal_id::text AS owner_principal_id,
+                EXISTS (SELECT 1 FROM task_execution_leases l WHERE l.task_id = t.id AND l.status = 'active') AS has_active_lease
+           FROM tasks t WHERE t.id = $1::uuid`,
+        [taskId],
+      );
+      const state = stateRes.rows[0];
+      if (state) {
+        if (['completed', 'archived'].includes(String(state.status))) {
+          implementer = deny('TASK_TERMINAL');
+        } else if (state.owner_principal_id) {
+          implementer = deny('ACTIVE_CLAIM_CONFLICT');
+        } else if (state.has_active_lease) {
+          implementer = deny('ACTIVE_LEASE_CONFLICT');
+        }
+      }
+    }
+    if (automation) {
+      return {
+        implementer,
+        shepherd: deny('OWNER_OR_ADMIN_REQUIRED'),
+        verifier: deny('OWNER_OR_ADMIN_REQUIRED'),
+      };
+    }
     const shepherd = !shepherdStage.allowed ? shepherdStage
       : await hasTaskOwnerOrAdminStanding(req, taskId, ROLE_EDIT_SHEPHERD_DESCRIPTION) ? shepherdStage
         : deny('OWNER_OR_ADMIN_REQUIRED');
-    return { shepherd, verifier: verifierStage };
+    return { implementer, shepherd, verifier: verifierStage };
   } catch {
-    return { shepherd: deny('AUTHORIZATION_UNAVAILABLE'), verifier: deny('AUTHORIZATION_UNAVAILABLE') };
+    return {
+      implementer: deny('AUTHORIZATION_UNAVAILABLE'),
+      shepherd: deny('AUTHORIZATION_UNAVAILABLE'),
+      verifier: deny('AUTHORIZATION_UNAVAILABLE'),
+    };
   }
 }
 
@@ -555,6 +593,10 @@ function sendTaskElementError(res: Response, error: unknown): void {
     return;
   }
   if (error instanceof TaskElementError) {
+    sendApiError(res, error.status, error.code, error.message, undefined, error.field ? { field: error.field } : undefined);
+    return;
+  }
+  if (error instanceof AssignmentAccessError) {
     sendApiError(res, error.status, error.code, error.message, undefined, error.field ? { field: error.field } : undefined);
     return;
   }
@@ -1056,8 +1098,8 @@ export async function resolveExecutionProfileWrite(payload: any, req: Request): 
   const selEnforcedForInputs = setsUnitOrInputs ? await connectorSelectabilitySettingsService.isEnforced(pool) : false;
   if (callerIsAgent || callerIsMarkedConnector || selEnforcedForInputs) {
     const invokeActor = (req as AuthRequest).authorizationActor ?? actorFromRequest(req as AuthRequest);
-    const allowedInvoke = await authorizationRepository.authorizedIds(invokeActor, 'service', [profile.serviceId], 'invoke');
-    if (!allowedInvoke.has(profile.serviceId)) {
+    const allowedInvoke = await actorCanInvokeConnectorService(pool, invokeActor, profile.serviceId);
+    if (!allowedInvoke) {
       throw new ProfileValidationError(
         403,
         'SERVICE_INVOKE_REQUIRED',
@@ -1110,6 +1152,13 @@ export function mapImplementerRoleProfile(payload: any): void {
   }
   const implementer = map.implementer;
   if (!implementer || typeof implementer !== 'object' || Array.isArray(implementer)) return;
+  if (implementer.model !== undefined && implementer.model !== null && implementer.model !== '' && payload.model === undefined) {
+    payload.model = implementer.model;
+  }
+  if (implementer.effort !== undefined && implementer.effort !== null && implementer.effort !== ''
+    && payload.thinking === undefined && payload.effort === undefined) {
+    payload.thinking = implementer.effort;
+  }
   if (implementer.warrantId !== undefined) {
     if (implementer.warrantId === null) {
       if (payload.executionWarrantId !== undefined && payload.executionWarrantId !== null) {
@@ -1741,6 +1790,7 @@ router.get('/board', async (req: Request, res: Response): Promise<void> => {
       return;
     }
     const { __empty, ...ownershipFilters } = ownership;
+    const sortParams = parseBoardSortParams(req.query as Record<string, unknown>);
 
     // The narrowing is IN the query (TaskManagerDB.queryBoardColumns): the
     // board reports a per-column total, and a total computed over rows the
@@ -1764,6 +1814,7 @@ router.get('/board', async (req: Request, res: Response): Promise<void> => {
         tags: parseList(req.query.tags),
         includeArchived: includeArchivedParam,
         ...ownershipFilters,
+        ...sortParams,
       },
       perColumn,
       offsets,
@@ -2097,7 +2148,13 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
       return fallback;
     };
     const KNOWN_STATUSES = ['ideas', 'todo', 'in-progress', 'review', 'stuck', 'completed', 'archived'];
-    const statuses = parseList(req.query.statuses, ['ideas', 'todo', 'in-progress', 'review', 'stuck', 'completed']);
+    const rawIncludeArchived = req.query.includeArchived === undefined
+      ? undefined
+      : String(req.query.includeArchived) === 'true';
+    const defaultStatuses = rawIncludeArchived
+      ? KNOWN_STATUSES
+      : ['ideas', 'todo', 'in-progress', 'review', 'stuck', 'completed'];
+    const statuses = parseList(req.query.statuses, defaultStatuses);
     const unknown = statuses.filter(status => !KNOWN_STATUSES.includes(status));
     if (statuses.length === 0 || unknown.length > 0) {
       res.status(400).json({ success: false, error: `statuses must name known states only (unknown: ${unknown.join(', ') || 'none given'})` });
@@ -2120,9 +2177,7 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
       }
       updatedSince = new Date(raw);
     }
-    const includeArchived = req.query.includeArchived === undefined
-      ? statuses.includes('archived')
-      : String(req.query.includeArchived) === 'true';
+    const includeArchived = rawIncludeArchived ?? statuses.includes('archived');
     const ownership = buildBoardOwnershipFilters(
       req.query as Record<string, unknown>,
       (req as AuthRequest).principal?.id ?? null
@@ -2132,21 +2187,48 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
       return;
     }
     const { __empty, ...ownershipFilters } = ownership;
-    const rows = await taskManager.queryScopeRows(statuses, {
+    const hasExplicitStatuses = req.query.statuses !== undefined;
+    const projectFilters = parseList(req.query.projects);
+    const hasExplicitProjectFilter = projectFilters.length > 0;
+    const scopeFilters = {
       q: req.query.q as string | undefined,
-      projects: parseList(req.query.projects),
+      projects: projectFilters,
       phaseIds: parseList(req.query.phaseIds).map((value) => (value === 'null' ? null : value)),
       priorities: parseList(req.query.priorities),
       tags: parseList(req.query.tags),
       includeArchived,
       ...ownershipFilters,
-    });
-    const authorizedRows = await filterAuthorizedResources(
-      req as AuthRequest,
-      'read',
-      rows,
-      (row: { id: string }) => ({ type: 'task', id: row.id }),
-    );
+    };
+    const wantsArchivedFinished = !includeArchived
+      && !statuses.includes('archived')
+      && (!hasExplicitStatuses || statuses.includes('completed'))
+      && typeof taskManager.queryArchivedFinishedScopeRows === 'function';
+    const [rows, archivedCandidateRows] = await Promise.all([
+      taskManager.queryScopeRows(statuses, scopeFilters),
+      wantsArchivedFinished
+        ? taskManager.queryArchivedFinishedScopeRows({
+            ...scopeFilters,
+            includeArchived: false,
+            excludeArchivedProjects: !hasExplicitProjectFilter,
+          })
+        : Promise.resolve([]),
+    ]);
+    const [authorizedRows, authorizedArchivedRows] = await Promise.all([
+      filterAuthorizedResources(
+        req as AuthRequest,
+        'read',
+        rows,
+        (row: { id: string }) => ({ type: 'task', id: row.id }),
+      ),
+      archivedCandidateRows.length > 0
+        ? filterAuthorizedResources(
+            req as AuthRequest,
+            'read',
+            archivedCandidateRows,
+            (row: { id: string }) => ({ type: 'task', id: row.id }),
+          )
+        : Promise.resolve([]),
+    ]);
     const fullCount = authorizedRows.length;
     // Edge families are read BEFORE the conditional return: a knowledge edge
     // can be added by the production reference path without rotating either
@@ -2222,7 +2304,11 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
       }).sort().join(','),
       authorizedRows.map(row => `a:${row.id}:${row.agent ?? ''}`).sort().join(','),
     ].join('|');
-    const etagSource = `${lod}:${fullCount}:${newestUpdate}:${authorizedIds.slice().sort().join(',')}:${edgeSignature}:${phaseSignature}:${taxonomySignature}`;
+    const archivedFinishedSignature = authorizedArchivedRows
+      .map(row => `af:${row.id}:${row.project ?? ''}:${row.phaseId ?? ''}:${row.updated}`)
+      .sort()
+      .join(',');
+    const etagSource = `${lod}:${fullCount}:${newestUpdate}:${authorizedIds.slice().sort().join(',')}:${edgeSignature}:${phaseSignature}:${taxonomySignature}:${archivedFinishedSignature}`;
     const etag = `"g-${createHash('sha256').update(etagSource).digest('hex').slice(0, 32)}"`;
     if (req.headers['if-none-match'] === etag) {
       res.status(304).end();
@@ -2231,12 +2317,34 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
     res.setHeader('ETag', etag);
     const generatedAt = new Date().toISOString();
     if (lod === 'project') {
-      const byProject = new Map<string, { project: string | null; total: number; byStatus: Record<string, number> }>();
+      const byProject = new Map<string, {
+        project: string | null;
+        total: number;
+        byStatus: Record<string, number>;
+        archivedFinished: number;
+        archivedAbandoned: number;
+      }>();
       for (const row of authorizedRows) {
         const key = row.project ?? '';
-        const bucket = byProject.get(key) ?? { project: row.project, total: 0, byStatus: {} };
+        const bucket = byProject.get(key) ?? {
+          project: row.project, total: 0, byStatus: {}, archivedFinished: 0, archivedAbandoned: 0,
+        };
         bucket.total += 1;
         bucket.byStatus[row.status] = (bucket.byStatus[row.status] ?? 0) + 1;
+        if (row.status === 'archived') {
+          if (row.archiveDisposition === 'abandoned') bucket.archivedAbandoned += 1;
+          else bucket.archivedFinished += 1;
+        }
+        byProject.set(key, bucket);
+      }
+      for (const row of authorizedArchivedRows) {
+        const key = row.project ?? '';
+        const bucket = byProject.get(key) ?? {
+          project: row.project, total: 0, byStatus: {}, archivedFinished: 0, archivedAbandoned: 0,
+        };
+        bucket.total += 1;
+        bucket.archivedFinished += 1;
+        bucket.byStatus['archived'] = (bucket.byStatus['archived'] ?? 0) + 1;
         byProject.set(key, bucket);
       }
       const nodes = [...byProject.values()].map(bucket => ({
@@ -2245,13 +2353,23 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
         total: bucket.total,
         byStatus: bucket.byStatus,
         progress: (() => {
-          const active = bucket.total - (bucket.byStatus['archived'] ?? 0);
-          return active > 0 ? Number((((bucket.byStatus['completed'] ?? 0) / active)).toFixed(4)) : 0;
+          const done = (bucket.byStatus['completed'] ?? 0) + bucket.archivedFinished;
+          const denom = bucket.total - bucket.archivedAbandoned;
+          return denom > 0 ? Number((done / denom).toFixed(4)) : 0;
         })(),
       })).sort((a, b) => b.total - a.total);
       res.json({ success: true, lod, nodes, edges: [], generatedAt, fullCount });
       return;
     }
+    const archivedFinishedByScope = new Map<string, { project: string | null; phaseId: string | null; count: number }>();
+    for (const row of authorizedArchivedRows) {
+      const key = `${row.project ?? ''}\u0000${row.phaseId ?? ''}`;
+      const existing = archivedFinishedByScope.get(key);
+      if (existing) existing.count += 1;
+      else archivedFinishedByScope.set(key, { project: row.project, phaseId: row.phaseId, count: 1 });
+    }
+    const archivedFinished = [...archivedFinishedByScope.values()].sort((a, b) =>
+      (a.project ?? '').localeCompare(b.project ?? '') || (a.phaseId ?? '').localeCompare(b.phaseId ?? ''));
     const deltaRows = updatedSince
       ? authorizedRows.filter(row => new Date(row.updated).getTime() > updatedSince!.getTime())
       : authorizedRows;
@@ -2272,6 +2390,7 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
           // on this now" without disclosing session internals.
           agent: row.agent ?? null,
           progress: graphProgress(bar),
+          ...(row.status === 'archived' && row.archiveDisposition ? { archiveDisposition: row.archiveDisposition } : {}),
         };
       }),
       edges: [
@@ -2282,6 +2401,7 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
       // per phase keeps the delta payload small at estate scale.
       phases,
       reports,
+      ...(archivedFinished.length > 0 || (updatedSince && wantsArchivedFinished) ? { archivedFinished } : {}),
       generatedAt,
       fullCount,
       // PROGRESS is the one fact a delta keyed on tasks.updated_at cannot
@@ -2897,6 +3017,162 @@ router.get('/:id/timeline', async (req: Request, res: Response): Promise<void> =
   }
 });
 
+async function reviewControlActorOf(req: AuthRequest, taskId: string): Promise<ReviewControlActor> {
+  const authActor = req.authorizationActor ?? actorFromRequest(req);
+  const links = req.delegationLinks ?? [];
+  const first = links[0] ?? null;
+  const mainConnector = Boolean(req.credentialAuthority?.ownerControl);
+  const accountPrincipalId = req.credentialAuthority?.accountPrincipalId ?? null;
+  let accountHandle: string | null = null;
+  if (mainConnector && accountPrincipalId) {
+    const row = (await pool.query('SELECT handle FROM principals WHERE id = $1', [accountPrincipalId])).rows[0];
+    accountHandle = row?.handle ? String(row.handle) : null;
+  }
+  const [ownerOrAdmin, readRes, writeRes, taskRow] = await Promise.all([
+    hasTaskOwnerOrAdminStanding(req, taskId, 'Task review control'),
+    authorizationRepository.authorizePoint(authActor, 'task', taskId, 'read'),
+    authorizationRepository.authorizePoint(authActor, 'task', taskId, 'write'),
+    pool.query('SELECT verifier_principal_id FROM tasks WHERE id = $1', [taskId]),
+  ]);
+  const tRow = taskRow.rows[0];
+  let canEditCriteria = false;
+  if (tRow && authActor.principalId) {
+    const verifyRes = await authorizationRepository.authorizePoint(authActor, 'task', taskId, 'verify');
+    const isVerifier = Boolean(await verifierStanding(
+      pool,
+      { id: taskId, verifier_principal_id: tRow.verifier_principal_id ? String(tRow.verifier_principal_id) : null },
+      authActor.principalId,
+    ));
+    canEditCriteria = ownerOrAdmin || (verifyRes.allowed && isVerifier);
+  }
+  return {
+    principalId: authActor.principalId ?? req.principal?.id ?? null,
+    handle: req.userId ?? req.principal?.handle ?? authActor.handle ?? 'user',
+    kind: first?.kind ?? req.principal?.kind ?? null,
+    boundTaskId: first?.boundTaskId ?? null,
+    boundTaskRole: first?.boundTaskRole ?? null,
+    mainConnector,
+    accountPrincipalId,
+    accountHandle,
+    ownerOrAdmin,
+    canRead: readRes.allowed,
+    canWrite: writeRes.allowed,
+    canEditCriteria,
+    auditActor: auditActorFromRequest(req) as unknown as Record<string, unknown>,
+    authorization: authActor,
+  };
+}
+
+async function verifyDispatchActorOf(req: AuthRequest, taskId: string): Promise<VerifyDispatchActor> {
+  const rec = await recoveryActorOf(req, taskId);
+  return {
+    principalId: rec.principalId,
+    handle: rec.handle,
+    isHuman: rec.isHuman,
+    isOwnerOrAdmin: rec.isAccountOwner || rec.isAdmin,
+    scopes: rec.scopes,
+    authorization: req.authorizationActor ?? actorFromRequest(req),
+    auditActor: rec.auditActor,
+  };
+}
+
+async function recoveryActorOf(req: AuthRequest, taskId: string): Promise<RecoveryActor> {
+  const actor = await reviewControlActorOf(req, taskId);
+  return {
+    principalId: actor.principalId,
+    handle: actor.handle,
+    isHuman: actor.kind === 'human',
+    mainConnector: actor.mainConnector,
+    accountPrincipalId: actor.accountPrincipalId,
+    accountHandle: actor.accountHandle,
+    isAccountOwner: actor.ownerOrAdmin,
+    isAdmin: actor.ownerOrAdmin,
+    scopes: Array.isArray(req.scopes) ? req.scopes : [],
+    auditActor: actor.auditActor ?? undefined,
+  };
+}
+
+/**
+ * GET /tasks/:id/review-controls
+ * Card 1f225c9f: explain Stuck origin, blockers, review attempts vs run retries,
+ * missing criteria, escalation/extension history, and permitted actions.
+ */
+router.get('/:id/review-controls', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const actor = await reviewControlActorOf(req as AuthRequest, req.params.id);
+    const controls = await taskReviewControlService.explain(req.params.id, actor);
+    res.json({ success: true, controls });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Review controls could not be read:', err);
+    sendApiError(res, 500, 'REVIEW_CONTROLS_READ_FAILED', 'Review controls could not be read', undefined, { errorId });
+  }
+});
+
+/**
+ * GET /tasks/:id/shepherd-recovery
+ * Task 1083e8af: read preflight classification, authority, 0..3 attempt counter,
+ * remaining blocker, next eligible action, and attempt history. Polling does not count.
+ */
+router.get('/:id/shepherd-recovery', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const actor = await recoveryActorOf(req as AuthRequest, req.params.id);
+    const recovery = await taskShepherdRecoveryService.inspect(req.params.id, actor);
+    res.json({ success: true, recovery });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Error reading Shepherd recovery state:', err);
+    sendApiError(res, 500, 'SHEPHERD_RECOVERY_READ_FAILED', 'The Shepherd recovery state could not be read', undefined, { errorId });
+  }
+});
+
+/**
+ * GET /tasks/:id/verify-dispatch
+ * Task 89b72105: inspect verification scope (task or single subtask), evidence revision,
+ * Codex CLI eligibility checks, interaction with Service Verifier / Native Review, and history.
+ */
+router.get('/:id/verify-dispatch', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const actor = await verifyDispatchActorOf(req as AuthRequest, req.params.id);
+    const scopeKind = req.query.scopeKind === 'subtask' ? 'subtask' : 'task';
+    const subtaskId = req.query.subtaskId !== undefined ? Number(req.query.subtaskId) : undefined;
+    const serviceId = typeof req.query.serviceId === 'string' && req.query.serviceId.trim() ? req.query.serviceId.trim() : undefined;
+    const humanApprovalReason = typeof req.query.humanApprovalReason === 'string' ? req.query.humanApprovalReason : undefined;
+    const inspected = await taskVerifyDispatchService.inspectTarget(req.params.id, actor, {
+      scopeKind,
+      subtaskId,
+      serviceId,
+      humanApprovalReason,
+    });
+    res.json({ success: true, ...inspected });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Error reading verify dispatch state:', err);
+    sendApiError(res, 500, 'VERIFY_DISPATCH_READ_FAILED', 'Verify dispatch state could not be read', undefined, { errorId });
+  }
+});
+
 /**
  * GET /tasks/:id
  * Get a single task by ID
@@ -3040,12 +3316,15 @@ router.post('/', idempotent('task.create'), async (req: AuthRequest, res: Respon
       dueAt,
       // Card 41e24358 (Q2 (b)): a Project or Phase default, named explicitly.
       verifierPrincipalId,
+      verifierWarrantId,
       // Section 6.8 (E462 S4b): no verification; finish completes the Task.
       verificationNone,
       // TRM v1.4 creation-only roles & per-role profiles
       shepherdPrincipalId,
+      shepherdWarrantId,
       accountOwnerPrincipalId,
       intendedAssigneePrincipalId,
+      implementerPrincipalId,
       roleProfiles,
       // CC-2: optional naming consent digests on creation
       consentDigests,
@@ -3060,6 +3339,170 @@ router.post('/', idempotent('task.create'), async (req: AuthRequest, res: Respon
     if (verificationNone !== undefined && typeof verificationNone !== 'boolean') {
       sendApiError(res, 422, 'INVALID_VERIFICATION_NONE', 'verificationNone must be a boolean', undefined, { field: 'verificationNone' });
       return;
+    }
+    if (
+      implementerPrincipalId !== undefined
+      && implementerPrincipalId !== null
+      && (typeof implementerPrincipalId !== 'string' || !PRINCIPAL_UUID.test(implementerPrincipalId))
+    ) {
+      sendApiError(res, 422, 'INVALID_TASK_ROLE', 'implementerPrincipalId must be a Principal UUID or null', undefined, { field: 'implementerPrincipalId' });
+      return;
+    }
+    let resolvedCreateExecutionProfile = executionProfile;
+    let resolvedCreateIntendedAssignee = intendedAssigneePrincipalId;
+    let suppressInheritedWorker = (
+      implementerPrincipalId === null
+      || intendedAssigneePrincipalId === null
+      || executionProfile === null
+    );
+    if (typeof implementerPrincipalId === 'string') {
+      const implP = await principalService.getPrincipalById(implementerPrincipalId);
+      if (implP?.kind === 'agent') {
+        sendApiError(res, 422, 'AGENT_ROLE_NOT_ALLOWED', 'An Agent cannot be named in a Task role; roles name a Person, Group, or Connector', undefined, { field: 'implementerPrincipalId' });
+        return;
+      }
+      if (!implP || implP.status !== 'active' || implP.legacyIdentity) {
+        sendApiError(res, 422, 'INVALID_INTENDED_ASSIGNEE', 'implementerPrincipalId must resolve to an active person Account, active Group, or Connector', undefined, { field: 'implementerPrincipalId' });
+        return;
+      }
+      if (implP.kind === 'service') {
+        const implSvcId = await serviceIdForPrincipal(pool, implP.id);
+        if (!implSvcId) {
+          sendApiError(res, 422, 'TASK_ROLE_PRINCIPAL_UNAVAILABLE', 'implementerPrincipalId Connector is unavailable', undefined, { field: 'implementerPrincipalId' });
+          return;
+        }
+        if (resolvedCreateIntendedAssignee !== undefined && resolvedCreateIntendedAssignee !== null) {
+          sendApiError(res, 422, 'ROLE_PROFILE_MISMATCH', 'implementerPrincipalId Connector cannot be combined with intendedAssigneePrincipalId');
+          return;
+        }
+        const rpImplSvc = (roleProfiles && typeof roleProfiles === 'object' && !Array.isArray(roleProfiles)
+          && (roleProfiles as any).implementer && typeof (roleProfiles as any).implementer === 'object')
+          ? (roleProfiles as any).implementer.serviceId
+          : undefined;
+        if (resolvedCreateExecutionProfile && typeof resolvedCreateExecutionProfile === 'object' && (resolvedCreateExecutionProfile as any).serviceId) {
+          const epSvc = String((resolvedCreateExecutionProfile as any).serviceId);
+          if (epSvc !== implSvcId) {
+            const matched = await pool.query(
+              `SELECT 1 FROM services WHERE (id::text = $1 OR slug = $1) AND id = $2::uuid`,
+              [epSvc, implSvcId],
+            );
+            if (matched.rows.length === 0) {
+              sendApiError(res, 422, 'ROLE_PROFILE_MISMATCH', 'implementerPrincipalId and executionProfile.serviceId must refer to the same Connector');
+              return;
+            }
+          }
+        } else if (rpImplSvc !== undefined && rpImplSvc !== null && rpImplSvc !== '') {
+          const rpSvcStr = String(rpImplSvc);
+          if (rpSvcStr !== implSvcId) {
+            const matched = await pool.query(
+              `SELECT 1 FROM services WHERE (id::text = $1 OR slug = $1) AND id = $2::uuid`,
+              [rpSvcStr, implSvcId],
+            );
+            if (matched.rows.length === 0) {
+              sendApiError(res, 422, 'ROLE_PROFILE_MISMATCH', 'implementerPrincipalId and roleProfiles.implementer.serviceId must refer to the same Connector');
+              return;
+            }
+          }
+        } else if (resolvedCreateExecutionProfile === undefined) {
+          resolvedCreateExecutionProfile = { serviceId: implSvcId };
+        }
+      } else if (implP.kind === 'human' || implP.kind === 'group') {
+        if (implP.kind === 'human' && implP.parentPrincipalId) {
+          sendApiError(res, 422, 'INVALID_INTENDED_ASSIGNEE', 'implementerPrincipalId must resolve to an active parentless human Account, active Group, or Connector', undefined, { field: 'implementerPrincipalId' });
+          return;
+        }
+        const rpImplSvc = (roleProfiles && typeof roleProfiles === 'object' && !Array.isArray(roleProfiles)
+          && (roleProfiles as any).implementer && typeof (roleProfiles as any).implementer === 'object')
+          ? (roleProfiles as any).implementer.serviceId
+          : undefined;
+        if ((resolvedCreateExecutionProfile !== undefined && resolvedCreateExecutionProfile !== null)
+          || (rpImplSvc !== undefined && rpImplSvc !== null && rpImplSvc !== '')) {
+          sendApiError(res, 422, 'ROLE_PROFILE_MISMATCH', 'Human or Group implementerPrincipalId cannot be combined with a Connector execution profile');
+          return;
+        }
+        if (resolvedCreateIntendedAssignee !== undefined && resolvedCreateIntendedAssignee !== null && String(resolvedCreateIntendedAssignee).toLowerCase() !== implP.id.toLowerCase()) {
+          sendApiError(res, 422, 'ROLE_PROFILE_MISMATCH', 'implementerPrincipalId and intendedAssigneePrincipalId must match when both are supplied');
+          return;
+        }
+        resolvedCreateIntendedAssignee = implP.id;
+      }
+    }
+
+    // Wave 8A wire parity: accept top-level shepherdWarrantId / verifierWarrantId
+    // alongside roleProfiles (folding into roleProfiles.{shepherd,verifier}.warrantId).
+    let resolvedCreateRoleProfiles = roleProfiles;
+    if (shepherdWarrantId !== undefined || verifierWarrantId !== undefined) {
+      const warrantEntries = [
+        {
+          role: 'shepherd' as const,
+          warrant: shepherdWarrantId,
+          warrantField: 'shepherdWarrantId',
+          holder: shepherdPrincipalId,
+          roleLabel: 'Shepherd',
+        },
+        {
+          role: 'verifier' as const,
+          warrant: verifierWarrantId,
+          warrantField: 'verifierWarrantId',
+          holder: verificationNone === true ? null : verifierPrincipalId,
+          roleLabel: 'Verifier',
+        },
+      ];
+      for (const entry of warrantEntries) {
+        if (entry.warrant === undefined) continue;
+        if (entry.warrant !== null && (typeof entry.warrant !== 'string' || !WARRANT_UUID.test(entry.warrant))) {
+          sendApiError(res, 422, 'INVALID_WARRANT_ID', `${entry.warrantField} must be a Warrant UUID or null`, undefined, { field: entry.warrantField });
+          return;
+        }
+      }
+      if (roleProfiles === undefined || (roleProfiles && typeof roleProfiles === 'object' && !Array.isArray(roleProfiles))) {
+        const nextProfiles: Record<string, any> = roleProfiles ? { ...(roleProfiles as Record<string, any>) } : {};
+        for (const entry of warrantEntries) {
+          if (entry.warrant === undefined) continue;
+          const topWid = entry.warrant === null ? null : String(entry.warrant).toLowerCase();
+          const curRp = nextProfiles[entry.role];
+          if (curRp === null) {
+            if (topWid !== null) {
+              sendApiError(res, 422, 'ROLE_PROFILE_MISMATCH', `${entry.warrantField} conflicts with null roleProfiles.${entry.role}`, undefined, { field: `roleProfiles.${entry.role}.warrantId` });
+              return;
+            }
+            continue;
+          }
+          const holderSvcId = typeof entry.holder === 'string'
+            ? await serviceIdForPrincipal(pool, entry.holder)
+            : null;
+          if (curRp !== undefined && curRp && typeof curRp === 'object' && !Array.isArray(curRp)) {
+            if (curRp.warrantId !== undefined) {
+              const rpWid = curRp.warrantId === null ? null : String(curRp.warrantId).toLowerCase();
+              if (rpWid !== topWid) {
+                sendApiError(res, 422, 'ROLE_PROFILE_MISMATCH', `${entry.warrantField} and roleProfiles.${entry.role}.warrantId must match when both are supplied`, undefined, { field: `roleProfiles.${entry.role}.warrantId` });
+                return;
+              }
+            }
+            const rpSvcId = curRp.serviceId !== undefined && curRp.serviceId !== null && curRp.serviceId !== ''
+              ? curRp.serviceId
+              : holderSvcId;
+            if (topWid !== null && !rpSvcId) {
+              sendApiError(res, 422, 'WARRANT_WITHOUT_ASSIGNMENT', `${entry.warrantField} requires an assigned ${entry.roleLabel} Connector`, undefined, { field: entry.warrantField });
+              return;
+            }
+            nextProfiles[entry.role] = {
+              ...curRp,
+              ...(rpSvcId ? { serviceId: rpSvcId } : {}),
+              warrantId: topWid,
+            };
+          } else if (curRp === undefined) {
+            if (topWid !== null && !holderSvcId) {
+              sendApiError(res, 422, 'WARRANT_WITHOUT_ASSIGNMENT', `${entry.warrantField} requires an assigned ${entry.roleLabel} Connector`, undefined, { field: entry.warrantField });
+              return;
+            }
+            if (holderSvcId) {
+              nextProfiles[entry.role] = { serviceId: holderSvcId, warrantId: topWid };
+            }
+          }
+        }
+        resolvedCreateRoleProfiles = nextProfiles;
+      }
     }
 
     // Validate effort/thinking level (Q4 A: full 7-value list)
@@ -3101,7 +3544,7 @@ router.post('/', idempotent('task.create'), async (req: AuthRequest, res: Respon
       // AI execution fields
       model,
       executionMode,
-      executionProfile,
+      executionProfile: resolvedCreateExecutionProfile,
       executionWarrantId,
       roleGrantExpiresAt,
       definitionOfDone,
@@ -3129,8 +3572,8 @@ router.post('/', idempotent('task.create'), async (req: AuthRequest, res: Respon
       ...(verificationNone === true ? { verificationNone: true } : {}),
       ...(shepherdPrincipalId !== undefined ? { shepherdPrincipalId } : {}),
       ...(accountOwnerPrincipalId !== undefined ? { accountOwnerPrincipalId } : {}),
-      ...(intendedAssigneePrincipalId !== undefined ? { intendedAssigneePrincipalId } : {}),
-      ...(roleProfiles !== undefined ? { roleProfiles } : {}),
+      ...(resolvedCreateIntendedAssignee !== undefined ? { intendedAssigneePrincipalId: resolvedCreateIntendedAssignee } : {}),
+      ...(resolvedCreateRoleProfiles !== undefined ? { roleProfiles: resolvedCreateRoleProfiles } : {}),
       ...(consentDigests !== undefined ? { consentDigests } : {}),
       creatorSource: currentIngressTransport() === 'mcp' ? 'mcp' : 'rest',
     }, req);
@@ -3148,7 +3591,9 @@ router.post('/', idempotent('task.create'), async (req: AuthRequest, res: Respon
       profileTarget?: boolean;
       profile?: Record<string, unknown> | null;
     }> = [];
-    const internalCreateFlags: { suppressInheritedShepherd?: true; suppressInheritedVerifier?: true } = {};
+    const internalCreateFlags: { suppressInheritedShepherd?: true; suppressInheritedVerifier?: true; suppressInheritedWorker?: true } = {
+      ...(suppressInheritedWorker ? { suppressInheritedWorker: true } : {}),
+    };
     const createCallerIsAgent = authReq.delegationLinks?.[0]?.kind === 'agent';
     const createCallerIsMarked = await ensureCallerAutomationMark(authReq);
     const evalCreateRole = async (
@@ -3273,7 +3718,7 @@ router.post('/', idempotent('task.create'), async (req: AuthRequest, res: Respon
           if ((await evalCreateRole(r, String(rp.serviceId), 'role_profile', rpSpec)) === 'on_approval') {
             createPayload.roleProfiles = {
               ...createPayload.roleProfiles,
-              [r]: { ...rp, serviceId: null, descriptorVersion: null, unitRef: null, unitInputs: {}, options: {}, parameters: null },
+              [r]: { ...rp, serviceId: null, descriptorVersion: null, unitRef: null, unitInputs: {}, options: {}, parameters: null, warrantId: null },
             };
           }
         }
@@ -3480,7 +3925,19 @@ router.post('/:id/namings/:role/revoke', async (req: Request, res: Response): Pr
 
 router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void> => {
   const body = (req.body ?? {}) as Record<string, unknown>;
-  const allowed = ['shepherdPrincipalId', 'verifierPrincipalId', 'shepherdWarrantId', 'verifierWarrantId', 'roleGrantExpiresAt', 'verificationNone', 'consentDigests'];
+  const allowed = [
+    'implementerPrincipalId',
+    'intendedAssigneePrincipalId',
+    'shepherdPrincipalId',
+    'verifierPrincipalId',
+    'implementerWarrantId',
+    'shepherdWarrantId',
+    'verifierWarrantId',
+    'roleProfiles',
+    'roleGrantExpiresAt',
+    'verificationNone',
+    'consentDigests',
+  ];
   const unknown = Object.keys(body).find((field) => !allowed.includes(field));
   if (unknown) {
     const code = SERVER_WRITTEN_CONSENT_KEYS.has(unknown) ? 'SERVER_WRITTEN_FIELD' : 'UNKNOWN_FIELD';
@@ -3532,27 +3989,31 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
     sendApiError(res, 422, 'INVALID_TASK_ROLE', 'At least one Task role assignment is required');
     return;
   }
-  if (body.roleGrantExpiresAt !== undefined
-    && body.shepherdPrincipalId === undefined && body.verifierPrincipalId === undefined) {
+  if (
+    body.roleGrantExpiresAt !== undefined
+    && body.shepherdPrincipalId === undefined
+    && body.verifierPrincipalId === undefined
+    && body.implementerPrincipalId === undefined
+    && body.intendedAssigneePrincipalId === undefined
+    && body.roleProfiles === undefined
+  ) {
     sendApiError(res, 422, 'ROLE_GRANT_EXPIRY_WITHOUT_ASSIGNMENT',
       'roleGrantExpiresAt belongs beside a Task role assigning act');
     return;
   }
-  if (
-    body.shepherdPrincipalId !== undefined && body.shepherdPrincipalId !== null &&
-    (typeof body.shepherdPrincipalId !== 'string' || !PRINCIPAL_UUID.test(body.shepherdPrincipalId))
-  ) {
-    sendApiError(res, 422, 'INVALID_TASK_ROLE', 'shepherdPrincipalId must be a Principal UUID or null', undefined, { field: 'shepherdPrincipalId' });
-    return;
-  }
-  if (
-    body.verifierPrincipalId !== undefined && body.verifierPrincipalId !== null &&
-    (typeof body.verifierPrincipalId !== 'string' || !PRINCIPAL_UUID.test(body.verifierPrincipalId))
-  ) {
-    sendApiError(res, 422, 'INVALID_TASK_ROLE', 'verifierPrincipalId must be a Principal UUID or null', undefined, { field: 'verifierPrincipalId' });
-    return;
+  for (const [pField, pVal] of [
+    ['implementerPrincipalId', body.implementerPrincipalId],
+    ['intendedAssigneePrincipalId', body.intendedAssigneePrincipalId],
+    ['shepherdPrincipalId', body.shepherdPrincipalId],
+    ['verifierPrincipalId', body.verifierPrincipalId],
+  ] as const) {
+    if (pVal !== undefined && pVal !== null && (typeof pVal !== 'string' || !PRINCIPAL_UUID.test(pVal))) {
+      sendApiError(res, 422, 'INVALID_TASK_ROLE', `${pField} must be a Principal UUID or null`, undefined, { field: pField });
+      return;
+    }
   }
   for (const [wField, wVal] of [
+    ['implementerWarrantId', body.implementerWarrantId],
     ['shepherdWarrantId', body.shepherdWarrantId],
     ['verifierWarrantId', body.verifierWarrantId],
   ] as const) {
@@ -3561,10 +4022,116 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
       return;
     }
   }
+  let roleProfilesMap: Partial<Record<'implementer' | 'shepherd' | 'verifier', Record<string, unknown> | null>> | undefined;
+  if (body.roleProfiles !== undefined) {
+    if (!body.roleProfiles || typeof body.roleProfiles !== 'object' || Array.isArray(body.roleProfiles)) {
+      sendApiError(res, 422, 'INVALID_ROLE_PROFILE', 'roleProfiles must be an object keyed by implementer, shepherd, or verifier', undefined, { field: 'roleProfiles' });
+      return;
+    }
+    const rawRp = body.roleProfiles as Record<string, unknown>;
+    const rpKeys = Object.keys(rawRp);
+    if (rpKeys.length === 0) {
+      sendApiError(res, 422, 'INVALID_ROLE_PROFILE', 'roleProfiles must name at least one role', undefined, { field: 'roleProfiles' });
+      return;
+    }
+    for (const k of rpKeys) {
+      if (!['implementer', 'shepherd', 'verifier'].includes(k)) {
+        sendApiError(res, 400, 'UNKNOWN_FIELD', `Unknown role '${k}' in roleProfiles; the roles are implementer, shepherd and verifier`, undefined, { field: `roleProfiles.${k}` });
+        return;
+      }
+      if (rawRp[k] !== null && (!rawRp[k] || typeof rawRp[k] !== 'object' || Array.isArray(rawRp[k]))) {
+        sendApiError(res, 422, 'INVALID_ROLE_PROFILE', `roleProfiles.${k} must be an object or null`, undefined, { field: `roleProfiles.${k}` });
+        return;
+      }
+    }
+    roleProfilesMap = rawRp as Partial<Record<'implementer' | 'shepherd' | 'verifier', Record<string, unknown> | null>>;
+  }
+  if (
+    body.implementerPrincipalId !== undefined
+    && body.intendedAssigneePrincipalId !== undefined
+    && (body.implementerPrincipalId ? String(body.implementerPrincipalId).toLowerCase() : null)
+      !== (body.intendedAssigneePrincipalId ? String(body.intendedAssigneePrincipalId).toLowerCase() : null)
+  ) {
+    sendApiError(res, 422, 'ROLE_PROFILE_MISMATCH', 'implementerPrincipalId and intendedAssigneePrincipalId must match when both are supplied');
+    return;
+  }
+
   try {
+    let effImplPid: string | null | undefined = body.implementerPrincipalId !== undefined
+      ? (body.implementerPrincipalId === null ? null : String(body.implementerPrincipalId))
+      : (body.intendedAssigneePrincipalId !== undefined
+        ? (body.intendedAssigneePrincipalId === null ? null : String(body.intendedAssigneePrincipalId))
+        : undefined);
+    let effShepPid: string | null | undefined = body.shepherdPrincipalId as string | null | undefined;
+    let effVerPid: string | null | undefined = body.verifierPrincipalId as string | null | undefined;
+
+    if (roleProfilesMap) {
+      const rpTargets: Array<{
+        role: 'implementer' | 'shepherd' | 'verifier';
+        pid: string | null | undefined;
+        setPid: (v: string | null) => void;
+        warrantField: string;
+        topWarrant: unknown;
+      }> = [
+        { role: 'implementer', pid: effImplPid, setPid: (v) => { effImplPid = v; }, warrantField: 'implementerWarrantId', topWarrant: body.implementerWarrantId },
+        { role: 'shepherd', pid: effShepPid, setPid: (v) => { effShepPid = v; }, warrantField: 'shepherdWarrantId', topWarrant: body.shepherdWarrantId },
+        { role: 'verifier', pid: effVerPid, setPid: (v) => { effVerPid = v; }, warrantField: 'verifierWarrantId', topWarrant: body.verifierWarrantId },
+      ];
+      for (const item of rpTargets) {
+        const rp = roleProfilesMap[item.role];
+        if (!rp) continue;
+        if (rp.warrantId !== undefined && item.topWarrant !== undefined) {
+          const rpWid = rp.warrantId ? String(rp.warrantId).toLowerCase() : null;
+          const topWid = item.topWarrant ? String(item.topWarrant).toLowerCase() : null;
+          if (rpWid !== topWid) {
+            sendApiError(res, 422, 'ROLE_PROFILE_MISMATCH', `${item.warrantField} and roleProfiles.${item.role}.warrantId must match when both are supplied`, undefined, { field: `roleProfiles.${item.role}.warrantId` });
+            return;
+          }
+        }
+        if (rp.serviceId !== undefined) {
+          if (rp.serviceId === null || rp.serviceId === '') {
+            if (typeof item.pid === 'string') {
+              const svcForTop = await serviceIdForPrincipal(pool, item.pid);
+              if (svcForTop) {
+                sendApiError(res, 422, 'ROLE_PROFILE_MISMATCH', `${item.role}PrincipalId names a Connector while roleProfiles.${item.role}.serviceId is null`, undefined, { field: `roleProfiles.${item.role}.serviceId` });
+                return;
+              }
+            }
+          } else {
+            if (typeof rp.serviceId !== 'string') {
+              sendApiError(res, 422, 'PROFILE_INVALID', `roleProfiles.${item.role}.serviceId must be a registered Service identifier`, undefined, { field: `roleProfiles.${item.role}.serviceId` });
+              return;
+            }
+            const svcLookup = await pool.query(
+              `SELECT id::text AS id, principal_id::text AS principal_id
+                 FROM services
+                WHERE (id::text = $1 OR slug = $1) AND kind IN ('connector', 'gateway')
+                LIMIT 1`,
+              [rp.serviceId],
+            );
+            const svcRow = svcLookup.rows[0];
+            if (!svcRow?.principal_id) {
+              sendApiError(res, 422, 'PROFILE_SERVICE_NOT_FOUND', 'executionProfile.serviceId names no registered Service', undefined, { field: `roleProfiles.${item.role}.serviceId` });
+              return;
+            }
+            const svcPid = String(svcRow.principal_id).toLowerCase();
+            if (item.pid === null) {
+              sendApiError(res, 422, 'ROLE_PROFILE_MISMATCH', `Unassigned ${item.role} cannot specify roleProfiles.${item.role}.serviceId`, undefined, { field: `roleProfiles.${item.role}.serviceId` });
+              return;
+            }
+            if (typeof item.pid === 'string' && item.pid.toLowerCase() !== svcPid) {
+              sendApiError(res, 422, 'ROLE_PROFILE_MISMATCH', `${item.role}PrincipalId and roleProfiles.${item.role}.serviceId must refer to the same Connector`, undefined, { field: `roleProfiles.${item.role}.serviceId` });
+              return;
+            }
+            if (item.pid === undefined) item.setPid(svcPid);
+          }
+        }
+      }
+    }
+
     // Execution Options v3.8 §5.3 (deploy-immediate): never admit an Agent in verifierPrincipalId across any plane.
-    if (typeof body.verifierPrincipalId === 'string') {
-      const verifierPrincipal = await principalService.getPrincipalById(body.verifierPrincipalId);
+    if (typeof effVerPid === 'string') {
+      const verifierPrincipal = await principalService.getPrincipalById(effVerPid);
       if (verifierPrincipal?.kind === 'agent') {
         await auditService.record({
           action: 'task.role_assign', actor: auditActorFromRequest(req as AuthRequest), outcome: 'denied',
@@ -3576,7 +4143,7 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
         return;
       }
     }
-    if ((await ensureCallerAutomationMark(req as AuthRequest)) && (body.shepherdPrincipalId !== undefined || body.verifierPrincipalId !== undefined)) {
+    if ((await ensureCallerAutomationMark(req as AuthRequest)) && (effShepPid !== undefined || effVerPid !== undefined)) {
       await auditService.record({
         action: 'task.role_assign',
         actor: auditActorFromRequest(req as AuthRequest),
@@ -3590,8 +4157,8 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
       return;
     }
     // Q3 B & E1113 Cond 5: over MCP a Verifier still only equals a Project or non-archived Phase default.
-    if (currentIngressTransport() === 'mcp' && typeof body.verifierPrincipalId === 'string') {
-      const targetVerifier = body.verifierPrincipalId.toLowerCase();
+    if (currentIngressTransport() === 'mcp' && typeof effVerPid === 'string') {
+      const targetVerifier = effVerPid.toLowerCase();
       const allowedDefault = await pool.query(
         `SELECT 1 FROM tasks t JOIN projects p ON p.id = t.project_id
           WHERE t.id = $1 AND p.default_verifier_principal_id = $2
@@ -3607,9 +4174,10 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
         return;
       }
     }
-    const requiresOwnerOrAdmin = body.shepherdPrincipalId !== undefined
+    const requiresOwnerOrAdmin = effShepPid !== undefined
       || body.shepherdWarrantId !== undefined
-      || body.verifierPrincipalId === null;
+      || (roleProfilesMap?.shepherd !== undefined && (roleProfilesMap.shepherd === null || roleProfilesMap.shepherd.serviceId !== undefined || roleProfilesMap.shepherd.warrantId !== undefined))
+      || effVerPid === null;
     if (requiresOwnerOrAdmin) {
       if (!(await hasTaskOwnerOrAdminStanding(req as AuthRequest, req.params.id, ROLE_EDIT_SHEPHERD_DESCRIPTION))) {
         sendApiError(res, 403, 'OWNER_OR_ADMIN_REQUIRED',
@@ -3619,13 +4187,16 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
     }
     const roleGrantExpiry = body.roleGrantExpiresAt === undefined ? undefined
       : await normalizeRoleGrantExpiresAtWrite(body.roleGrantExpiresAt, dueAtResolver);
-    const roleIds = [body.shepherdPrincipalId, body.verifierPrincipalId]
-      .filter((value): value is string => typeof value === 'string');
-    const principals = await Promise.all(roleIds.map((id) => principalService.getPrincipalById(id)));
+    const shepVerIds = [effShepPid, effVerPid].filter((value): value is string => typeof value === 'string');
+    const allRoleIds = [effImplPid, effShepPid, effVerPid].filter((value): value is string => typeof value === 'string');
+    const allPrincipals = await Promise.all(allRoleIds.map((id) => principalService.getPrincipalById(id)));
+    const principalById = new Map(allRoleIds.map((id, i) => [id, allPrincipals[i]]));
+    const shepVerPrincipals = shepVerIds.map((id) => principalById.get(id));
+
     // AZ-A12 clause 3(c): a Group principal never acts, so it is never a
     // Shepherd or Verifier. Refused by name BEFORE the write; migration 146's
-    // backstop would otherwise surface as an opaque error.
-    const groupRole = principals.find((principal) => principal?.kind === 'group');
+    // backstop would otherwise surface as an opaque error. (Worker admits active Group.)
+    const groupRole = shepVerPrincipals.find((principal) => principal?.kind === 'group');
     if (groupRole) {
       await auditService.record({
         action: 'task.role_assign', actor: auditActorFromRequest(req as AuthRequest), outcome: 'denied',
@@ -3636,7 +4207,7 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
         'A Group principal never acts (AZ-A12 clause 3c): it cannot be a Task Shepherd or Verifier. Name a person or a Connector.');
       return;
     }
-    if (principals.some((principal) => !principal || principal.status !== 'active')) {
+    if (allPrincipals.some((principal) => !principal || principal.status !== 'active')) {
       sendApiError(res, 422, 'TASK_ROLE_PRINCIPAL_UNAVAILABLE', 'Every assigned Task role must resolve to an active Principal');
       return;
     }
@@ -3644,8 +4215,9 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
     const rolesAuditActor = auditActorFromRequest(req as AuthRequest);
     const pendingRoles: Array<{ role: NamingRole; serviceId: string; beforeServiceId: string | null }> = [];
     for (const checkRole of [
-      { role: 'shepherd' as const, principalId: body.shepherdPrincipalId },
-      { role: 'verifier' as const, principalId: body.verifierPrincipalId },
+      { role: 'implementer' as const, principalId: effImplPid },
+      { role: 'shepherd' as const, principalId: effShepPid },
+      { role: 'verifier' as const, principalId: effVerPid },
     ]) {
       if (typeof checkRole.principalId !== 'string') continue;
       const svcId = await serviceIdForPrincipal(pool, checkRole.principalId);
@@ -3689,10 +4261,10 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
       return;
     }
     // TRM Shepherd execution delta v2 section 3.1: a new Connector Shepherd
-    // must agree with the Task's `shepherd` role profile Connector.
-    if (typeof body.shepherdPrincipalId === 'string') {
+    // must agree with the Task's `shepherd` role profile Connector (unless updated together below).
+    if (typeof effShepPid === 'string' && roleProfilesMap?.shepherd === undefined) {
       try {
-        await taskRoleProfileService.assertShepherdProfileConnectorMatch(pool, req.params.id, body.shepherdPrincipalId);
+        await taskRoleProfileService.assertShepherdProfileConnectorMatch(pool, req.params.id, effShepPid);
       } catch (mismatch) {
         if (mismatch instanceof RequestFaultError) {
           sendApiError(res, mismatch.status, mismatch.code, mismatch.message);
@@ -3703,9 +4275,9 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
     }
     // §8.2/T36 (AZ-S3, review 731415a7 B3): a role mutation that would
     // record a CROSS-BOUND Agent role refuses BEFORE the write — an Agent
-    // bound to Task A is never Shepherd/Verifier of Task B. The refusal is
+    // bound to Task A is never Shepherd/Verifier/Worker of Task B. The refusal is
     // audited with the affected chain.
-    const crossBound = principals.find((principal) =>
+    const crossBound = allPrincipals.find((principal) =>
       principal && principal.kind === 'agent' && !principal.legacyIdentity
       && principal.boundTaskId && principal.boundTaskId !== req.params.id);
     if (crossBound) {
@@ -3724,7 +4296,7 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
       return;
     }
     // §5.3 (active from deploy): refuse any NEW naming of an Agent in a role across all planes.
-    const agentRole = principals.find((principal) => principal && principal.kind === 'agent');
+    const agentRole = allPrincipals.find((principal) => principal && principal.kind === 'agent');
     if (agentRole) {
       await auditService.record({
         action: 'task.role_assign', actor: auditActorFromRequest(req as AuthRequest), outcome: 'denied',
@@ -3739,9 +4311,8 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
-    const shepherd = body.shepherdPrincipalId
-      ? principals[roleIds.indexOf(body.shepherdPrincipalId as string)]
-      : undefined;
+    const shepherd = typeof effShepPid === 'string' ? principalById.get(effShepPid) : undefined;
+    const implementer = typeof effImplPid === 'string' ? principalById.get(effImplPid) : undefined;
     const scopes = (req as AuthRequest).scopes;
     if (shepherd?.kind === 'service' && !scopesSatisfy(scopes, 'services:invoke')) {
       sendApiError(
@@ -3752,16 +4323,30 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
       );
       return;
     }
+    if (implementer?.kind === 'service' && !scopesSatisfy(scopes, 'services:invoke')) {
+      sendApiError(
+        res,
+        403,
+        'SERVICE_INVOKE_REQUIRED',
+        'Assigning a Service Principal as Worker requires services:invoke or root',
+      );
+      return;
+    }
 
     // Card 3402be18 (E1255): a person's Verifier change lets a stored
     // Connector verifier profile follow; an Agent is refused as before.
     const verifierProfileFollow = verifierProfileFollowOf(req);
     const roleWriteReceipt: TaskExecutionWriteReceipt = { warnings: [], cleared: [] };
     const outcome = await taskManager.assignTaskRoles(req.params.id, {
-      shepherdPrincipalId: body.shepherdPrincipalId as string | null | undefined,
-      verifierPrincipalId: body.verifierPrincipalId as string | null | undefined,
-      shepherdWarrantId: body.shepherdWarrantId as string | null | undefined,
-      verifierWarrantId: body.verifierWarrantId as string | null | undefined,
+      ...(body.implementerPrincipalId !== undefined ? { implementerPrincipalId: body.implementerPrincipalId as string | null } : {}),
+      ...(body.intendedAssigneePrincipalId !== undefined ? { intendedAssigneePrincipalId: body.intendedAssigneePrincipalId as string | null } : {}),
+      ...(effImplPid !== undefined && body.implementerPrincipalId === undefined && body.intendedAssigneePrincipalId === undefined ? { implementerPrincipalId: effImplPid } : {}),
+      ...(body.shepherdPrincipalId !== undefined ? { shepherdPrincipalId: body.shepherdPrincipalId as string | null } : (effShepPid !== undefined ? { shepherdPrincipalId: effShepPid } : {})),
+      ...(body.verifierPrincipalId !== undefined ? { verifierPrincipalId: body.verifierPrincipalId as string | null } : (effVerPid !== undefined ? { verifierPrincipalId: effVerPid } : {})),
+      ...(body.implementerWarrantId !== undefined ? { implementerWarrantId: body.implementerWarrantId as string | null } : {}),
+      ...(body.shepherdWarrantId !== undefined ? { shepherdWarrantId: body.shepherdWarrantId as string | null } : {}),
+      ...(body.verifierWarrantId !== undefined ? { verifierWarrantId: body.verifierWarrantId as string | null } : {}),
+      ...(roleProfilesMap !== undefined ? { roleProfiles: roleProfilesMap as any } : {}),
       warrantCaller: warrantCallerFromRequest(req as AuthRequest),
       roleGrantExpiry,
       consentDigests: body.consentDigests,
@@ -3785,6 +4370,7 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
       ...(verifierProfileFollow.result ? [verifierProfileFollow.result] : []),
       ...roleWriteReceipt.warnings,
     ];
+    emitWakeTrigger();
     res.json({
       success: true,
       task: await narrowTaskAnswer(req as AuthRequest, await attachTaskSelectability(req as AuthRequest, task)),
@@ -3796,6 +4382,30 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
     if (sendContentConsentFault(res, error)) return;
     // E1190 S3 (delta v2 B2): 422 with details.field, never 503.
     if (sendVerifierProfileMismatch(res, error)) return;
+    if (error instanceof ProfileValidationError) {
+      res.status(error.status).json({
+        success: false,
+        error: error.message,
+        code: error.code,
+        message: error.message,
+        ...(error.field ? { field: error.field } : {}),
+      });
+      return;
+    }
+    if (error instanceof AssignmentAccessError) {
+      res.status(error.status).json({
+        success: false,
+        error: error.message,
+        code: error.code,
+        message: error.message,
+        ...(error.field ? { field: error.field } : {}),
+      });
+      return;
+    }
+    if (error instanceof ForbiddenFault) {
+      sendApiError(res, error.status, error.code, error.message);
+      return;
+    }
     if (error instanceof RequestFaultError) {
       sendApiError(res, error.status, error.code, error.message);
       return;
@@ -4717,6 +5327,7 @@ router.post('/:id/stream', idempotent('task.stream.append'), async (req: Request
             payload: { entryId: result.entry?.id ?? null },
           });
         } finally { client.release(); }
+        emitWakeTrigger();
       }
     }
     res.status(body.dryRun ? 200 : 201).json({ success: true, ...result });
@@ -4828,6 +5439,7 @@ router.post('/:id/arm', async (req: Request, res: Response): Promise<void> => {
   try {
     if (rejectInvalidTaskIdParam(req.params.id, res)) return;
     const task = await taskManager.updateTask(req.params.id, { autoStart: true }, requestActor(req));
+    emitWakeTrigger();
     res.json({ success: true, task: await narrowTaskAnswer(req as AuthRequest, task) });
   } catch (err) {
     if (sendShepherdAcknowledgeError(res, err)) return;
@@ -4956,6 +5568,366 @@ router.post('/:id/guide', async (req: Request, res: Response): Promise<void> => 
     if (sendShepherdAcknowledgeError(res, error)) return;
     if (sendReviewEvidenceBusy(res, error)) return;
     sendTaskElementError(res, error);
+  }
+});
+
+/**
+ * POST /tasks/:id/stuck-escalations
+ * Card 1f225c9f: assignee/implementer marks a genuine blocker before submission
+ * without consuming review attempts or run retries.
+ */
+router.post('/:id/stuck-escalations', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const actor = await reviewControlActorOf(req as AuthRequest, req.params.id);
+    const result = await taskReviewControlService.raiseStuck(req.params.id, actor, {
+      reason: req.body?.reason,
+      question: req.body?.question,
+      evidence: req.body?.evidence,
+      safeNextStep: req.body?.safeNextStep,
+      blockerCategory: req.body?.blockerCategory,
+      requiredAuthorityHint: req.body?.requiredAuthorityHint,
+      targetServiceId: req.body?.targetServiceId,
+      requestKey: req.body?.requestKey,
+    });
+    const controls = await taskReviewControlService.explain(req.params.id, actor);
+    res.status(result.replayed ? 200 : 201).json({ success: true, ...result, controls });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Could not raise Stuck escalation:', err);
+    sendApiError(res, 500, 'STUCK_RAISE_FAILED', 'Could not raise Stuck escalation', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /tasks/:id/stuck-escalations/:escalationId/response
+ * Card 1f225c9f: authorized human answers an open assignee blocker question.
+ */
+router.post('/:id/stuck-escalations/:escalationId/response', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    if (!UUID_RE.test(String(req.params.escalationId ?? ''))) {
+      sendApiError(res, 400, 'INVALID_ESCALATION_ID', 'escalationId must be a UUID', undefined, { field: 'escalationId' });
+      return;
+    }
+    const actor = await reviewControlActorOf(req as AuthRequest, req.params.id);
+    const result = await taskReviewControlService.respond(req.params.id, req.params.escalationId, actor, {
+      response: req.body?.response,
+      supportGuidance: req.body?.supportGuidance,
+      grantReference: req.body?.grantReference,
+      requestKey: req.body?.requestKey,
+    });
+    const controls = await taskReviewControlService.explain(req.params.id, actor);
+    res.json({ success: true, ...result, controls });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Could not record Stuck response:', err);
+    sendApiError(res, 500, 'STUCK_RESPONSE_FAILED', 'Could not record Stuck response', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /tasks/:id/review-limit/extensions
+ * Card 1f225c9f: authorized human adds bounded review attempts (panel or Main connector).
+ */
+router.post('/:id/review-limit/extensions', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const actor = await reviewControlActorOf(req as AuthRequest, req.params.id);
+    const result = await taskReviewControlService.extendReviewLimit(req.params.id, actor, {
+      additionalAttempts: req.body?.additionalAttempts,
+      reason: req.body?.reason,
+      guidance: req.body?.guidance,
+      channel: req.body?.channel,
+      instruction: req.body?.instruction,
+      expectedLimit: req.body?.expectedLimit,
+      requestKey: req.body?.requestKey,
+    });
+    const controls = await taskReviewControlService.explain(req.params.id, actor);
+    res.status(result.replayed ? 200 : 201).json({ success: true, ...result, controls });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Could not extend review attempt limit:', err);
+    sendApiError(res, 500, 'REVIEW_EXTENSION_FAILED', 'Could not extend review attempt limit', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /tasks/:id/resume
+ * Card 1f225c9f: authorized human resumes a Stuck Task back to To Do after
+ * reassessing blockers and confirming available review attempts.
+ */
+router.post('/:id/resume', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const actor = await reviewControlActorOf(req as AuthRequest, req.params.id);
+    const result = await taskReviewControlService.resume(req.params.id, actor, {
+      guidance: req.body?.guidance,
+      response: req.body?.response,
+      grantReference: req.body?.grantReference,
+      confirmAvailability: req.body?.confirmAvailability,
+      requestKey: req.body?.requestKey,
+    });
+    const [task, controls] = await Promise.all([
+      taskManager.getTask(req.params.id),
+      taskReviewControlService.explain(req.params.id, actor),
+    ]);
+    res.json({
+      success: true,
+      ...result,
+      task: task ? await narrowTaskAnswer(req as AuthRequest, task) : null,
+      controls,
+    });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Could not resume Stuck Task:', err);
+    sendApiError(res, 500, 'TASK_RESUME_FAILED', 'Could not resume Stuck Task', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /tasks/:id/shepherd-recovery/ack
+ * Task 1083e8af: non-counting Shepherd poll/acknowledgement (never increments 0..3 counter).
+ */
+router.post('/:id/shepherd-recovery/ack', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const actor = await recoveryActorOf(req as AuthRequest, req.params.id);
+    const result = await taskShepherdRecoveryService.acknowledge(req.params.id, actor, req.body?.note);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Could not acknowledge Shepherd recovery:', err);
+    sendApiError(res, 500, 'SHEPHERD_RECOVERY_ACK_FAILED', 'Could not acknowledge Shepherd recovery', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /tasks/:id/shepherd-recovery/attempts
+ * Task 1083e8af: execute up to 3 bounded, authorized Claude Code Shepherd recovery attempts
+ * before automatic human queue escalation.
+ */
+router.post('/:id/shepherd-recovery/attempts', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const actor = await recoveryActorOf(req as AuthRequest, req.params.id);
+    const result = await taskShepherdRecoveryService.recordAttempt(req.params.id, actor, {
+      actionKind: req.body?.actionKind,
+      outcome: req.body?.outcome,
+      summary: req.body?.summary,
+      question: req.body?.question,
+      remainingBlocker: req.body?.remainingBlocker,
+      nextEligibleAction: req.body?.nextEligibleAction,
+      blockerCategory: req.body?.blockerCategory,
+      requiredAuthorityHint: req.body?.requiredAuthorityHint,
+      targetServiceId: req.body?.targetServiceId,
+      evidenceRefs: req.body?.evidenceRefs,
+      escalateNow: req.body?.escalateNow,
+      cooldownSeconds: req.body?.cooldownSeconds,
+      requestKey: req.body?.requestKey,
+      notificationKey: req.body?.notificationKey,
+    });
+    const reviewActor = await reviewControlActorOf(req as AuthRequest, req.params.id);
+    const controls = await taskReviewControlService.explain(req.params.id, reviewActor);
+    res.status(result.replayed ? 200 : 201).json({ success: true, ...result, controls });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Could not record Shepherd recovery attempt:', err);
+    sendApiError(res, 500, 'SHEPHERD_RECOVERY_ATTEMPT_FAILED', 'Could not record Shepherd recovery attempt', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /tasks/:id/shepherd-recovery/progress
+ * Task 1083e8af: verify real progress and close the active recovery episode so a
+ * subsequent episode resets to 0/3.
+ */
+router.post('/:id/shepherd-recovery/progress', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const actor = await recoveryActorOf(req as AuthRequest, req.params.id);
+    const result = await taskShepherdRecoveryService.markVerifiedProgress(req.params.id, actor, {
+      progressKind: req.body?.progressKind,
+      progressRef: req.body?.progressRef,
+      note: req.body?.note,
+      requestKey: req.body?.requestKey,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Could not record verified recovery progress:', err);
+    sendApiError(res, 500, 'SHEPHERD_RECOVERY_PROGRESS_FAILED', 'Could not record verified recovery progress', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /tasks/:id/verify-dispatch
+ * Task 89b72105: dispatch independent Codex CLI verification on Task or single Subtask,
+ * or escalate owner-only/security/deployment items to human_required without agent execution.
+ */
+router.post('/:id/verify-dispatch', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const actor = await verifyDispatchActorOf(req as AuthRequest, req.params.id);
+    const result = await taskVerifyDispatchService.dispatch(req.params.id, actor, {
+      scopeKind: req.body?.scopeKind === 'subtask' ? 'subtask' : 'task',
+      subtaskId: req.body?.subtaskId !== undefined ? Number(req.body.subtaskId) : undefined,
+      serviceId: req.body?.serviceId,
+      occurrenceKey: req.body?.occurrenceKey,
+      requestKey: req.body?.requestKey,
+      expectedEvidenceDigest: req.body?.expectedEvidenceDigest,
+      workerPrincipalId: req.body?.workerPrincipalId,
+      requiresOwnerOrSecurityApproval: req.body?.requiresOwnerOrSecurityApproval,
+      humanApprovalReason: req.body?.humanApprovalReason,
+      queueHumanRequiredOnIneligible: req.body?.queueHumanRequiredOnIneligible,
+    });
+    res.status(result.replayed ? 200 : 201).json({ success: true, ...result });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Could not dispatch verification:', err);
+    sendApiError(res, 500, 'VERIFY_DISPATCH_FAILED', 'Could not dispatch verification', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /tasks/:id/verify-dispatch/:dispatchId/ack
+ * Task 89b72105: acknowledge once per occurrence; duplicates replay cleanly without double-running.
+ */
+router.post('/:id/verify-dispatch/:dispatchId/ack', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    if (!UUID_RE.test(String(req.params.dispatchId ?? ''))) {
+      sendApiError(res, 400, 'INVALID_DISPATCH_ID', 'dispatchId must be a UUID', undefined, { field: 'dispatchId' });
+      return;
+    }
+    const actor = await verifyDispatchActorOf(req as AuthRequest, req.params.id);
+    const result = await taskVerifyDispatchService.acknowledge(req.params.id, req.params.dispatchId, actor, {
+      occurrenceKey: req.body?.occurrenceKey,
+      startRun: req.body?.startRun === true,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Could not acknowledge verify dispatch:', err);
+    sendApiError(res, 500, 'VERIFY_DISPATCH_ACK_FAILED', 'Could not acknowledge verify dispatch', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /tasks/:id/verify-dispatch/:dispatchId/reconcile
+ * Task 89b72105: reconcile reconnect, role change, owner intervention, stale evidence,
+ * revoked access, and refuse green_build_only shortcuts.
+ */
+router.post('/:id/verify-dispatch/:dispatchId/reconcile', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    if (!UUID_RE.test(String(req.params.dispatchId ?? ''))) {
+      sendApiError(res, 400, 'INVALID_DISPATCH_ID', 'dispatchId must be a UUID', undefined, { field: 'dispatchId' });
+      return;
+    }
+    const actor = await verifyDispatchActorOf(req as AuthRequest, req.params.id);
+    const result = await taskVerifyDispatchService.reconcile(req.params.id, req.params.dispatchId, actor, {
+      reason: req.body?.reason,
+      note: req.body?.note,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Could not reconcile verify dispatch:', err);
+    sendApiError(res, 500, 'VERIFY_DISPATCH_RECONCILE_FAILED', 'Could not reconcile verify dispatch', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /tasks/:id/verify-dispatch/:dispatchId/verdict
+ * Task 89b72105: record independent Verifier verdict with verified evidence; isolates Subtask verdicts.
+ */
+router.post('/:id/verify-dispatch/:dispatchId/verdict', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    if (!UUID_RE.test(String(req.params.dispatchId ?? ''))) {
+      sendApiError(res, 400, 'INVALID_DISPATCH_ID', 'dispatchId must be a UUID', undefined, { field: 'dispatchId' });
+      return;
+    }
+    const actor = await verifyDispatchActorOf(req as AuthRequest, req.params.id);
+    const result = await taskVerifyDispatchService.recordVerdict(req.params.id, req.params.dispatchId, actor, {
+      decision: req.body?.decision,
+      summary: req.body?.summary,
+      reworkFeedback: req.body?.reworkFeedback,
+      expectedEvidenceDigest: req.body?.expectedEvidenceDigest,
+      evidenceRefs: req.body?.evidenceRefs,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    if (sendReviewEvidenceBusy(res, err)) return;
+    if (err instanceof RequestFaultError || err instanceof NotFoundFault || err instanceof ForbiddenFault
+      || err instanceof ConflictFault || err instanceof InvalidRequestFault) {
+      sendApiError(res, err.status, err.code, err.message);
+      return;
+    }
+    const errorId = logCaughtFailure('[Tasks API] Could not record verify dispatch verdict:', err);
+    sendApiError(res, 500, 'VERIFY_DISPATCH_VERDICT_FAILED', 'Could not record verify dispatch verdict', undefined, { errorId });
   }
 });
 

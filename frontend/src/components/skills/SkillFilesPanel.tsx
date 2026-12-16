@@ -378,22 +378,78 @@ export interface DraftStagedFile extends SkillAttachedFileSpec {
   mime: string;
 }
 
+const SKILL_REL_PATH_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const MAX_SKILL_REL_PATH_BYTES = 240;
+const MAX_SKILL_REL_PATH_SEGMENTS = 6;
+
+/** Client-side mirror of backend `normalizeSkillRelPath` for immediate field feedback. */
+export function validateSkillRelPathClient(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    return 'Companion filename is required.';
+  }
+  // eslint-disable-next-line no-control-regex
+  if (trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return 'Use forward slashes (/) and avoid backslashes or control characters.';
+  }
+  if (trimmed.startsWith('/') || trimmed.endsWith('/')) {
+    return 'Companion file path cannot start or end with /.';
+  }
+  if (new TextEncoder().encode(trimmed).length > MAX_SKILL_REL_PATH_BYTES) {
+    return `Companion file path cannot exceed ${MAX_SKILL_REL_PATH_BYTES} bytes.`;
+  }
+  const segments = trimmed.split('/');
+  if (segments.some((s) => s.length === 0)) {
+    return 'Companion file path cannot contain empty segments.';
+  }
+  if (segments.length > MAX_SKILL_REL_PATH_SEGMENTS) {
+    return `Companion file path cannot exceed ${MAX_SKILL_REL_PATH_SEGMENTS} folders deep.`;
+  }
+  if (segments.some((s) => s === '.' || s === '..')) {
+    return 'Companion file path segments cannot be . or ..';
+  }
+  if (segments.some((s) => /\s/.test(s))) {
+    return 'Companion filename cannot contain spaces; use letters, digits, ., _, or - (e.g. my-file.md).';
+  }
+  if (segments.some((s) => !SKILL_REL_PATH_SEGMENT_RE.test(s))) {
+    return 'Each path segment must match [A-Za-z0-9._-]+ and cannot be . or ..';
+  }
+  if (trimmed.toLowerCase() === 'skill.md') {
+    return 'SKILL.md is edited in the main instructions field, not as a companion file.';
+  }
+  return null;
+}
+
 export interface SkillDraftFilesSectionProps {
   skillId: string;
   files: DraftStagedFile[];
   onChange: (next: DraftStagedFile[]) => void;
+  pathValidationError?: string | null;
 }
 
 export const SkillDraftFilesSection: React.FC<SkillDraftFilesSectionProps> = ({
   skillId,
   files,
   onChange,
+  pathValidationError = null,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const prefixId = useId();
   const [folderPrefix, setFolderPrefix] = useState('');
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+
+  const cleanPrefix = folderPrefix.trim().replace(/^\/+|\/+$/g, '');
+  const prefixError = cleanPrefix
+    ? validateSkillRelPathClient(`${cleanPrefix}/placeholder.txt`)?.replace('Companion filename', 'Subfolder') ?? null
+    : null;
+  const normalizedPaths = files.map((f) => f.path.trim().toLowerCase());
+  const rowErrors = files.map((entry) => {
+    const normalized = entry.path.trim().toLowerCase();
+    const hasDup = normalized.length > 0 && normalizedPaths.filter((p) => p === normalized).length > 1;
+    return validateSkillRelPathClient(entry.path) ?? (hasDup ? 'Duplicate companion file path.' : null);
+  });
+  const hasAnyRowError = rowErrors.some(Boolean);
 
   const totalBytes = files.reduce((acc, f) => acc + f.byteSize, 0);
 
@@ -467,9 +523,16 @@ export const SkillDraftFilesSection: React.FC<SkillDraftFilesSectionProps> = ({
             id={prefixId}
             className="form-input"
             value={folderPrefix}
+            aria-invalid={prefixError ? 'true' : undefined}
+            aria-describedby={prefixError ? `${prefixId}-prefix-error` : undefined}
             onChange={(e) => setFolderPrefix(e.target.value)}
             placeholder="scripts"
           />
+          {prefixError && (
+            <p id={`${prefixId}-prefix-error`} className="skill-files-error">
+              {prefixError}
+            </p>
+          )}
         </div>
         <input
           ref={inputRef}
@@ -492,46 +555,88 @@ export const SkillDraftFilesSection: React.FC<SkillDraftFilesSectionProps> = ({
       </div>
 
       {uploadError && <p className="skill-files-error" role="alert">{uploadError}</p>}
+      {pathValidationError && !hasAnyRowError && (
+        <p className="skill-files-error" data-testid="skill-files-validation-error">
+          {pathValidationError}
+        </p>
+      )}
 
       {files.length > 0 && (
         <ul className="skill-files-tree">
-          {files.map((entry) => (
-            <li key={entry.path} className="skill-files-row">
-              <div className="skill-files-row-main">
-                <div className="skill-files-row-info">
-                  <FileCode size={16} aria-hidden="true" />
-                  <span className="skill-files-name">{entry.path}</span>
-                  <span className="skill-files-stat">{formatBytes(entry.byteSize)}</span>
-                  <span className="skill-files-stat">{entry.sha256.slice(0, 12)}…</span>
+          {files.map((entry, index) => {
+            const pathInputId = `${prefixId}-file-${index}-path`;
+            const pathErrorId = `${prefixId}-file-${index}-error`;
+            const rowError = rowErrors[index];
+            return (
+              <li
+                key={`${entry.sha256}-${index}`}
+                className={`skill-files-row${rowError ? ' skill-files-row-invalid' : ''}`}
+              >
+                <div className="skill-files-row-main">
+                  <div className="skill-files-row-info skill-files-row-info-edit">
+                    <FileCode size={16} aria-hidden="true" className="skill-files-row-icon" />
+                    <div className="skill-files-path-field">
+                      <label className="sr-only" htmlFor={pathInputId}>
+                        Companion file path {index + 1}
+                      </label>
+                      <input
+                        id={pathInputId}
+                        type="text"
+                        className="form-input skill-files-name-input"
+                        value={entry.path}
+                        aria-invalid={rowError ? 'true' : undefined}
+                        aria-describedby={rowError ? pathErrorId : undefined}
+                        onChange={(e) => {
+                          const nextPath = e.target.value;
+                          onChange(
+                            files.map((f, idx) =>
+                              idx === index ? { ...f, path: nextPath } : f,
+                            ),
+                          );
+                        }}
+                      />
+                      {rowError && (
+                        <p
+                          id={pathErrorId}
+                          className="skill-files-error"
+                          data-testid="skill-file-path-error"
+                        >
+                          {rowError}
+                        </p>
+                      )}
+                    </div>
+                    <span className="skill-files-stat">{formatBytes(entry.byteSize)}</span>
+                    <span className="skill-files-stat">{entry.sha256.slice(0, 12)}…</span>
+                  </div>
+                  <div className="skill-files-row-actions">
+                    <label className="skill-files-exec-toggle">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(entry.executable)}
+                        onChange={(e) =>
+                          onChange(
+                            files.map((f, idx) =>
+                              idx === index ? { ...f, executable: e.target.checked } : f,
+                            ),
+                          )
+                        }
+                      />
+                      Executable (+x)
+                    </label>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="compact"
+                      icon={<Trash2 size={16} />}
+                      onClick={() => onChange(files.filter((_, idx) => idx !== index))}
+                    >
+                      Remove
+                    </Button>
+                  </div>
                 </div>
-                <div className="skill-files-row-actions">
-                  <label className="skill-files-exec-toggle">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(entry.executable)}
-                      onChange={(e) =>
-                        onChange(
-                          files.map((f) =>
-                            f.path === entry.path ? { ...f, executable: e.target.checked } : f,
-                          ),
-                        )
-                      }
-                    />
-                    Executable (+x)
-                  </label>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="compact"
-                    icon={<Trash2 size={16} />}
-                    onClick={() => onChange(files.filter((f) => f.path !== entry.path))}
-                  >
-                    Remove
-                  </Button>
-                </div>
-              </div>
-            </li>
-          ))}
+              </li>
+            );
+          })}
         </ul>
       )}
     </section>

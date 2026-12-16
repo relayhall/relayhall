@@ -797,7 +797,7 @@ describe('an identity.terminate change (F2-MAIN T3d, Check Note N6)', () => {
     req.change!.spec.before = { role: 'implementer', serviceId: 'svc-old', unitRef: 'old-unit', model: 'm1', effort: 'low' };
     render(<MemoryRouter><ChangeRequestDetail approval={req} mayDecide busy={false} onDecide={vi.fn()} /></MemoryRouter>);
     expect(screen.getByRole('heading', { name: "A Task role's execution settings" })).toBeInTheDocument();
-    expect(screen.getByText('Assignee')).toBeInTheDocument();
+    expect(screen.getByText('Worker')).toBeInTheDocument();
     expect(screen.getByText('build-unit')).toBeInTheDocument();
     expect(screen.getByText('repo: nim/relayhall')).toBeInTheDocument();
     expect(screen.getByText(/only someone who may pick this Warrant/i)).toBeInTheDocument();

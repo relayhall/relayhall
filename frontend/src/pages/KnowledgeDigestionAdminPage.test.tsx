@@ -96,6 +96,25 @@ describe('honestBadgesFromDescriptor', () => {
         transcriptionProvider: 'openai',
       }).map((b) => b.label),
     ).toEqual(['sent to gemini-embedding-2', 'sent to openai', 'OCR off']);
+
+    expect(
+      honestBadgesFromDescriptor({
+        ocr: true,
+        ocrProvider: 'mistral-ocr',
+        ocrLanguages: ['eng', 'pol'],
+        captions: true,
+        visionProvider: 'openai',
+        visionModel: 'gpt-4o-mini',
+        layout: 'docling',
+        embeddings: 'text',
+        transcription: 'off',
+      }).map((b) => b.label),
+    ).toEqual([
+      'text search (local)',
+      'not transcribed (off)',
+      'OCR (mistral-ocr: eng, pol)',
+      'captions (openai: gpt-4o-mini)',
+    ]);
   });
 });
 
@@ -209,5 +228,124 @@ describe('KnowledgeDigestionAdminPage', () => {
       expect(screen.getByRole('status')).toHaveTextContent('Saved digestion settings for RelayBrain.');
     });
     expect(await screen.findByTestId('digestion-admin-badges')).toHaveTextContent('sent to gemini-embedding-2');
+  });
+
+  it('configures local OCR endpoint/mode/maxPages and external Vision with preview warnings and commit', async () => {
+    const captured: { previewBody: Record<string, any> | null; putBody: Record<string, any> | null } = {
+      previewBody: null,
+      putBody: null,
+    };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      if (url.endsWith('/knowledge-digestion-settings') && method === 'GET') {
+        return jsonResponse(200, { success: true, sources: SOURCES_FIXTURE });
+      }
+      if (url.endsWith(`/knowledge-digestion-settings/${SOURCE_ID}/preview`) && method === 'POST') {
+        captured.previewBody = JSON.parse(String(init?.body ?? '{}'));
+        return jsonResponse(200, {
+          success: true,
+          serviceId: SOURCE_ID,
+          slug: 'relaybrain',
+          name: 'RelayBrain',
+          revision: 'rev-1',
+          before: SOURCES_FIXTURE[0].settings,
+          after: captured.previewBody,
+          badges: ['text search (local)', 'not transcribed (off)', 'OCR (local-ocr)', 'captions sent to openai'],
+          warnings: [
+            'Images will be sent to openai (gpt-4o-mini) for image captioning. RelayBrain cannot erase provider copies.',
+          ],
+          externalProviders: { embeddings: false, ocr: false, vision: true, transcription: false },
+          requiresStepUp: true,
+        });
+      }
+      if (url.endsWith(`/knowledge-digestion-settings/${SOURCE_ID}`) && method === 'PUT') {
+        const payload = JSON.parse(String(init?.body ?? '{}'));
+        if (!payload.stepUpToken) {
+          return jsonResponse(403, {
+            success: false,
+            code: 'STEP_UP_REQUIRED',
+            message: 'Step-up required',
+            stepUp: {
+              error: 'insufficient_user_authentication',
+              action: 'knowledge.source.digestion_settings',
+              targetId: SOURCE_ID,
+              max_age: 0,
+              methods: ['password'],
+            },
+          });
+        }
+        captured.putBody = payload;
+        return jsonResponse(200, { success: true, auditId: 'audit-ocr-vis' });
+      }
+      if (url.endsWith('/auth/step-up/methods')) {
+        return jsonResponse(200, { methods: ['password'] });
+      }
+      if (url.endsWith('/auth/step-up') && method === 'POST') {
+        return jsonResponse(200, { success: true, stepUpToken: 'rhsu_vis_tok', expiresAt: '2026-12-13T23:00:00Z' });
+      }
+      return jsonResponse(404, { error: 'Not Found' });
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/admin/digestion?source=${SOURCE_ID}`]}>
+        <KnowledgeDigestionAdminPage />
+      </MemoryRouter>,
+    );
+
+    await screen.findByTestId('digestion-admin-badges');
+
+    fireEvent.change(screen.getByLabelText('OCR provider'), { target: { value: 'local' } });
+    fireEvent.change(screen.getByLabelText('OCR protocol mode'), { target: { value: 'ocr-json' } });
+    fireEvent.change(screen.getByLabelText('Max OCR pages per PDF (1–32)'), { target: { value: '12' } });
+    fireEvent.change(screen.getByLabelText('OCR provider label (optional)'), { target: { value: 'local-ocr' } });
+    fireEvent.change(screen.getByLabelText('OCR model'), { target: { value: 'qwen2.5-vl-7b' } });
+    fireEvent.change(screen.getByLabelText('OCR local HTTP(S) endpoint'), { target: { value: 'http://127.0.0.1:8080/v1' } });
+    fireEvent.change(screen.getByLabelText('OCR secret reference (optional)'), { target: { value: 'secret-ref:local/ocr' } });
+
+    fireEvent.click(screen.getByLabelText('Enable image analytics & captioning (off by default)'));
+    fireEvent.change(screen.getByLabelText('Vision provider'), { target: { value: 'external' } });
+    fireEvent.change(screen.getByLabelText('Max caption tokens (64–2048)'), { target: { value: '1024' } });
+    fireEvent.change(screen.getByLabelText('Vision provider name'), { target: { value: 'openai' } });
+    fireEvent.change(screen.getByLabelText('Vision model'), { target: { value: 'gpt-4o-mini' } });
+    fireEvent.change(screen.getByLabelText('Vision HTTPS endpoint'), { target: { value: 'https://api.openai.com/v1' } });
+    fireEvent.change(screen.getByLabelText('Vision egress allow rule'), { target: { value: 'relaybrain-prod-vision-egress' } });
+    fireEvent.change(screen.getByLabelText('Vision secret reference (never a key)'), { target: { value: 'secret-ref:prod/openai-vision' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Preview changes' }));
+    const previewPanel = await screen.findByTestId('digestion-preview-panel');
+    expect(previewPanel).toHaveTextContent('for image captioning');
+    expect(captured.previewBody?.ocr).toEqual({
+      enabled: true,
+      languages: ['eng', 'pol'],
+      provider: 'local',
+      mode: 'ocr-json',
+      providerName: 'local-ocr',
+      model: 'qwen2.5-vl-7b',
+      endpoint: 'http://127.0.0.1:8080/v1',
+      secretRef: 'secret-ref:local/ocr',
+      maxPages: 12,
+    });
+    expect(captured.previewBody?.vision).toEqual({
+      enabled: true,
+      provider: 'external',
+      providerName: 'openai',
+      model: 'gpt-4o-mini',
+      endpoint: 'https://api.openai.com/v1',
+      egressRule: 'relaybrain-prod-vision-egress',
+      secretRef: 'secret-ref:prod/openai-vision',
+      maxTokens: 1024,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Confirm & save with step-up/i }));
+    const passwordInput = await screen.findByLabelText(/password/i);
+    fireEvent.change(passwordInput, { target: { value: 'correct-horse' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent('Saved digestion settings for RelayBrain.');
+    });
+    expect(captured.putBody?.vision?.provider).toBe('external');
+    expect(captured.putBody?.ocr?.provider).toBe('local');
   });
 });

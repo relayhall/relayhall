@@ -183,6 +183,14 @@ class StubBoard:
                                       content_type="text/event-stream")
                 return self._send(200, reply)
 
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                self._record(body)
+                if self._hooked(body):
+                    return None
+                return self._send(404, {"error": "Not Found"})
+
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
@@ -972,3 +980,181 @@ def wait_for(predicate, seconds=20.0, step=0.02):
             return True
         _time.sleep(step)
     return predicate()
+
+
+def make_synthetic_posix_tar_gz(dest: Path, *, so_suffix: str) -> tuple[bytes, str, int]:
+    """Create a deterministic synthetic python-build-standalone tar.gz archive for tests."""
+    import hashlib
+    import tarfile
+
+    buf = io.BytesIO()
+    fixed_mtime = 1767225600
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        def add_file(name: str, data: bytes, mode: int = 0o644):
+            ti = tarfile.TarInfo(name=name)
+            ti.size = len(data)
+            ti.mode = mode
+            ti.mtime = fixed_mtime
+            tf.addfile(ti, io.BytesIO(data))
+
+        def add_sym(name: str, target: str):
+            ti = tarfile.TarInfo(name=name)
+            ti.type = tarfile.SYMTYPE
+            ti.linkname = target
+            ti.mtime = fixed_mtime
+            tf.addfile(ti)
+
+        add_file("python/bin/python3.13", b"#!/bin/sh\necho py313\n", 0o755)
+        add_sym("python/bin/python3", "python3.13")
+        add_file(f"python/lib/{so_suffix}", b"ELF-LIBPYTHON", 0o755)
+        add_file("python/lib/python3.13/json/__init__.py", b"# json\n", 0o644)
+        add_file("python/lib/python3.13/LICENSE.txt", b"PSF License Version 2\n", 0o644)
+        # Prunable entries & pruned symlinks
+        add_file("python/include/python3.13/Python.h", b"/* pruned */\n", 0o644)
+        add_file("python/share/man/man1/python3.1", b"pruned\n", 0o644)
+        add_sym("python/share/man/man1/python.1", "python3.1")
+        add_file("python/lib/python3.13/tkinter/__init__.py", b"# pruned tk\n", 0o644)
+        add_file("python/lib/python3.13/test/test_big.py", b"# pruned test\n", 0o644)
+        add_file("python/lib/python3.13/site-packages/pip/__init__.py", b"# pruned pip\n", 0o644)
+    raw = buf.getvalue()
+    dest.write_bytes(raw)
+    return raw, hashlib.sha256(raw).hexdigest(), len(raw)
+
+
+def _tk_encode_point(pt) -> bytes:
+    import relayhall_connector_signing as signing_module
+
+    x, y, z, _ = pt
+    inv_z = pow(z, signing_module._P - 2, signing_module._P)
+    x_aff = (x * inv_z) % signing_module._P
+    y_aff = (y * inv_z) % signing_module._P
+    val = y_aff | ((x_aff & 1) << 255)
+    return val.to_bytes(32, "little")
+
+
+def ed25519_keypair_for_tests(seed_bytes: bytes):
+    """Test-only deterministic RFC 8032 keypair generator (connector_testkit is excluded from shipped bundles)."""
+    import hashlib
+    import relayhall_connector_signing as signing_module
+
+    assert len(seed_bytes) == 32
+    h = hashlib.sha512(seed_bytes).digest()
+    a_bytes = bytearray(h[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 63
+    a_bytes[31] |= 64
+    a = int.from_bytes(a_bytes, "little")
+    pub = _tk_encode_point(signing_module._scalar_mult(a, signing_module._B))
+    return seed_bytes, pub
+
+
+def ed25519_sign_for_tests(seed_bytes: bytes, message: bytes) -> bytes:
+    """Test-only RFC 8032 Ed25519 signer (connector_testkit is excluded from shipped bundles)."""
+    import hashlib
+    import relayhall_connector_signing as signing_module
+
+    h = hashlib.sha512(seed_bytes).digest()
+    a_bytes = bytearray(h[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 63
+    a_bytes[31] |= 64
+    a = int.from_bytes(a_bytes, "little")
+    prefix = h[32:]
+    pub = _tk_encode_point(signing_module._scalar_mult(a, signing_module._B))
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % signing_module._L
+    r_enc = _tk_encode_point(signing_module._scalar_mult(r, signing_module._B))
+    k = int.from_bytes(hashlib.sha512(r_enc + pub + message).digest(), "little") % signing_module._L
+    s = (r + k * a) % signing_module._L
+    return r_enc + s.to_bytes(32, "little")
+
+
+def sign_manifest_envelope(
+    seed: bytes,
+    pub: bytes,
+    manifest_dict: dict,
+    *,
+    signer_kind: str = "publisher",
+    key_id: str = "pub-v1",
+) -> bytes:
+    import base64
+    import relayhall_connector_signing as signing_module
+
+    sig = ed25519_sign_for_tests(seed, signing_module.canonical_manifest_bytes(manifest_dict))
+    env = {
+        "schemaVersion": signing_module.MANIFEST_SIG_SCHEMA,
+        "signerKind": signer_kind,
+        "keyId": key_id,
+        "algorithm": "Ed25519",
+        "publicKeyFingerprint": signing_module.key_fingerprint(pub),
+        "signatureBase64": base64.b64encode(sig).decode("ascii"),
+    }
+    return (json.dumps(env, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def build_posix_signed_bundle(
+    tmp_path,
+    *,
+    platform_key: str,
+    version: str,
+    name_tag: str,
+    sign_seed: bytes,
+    sign_pub: bytes,
+):
+    """Build and unpack a signed synthetic POSIX connector bundle for tests."""
+    import importlib.util
+    import zipfile
+
+    cli_dir = Path(__file__).resolve().parent
+    repo_root = cli_dir.parent
+    builder_path = repo_root / "scripts" / "build-connector-bundle.py"
+
+    repo_copy = tmp_path / f"repo-{name_tag}"
+    (repo_copy / "cli").mkdir(parents=True)
+    (repo_copy / "backend").mkdir(parents=True)
+    (repo_copy / "scripts").mkdir(parents=True)
+    for src in cli_dir.iterdir():
+        if src.is_file():
+            (repo_copy / "cli" / src.name).write_bytes(src.read_bytes())
+    (repo_copy / "backend" / "package.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+    (repo_copy / "scripts" / "build-connector-bundle.py").write_bytes(builder_path.read_bytes())
+
+    tar_path = tmp_path / f"rt-{name_tag}.tar.gz"
+    so_suffix = "libpython3.13.dylib" if platform_key.startswith("darwin") else "libpython3.13.so"
+    _, sha, size = make_synthetic_posix_tar_gz(tar_path, so_suffix=so_suffix)
+    pins_path = repo_copy / "cli" / "connector-bundle-pins.json"
+    pins = json.loads(pins_path.read_text(encoding="utf-8"))
+    pins["platforms"][platform_key]["sha256"] = sha
+    pins["platforms"][platform_key]["sizeBytes"] = size
+    pins_path.write_text(json.dumps(pins, indent=2), encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location(f"builder_{name_tag}", str(builder_path))
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    out_dir = tmp_path / f"dist-{name_tag}"
+    summary = builder.build_bundle(
+        root=repo_copy,
+        platform_key=platform_key,
+        version=version,
+        commit="b" * 40,
+        cache_dir=None,
+        offline_zip=tar_path,
+        out_dir=out_dir,
+        store_dir=None,
+        use_reuse_store=False,
+    )
+    manifest_bytes = Path(summary["manifestPath"]).read_bytes()
+    manifest_obj = json.loads(manifest_bytes.decode("utf-8"))
+    sig_bytes = sign_manifest_envelope(sign_seed, sign_pub, manifest_obj, signer_kind="publisher")
+    bundle_dir = tmp_path / f"unpacked-{name_tag}"
+    with zipfile.ZipFile(summary["archivePath"], "r") as zf:
+        zf.extractall(bundle_dir)
+    (bundle_dir / "manifest.json.sig").write_bytes(sig_bytes)
+    return {
+        "bundleDir": bundle_dir,
+        "summary": summary,
+        "manifestBytes": manifest_bytes,
+        "manifest": manifest_obj,
+        "sigBytes": sig_bytes,
+        "archiveBytes": Path(summary["archivePath"]).read_bytes(),
+        "archiveName": Path(summary["archivePath"]).name,
+    }

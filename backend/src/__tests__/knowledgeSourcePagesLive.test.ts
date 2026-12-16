@@ -520,22 +520,36 @@ describe('(D) the default connector, derived from the stored rows', () => {
   });
 
   it('available with no relaybrain Service; by hand once one exists; step 6 only with a LIVE grant; available again once it is gone', async () => {
+    const LEGACY_KEYS = [
+      'lastGoodRenewalAt', 'lastReachedAt', 'lifecycleStaleSinceAt', 'recognisedBy',
+      'registeredBeforeBundles', 'serviceName', 'serviceSlug', 'summary', 'working',
+    ];
     const existing = await pool.query(
-      "SELECT id, (retired_at IS NULL AND status <> 'retired') AS live FROM services WHERE slug = 'relaybrain'");
+      "SELECT id, (retired_at IS NULL AND status <> 'retired') AS live FROM services WHERE slug = 'relaybrain'",
+    );
     if (existing.rows.length > 0) {
       // Another suite on this database holds the slug: the description reads the same truth.
       const live = existing.rows.find((r: any) => r.live === true);
-      expect((await call(ADMIN, ADMIN_LIST)).json.defaultConnector.serviceId).toBe(live ? String(live.id) : null);
+      const existingList = await call(ADMIN, ADMIN_LIST);
+      expect(existingList.json.defaultConnector.serviceId).toBe(live ? String(live.id) : null);
+      if (live) {
+        expect(existingList.json.defaultConnector.legacySource).not.toBeNull();
+        expect(Object.keys(existingList.json.defaultConnector.legacySource).sort()).toEqual(LEGACY_KEYS);
+      }
       return;
     }
     const fresh = await call(ADMIN, ADMIN_LIST);
     expect(fresh.json.defaultConnector).toMatchObject({ status: 'available', serviceId: null, origin: 'unregistered' });
+    expect(fresh.json.defaultConnector.legacySource).toBeNull();
     const registrationsBefore = await call(ADMIN, '/knowledge-source-registrations');
     expect(registrationsBefore.json.defaultConnector.status).toBe('available');
     const id = await makeSource('relaybrain');
     try {
       const byHand = await call(ADMIN, ADMIN_LIST);
       expect(byHand.json.defaultConnector).toMatchObject({ status: 'by-hand', origin: 'by-hand', serviceId: id, trustMode: 'default' });
+      // V-76: assert legacySource shape unconditionally in the by-hand state (non-vacuous).
+      expect(byHand.json.defaultConnector.legacySource).not.toBeNull();
+      expect(Object.keys(byHand.json.defaultConnector.legacySource).sort()).toEqual(LEGACY_KEYS);
       expect(byHand.json.defaultConnector.setupSteps[5].done).toBe(false);
       const row = (byHand.json.sources as any[]).find((s) => s.id === id);
       expect(row.builtInDefault).toBe(true);

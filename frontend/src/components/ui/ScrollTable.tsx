@@ -226,7 +226,9 @@ function trackStickyGeometry(host: HTMLElement, columns: number): () => void {
     const cellStyle = window.getComputedStyle(cell);
     const cellPinned = cellStyle.position === 'sticky' && cellStyle.left !== 'auto';
     const pinned = parseFloat(scroller.style.getPropertyValue(SCROLL_TABLE_PINNED_VAR)) || 0;
-    if (!cellPinned && box.left < left + pinned) scroller.scrollLeft -= left + pinned - box.left + 4;
+    // A full-width detail panel is already aligned with the scrollport.
+    const fullWidthDetail = target.closest('[data-scroll-table-full-width]');
+    if (!cellPinned && !fullWidthDetail && box.left < left + pinned) scroller.scrollLeft -= left + pinned - box.left + 4;
     const headCell = host.querySelector<HTMLElement>(':scope > table > thead > tr > th');
     const headStyle = headCell ? window.getComputedStyle(headCell) : null;
     const headSticks = Boolean(headStyle && headStyle.position === 'sticky' && headStyle.top !== 'auto');
@@ -280,8 +282,31 @@ export function ScrollTable({ children, caption, label, stickyColumns = 0, bound
   // table stay unique, a label click focuses the control in the dialog, and
   // row state survives the move. The emptied inline frame is inert meanwhile.
   const [host] = useState(() => document.createElement('div'));
+  const savedScroll = useRef<{ left: number; top: number; panes: Array<{ element: HTMLElement; left: number; top: number }> } | null>(null);
+  const rememberScroll = useCallback(() => {
+    const scroller = host.parentElement;
+    const panes = Array.from(host.querySelectorAll<HTMLElement>('[data-scroll-table-preserve-scroll]'));
+    if (!scroller || panes.length === 0) return;
+    savedScroll.current = {
+      left: scroller.scrollLeft,
+      top: scroller.scrollTop,
+      panes: panes.map((element) => ({ element, left: element.scrollLeft, top: element.scrollTop })),
+    };
+  }, [host]);
   useLayoutEffect(() => {
     if (!open) viewportRef.current?.appendChild(host);
+    const scroll = savedScroll.current;
+    if (scroll && host.parentElement) {
+      host.parentElement.scrollLeft = scroll.left;
+      host.parentElement.scrollTop = scroll.top;
+      for (const { element, left, top } of scroll.panes) {
+        if (host.contains(element)) {
+          element.scrollLeft = left;
+          element.scrollTop = top;
+        }
+      }
+      savedScroll.current = null;
+    }
     const frame = frameRef.current;
     if (!frame) return;
     if (open) frame.setAttribute('inert', '');
@@ -295,9 +320,10 @@ export function ScrollTable({ children, caption, label, stickyColumns = 0, bound
   // Runs after the dialog (a child) has moved the host: its parent is the scroller of the moment.
   useEffect(() => (stickyColumns > 0 ? trackStickyGeometry(host, stickyColumns) : undefined), [host, stickyColumns, open]);
   const close = useCallback(() => {
+    rememberScroll();
     setOpen(false);
     returnFocusTo(triggerRef.current);
-  }, []);
+  }, [rememberScroll]);
   return (
     <div
       ref={frameRef}
@@ -306,7 +332,7 @@ export function ScrollTable({ children, caption, label, stickyColumns = 0, bound
       {...(bounded ? { [SCROLL_TABLE_BOUNDED_ATTR]: '' } : {})}
     >
       <div className={SCROLL_TABLE_TOOLBAR_CLASS}>
-        <button ref={triggerRef} type="button" className={SCROLL_TABLE_EXPAND_CLASS} onClick={() => setOpen(true)}>
+        <button ref={triggerRef} type="button" className={SCROLL_TABLE_EXPAND_CLASS} onClick={() => { rememberScroll(); setOpen(true); }}>
           {SCROLL_TABLE_EXPAND_LABEL}
         </button>
       </div>

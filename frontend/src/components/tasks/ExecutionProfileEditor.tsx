@@ -53,6 +53,10 @@ export interface ExecutionProfileEditorProps {
    *  (one per Task role) can share a page without duplicated ids. */
   idPrefix?: string;
   /** The Connector picker label (default "Connector"). */
+  /** Streamlined presentation inside unified role tiles (no boilerplate hints). */
+  compact?: boolean;
+  /** Optional filter for descriptor options (e.g. escalation-only editing). */
+  optionFilter?: (field: DescriptorField) => boolean;
   serviceLabel?: string;
   /** Optional principal directory + viewer for Human -> Connectors tree grouping & selectability. */
   principals?: readonly ConnectorTreePrincipal[];
@@ -184,6 +188,8 @@ export function ExecutionProfileEditorView({
   role = 'implementer',
   unitLabel = 'Unit',
   showUnitPicker = true,
+  compact = false,
+  optionFilter,
 }: ExecutionProfileEditorProps) {
   const serviceId = value?.serviceId ?? null;
 
@@ -378,16 +384,18 @@ export function ExecutionProfileEditorView({
 
       {serviceId && descriptor ? (
         <>
-          <p className="task-detail-hint execution-profile-pin">
-            Descriptor v{descriptor.version}
-            {descriptor.retired ? ' (RETIRED — pick another Connector or wait for a live version)' : ''}
-            {' — options are declared by the Connector; the board validates and never interprets them.'}
-          </p>
-          {descriptor.personality === 'ignored' ? (
+          {!compact || descriptor.retired ? (
+            <p className="task-detail-hint execution-profile-pin">
+              Descriptor v{descriptor.version}
+              {descriptor.retired ? ' (RETIRED — pick another Connector or wait for a live version)' : ''}
+              {!compact ? ' — options are declared by the Connector; the board validates and never interprets them.' : ''}
+            </p>
+          ) : null}
+          {!compact && descriptor.personality === 'ignored' ? (
             <p className="task-detail-hint">This Connector ignores Personality.</p>
           ) : null}
           {descriptor.options
-            .filter((field) => !optionAvailability || optionAvailability.availableSettings.has(field.key))
+            .filter((field) => (!optionAvailability || optionAvailability.availableSettings.has(field.key)) && (!optionFilter || optionFilter(field)))
             .map((field) => {
               const paramAvail = field.parameters && value?.options?.[field.key] !== undefined
                 ? evaluateDescriptorAvailability(
@@ -468,7 +476,7 @@ export function ExecutionProfileEditorView({
               ) : null}
             </div>
           ) : null}
-          {descriptor.options.length === 0 && !(descriptor.units && descriptor.units.length > 0) ? (
+          {!compact && descriptor.options.length === 0 && !(descriptor.units && descriptor.units.length > 0) ? (
             <p className="task-detail-hint">This Connector declares no execution options.</p>
           ) : null}
         </>
@@ -478,20 +486,22 @@ export function ExecutionProfileEditorView({
 }
 
 function ConnectedExecutionProfileEditor(props: ExecutionProfileEditorProps) {
-  const { connectors, loading: connectorsLoading, error: connectorsError } = useConnectors();
+  const { connectors: fetchedConnectors, loading: connectorsLoading, error: connectorsError } = useConnectors();
   const { principals: fetchedPrincipals } = usePrincipals({ enabled: props.principals === undefined });
   const { me: fetchedViewer } = useMyPrincipal();
   const serviceId = props.value?.serviceId ?? null;
-  const { descriptor, loading: descriptorLoading, error: descriptorError } = useConnectorDescriptor(serviceId);
+  const { descriptor: fetchedDescriptor, loading: descriptorLoading, error: descriptorError } = useConnectorDescriptor(
+    props.descriptor === undefined ? serviceId : null,
+  );
   return (
     <ExecutionProfileEditorView
       {...props}
-      connectors={connectors}
-      connectorsLoading={connectorsLoading}
-      connectorsError={connectorsError}
-      descriptor={descriptor}
-      descriptorLoading={descriptorLoading}
-      descriptorError={descriptorError}
+      connectors={props.connectors ?? fetchedConnectors}
+      connectorsLoading={props.connectorsLoading ?? connectorsLoading}
+      connectorsError={props.connectorsError !== undefined ? props.connectorsError : connectorsError}
+      descriptor={props.descriptor !== undefined ? props.descriptor : fetchedDescriptor}
+      descriptorLoading={props.descriptorLoading ?? descriptorLoading}
+      descriptorError={props.descriptorError !== undefined ? props.descriptorError : descriptorError}
       principals={props.principals ?? fetchedPrincipals}
       viewerPrincipal={props.viewerPrincipal !== undefined ? props.viewerPrincipal : fetchedViewer}
     />
@@ -499,7 +509,7 @@ function ConnectedExecutionProfileEditor(props: ExecutionProfileEditorProps) {
 }
 
 export default function ExecutionProfileEditor(props: ExecutionProfileEditorProps) {
-  if (props.connectors !== undefined) {
+  if (props.connectors !== undefined && (props.descriptor !== undefined || props.disabled)) {
     return <ExecutionProfileEditorView {...props} />;
   }
   return <ConnectedExecutionProfileEditor {...props} />;

@@ -51,8 +51,19 @@ import { CredentialPolicyError } from '../services/PrincipalService';
 import { pathUuidParam } from '../middleware/validate';
 import { pool } from '../db/connection';
 import { serviceRegistry, ServiceRegistryError } from '../services/ServiceRegistry';
+import {
+  connectorDeviceBindingService,
+  ConnectorDeviceBindingError,
+} from '../services/ConnectorDeviceBindingService';
+import {
+  connectorHealthNoticeService,
+  ConnectorHealthNoticeError,
+} from '../services/ConnectorHealthNoticeService';
+import { actorFromRequest, filterAuthorizedResources } from '../middleware/sharedAuthorization';
 import type { PoolClient } from 'pg';
 import { sessionIdleMs } from '../services/LoginSessionService';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const PAIRING_POLICY_ADMIN_ACT: AdministratorAct = {
   description: 'Changing Connector pairing policy',
@@ -521,6 +532,519 @@ router.get('/setup', async (req: AuthRequest, res: Response) => {
     }
     const errorId = logCaughtFailure('[Connectors] setup read failed', err);
     sendApiError(res, 503, 'CONNECTOR_SETUP_UNAVAILABLE', 'Connector setup config is unavailable', undefined, { errorId });
+  }
+});
+
+function sendDeviceBindingError(res: Response, err: unknown): boolean {
+  if (err instanceof ConnectorDeviceBindingError) {
+    sendApiError(res, err.status, err.code, err.message, undefined, err.field ? { field: err.field } : undefined);
+    return true;
+  }
+  return false;
+}
+
+function sendHealthNoticeError(res: Response, err: unknown): boolean {
+  if (err instanceof ConnectorHealthNoticeError) {
+    sendApiError(res, err.status, err.code, err.message, undefined, err.field ? { field: err.field } : undefined);
+    return true;
+  }
+  return false;
+}
+
+function viewerHumanAccountId(req: AuthRequest): string | null {
+  if (!req.principal?.id) return null;
+  if (req.principal.kind === 'human' && !req.principal.parentPrincipalId) return req.principal.id;
+  return req.principal.parentPrincipalId ?? req.principal.id;
+}
+
+function requireHumanNoticeActor(req: AuthRequest, res: Response): string | null {
+  if (!req.principal?.id || req.principal.kind !== 'human' || req.principal.parentPrincipalId) {
+    sendApiError(
+      res,
+      403,
+      'HUMAN_SESSION_REQUIRED',
+      'Updating connector health notice dismissals requires a human Account session',
+    );
+    return null;
+  }
+  return req.principal.id;
+}
+
+/**
+ * GET /connectors/health-notices/dismissals — List persisted health-notice
+ * acknowledgements/category ignores for the authenticated viewer.
+ */
+router.get('/health-notices/dismissals', async (req: AuthRequest, res: Response): Promise<void> => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  const viewerAccountId = viewerHumanAccountId(req);
+  if (!viewerAccountId) {
+    sendApiError(res, 401, 'AUTHENTICATION_REQUIRED', 'Authentication required');
+    return;
+  }
+  try {
+    const dismissals = await connectorHealthNoticeService.listDismissals(viewerAccountId);
+    res.json({ success: true, dismissals });
+  } catch (err: any) {
+    if (err?.code === '42P01') {
+      res.json({ success: true, dismissals: [] });
+      return;
+    }
+    if (sendHealthNoticeError(res, err)) return;
+    const errorId = logCaughtFailure('[Connectors] health notice dismissals read failed', err);
+    sendApiError(res, 500, 'HEALTH_DISMISSALS_READ_FAILED', 'Failed to read connector health notice dismissals', undefined, { errorId });
+  }
+});
+
+/**
+ * PUT /connectors/health-notices/dismissals — Persist an acknowledgement or
+ * category ignore for a connector health notice across reloads/browsers.
+ */
+router.put('/health-notices/dismissals', async (req: AuthRequest, res: Response): Promise<void> => {
+  res.setHeader('Cache-Control', 'no-store');
+  const viewerId = requireHumanNoticeActor(req, res);
+  if (!viewerId) return;
+  const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+    ? (req.body as Record<string, unknown>)
+    : {};
+  try {
+    const dismissal = await connectorHealthNoticeService.upsertDismissal({
+      viewerPrincipalId: viewerId,
+      connectorPrincipalId: body.connectorPrincipalId,
+      category: body.category,
+      mode: body.mode,
+      signature: body.signature,
+      connectorName: body.connectorName,
+      headline: body.headline,
+    });
+    res.json({ success: true, dismissal });
+  } catch (err) {
+    if (sendHealthNoticeError(res, err)) return;
+    const errorId = logCaughtFailure('[Connectors] health notice dismissal write failed', err);
+    sendApiError(res, 500, 'HEALTH_DISMISSALS_WRITE_FAILED', 'Failed to save connector health notice dismissal', undefined, { errorId });
+  }
+});
+
+/**
+ * DELETE /connectors/health-notices/dismissals/:connectorPrincipalId/:category —
+ * Restore a previously acknowledged or ignored connector health notice.
+ */
+router.delete('/health-notices/dismissals/:connectorPrincipalId/:category', async (req: AuthRequest, res: Response): Promise<void> => {
+  res.setHeader('Cache-Control', 'no-store');
+  const viewerId = requireHumanNoticeActor(req, res);
+  if (!viewerId) return;
+  try {
+    const deleted = await connectorHealthNoticeService.deleteDismissal(
+      viewerId,
+      req.params.connectorPrincipalId,
+      req.params.category,
+    );
+    res.json({ success: true, deleted });
+  } catch (err) {
+    if (sendHealthNoticeError(res, err)) return;
+    const errorId = logCaughtFailure('[Connectors] health notice dismissal delete failed', err);
+    sendApiError(res, 500, 'HEALTH_DISMISSALS_DELETE_FAILED', 'Failed to restore connector health notice', undefined, { errorId });
+  }
+});
+
+/**
+ * GET /connectors/device-inventory — Per-account, per-organization inventory of
+ * registered connectors (published + draft), verified device bindings,
+ * separated reporting freshness vs launch readiness, and unbound live
+ * registrations for explicit reconciliation. Personal identifiers are strictly
+ * suppressed for any different viewer.
+ */
+router.get('/device-inventory', async (req: AuthRequest, res: Response): Promise<void> => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (!req.principal?.id) {
+    sendApiError(res, 401, 'AUTHENTICATION_REQUIRED', 'Authentication required');
+    return;
+  }
+  try {
+    const scope = typeof req.query.scope === 'string' ? req.query.scope : 'own';
+    const organizationKey = typeof req.query.organizationKey === 'string' ? req.query.organizationKey : undefined;
+    const includeDraft = req.query.includeDraft !== 'false';
+    const includeRetired = req.query.includeRetired === 'true';
+    const viewerAccountId = viewerHumanAccountId(req);
+
+    if (scope === 'registry') {
+      const listedServices = await serviceRegistry.list({
+        kind: 'connector',
+        includeRetired,
+      });
+      const authorizedServices = await filterAuthorizedResources(
+        req,
+        'read',
+        listedServices,
+        (svc) => ({ type: 'service', id: svc.id }),
+      );
+      const result = await connectorDeviceBindingService.listInventory({
+        viewerAccountId,
+        serviceIds: authorizedServices.map((s) => s.id),
+        organizationKey,
+        includeDraft,
+        includeRetired,
+      });
+      res.json({ success: true, ...result });
+      return;
+    }
+
+    const requestedAccountId = typeof req.query.accountId === 'string' ? req.query.accountId : undefined;
+    const actor = req.authorizationActor ?? actorFromRequest(req);
+    const isPrivileged = Boolean(actor.scopes?.includes('root')) || req.principal.role === 'admin' || req.principal.role === 'operator' || req.principal.role === 'orchestrator';
+    const targetAccountId = requestedAccountId && isPrivileged ? requestedAccountId : (viewerAccountId ?? req.principal.id);
+
+    const result = await connectorDeviceBindingService.listInventory({
+      viewerAccountId,
+      accountId: targetAccountId,
+      organizationKey,
+      includeDraft,
+      includeRetired,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (sendDeviceBindingError(res, err)) return;
+    const errorId = logCaughtFailure('[Connectors] device inventory read failed', err);
+    sendApiError(res, 500, 'DEVICE_INVENTORY_FAILED', 'Failed to read connector device inventory', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /connectors/device-bindings/contact — Authenticated device heartbeat,
+ * reinstall, or telemetry report. Detects conflicts and unconfirmed reinstalls
+ * without ever auto-confirming or guessing by label.
+ */
+router.post('/device-bindings/contact', async (req: AuthRequest, res: Response): Promise<void> => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!req.principal?.id) {
+    sendApiError(res, 401, 'AUTHENTICATION_REQUIRED', 'Authentication required');
+    return;
+  }
+  const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+    ? (req.body as Record<string, unknown>)
+    : {};
+  const targetPrincipalId = req.principal.kind === 'service'
+    ? req.principal.id
+    : (typeof body.connectorPrincipalId === 'string' ? body.connectorPrincipalId.trim() : '');
+  if (!targetPrincipalId || !UUID_RE.test(targetPrincipalId)) {
+    sendApiError(res, 400, 'INVALID_CONNECTOR_ID', 'connectorPrincipalId must be a valid UUID');
+    return;
+  }
+
+  let isServiceCaller = true;
+  if (req.principal.kind !== 'service') {
+    isServiceCaller = false;
+    const caller = requireOwnerStoredSession(req, res);
+    if (!caller) return;
+    if (!(await assertOwnerSessionAlive(caller, res))) return;
+    const owned = await connectorDeviceBindingService.listInventory({
+      viewerAccountId: caller.accountId,
+      accountId: caller.accountId,
+      connectorPrincipalId: targetPrincipalId,
+      includeDraft: true,
+      includeRetired: true,
+    });
+    if (owned.items.length === 0) {
+      sendApiError(res, 404, 'CONNECTOR_NOT_FOUND', 'Connector registration not found');
+      return;
+    }
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await connectorDeviceBindingService.recordDeviceContact(client, {
+      connectorPrincipalId: targetPrincipalId,
+      deviceFingerprintSha256: body.deviceFingerprintSha256,
+      devicePublicKeySha256: body.devicePublicKeySha256,
+      installEpoch: typeof body.installEpoch === 'number' ? body.installEpoch : undefined,
+      clientVersion: typeof body.clientVersion === 'string' ? body.clientVersion : null,
+      platform: body.platform,
+      enabledCapabilities: body.enabledCapabilities,
+      adapterQualification: body.adapterQualification,
+      allowBindingMetadataUpdate: isServiceCaller,
+      availability: body.availability === 'offline' ? 'offline' : 'online',
+      signalKind: body.signalKind === 'telemetry_only' ? 'telemetry_only' : 'heartbeat',
+    });
+    await client.query('COMMIT');
+    res.status(result.accepted ? 200 : 409).json({ success: result.accepted, ...result });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (sendDeviceBindingError(res, err)) return;
+    const errorId = logCaughtFailure('[Connectors] device contact update failed', err);
+    sendApiError(res, 500, 'DEVICE_CONTACT_FAILED', 'Failed to record device contact', undefined, { errorId });
+  } finally {
+    client.release();
+  }
+});
+
+router.get('/:id/device-binding', async (req: AuthRequest, res: Response): Promise<void> => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (!req.principal?.id) {
+    sendApiError(res, 401, 'AUTHENTICATION_REQUIRED', 'Authentication required');
+    return;
+  }
+  try {
+    const viewerAccountId = viewerHumanAccountId(req);
+    const inv = await connectorDeviceBindingService.listInventory({
+      viewerAccountId,
+      connectorPrincipalId: req.params.id,
+      includeDraft: true,
+      includeRetired: true,
+    });
+    const entry = inv.items[0];
+    if (!entry) {
+      sendApiError(res, 404, 'CONNECTOR_NOT_FOUND', 'Connector registration not found');
+      return;
+    }
+    if (!entry.isViewerOwner && entry.serviceId) {
+      const svc = await serviceRegistry.getByIdOrSlug(entry.serviceId);
+      const allowed = await filterAuthorizedResources(req, 'read', [svc], (s) => ({ type: 'service', id: s.id }));
+      if (allowed.length === 0) {
+        sendApiError(res, 404, 'CONNECTOR_NOT_FOUND', 'Connector registration not found');
+        return;
+      }
+    } else if (!entry.isViewerOwner && !entry.serviceId) {
+      sendApiError(res, 404, 'CONNECTOR_NOT_FOUND', 'Connector registration not found');
+      return;
+    }
+    const receipts = await connectorDeviceBindingService.listReceipts(entry.connectorPrincipalId, viewerAccountId, 20);
+    res.json({ success: true, binding: entry, receipts });
+  } catch (err) {
+    if (sendDeviceBindingError(res, err)) return;
+    const errorId = logCaughtFailure('[Connectors] device binding read failed', err);
+    sendApiError(res, 500, 'DEVICE_BINDING_READ_FAILED', 'Failed to read connector device binding', undefined, { errorId });
+  }
+});
+
+router.get('/:id/device-receipts', async (req: AuthRequest, res: Response): Promise<void> => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (!req.principal?.id) {
+    sendApiError(res, 401, 'AUTHENTICATION_REQUIRED', 'Authentication required');
+    return;
+  }
+  try {
+    const viewerAccountId = viewerHumanAccountId(req);
+    const inv = await connectorDeviceBindingService.listInventory({
+      viewerAccountId,
+      connectorPrincipalId: req.params.id,
+      includeDraft: true,
+      includeRetired: true,
+    });
+    const entry = inv.items[0];
+    if (!entry || (!entry.isViewerOwner && !entry.serviceId)) {
+      sendApiError(res, 404, 'CONNECTOR_NOT_FOUND', 'Connector registration not found');
+      return;
+    }
+    if (!entry.isViewerOwner && entry.serviceId) {
+      const svc = await serviceRegistry.getByIdOrSlug(entry.serviceId);
+      const allowed = await filterAuthorizedResources(req, 'read', [svc], (s) => ({ type: 'service', id: s.id }));
+      if (allowed.length === 0) {
+        sendApiError(res, 404, 'CONNECTOR_NOT_FOUND', 'Connector registration not found');
+        return;
+      }
+    }
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 20;
+    const receipts = await connectorDeviceBindingService.listReceipts(entry.connectorPrincipalId, viewerAccountId, Number.isFinite(limit) ? limit : 20);
+    res.json({ success: true, receipts });
+  } catch (err) {
+    if (sendDeviceBindingError(res, err)) return;
+    const errorId = logCaughtFailure('[Connectors] device receipts read failed', err);
+    sendApiError(res, 500, 'DEVICE_RECEIPTS_FAILED', 'Failed to read connector device receipts', undefined, { errorId });
+  }
+});
+
+async function withOwnerBindingTx(
+  req: AuthRequest,
+  res: Response,
+  failureLabel: string,
+  fn: (client: PoolClient, caller: { sessionId: string; accountId: string }, body: Record<string, unknown>) => Promise<void>,
+): Promise<void> {
+  res.setHeader('Cache-Control', 'no-store');
+  const caller = requireOwnerStoredSession(req, res);
+  if (!caller) return;
+  if (!(await assertOwnerSessionAlive(caller, res))) return;
+  const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+    ? (req.body as Record<string, unknown>)
+    : {};
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await fn(client, caller, body);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (sendDeviceBindingError(res, err)) return;
+    const errorId = logCaughtFailure(failureLabel, err);
+    sendApiError(res, 500, 'DEVICE_BINDING_FAILED', 'Device binding operation failed', undefined, { errorId });
+  } finally {
+    client.release();
+  }
+}
+
+router.post('/:id/device-bindings/pair', async (req: AuthRequest, res: Response): Promise<void> => {
+  await withOwnerBindingTx(req, res, '[Connectors] device pair failed', async (client, caller, body) => {
+    const paired = await connectorDeviceBindingService.pairDevice(client, {
+      connectorId: req.params.id,
+      ownerAccountId: caller.accountId,
+      organizationKey: body.organizationKey,
+      deviceFingerprintSha256: body.deviceFingerprintSha256,
+      devicePublicKeySha256: body.devicePublicKeySha256,
+      displayAlias: body.displayAlias,
+      platform: body.platform,
+      clientVersion: body.clientVersion,
+      workingLocation: body.workingLocation,
+      enabledCapabilities: body.enabledCapabilities,
+      adapterQualification: body.adapterQualification,
+      availability: body.availability === 'online' || body.availability === 'offline' ? body.availability : 'unknown',
+      confirmImmediately: Boolean(body.confirmImmediately),
+      replaceExisting: Boolean(body.replaceExisting),
+      actor: auditActorFromRequest(req),
+    });
+    res.status(201).json({ success: true, binding: paired });
+  });
+});
+
+router.post('/:id/device-bindings/:bindingId/confirm', async (req: AuthRequest, res: Response): Promise<void> => {
+  await withOwnerBindingTx(req, res, '[Connectors] device confirm failed', async (client, caller, body) => {
+    const confirmed = await connectorDeviceBindingService.confirmBinding(client, {
+      connectorId: req.params.id,
+      bindingId: req.params.bindingId,
+      ownerAccountId: caller.accountId,
+      displayAlias: body.displayAlias,
+      workingLocation: body.workingLocation,
+      enabledCapabilities: body.enabledCapabilities,
+      adapterQualification: body.adapterQualification,
+      actor: auditActorFromRequest(req),
+    });
+    res.json({ success: true, binding: confirmed });
+  });
+});
+
+router.patch('/:id/device-bindings/:bindingId/alias', async (req: AuthRequest, res: Response): Promise<void> => {
+  await withOwnerBindingTx(req, res, '[Connectors] device rename failed', async (client, caller, body) => {
+    const renamed = await connectorDeviceBindingService.renameDevice(client, {
+      connectorId: req.params.id,
+      bindingId: req.params.bindingId,
+      ownerAccountId: caller.accountId,
+      displayAlias: body.displayAlias,
+      workingLocation: body.workingLocation,
+      actor: auditActorFromRequest(req),
+    });
+    res.json({ success: true, binding: renamed });
+  });
+});
+
+router.post('/:id/device-bindings/:bindingId/move', async (req: AuthRequest, res: Response): Promise<void> => {
+  await withOwnerBindingTx(req, res, '[Connectors] device move failed', async (client, caller, body) => {
+    const moved = await connectorDeviceBindingService.moveBinding(client, {
+      connectorId: req.params.id,
+      bindingId: req.params.bindingId,
+      ownerAccountId: caller.accountId,
+      targetOrganizationKey: body.targetOrganizationKey,
+      targetOwnerAccountId: typeof body.targetOwnerAccountId === 'string' ? body.targetOwnerAccountId : undefined,
+      actor: auditActorFromRequest(req),
+    });
+    res.json({ success: true, binding: moved });
+  });
+});
+
+router.post('/:id/device-bindings/:bindingId/repair', async (req: AuthRequest, res: Response): Promise<void> => {
+  await withOwnerBindingTx(req, res, '[Connectors] device repair failed', async (client, caller, body) => {
+    const repaired = await connectorDeviceBindingService.repairBinding(client, {
+      connectorId: req.params.id,
+      bindingId: req.params.bindingId,
+      ownerAccountId: caller.accountId,
+      deviceFingerprintSha256: body.deviceFingerprintSha256,
+      devicePublicKeySha256: body.devicePublicKeySha256,
+      displayAlias: body.displayAlias,
+      confirmImmediately: body.confirmImmediately === undefined ? true : Boolean(body.confirmImmediately),
+      actor: auditActorFromRequest(req),
+    });
+    res.json({ success: true, binding: repaired });
+  });
+});
+
+router.post('/:id/device-bindings/:bindingId/rotate', async (req: AuthRequest, res: Response): Promise<void> => {
+  await withOwnerBindingTx(req, res, '[Connectors] device rotate failed', async (client, caller, body) => {
+    const rotated = await connectorDeviceBindingService.rotateDeviceKey(client, {
+      connectorId: req.params.id,
+      bindingId: req.params.bindingId,
+      ownerAccountId: caller.accountId,
+      newPublicKeySha256: body.newPublicKeySha256,
+      incrementInstallEpoch: body.incrementInstallEpoch === undefined ? true : Boolean(body.incrementInstallEpoch),
+      actor: auditActorFromRequest(req),
+    });
+    res.json({ success: true, binding: rotated });
+  });
+});
+
+router.post('/:id/device-bindings/:bindingId/retire', async (req: AuthRequest, res: Response): Promise<void> => {
+  await withOwnerBindingTx(req, res, '[Connectors] device retire failed', async (client, caller) => {
+    const retired = await connectorDeviceBindingService.retireBinding(client, {
+      connectorId: req.params.id,
+      bindingId: req.params.bindingId,
+      ownerAccountId: caller.accountId,
+      actor: auditActorFromRequest(req),
+    });
+    res.json({ success: true, binding: retired });
+  });
+});
+
+router.post('/:id/device-bindings/:bindingId/lost', async (req: AuthRequest, res: Response): Promise<void> => {
+  await withOwnerBindingTx(req, res, '[Connectors] device loss report failed', async (client, caller, body) => {
+    const lost = await connectorDeviceBindingService.reportDeviceLost(client, {
+      connectorId: req.params.id,
+      bindingId: req.params.bindingId,
+      ownerAccountId: caller.accountId,
+      reason: typeof body.reason === 'string' ? body.reason : undefined,
+      actor: auditActorFromRequest(req),
+    });
+    res.json({ success: true, binding: lost });
+  });
+});
+
+router.post('/:id/device-bindings/test-event', async (req: AuthRequest, res: Response): Promise<void> => {
+  res.setHeader('Cache-Control', 'no-store');
+  const caller = requireOwnerStoredSession(req, res);
+  if (!caller) return;
+  if (!(await assertOwnerSessionAlive(caller, res))) return;
+  // Ensure caller owns target connector before dispatching test event.
+  const owned = await connectorDeviceBindingService.listInventory({
+    viewerAccountId: caller.accountId,
+    accountId: caller.accountId,
+    connectorPrincipalId: req.params.id,
+    includeDraft: true,
+    includeRetired: true,
+  });
+  if (owned.items.length === 0) {
+    sendApiError(res, 404, 'CONNECTOR_NOT_FOUND', 'Connector registration not found');
+    return;
+  }
+  const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? (req.body as Record<string, unknown>) : {};
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const delivery = await connectorDeviceBindingService.routeAndDeliverToConfirmedDevice(client, {
+      targetConnectorId: req.params.id,
+      expectedDeviceId: typeof body.expectedDeviceId === 'string' ? body.expectedDeviceId : null,
+      deliveryKind: 'test_event',
+      channel: 'test_channel',
+      initiatedByPrincipalId: caller.accountId,
+      actor: auditActorFromRequest(req),
+    });
+    await client.query('COMMIT');
+    res.status(delivery.status).json({
+      success: delivery.delivered,
+      delivered: delivery.delivered,
+      receipt: delivery.receipt,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (sendDeviceBindingError(res, err)) return;
+    const errorId = logCaughtFailure('[Connectors] test event delivery failed', err);
+    sendApiError(res, 500, 'TEST_EVENT_FAILED', 'Failed to route test event', undefined, { errorId });
+  } finally {
+    client.release();
   }
 });
 

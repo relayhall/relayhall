@@ -158,4 +158,67 @@ describe('board columns are mutually exclusive', () => {
       expect(board.columns[column].items).toHaveLength(1);
     }
   });
+
+  it('Fix B1: binds exact SQL $1..$N parameters with zero unused ORDER BY params across q + every sortBy and all buildTaskWhere callers', async () => {
+    const db = new TaskManagerDB();
+    const excludeTaskId = '99999999-9999-4999-8999-999999999999';
+    const assertPlaceholdersMatchParams = (startCall: number) => {
+      const calls = mockQuery.mock.calls.slice(startCall);
+      expect(calls.length).toBeGreaterThan(0);
+      for (const [sql, params = []] of calls) {
+        const text = String(sql);
+        const matches = [...text.matchAll(/\$(\d+)/g)].map((m) => Number(m[1]));
+        const uniqueNums = new Set(matches);
+        const maxNum = matches.length ? Math.max(...matches) : 0;
+        expect(params).toHaveLength(maxNum);
+        for (let i = 1; i <= maxNum; i += 1) {
+          expect(uniqueNums.has(i)).toBe(true);
+        }
+      }
+    };
+
+    const sortVariants: Array<undefined | 'recent_activity' | 'priority' | 'project' | 'time_added'> = [
+      undefined,
+      'recent_activity',
+      'priority',
+      'project',
+      'time_added',
+    ];
+
+    for (const sortBy of sortVariants) {
+      for (const withExclude of [false, true]) {
+        const filters = {
+          q: 'kanban search bug',
+          ...(sortBy ? { sortBy } : {}),
+          ...(withExclude ? { excludeTaskId } : {}),
+        };
+
+        const beforeBoard = mockQuery.mock.calls.length;
+        await db.queryBoardColumns(['todo', 'in-progress'], filters, 6, {}, WIDEST_SCOPE);
+        assertPlaceholdersMatchParams(beforeBoard);
+        if (sortBy) {
+          const boardCalls = mockQuery.mock.calls.slice(beforeBoard);
+          for (const [sql] of boardCalls) {
+            expect(String(sql)).not.toContain('LEFT(REPLACE(LOWER(t.id::text)');
+          }
+        }
+
+        const beforeSelect = mockQuery.mock.calls.length;
+        await db.queryReadableTasks(filters, WIDEST_SCOPE);
+        assertPlaceholdersMatchParams(beforeSelect);
+
+        const beforeIds = mockQuery.mock.calls.length;
+        await db.queryTaskIds(['todo'], filters);
+        assertPlaceholdersMatchParams(beforeIds);
+
+        const beforeScope = mockQuery.mock.calls.length;
+        await db.queryScopeRows(['todo'], filters);
+        assertPlaceholdersMatchParams(beforeScope);
+
+        const beforeArchived = mockQuery.mock.calls.length;
+        await db.queryArchivedFinishedScopeRows(filters);
+        assertPlaceholdersMatchParams(beforeArchived);
+      }
+    }
+  });
 });

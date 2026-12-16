@@ -6,7 +6,7 @@
  * too. Filtering server-side (rather than in the client) is what keeps each
  * column's total honest, since the client only ever holds one page per column.
  */
-import { buildBoardOwnershipFilters } from '../utils/boardFilters';
+import { buildBoardOwnershipFilters, parseBoardSortParams } from '../utils/boardFilters';
 import { myWorkTaskIdsSql, mySubtreeCte, myWorkTaskCondition } from '../services/NotificationHistoryService';
 
 describe('buildBoardOwnershipFilters', () => {
@@ -88,5 +88,23 @@ describe('"Mine" (E826): the viewer\'s whole subtree under the one My-work rule'
     expect(sql.startsWith(mySubtreeCte('$3'))).toBe(true);
     expect(sql).toContain(`SELECT tk.id FROM tasks tk WHERE ${myWorkTaskCondition('$3')}`);
     expect(sql).not.toMatch(/\$(?!3\b)\d+/);
+  });
+});
+
+describe('parseBoardSortParams', () => {
+  it('accepts supported sort fields and directions', () => {
+    expect(parseBoardSortParams({ sortBy: 'recent_activity', sortDir: 'asc' }))
+      .toEqual({ sortBy: 'recent_activity', sortDir: 'asc' });
+    expect(parseBoardSortParams({ sortBy: 'priority', sortDir: 'desc' }))
+      .toEqual({ sortBy: 'priority', sortDir: 'desc' });
+    expect(parseBoardSortParams({ sortBy: 'project', sortDir: 'asc' }))
+      .toEqual({ sortBy: 'project', sortDir: 'asc' });
+    expect(parseBoardSortParams({ sortBy: 'time_added', sortDir: 'desc' }))
+      .toEqual({ sortBy: 'time_added', sortDir: 'desc' });
+  });
+
+  it('drops unsupported or non-scalar sort parameters safely', () => {
+    expect(parseBoardSortParams({ sortBy: 'owner; DROP TABLE tasks', sortDir: 'sideways' })).toEqual({});
+    expect(parseBoardSortParams({ sortBy: ['priority'], sortDir: { dir: 'asc' } })).toEqual({});
   });
 });

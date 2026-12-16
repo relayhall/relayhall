@@ -103,6 +103,7 @@ import {
   recordKnowledgeSearch,
   newKnowledgeAuditRef,
   type KnowledgeFanoutAuditEntry,
+  type KnowledgeLegDiagnostic,
 } from './KnowledgeAuditService';
 import {
   KNOWLEDGE_LEDGER_MAX_MS,
@@ -310,11 +311,19 @@ interface AdmittedSource {
 /** The per-source result of one leg, before it becomes coverage. */
 type LegOutcome =
   | { kind: 'absent' }
-  | { kind: 'answered'; partialReasons?: string[]; deadlineFired?: DeadlineFired; reading?: KnowledgeReading; results: ValidatedKnowledgeResult[]; invalid: boolean; truncated: boolean; assertionJti?: string }
-  | { kind: 'timedOut' }
-  | { kind: 'unavailable'; reason: 'transport' | 'rate-limited'; retryAfterSeconds?: number }
-  | { kind: 'refusedBySource' }
-  | { kind: 'refusedByPolicy' };
+  | { kind: 'answered'; partialReasons?: string[]; deadlineFired?: DeadlineFired; reading?: KnowledgeReading; results: ValidatedKnowledgeResult[]; invalid: boolean; truncated: boolean; assertionJti?: string; elapsedMs?: number; budgetMs?: number }
+  | { kind: 'timedOut'; elapsedMs?: number; budgetMs?: number }
+  | {
+    kind: 'unavailable';
+    reason: 'transport' | 'rate-limited' | 'request-refused';
+    retryAfterSeconds?: number;
+    httpStatus?: number;
+    refusalCode?: string;
+    elapsedMs?: number;
+    budgetMs?: number;
+  }
+  | { kind: 'refusedBySource'; elapsedMs?: number; budgetMs?: number }
+  | { kind: 'refusedByPolicy'; elapsedMs?: number; budgetMs?: number };
 
 /** The `jti` of an assertion core just minted, for the audit row only. */
 function assertionJti(compact: string): string | undefined {
@@ -583,6 +592,11 @@ export async function executeKnowledgeQuery(
   // candidate the phase never reached is not admitted, and §5.5 makes that
   // indistinguishable from never-selected — the fail-closed direction, and the
   // reason this is a cardinality-INDEPENDENT bound rather than a smaller one.
+  // Card 593eb779: keep the fast in-process Board pseudo-source ahead of remote
+  // dials in admission/leg queueing so 4+ slow alphabetical remote sources never
+  // push the Board past phase-1/wave-1 limits (groups.sort still orders output).
+  selected.sort((left, right) => Number(isBoardSource(right.row.slug)) - Number(isBoardSource(left.row.slug)));
+
   const admissions = await runBounded(
     selected,
     FANOUT_CONCURRENCY,
@@ -625,6 +639,7 @@ export async function executeKnowledgeQuery(
 
   const groups: KnowledgeGroup[] = [];
   const audit: KnowledgeFanoutAuditEntry[] = [];
+  const diagnostics: KnowledgeLegDiagnostic[] = [];
   const settledLegs = await runBounded(admitted, FANOUT_CONCURRENCY, async (entry) => ({
     source: entry.source,
     outcome: await runLeg(req, entry, request, options, clock),
@@ -707,15 +722,35 @@ export async function executeKnowledgeQuery(
         ...(outcome.invalid ? { invalidResults: true } : {}),
         ...(outcome.truncated ? { truncatedResults: true } : {}),
       });
+      diagnostics.push({
+        sourceId: id,
+        sourceSlug: source.row.slug,
+        outcome: outcome.partialReasons?.length ? 'partial' : 'answered',
+        resultCount: safeResults.length,
+        ...(outcome.elapsedMs !== undefined ? { elapsedMs: outcome.elapsedMs } : {}),
+        ...(outcome.budgetMs !== undefined ? { budgetMs: outcome.budgetMs } : {}),
+        ...(outcome.partialReasons?.length ? { partialReasons: outcome.partialReasons } : {}),
+        ...(outcome.deadlineFired ? { deadlineFired: outcome.deadlineFired } : {}),
+      });
       continue;
     }
     if (outcome.kind === 'unavailable') {
-      coverage.recordUnavailable(id, outcome.reason, outcome.retryAfterSeconds);
+      coverage.recordUnavailable(id, outcome.reason, outcome.retryAfterSeconds, {
+        ...(outcome.httpStatus !== undefined ? { httpStatus: outcome.httpStatus } : {}),
+        ...(outcome.refusalCode !== undefined ? { refusalCode: outcome.refusalCode } : {}),
+      });
     } else {
       coverage.record(id, outcome.kind);
     }
     markSearched(coverage, source);
     audit.push({ sourceId: id, sourceSlug: source.row.slug, outcome: outcome.kind });
+    diagnostics.push({
+      sourceId: id,
+      sourceSlug: source.row.slug,
+      outcome: outcome.kind,
+      ...(outcome.elapsedMs !== undefined ? { elapsedMs: outcome.elapsedMs } : {}),
+      ...(outcome.budgetMs !== undefined ? { budgetMs: outcome.budgetMs } : {}),
+    });
   }
 
   // §5.5's (d) skips are audited too: they were disclosed to the caller, so
@@ -776,7 +811,7 @@ export async function executeKnowledgeQuery(
     }
   }
 
-  const auditRef = await writeSearchAudit(req, request, clock, audit);
+  const auditRef = await writeSearchAudit(req, request, clock, audit, diagnostics);
 
   // §7.3's ordering, made structural: coverage is the first key of the object
   // literal, so a serializer that truncates by bytes truncates groups.
@@ -804,6 +839,7 @@ async function writeSearchAudit(
   request: KnowledgeQueryRequest,
   clock: KnowledgeRequestClock,
   fanout: readonly KnowledgeFanoutAuditEntry[],
+  diagnostics: readonly KnowledgeLegDiagnostic[] = [],
 ): Promise<string> {
   // §7.7's ledger write, through the clock like everything else. The ref is
   // minted HERE so that the response carries the same identifier whatever the
@@ -822,6 +858,7 @@ async function writeSearchAudit(
       // so the ledger says which scope each search asked for. There is no
       // per-search column for it; see `KnowledgeFanoutAuditEntry`.
       fanout: fanout.map((entry) => ({ ...entry, archiveIncluded: request.includeArchive === true })),
+      diagnostics,
     }),
     KNOWLEDGE_LEDGER_MAX_MS,
   );
@@ -948,7 +985,9 @@ async function runLeg(
 ): Promise<LegOutcome> {
   const { source, assertion } = entry;
   const remaining = clock.legsRemainingMs();
-  if (remaining <= 0) return { kind: 'timedOut' };
+  if (remaining <= 0) return { kind: 'timedOut', elapsedMs: 0, budgetMs: 0 };
+  const legStartedAt = Date.now();
+  const elapsed = (): number => Math.max(0, Date.now() - legStartedAt);
 
   // ── THE BOARD BRANCH — in-process, no channel, no assertion ──
   //
@@ -971,14 +1010,14 @@ async function runLeg(
       kinds: request.kinds,
       limit: request.limitPerSource,
     }), remaining);
-    if (raced.kind === 'unsettled') return { kind: 'timedOut' };
+    if (raced.kind === 'unsettled') return { kind: 'timedOut', elapsedMs: elapsed(), budgetMs: remaining };
     // A REJECTION leaves by the door it always left by: `runBounded` contains
     // it and the caller gives it item 8's `unavailable:transport`.
     if (raced.kind === 'failed') throw raced.error;
     const board = raced.value;
     // The board obeys `limitPerSource` as ONE source (round-1 finding P3), and
     // says so in the same modifier an external source uses.
-    return { kind: 'answered', results: board.results, invalid: false, truncated: board.truncated };
+    return { kind: 'answered', results: board.results, invalid: false, truncated: board.truncated, elapsedMs: elapsed(), budgetMs: remaining };
   }
 
   // ── THE ASSERTION WAS MADE AT ADMISSION, AND IS NOT MADE AGAIN ──
@@ -1013,7 +1052,7 @@ async function runLeg(
   // unauthenticated peer is the exfiltration surface §7.7 is written about.
   // The caller sees item 8's ruled outcome for a channel-auth failure.
   const credential = resolveChannelCredential(source.row.knowledge_core_credential_ref);
-  if (!credential) return { kind: 'unavailable', reason: 'transport' };
+  if (!credential) return { kind: 'unavailable', reason: 'transport', elapsedMs: elapsed() };
   const channel = channelAuthDialOptions(credential);
 
   // The dial client keeps its own socket timeout — that is where a stalled
@@ -1050,34 +1089,60 @@ async function runLeg(
     // D1-d (E500): the row's trust, the default store or exactly its pinned certificate.
     trust: dialTrustFor(source.row),
   }), legBudgetMs);
-  if (raced.kind === 'unsettled') return { kind: 'timedOut' };
+  if (raced.kind === 'unsettled') return { kind: 'timedOut', elapsedMs: elapsed(), budgetMs: legBudgetMs };
   if (raced.kind === 'failed') throw raced.error;
   const dialed = raced.value;
 
   const jti = assertion ? assertionJti(assertion) : undefined;
 
   if (!dialed.ok) {
-    if (dialed.failure === 'refusedByPolicy') return { kind: 'refusedByPolicy' };
-    if (dialed.failure === 'timedOut') return { kind: 'timedOut' };
+    if (dialed.failure === 'refusedByPolicy') return { kind: 'refusedByPolicy', elapsedMs: elapsed(), budgetMs: legBudgetMs };
+    if (dialed.failure === 'timedOut') return { kind: 'timedOut', elapsedMs: elapsed(), budgetMs: legBudgetMs };
     if (dialed.failure === 'rate-limited') {
       return {
         kind: 'unavailable',
         reason: 'rate-limited',
         ...(dialed.retryAfterSeconds !== undefined ? { retryAfterSeconds: dialed.retryAfterSeconds } : {}),
+        elapsedMs: elapsed(),
+        budgetMs: legBudgetMs,
       };
     }
     // §11.8: "channel-auth failure ⇒ `unavailable:transport`". A refused TLS
     // handshake or a closed socket reaches here as `transport`, and core does
     // not speculate about which of the two it was.
-    return { kind: 'unavailable', reason: 'transport' };
+    return { kind: 'unavailable', reason: 'transport', elapsedMs: elapsed(), budgetMs: legBudgetMs };
   }
 
   // A 401 or 403 is a DENIAL the source stated, which is a different fact
   // from an unreachable source: §7.3's `refusedBySource` is "an explicit
   // denial envelope", and a status-line denial is the same statement without
   // the body.
-  if (dialed.status === 401 || dialed.status === 403) return { kind: 'refusedBySource' };
-  if (dialed.status < 200 || dialed.status >= 300) return { kind: 'unavailable', reason: 'transport' };
+  if (dialed.status === 401 || dialed.status === 403) return { kind: 'refusedBySource', elapsedMs: elapsed(), budgetMs: legBudgetMs };
+  if (dialed.status === 400 || dialed.status === 422) {
+    let refusalCode: string | undefined;
+    try {
+      const errBody = JSON.parse(dialed.body) as { code?: unknown; error?: unknown } | null;
+      const rawToken = typeof errBody?.code === 'string'
+        ? errBody.code
+        : typeof errBody?.error === 'string'
+          ? errBody.error
+          : undefined;
+      if (rawToken && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(rawToken)) {
+        refusalCode = rawToken;
+      }
+    } catch {
+      refusalCode = undefined;
+    }
+    return {
+      kind: 'unavailable',
+      reason: 'request-refused',
+      httpStatus: dialed.status,
+      ...(refusalCode ? { refusalCode } : {}),
+      elapsedMs: elapsed(),
+      budgetMs: legBudgetMs,
+    };
+  }
+  if (dialed.status < 200 || dialed.status >= 300) return { kind: 'unavailable', reason: 'transport', elapsedMs: elapsed(), budgetMs: legBudgetMs };
 
   let parsed: unknown;
   try {
@@ -1086,20 +1151,20 @@ async function runLeg(
     // An unparseable body answered nothing. It is `answered` with every
     // result dropped — the source WAS reachable and DID answer — and
     // `invalidResults` names it, which is exactly §7.3's all-dropped shape.
-    if (source.protocolVersion === 2) return { kind: 'unavailable', reason: 'transport' };
-    return { kind: 'answered', results: [], invalid: true, truncated: false, ...(jti ? { assertionJti: jti } : {}) };
+    if (source.protocolVersion === 2) return { kind: 'unavailable', reason: 'transport', elapsedMs: elapsed(), budgetMs: legBudgetMs };
+    return { kind: 'answered', results: [], invalid: true, truncated: false, ...(jti ? { assertionJti: jti } : {}), elapsedMs: elapsed(), budgetMs: legBudgetMs };
   }
-  if ((parsed as { refused?: unknown } | null)?.refused === true) return { kind: 'refusedBySource' };
+  if ((parsed as { refused?: unknown } | null)?.refused === true) return { kind: 'refusedBySource', elapsedMs: elapsed(), budgetMs: legBudgetMs };
 
   const retrieval = source.protocolVersion === 2 ? validateRetrieval((parsed as { retrieval?: unknown })?.retrieval) : null;
-  if (source.protocolVersion === 2 && ((parsed as { protocol_version?: unknown })?.protocol_version !== 2 || ((parsed as {truncated?:unknown})?.truncated !== undefined && typeof (parsed as {truncated?:unknown}).truncated !== 'boolean') || !retrieval || !Array.isArray((parsed as {results?:unknown})?.results))) return { kind: 'unavailable', reason: 'transport' };
+  if (source.protocolVersion === 2 && ((parsed as { protocol_version?: unknown })?.protocol_version !== 2 || ((parsed as {truncated?:unknown})?.truncated !== undefined && typeof (parsed as {truncated?:unknown}).truncated !== 'boolean') || !retrieval || !Array.isArray((parsed as {results?:unknown})?.results))) return { kind: 'unavailable', reason: 'transport', elapsedMs: elapsed(), budgetMs: legBudgetMs };
   // Card 3e0ae06e: `deadline_fired` names the budget behind a `deadline` reason.
   // Optional; when present it must be one of the two names and accompany that
   // reason, or the answer is malformed like any other v2 shape violation.
   const deadlineFired = source.protocolVersion === 2 ? (parsed as { deadline_fired?: unknown })?.deadline_fired : undefined;
   if (deadlineFired !== undefined
     && (!(DEADLINE_FIRED as readonly unknown[]).includes(deadlineFired) || !retrieval?.reasons.includes('deadline'))) {
-    return { kind: 'unavailable', reason: 'transport' };
+    return { kind: 'unavailable', reason: 'transport', elapsedMs: elapsed(), budgetMs: legBudgetMs };
   }
   const validated = validateSourceResults({
     raw: parsed,
@@ -1117,6 +1182,8 @@ async function runLeg(
     invalid: validated.invalid,
     truncated: validated.truncated || (source.protocolVersion === 2 && (parsed as {truncated?:unknown}).truncated === true),
     ...(jti ? { assertionJti: jti } : {}),
+    elapsedMs: elapsed(),
+    budgetMs: legBudgetMs,
   };
 }
 

@@ -183,14 +183,16 @@ def io_bytes_zip(files, dest: Path | None = None):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, content in files:
-            zf.writestr(name, content)
+            info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(info, content)
     raw = buf.getvalue()
     if dest is not None:
         dest.write_bytes(raw)
     return raw
 
 
-def _build_signed_bundle(tmp_path, *, version: str, name_tag: str, sign_seed: bytes, sign_pub: bytes, signer_kind: str = "publisher"):
+def _build_signed_bundle(tmp_path, *, version: str, name_tag: str, sign_seed: bytes, sign_pub: bytes, signer_kind: str = "publisher", runtime_tag: str | None = None):
     repo_copy = tmp_path / f"repo-{name_tag}"
     (repo_copy / "cli").mkdir(parents=True)
     (repo_copy / "backend").mkdir(parents=True)
@@ -202,7 +204,7 @@ def _build_signed_bundle(tmp_path, *, version: str, name_tag: str, sign_seed: by
     (repo_copy / "scripts" / "build-connector-bundle.py").write_bytes(BUILDER_PATH.read_bytes())
 
     embed_zip = tmp_path / f"embed-{name_tag}.zip"
-    rt_bytes = _make_runtime_zip(embed_zip, tag=name_tag.encode("ascii"))
+    rt_bytes = _make_runtime_zip(embed_zip, tag=(runtime_tag or name_tag).encode("ascii"))
     pins_path = repo_copy / "cli" / "connector-bundle-pins.json"
     pins = json.loads(pins_path.read_text(encoding="utf-8"))
     pins["platforms"]["windows-x64"]["sha256"] = hashlib.sha256(rt_bytes).hexdigest()
@@ -283,7 +285,7 @@ class _StubClientDistServer:
         self._httpd.server_close()
 
 
-def _install_initial_board(tmp_path, board_origin, *, pub_pub_key, inst_pub_key, version="1.2.0", trust_root="publisher", seed_tag="v1"):
+def _install_initial_board(tmp_path, board_origin, *, pub_pub_key, inst_pub_key, version="1.2.0", trust_root="publisher", seed_tag="v1", runtime_tag=None):
     Path(tmp_path).mkdir(parents=True, exist_ok=True)
     pub_seed, pub_pub = pub_pub_key
     inst_seed, inst_pub = inst_pub_key
@@ -300,6 +302,7 @@ def _install_initial_board(tmp_path, board_origin, *, pub_pub_key, inst_pub_key,
         sign_seed=pub_seed if trust_root == "publisher" else inst_seed,
         sign_pub=pub_pub if trust_root == "publisher" else inst_pub,
         signer_kind=trust_root,
+        runtime_tag=runtime_tag,
     )
     client_root = tmp_path / "client"
     inst_fp = signing_module.key_fingerprint(inst_pub)
@@ -659,3 +662,149 @@ def test_install_confirms_trust_root_refuses_switch_and_verifies_bundle_signatur
             "--bundle-dir", str(bundle["bundleDir"]), "--trust-root", "instance", "--token-stdin", "--yes",
         ]) == 1
         assert "switching trust root requires uninstall" in output(rt_switch).lower()
+
+
+def test_verify_staged_files_platform_launchers_and_unexpected_files(tmp_path):
+    from connector_testkit import build_posix_signed_bundle
+
+    pub_kp = _ed25519_keypair(bytes(range(1, 33)))
+    inst_kp = _ed25519_keypair(bytes(range(33, 65)))
+
+    # Linux and macOS POSIX bundles declare `relayhall`, not `relayhall.cmd`.
+    linux_b = build_posix_signed_bundle(
+        tmp_path, platform_key="linux-x64", version="1.7.0", name_tag="linux-ok",
+        sign_seed=pub_kp[0], sign_pub=pub_kp[1],
+    )
+    darwin_b = build_posix_signed_bundle(
+        tmp_path, platform_key="darwin-arm64", version="1.7.0", name_tag="darwin-ok",
+        sign_seed=pub_kp[0], sign_pub=pub_kp[1],
+    )
+    win_b = _build_signed_bundle(
+        tmp_path, version="1.7.0", name_tag="win-ok",
+        sign_seed=pub_kp[0], sign_pub=pub_kp[1],
+    )
+    update_module.verify_staged_files_against_manifest(linux_b["bundleDir"], linux_b["manifest"])
+    update_module.verify_staged_files_against_manifest(darwin_b["bundleDir"], darwin_b["manifest"])
+    update_module.verify_staged_files_against_manifest(win_b["bundleDir"], win_b["manifest"])
+
+    # Full verify_update_candidate works cleanly on a Linux manifest + served-set statement.
+    stmt_body = {
+        "schemaVersion": signing_module.SERVED_SET_SCHEMA,
+        "board": "https://board.example",
+        "instanceKeyFingerprint": signing_module.key_fingerprint(inst_kp[1]),
+        "instancePublicKeyBase64": base64.b64encode(inst_kp[1]).decode("ascii"),
+        "sequence": 1,
+        "issuedAt": "2026-12-02T00:55:00Z",
+        "expiresAt": "2099-01-01T00:00:00Z",
+        "trustMode": "publisher",
+        "withdrawnVersions": [],
+        "platforms": {
+            "linux-x64": {
+                "version": "1.7.0",
+                "sourceDigest": linux_b["summary"]["sourceDigest"],
+                "archiveFilename": linux_b["archiveName"],
+                "archiveSha256": hashlib.sha256(linux_b["archiveBytes"]).hexdigest(),
+            }
+        },
+    }
+    signed_stmt = _sign_served_set(inst_kp[0], inst_kp[1], stmt_body)
+    res = update_module.verify_update_candidate(
+        linux_b["bundleDir"],
+        linux_b["manifestBytes"],
+        linux_b["sigBytes"],
+        installed_version=None,
+        trust_root="publisher",
+        statement=signed_stmt,
+        publisher_public_key=pub_kp[1],
+        instance_public_key=inst_kp[1],
+        last_sequence=0,
+        platform_key="linux-x64",
+        now_utc=datetime(2026, 12, 2, 1, 0, 0, tzinfo=timezone.utc),
+    )
+    assert res["version"] == "1.7.0"
+
+    # Missing launcher in manifest -> rejected.
+    missing_launcher = json.loads(linux_b["manifestBytes"].decode("utf-8"))
+    missing_launcher["files"] = [f for f in missing_launcher["files"] if f["path"] != "relayhall"]
+    with pytest.raises(update_module.UpdateVerificationError) as exc_missing:
+        update_module.verify_staged_files_against_manifest(linux_b["bundleDir"], missing_launcher)
+    assert exc_missing.value.code == "INVALID_MANIFEST"
+
+    # Mismatched launcher (POSIX manifest declaring relayhall.cmd, or Windows declaring relayhall) -> rejected.
+    bad_plat_manifest = json.loads(linux_b["manifestBytes"].decode("utf-8"))
+    bad_plat_manifest["platform"] = "windows"
+    with pytest.raises(update_module.UpdateVerificationError) as exc_mismatch:
+        update_module.verify_staged_files_against_manifest(linux_b["bundleDir"], bad_plat_manifest)
+    assert exc_mismatch.value.code == "INVALID_MANIFEST"
+
+    # Fresh staging bundle with runtime.ref or arbitrary extra file -> rejected!
+    ref_stage = tmp_path / "fresh-with-ref"
+    shutil.copytree(linux_b["bundleDir"], ref_stage)
+    (ref_stage / "runtime.ref").write_text(json.dumps({
+        "runtimeDigest": linux_b["manifest"]["runtime"]["archiveSha256"],
+    }), encoding="utf-8")
+    with pytest.raises(update_module.UpdateVerificationError) as exc_ref:
+        update_module.verify_staged_files_against_manifest(ref_stage, linux_b["manifest"])
+    assert exc_ref.value.code == "UNEXPECTED_STAGED_FILE"
+
+    evil_stage = tmp_path / "fresh-with-evil"
+    shutil.copytree(linux_b["bundleDir"], evil_stage)
+    (evil_stage / "evil.txt").write_text("injected", encoding="utf-8")
+    with pytest.raises(update_module.UpdateVerificationError) as exc_evil:
+        update_module.verify_staged_files_against_manifest(evil_stage, linux_b["manifest"])
+    assert exc_evil.value.code == "UNEXPECTED_STAGED_FILE"
+
+
+def test_connector_update_same_source_digest_refreshes_version_and_manifest(tmp_path):
+    import subprocess
+    import sys
+    import relayhall_connector_identity as identity_module
+
+    pub_kp = _ed25519_keypair(bytes(range(1, 33)))
+    inst_kp = _ed25519_keypair(bytes(range(33, 65)))
+    b2 = _build_signed_bundle(
+        tmp_path,
+        version="1.0.0-beta.278",
+        name_tag="b278",
+        sign_seed=pub_kp[0],
+        sign_pub=pub_kp[1],
+        runtime_tag="shared",
+    )
+
+    with _StubClientDistServer(b"{}", {}) as srv:
+        client_root, board_dir, pub_file, b1 = _install_initial_board(
+            tmp_path,
+            srv.origin,
+            pub_pub_key=pub_kp,
+            inst_pub_key=inst_kp,
+            version="1.0.0-beta.277",
+            seed_tag="b277",
+            runtime_tag="shared",
+        )
+        assert b1["summary"]["sourceDigest"] == b2["summary"]["sourceDigest"]
+        current_dir = board_dir / "current"
+        assert identity_module.client_identity(current_dir / "relayhall-connector.pyz")["version"] == "1.0.0-beta.277"
+
+        stmt_bytes, routes = _serve_bundle_payload(srv.origin, b2, inst_kp[0], inst_kp[1], sequence=12)
+        srv.statement_bytes = stmt_bytes
+        srv.routes = routes
+
+        rt_yes = _make_update_runtime(tmp_path, client_root, pub_file)
+        assert run_verb(rt_yes, ["update", "--board", srv.origin, "--yes"]) == 0, output(rt_yes)
+
+    assert (current_dir).resolve() == (board_dir / "apps" / b2["summary"]["sourceDigest"]).resolve()
+    refreshed_manifest = json.loads((current_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert refreshed_manifest["version"] == "1.0.0-beta.278"
+    assert (current_dir / "manifest.json.sig").read_bytes() == b2["sigBytes"]
+    assert identity_module.client_identity(current_dir / "relayhall-connector.pyz")["version"] == "1.0.0-beta.278"
+
+    ver_proc = subprocess.run(
+        [sys.executable, str(current_dir / "relayhall-connector.pyz"), "--version"],
+        capture_output=True, text=True, check=True,
+    )
+    assert ver_proc.stdout.strip() == "relayhall 1.0.0-beta.278"
+
+    meta = json.loads((board_dir / "board.json").read_text(encoding="utf-8"))
+    assert meta["installedVersion"] == "1.0.0-beta.278"
+    assert meta["previousVersion"] == "1.0.0-beta.277"
+    assert meta["installHistory"][-1]["version"] == "1.0.0-beta.277"

@@ -285,4 +285,51 @@ describe('AppearancePage Enterprise v2 (56a1a803 / E1534)', () => {
       window.removeEventListener('relayhall:appearance-updated', updatedSpy);
     }
   });
+
+  test('RELAYHAL-55: Clear Custom CSS refreshes Version History without error and preserves state on DELETE failure', async () => {
+    const sha = 'c'.repeat(64);
+    const url = `/api/appearance/assets/custom-css/${sha}`;
+    const viewWithCss: AppearanceView = {
+      ...BASE_VIEW,
+      assets: { 'custom-css': { id: 'css-1', kind: 'custom-css', mime: 'text/css', byteSize: 21, width: null, height: null, sha256: sha, url } },
+    };
+    loadAppearance.mockResolvedValueOnce(viewWithCss).mockResolvedValueOnce(BASE_VIEW);
+    listAppearanceVersions
+      .mockResolvedValueOnce([
+        { id: 'v-1', versionNo: 1, reason: 'advanced-save', createdAt: '2026-12-13T00:00:00.000Z', createdBy: 'root' },
+      ])
+      .mockResolvedValueOnce([
+        { id: 'v-2', versionNo: 2, reason: 'safe-disable', createdAt: '2026-12-13T00:01:00.000Z', createdBy: 'root' },
+        { id: 'v-1', versionNo: 1, reason: 'advanced-save', createdAt: '2026-12-13T00:00:00.000Z', createdBy: 'root' },
+      ]);
+    loadAdvancedAssetText.mockResolvedValue('.live { color: red; }');
+    clearCustomCss.mockResolvedValueOnce({ appearance: BASE_VIEW });
+
+    render(<AppearancePage />);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Advanced (Custom CSS & JS)' }));
+    await waitFor(() => expect(screen.getByLabelText(/Custom CSS rules/i)).toHaveValue('.live { color: red; }'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Custom CSS' }));
+    await waitFor(() => expect(clearCustomCss).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('Version 2')).toBeInTheDocument();
+    expect(screen.getByText(/safe-disable/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Clear Custom CSS' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    cleanup();
+    loadAppearance.mockResolvedValueOnce(viewWithCss);
+    listAppearanceVersions.mockResolvedValueOnce([
+      { id: 'v-1', versionNo: 1, reason: 'advanced-save', createdAt: '2026-12-13T00:00:00.000Z', createdBy: 'root' },
+    ]);
+    clearCustomCss.mockRejectedValueOnce(new Error('Network clear refused'));
+
+    render(<AppearancePage />);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Advanced (Custom CSS & JS)' }));
+    await waitFor(() => expect(screen.getByLabelText(/Custom CSS rules/i)).toHaveValue('.live { color: red; }'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Custom CSS' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Network clear refused');
+    expect(screen.getByRole('button', { name: 'Clear Custom CSS' })).toBeInTheDocument();
+    expect(screen.getByText(`Active sha256:${sha.slice(0, 12)}`)).toBeInTheDocument();
+  });
 });

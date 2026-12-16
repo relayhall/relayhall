@@ -60,6 +60,8 @@ type ReaderClass =
   | 'NOT_A_READER';      // text, a request body, an INSERT column list, a value already read
 
 export const WRITER_REGISTER: Array<[string, string, WriterClass, string]> = [
+  ["services/ConnectorDeviceBindingService.ts", "`UPDATE principal_credentials", 'UPDATE_OTHER', "writes no edited column (revokes non-password credentials on owner transfer)"],
+  ["services/ConnectorDeviceBindingService.ts", "`UPDATE principal_credentials", 'UPDATE_OTHER', "writes no edited column (revokes non-password credentials when device reported lost)"],
   ["services/AccessVehicleService.ts", "`INSERT INTO grants (grantee_type, grantee_id, resource_type, resource_id, verb, granted_by_principal_id, provenance, expires_at)", 'INSERT', "an INSERT writer: the row is written once, at issue or creation"],
   ["services/AccessVehicleService.ts", "`UPDATE grants SET expires_at = $2::timestamptz", 'PROVENANCE_EXPIRY', "the assignment vehicle shortens a provenance row it owns (migration 143); AZ-A13 refuses provenance rows (clause 11c)"],
   ["services/AccessVehicleService.ts", "`DELETE FROM grants WHERE id = $1 AND provenance IS NOT NULL", 'DELETE', "a DELETE: a grant is revoked by deleting it (078 doctrine)"],
@@ -119,9 +121,15 @@ export const WRITER_REGISTER: Array<[string, string, WriterClass, string]> = [
   ["services/gateway/GatewayOboService.ts", "`UPDATE principal_credentials pc", 'UPDATE_OTHER', "writes no edited column (only sets revoked_at and metadata revoke_reason)"],
   ["services/gateway/GatewayVerificationService.ts", "`UPDATE principal_credentials", 'UPDATE_OTHER', "writes no edited column (Q2 B one-time pre-use replacement revokes unused OBO credential)"],
   ["services/BlueprintRegistryService.ts", "await client.query(\"DELETE FROM grants WHERE resource_type = 'blueprint' AND resource_id = $1\", [row.id]);", 'DELETE', "a DELETE: cleans up object grants when deleting an unused Blueprint (078 doctrine)"],
+  // Task 6b8cd289 (Auto-Warrants): AutoTaskRoleWarrantService inserts narrow auto-managed task warrants and revokes auto-warrants + credentials on lifecycle transitions without editing authority columns.
+  ["services/AutoTaskRoleWarrantService.ts", "`INSERT INTO warrants (", 'INSERT', "6b8cd289: AutoTaskRoleWarrantService.provisionRole creates a single auto-managed task warrant row"],
+  ["services/AutoTaskRoleWarrantService.ts", "`UPDATE warrants SET status = 'revoked', revoked_at = NOW(), updated_at = NOW()", 'UPDATE_OTHER', "6b8cd289: AutoTaskRoleWarrantService.revokeAutoWarrantInTx writes terminal revoked status/timestamps only, no edited column"],
+  ["services/AutoTaskRoleWarrantService.ts", "`UPDATE principal_credentials", 'UPDATE_OTHER', "6b8cd289: AutoTaskRoleWarrantService.revokeAutoWarrantInTx revokes minted auto-agent credentials only, no edited column"],
+  ["services/AutoTaskRoleWarrantService.ts", "`UPDATE principal_credentials", 'UPDATE_OTHER', "6b8cd289: AutoTaskRoleWarrantService.revokeForTaskOutsideTx revokes orphaned auto-agent credentials only, no edited column"],
 ];
 
 export const READER_REGISTER: Array<[string, string, ReaderClass, string]> = [
+  ["routes/tasks.ts", "scopes: rec.scopes,", 'NOT_A_READER', "not a read of a stored credential (forwards already-resolved RecoveryActor scopes)"],
   ["mcp/toolHumanMetadata.ts", "humanLongDescription: \"Who this credential acts as: handle, kind, role, and the credential's own label, effective scopes, transport pin, expiry, authority source (account role or credential) and narrowed scopes. The first call to make in a new agent session, and the one that proves your configuration works.\",", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/ToolRegistryService.ts", "? spec.scopes.map(String)", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/ToolRegistryService.ts", "const reqScopes = Array.isArray(spec.scopes) && spec.scopes.length > 0", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
@@ -220,6 +228,15 @@ export const READER_REGISTER: Array<[string, string, ReaderClass, string]> = [
   ["services/gateway/GatewayOboService.ts", "pc.expires_at AS pc_expires_at, pc.revoked_at AS pc_revoked_at, pc.grace_until AS pc_grace_until,", 'LIVENESS_FILTER', "a grace/liveness filter on the OBO token row, not a scope reader"],
   ["services/gateway/GatewayOboService.ts", "src_pc.id AS src_id, src_pc.scopes AS src_scopes, src_pc.narrowed_scopes AS src_narrowed_scopes,", 'PER_REQUEST_READ', "reads the stored source gateway credential scopes per request under pool.query, with no cache"],
   ["services/gateway/GatewayOboService.ts", "src_pc.grace_until AS src_grace_until, src_pc.transport AS src_transport,", 'PER_REQUEST_READ', "reads the stored source gateway grace/transport per request under pool.query, with no cache"],
+  // Card 125fbef7 (F6 Alerts): ConnectorAlertsService reads credential transport & grace_until directly per request, with no cache.
+  ["services/ConnectorAlertsService.ts", "pc.transport,", 'PER_REQUEST_READ', "125fbef7: reads credential transport directly from DB per request for expiry alert metadata"],
+  ["services/ConnectorAlertsService.ts", "AND pc.grace_until IS NULL", 'LIVENESS_FILTER', "125fbef7: excludes graced credentials from expiry alerts per request"],
+  ["services/ConnectorAlertsService.ts", "AND pc2.transport = pc.transport", 'PER_REQUEST_READ', "125fbef7: matches unrevoked replacement credential on the same (principal_id, transport) per request"],
+  // Task 6b8cd289 (Auto-Warrants): AutoTaskRoleWarrantService filters live credentials by grace_until per request when checking active minted Agents.
+  ["services/AutoTaskRoleWarrantService.ts", "AND (c.grace_until IS NULL OR c.grace_until > NOW())", 'LIVENESS_FILTER', "6b8cd289: grace/liveness filter when checking live minted Agents under an auto-warrant, not a scope reader"],
+  // Task 1f50a257: ConnectorDeviceBindingService inspects stored credential scopes & transports per request to classify API-only connectors, with no cache.
+  ["services/ConnectorDeviceBindingService.ts", "LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(pc.scopes) = 'array' THEN pc.scopes ELSE '[]'::jsonb END) AS sc", 'PER_REQUEST_READ', "1f50a257: reads stored credential scopes per request when aggregating connector capability inventory"],
+  ["services/ConnectorDeviceBindingService.ts", "SELECT COALESCE(array_agg(DISTINCT pc.transport::text ORDER BY pc.transport::text), '{}'::text[])", 'PER_REQUEST_READ', "1f50a257: reads stored credential transports per request to detect API-only connectors"],
 ];
 
 function walk(dir: string, out: string[] = []): string[] {

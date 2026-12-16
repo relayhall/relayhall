@@ -52,6 +52,8 @@ const FAMILIES: Record<string, Family> = {
     'PUT /:id/default-verifier', 'GET /:id/default-verifier/candidates',
     // Card f069a303 (TRM v1.4): Project default Shepherd and default role profiles.
     'PUT /:id/default-shepherd', 'GET /:id/default-shepherd/candidates',
+    // Wave 8 Track 8A (572888df): Project default Worker and candidates.
+    'PUT /:id/default-worker', 'GET /:id/default-worker/candidates',
     'GET /:id/default-role-profiles', 'PUT /:id/default-role-profiles/:role',
     // Card c3853d59 (E832): the atomic Phase reorder of one Project.
     'POST /:id/phases/reorder',
@@ -148,7 +150,7 @@ describe.each(Object.entries(FAMILIES))('%s mocked route census', (name, family)
         // only by reading the Project. Their pre-read answer is shape refusal.
         // Card 41e24358: the default Verifier route's ceiling is authenticated
         // too (its gate is in the handler), so its pre-read answer is the shape refusal.
-        const expected = name === 'projects' && ['POST /:id/brief', 'PUT /:id/owner', 'PUT /:id/default-verifier', 'PUT /:id/default-shepherd', 'PUT /:id/default-role-profiles/:role'].includes(route) ? 400 : 403;
+        const expected = name === 'projects' && ['POST /:id/brief', 'PUT /:id/owner', 'PUT /:id/default-verifier', 'PUT /:id/default-shepherd', 'PUT /:id/default-worker', 'PUT /:id/default-role-profiles/:role'].includes(route) ? 400 : 403;
         expect((await send(family, route, param, 'not-a-uuid', false)).status).toBe(expected);
       });
       if (param !== 'version') {

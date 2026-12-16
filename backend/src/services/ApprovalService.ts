@@ -104,6 +104,7 @@ import {
   authorityEditExecutor, AuthorityEditError, OBJECT_KIND_LABELS, LIFETIME_LABELS, EDIT_OBJECT_TYPES,
   statesEqual as authorityEditStatesEqual, agentMintOnlyRefusal, type EditObjectType,
 } from './AuthorityEditExecutor';
+import { evaluateAuthorityEditSelfApprove } from '../utils/authorityEditStanding';
 import type {
   ChangeDeciderRequest, ChangeDeciderViewer, ChangeFields, ChangeFilingInput, ChangePreview, ChangePreviewInput, ChangeRequestService,
 } from './ChangeRequestService';
@@ -761,10 +762,16 @@ export interface DecideInput {
    * predicate on the DECIDER (never the requester, never the system). */
   deciderRequest?: ChangeDeciderRequest;
   deciderPrincipalId: string;
-  /** clause 6: how the route admitted the decider — root, or an
-   * administrator login session (APPROVAL_DECIDE_ACT). Required for the
-   * AZ-A9 kinds; the service refuses those without it (fail closed). */
-  deciderStanding?: 'root' | 'administrator';
+  /** clause 6: how the route admitted the decider — root, an
+   * administrator login session (APPROVAL_DECIDE_ACT), or for an
+   * `authority-edit` within the owner's own authority, the owning Account. */
+  deciderStanding?: 'root' | 'administrator' | 'owning-account';
+  /** Resolved role of the deciding Account Owner (`resolveActorRole`). */
+  deciderRole?: string | null;
+  /** Server-derived authentication method of the decider session. */
+  deciderAuthMethod?: string | null;
+  /** Principal kind of the decider. */
+  deciderPrincipalKind?: string | null;
   /** clause 11 (credential kind): the decider session's scope set NOW. The
    * approved scopes must lie within what it may put on a credential; absent
    * reads as empty, which refuses (fail closed). */
@@ -2566,10 +2573,38 @@ export class ApprovalService {
    */
   async accessRequestDecisionContext(
     record: ApprovalRecord,
-    decider: { principalId: string; isRoot: boolean; isAdministrator?: boolean; scopes?: string[] },
+    decider: {
+      principalId: string;
+      isRoot: boolean;
+      isAdministrator?: boolean;
+      scopes?: string[];
+      role?: string | null;
+      ownsSubtree?: boolean;
+      authMethod?: string | null;
+      principalKind?: string | null;
+    },
   ): Promise<Record<string, unknown> | null> {
     const fields = record.accessRequest;
-    if (!fields || !(decider.isRoot || decider.isAdministrator)) return null;
+    if (!fields) return null;
+    if (!(decider.isRoot || decider.isAdministrator)) {
+      if (record.kind !== 'authority-edit') return null;
+      let ownsSubtree = decider.ownsSubtree;
+      if (ownsSubtree === undefined) {
+        const chain = await delegationService.resolveChain(record.requesterPrincipalId).catch(() => null);
+        const rootAccount = chain ? chain.links[chain.links.length - 1] : null;
+        ownsSubtree = Boolean(rootAccount && rootAccount.principalId.toLowerCase() === decider.principalId.toLowerCase());
+      }
+      const check = evaluateAuthorityEditSelfApprove(record.authorityEdit, {
+        isRoot: decider.isRoot,
+        isAdministrator: Boolean(decider.isAdministrator),
+        ownsSubtree: Boolean(ownsSubtree),
+        role: decider.role,
+        sessionScopes: decider.scopes ?? [],
+        authMethod: decider.authMethod,
+        principalKind: decider.principalKind,
+      });
+      if (!check.eligible) return null;
+    }
     const credentialKind = record.kind === 'credential';
 
     // The requester, its chain up to its Account, and the credential it filed with.
@@ -2950,12 +2985,16 @@ export class ApprovalService {
       if (typeof afterCommit === 'function') afterCommit();
       return this.get(approvalId);
     }
-    // clause 6: root, or an administrator login session. The ROUTE admits the
-    // decider (APPROVAL_DECIDE_ACT) and says how; a caller that says nothing
-    // is refused here too, so no second caller of decide can skip the arm.
-    if (input.deciderStanding !== 'root' && input.deciderStanding !== 'administrator') {
+    // clause 6: root, or an administrator login session (plus owning-account for
+    // an authority-edit within the Account Owner's own authority). The ROUTE
+    // admits the decider and says how; a caller that says nothing is refused
+    // here too, so no second caller of decide can skip the arm.
+    const adminStanding = input.deciderStanding === 'root' || input.deciderStanding === 'administrator';
+    if (!adminStanding && !(kind === 'authority-edit' && input.deciderStanding === 'owning-account')) {
       throw refuse(403, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
-        'Deciding a grant or credential request requires root or an administrator login session (AZ-A9 clause 6)',
+        kind === 'authority-edit'
+          ? 'Deciding this authority-edit request requires root, an administrator login session, or the owning Account (for scopes it holds itself)'
+          : 'Deciding a grant or credential request requires root or an administrator login session (AZ-A9 clause 6)',
         'decider', 6, 'the decider is root or an administrator login session with a step-up bound to approval.decide',
         { kind });
     }
@@ -3072,6 +3111,45 @@ export class ApprovalService {
     const approvalId = String(row.id);
     const kind = 'authority-edit';
     const requesterId = String(row.requester_principal_id);
+    let resolvedOwnerRole: string | null = input.deciderRole ?? null;
+    if (input.deciderStanding === 'owning-account') {
+      const deciderRow = (await client.query(
+        'SELECT id, handle, kind, role, status, legacy_identity FROM principals WHERE id = $1',
+        [input.deciderPrincipalId],
+      )).rows[0];
+      const chain = await delegationService.resolveChain(requesterId, client).catch(() => null);
+      const chainAccount = chain ? chain.links[chain.links.length - 1] : null;
+      const ownsSubtree = Boolean(
+        deciderRow
+        && String(deciderRow.status) === 'active'
+        && !deciderRow.legacy_identity
+        && String(deciderRow.kind) === 'human'
+        && chainAccount
+        && chainAccount.principalId.toLowerCase() === input.deciderPrincipalId.toLowerCase(),
+      );
+      resolvedOwnerRole = deciderRow
+        ? (input.deciderRole ?? resolveActorRole({ handle: String(deciderRow.handle ?? ''), principalRole: deciderRow.role ?? null }))
+        : input.deciderRole ?? null;
+      const check = evaluateAuthorityEditSelfApprove({
+        objectType: row.edit_object_type,
+        before: parseJson<Record<string, unknown>>(row.edit_before, {}),
+        requested: parseJson<Record<string, unknown>>(row.edit_requested, {}),
+      }, {
+        isRoot: false,
+        isAdministrator: false,
+        ownsSubtree,
+        role: resolvedOwnerRole,
+        sessionScopes: input.deciderScopes ?? [],
+        authMethod: input.deciderAuthMethod ?? null,
+        principalKind: deciderRow ? String(deciderRow.kind) : input.deciderPrincipalKind ?? null,
+      });
+      if (!check.eligible) {
+        throw refuse(403, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
+          'Deciding this authority-edit request requires root or an administrator login session (requested authority exceeds the Account Owner)',
+          'decider', 6, 'an owning Account decides only edits adding scopes within its own held authority; otherwise root or an administrator decides',
+          { kind, reason: check.reason, exceeding: check.exceeding });
+      }
+    }
     if (new Date(row.pending_expires_at).getTime() <= Date.now()) {
       await this.lapse(client, approvalId, 'PENDING_EXPIRED', actor, kind);
       await client.query('COMMIT');
@@ -3116,7 +3194,8 @@ export class ApprovalService {
     try {
       applied = await authorityEditExecutor.approveFiled(client, row, {
         deciderPrincipalId: input.deciderPrincipalId,
-        deciderStanding: input.deciderStanding as 'root' | 'administrator',
+        deciderStanding: (input.deciderStanding ?? 'administrator') as 'root' | 'administrator' | 'owning-account',
+        deciderRole: resolvedOwnerRole,
         deciderScopes: input.deciderScopes ?? [],
         stepUp: input.stepUp,
         editedScopes: input.editedScopes,

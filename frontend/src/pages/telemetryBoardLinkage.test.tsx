@@ -161,7 +161,7 @@ test('an mcp session row says it is board-call presence; models and tokens come 
   const table = await screen.findByRole('table', { name: /Reported agent sessions/ });
   const row = within(table).getAllByRole('row')[1];
   expect(within(row).getByText('board calls only')).toBeInTheDocument();
-  expect(screen.getByText(/mcp rows are presence from board calls: models and tokens come from the harness source/))
+  expect(screen.getByText('MCP board calls report activity. For models and tokens, check the native runtime reporter and its adapter health.'))
     .toBeInTheDocument();
 });
 
@@ -169,7 +169,7 @@ test('a harness session row shows no mcp note', async () => {
   wire();
   renderPage(<SessionsPage />);
   await screen.findByRole('table', { name: /Reported agent sessions/ });
-  expect(screen.queryByText(/mcp rows are presence from board calls/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/MCP board calls report activity/)).not.toBeInTheDocument();
   expect(screen.queryByText('board calls only')).not.toBeInTheDocument();
 });
 
@@ -180,10 +180,10 @@ test('the session table adds Duration, All tokens and clickable Linked Tasks', a
   const headers = within(table).getAllByRole('columnheader').map((th) => th.textContent);
   // Card 3e6f46b8: the order a reader scans (State and Product next to the Session; Started and Effort moved right).
   expect(headers).toEqual(['Session', 'State', 'Product', 'Reporter', 'Last seen', 'Models',
-    'Duration', 'Events', 'Tokens', 'All tokens', 'Started', 'Effort', 'Linked Tasks']);
+    'Duration', 'Events', 'Input + output', 'All tokens', 'Started', 'Effort', 'Linked Tasks']);
   const row = within(table).getAllByRole('row')[1];
   expect(within(row).getByText('1 h 5 min')).toBeInTheDocument();
-  expect(within(row).getByText('9,540')).toBeInTheDocument();
+  expect(within(row).getByRole('cell', { name: '9,540 Reported subtotal' })).toBeInTheDocument();
   const link = within(row).getByRole('link', { name: `Open Task ${TASK}` });
   expect(link).toHaveAttribute('href', `/tasks/${TASK}`);
   expect(link).toHaveTextContent(TASK.slice(0, 8));

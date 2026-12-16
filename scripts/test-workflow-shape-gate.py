@@ -309,8 +309,19 @@ jobs:
   only:
     runs-on: ubuntu-latest
     steps:
-      - name: A gate
+      - id: setup_checkout
+        uses: actions/checkout@v4
+      - id: gate_first
+        name: A gate
+        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' }}
         run: 'true'
+      - id: verdict
+        name: Name every red or skipped step
+        if: ${{ !cancelled() }}
+        working-directory: .
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 scripts/ci-step-verdict.py --workflow ci.yml --job only
 """
 
 # Rule 12 (E1169): a full- or drill-tier job is setup steps, then gate steps
@@ -678,17 +689,17 @@ WRAPPER_CALL = "python3 ../scripts/ci-run-all.py 'npm run test:first' 'npm run t
 # V-99 C1: each form a test command can take in a step body, twice, so the step stops at first.
 # label, body, the counterpart body (the same form once) that must pass.
 TEST_COMMAND_FORMS = [
-    ('npm test', 'npm test\nnpm test -- --second', 'npm test'),
+    ('npm test', 'npm test\nnpm test -- --second', None),
     ('./script', './run-a.sh\n./run-b.sh', './run-a.sh'),
     ('bash script', 'bash ../scripts/a.sh\nbash ../scripts/b.sh', 'bash ../scripts/a.sh'),
     ('python -m pytest', 'python -m pytest -q a\npython3 -m pytest -q b', 'python -m pytest -q a'),
     ('plain node file', 'node ../scripts/a.mjs\nnode ../scripts/b.mjs', 'node ../scripts/a.mjs'),
-    ('if/then block', 'if npm run test:first; then\n  npm run test:second\nfi', 'if npm run test:first; then echo ok; fi'),
-    ('time prefix', 'time npm run test:first\ntime npm run test:second', 'time npm run test:first'),
-    ('quoted env prefix', 'FOO="a b" npm run test:first\nBAR=\'c d\' npx jest b', 'FOO="a b" npm run test:first'),
+    ('if/then block', 'if npm run test:first; then\n  npm run test:second\nfi', 'if ./run-a.sh; then echo ok; fi'),
+    ('time prefix', 'time npm run test:first\ntime npm run test:second', 'time ./run-a.sh'),
+    ('quoted env prefix', 'FOO="a b" npm run test:first\nBAR=\'c d\' npx jest b', 'FOO="a b" python -m pytest -q a'),
     ('for loop', 'for s in first second; do\n  npm run test:$s\ndone', None),
     ('one-line for loop', 'for s in first second; do npm run test:$s; done', None),
-    ('pipe stage', 'npm run test:first | tee a.log\nnpm run test:second', 'npm run test:first | tee a.log'),
+    ('pipe stage', 'npm run test:first | tee a.log\nnpm run test:second', './run-a.sh | tee a.log'),
 ]
 for form, body, _counterpart in TEST_COMMAND_FORMS:
     MULTI_COMMAND_CASES.append((f'two test commands as {form}', heavy_run(body),
@@ -703,15 +714,30 @@ MULTI_COMMAND_CASES += [
     ('the wrapper and a bare test command on one line',
      heavy_run(WRAPPER_CALL + ' && ./more-tests.sh'),
      ['MULTI-COMMAND GATE', 'ALSO runs'], 'multi-command-runs-all'),
+    ('a single bare npm test gate without ci-run-all.py (V-99 uniform zero-test check)',
+     heavy_run('npm test'),
+     ['UNWRAPPED JEST/NODE_TEST GATE'], 'multi-command-runs-all'),
+    ('a single bare npm run test:* gate without ci-run-all.py (V-99 uniform zero-test check)',
+     heavy_run('npm run test:first'),
+     ['UNWRAPPED JEST/NODE_TEST GATE'], 'multi-command-runs-all'),
+    ('a single bare npx jest gate without ci-run-all.py',
+     heavy_run('npx jest src/foo.test.ts'),
+     ['UNWRAPPED JEST/NODE_TEST GATE'], 'multi-command-runs-all'),
+    ('a single bare node --test gate without ci-run-all.py',
+     heavy_run('node --test scripts/foo.test.mjs'),
+     ['UNWRAPPED JEST/NODE_TEST GATE'], 'multi-command-runs-all'),
+    ('a fast-tier gate without its continuation condition (V-99)',
+     three_tier(ci=mutated(MINIMAL_DRILL_AWARE, "        if: ${{ !cancelled() && steps.setup_checkout.outcome == 'success' }}\n", '')),
+     ['GATE CONTINUATION', 'ci.yml'], 'gate-continuation'),
 ]
-# The partners: the same forms once, and the wrapper with only setup around it, are accepted.
+# The partners: single non-jest/non-node--test forms, and the wrapper with only setup around it, are accepted.
 RULE_13_VALID = [(f'one test command as {form}', heavy_run(counterpart))
                  for form, _body, counterpart in TEST_COMMAND_FORMS if counterpart]
 RULE_13_VALID += [
     ('the wrapper with setup and evidence lines around it',
      heavy_run('export proof_dir="$(mktemp -d)"\nnpm run build\n' + WRAPPER_CALL
                + '\ncat "$proof_dir/closure.json"')),
-    ('a quoted argument that mentions a test command', heavy_run("echo 'npm run test:x; ./y.sh'\nnpm run test:first")),
+    ('a quoted argument that mentions a test command', heavy_run("echo 'npm run test:x; ./y.sh'\npython -m pytest -q")),
 ]
 TREE_CASES += MULTI_COMMAND_CASES
 

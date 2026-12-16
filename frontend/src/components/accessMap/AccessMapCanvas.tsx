@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { GitBranch, Maximize2, RotateCcw, Users, ZoomIn, ZoomOut } from 'lucide-react';
 import { Button } from '../Button';
 import { MapAggregateCard } from '../map/MapAggregateCard';
@@ -28,6 +28,13 @@ interface CameraState {
   scale: number;
   offsetX: number;
   offsetY: number;
+}
+
+interface PendingTileAnchor {
+  nodeId: string;
+  branchKey: string | null;
+  prevX: number;
+  prevY: number;
 }
 
 const EMPTY_BRANCH_MAP: ReadonlyMap<string, readonly AccessMapBranchDTO[]> = new Map();
@@ -153,6 +160,19 @@ export const AccessMapCanvas: React.FC<AccessMapCanvasProps> = ({
   const fittedCentreRef = useRef<string | null>(null);
   const fittedPathRef = useRef<string | null>(null);
   const lastInteractedBranchKeyRef = useRef<string | null>(null);
+  const pendingAnchorRef = useRef<PendingTileAnchor | null>(null);
+
+  const anchorTileBeforeChange = useCallback(
+    (nodeId: string, branchKey: string | null, prevX: number, prevY: number) => {
+      pendingAnchorRef.current = { nodeId, branchKey, prevX, prevY };
+    },
+    [],
+  );
+
+  const resetToActualSize = useCallback(() => {
+    pendingAnchorRef.current = null;
+    setCamera({ scale: 1, offsetX: 16, offsetY: 16 });
+  }, []);
 
   const zoomBy = useCallback((factor: number, anchor: { x: number; y: number }) => {
     setCamera((prev) => {
@@ -185,6 +205,7 @@ export const AccessMapCanvas: React.FC<AccessMapCanvasProps> = ({
   } = useMapCanvasControls({ zoomBy, panBy });
 
   const fitCanvas = useCallback(() => {
+    pendingAnchorRef.current = null;
     if (canvas) {
       canvas.scrollLeft = 0;
       canvas.scrollTop = 0;
@@ -199,6 +220,41 @@ export const AccessMapCanvas: React.FC<AccessMapCanvasProps> = ({
     const offsetY = Math.max(12, Math.round((viewport.height - layout.height * scale) / 2));
     setCamera({ scale, offsetX, offsetY });
   }, [canvas, layout.height, layout.width, viewport]);
+
+  // Preserve the clicked tile's viewport position when folding, unfolding, or paging branches
+  // recalculates tile coordinates in the layout tree.
+  useLayoutEffect(() => {
+    const anchor = pendingAnchorRef.current;
+    if (!anchor) return;
+    if (
+      layout.tiles.length === 0
+      || mapState.centreId !== fittedCentreRef.current
+      || (activePathKey !== null && activePathKey !== fittedPathRef.current)
+    ) {
+      pendingAnchorRef.current = null;
+      return;
+    }
+    const nextTile = layout.tiles.find((t) => t.entry.node.id === anchor.nodeId);
+    if (!nextTile) {
+      pendingAnchorRef.current = null;
+      return;
+    }
+    const dx = nextTile.x - anchor.prevX;
+    const dy = nextTile.y - anchor.prevY;
+    if (dx !== 0 || dy !== 0) {
+      setCamera((prev) => ({
+        ...prev,
+        offsetX: prev.offsetX - dx * prev.scale,
+        offsetY: prev.offsetY - dy * prev.scale,
+      }));
+    }
+    if (anchor.branchKey && branchLoading.get(anchor.branchKey) === true) {
+      // Keep anchored across intermediate loading render until async branch data lands.
+      pendingAnchorRef.current = { ...anchor, prevX: nextTile.x, prevY: nextTile.y };
+    } else {
+      pendingAnchorRef.current = null;
+    }
+  }, [activePathKey, branchLoading, layout, mapState.centreId]);
 
   // Fit only when the centre node changes or a new traced path appears.
   // Expanding, folding, or paging branches preserves the user's current camera/viewport.
@@ -247,11 +303,16 @@ export const AccessMapCanvas: React.FC<AccessMapCanvasProps> = ({
       fitCanvas();
     } else if (event.key === '0') {
       event.preventDefault();
-      setCamera({ scale: 1, offsetX: 16, offsetY: 16 });
+      resetToActualSize();
     }
   };
 
-  const renderBranchControl = (branch: AccessMapBranchDTO) => {
+  const renderBranchControl = (
+    branch: AccessMapBranchDTO,
+    ownerNodeId: string,
+    tileX: number,
+    tileY: number,
+  ) => {
     const isOpen = openBranchKeys.has(branch.key);
     const isLoading = branchLoading.get(branch.key) === true;
     const errMsg = branchErrors.get(branch.key) ?? null;
@@ -268,6 +329,15 @@ export const AccessMapCanvas: React.FC<AccessMapCanvasProps> = ({
     const showLoadAll = remaining > ACCESS_MAP_BRANCH_PAGE_LIMIT || branch.truncatedCount;
     const colorGroup = branchColorGroupOf(branch.targetKind, branch.edgeKind);
     const portDot = <span className="access-map-port-dot" data-color-group={colorGroup} aria-hidden="true" />;
+    const triggerBranchAction = (
+      event: React.MouseEvent<HTMLButtonElement>,
+      handler?: (b: AccessMapBranchDTO) => void,
+    ) => {
+      event.stopPropagation();
+      lastInteractedBranchKeyRef.current = branch.key;
+      anchorTileBeforeChange(ownerNodeId, branch.key, tileX, tileY);
+      handler?.(branch);
+    };
 
     return (
       <div key={branch.key} className="access-map-branch-item">
@@ -288,11 +358,7 @@ export const AccessMapCanvas: React.FC<AccessMapCanvasProps> = ({
           aria-expanded={isOpen}
           aria-label={`${isOpen ? 'Fold' : 'Expand'} ${branch.label} (${dirWord}, ${countLabel})`}
           title={branch.description}
-          onClick={(event) => {
-            event.stopPropagation();
-            lastInteractedBranchKeyRef.current = branch.key;
-            onToggleBranch?.(branch);
-          }}
+          onClick={(event) => triggerBranchAction(event, onToggleBranch)}
         >
           {branch.direction === 'in' && portDot}
           <span className="access-map-branch-glyph" aria-hidden="true">
@@ -310,11 +376,7 @@ export const AccessMapCanvas: React.FC<AccessMapCanvasProps> = ({
                 type="button"
                 className="access-map-branch-batch-btn"
                 disabled={isLoading}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  lastInteractedBranchKeyRef.current = branch.key;
-                  onLoadMoreBranch(branch);
-                }}
+                onClick={(event) => triggerBranchAction(event, onLoadMoreBranch)}
               >
                 +{nextBatch} more
               </button>
@@ -324,11 +386,7 @@ export const AccessMapCanvas: React.FC<AccessMapCanvasProps> = ({
                 type="button"
                 className="access-map-branch-batch-btn"
                 disabled={isLoading}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  lastInteractedBranchKeyRef.current = branch.key;
-                  onLoadAllBranch(branch);
-                }}
+                onClick={(event) => triggerBranchAction(event, onLoadAllBranch)}
               >
                 Load all{remaining > 0 ? ` ${formatCategoryCount(remaining)}` : ''}
               </button>
@@ -342,11 +400,7 @@ export const AccessMapCanvas: React.FC<AccessMapCanvasProps> = ({
             <button
               type="button"
               className="access-map-branch-retry"
-              onClick={(event) => {
-                event.stopPropagation();
-                lastInteractedBranchKeyRef.current = branch.key;
-                onToggleBranch?.(branch);
-              }}
+              onClick={(event) => triggerBranchAction(event, onToggleBranch)}
             >
               Retry
             </button>
@@ -380,6 +434,7 @@ export const AccessMapCanvas: React.FC<AccessMapCanvasProps> = ({
               disabled={!hasExpandedState}
               onClick={() => {
                 fittedCentreRef.current = null;
+                pendingAnchorRef.current = null;
                 onFoldAll();
               }}
             >
@@ -421,7 +476,7 @@ export const AccessMapCanvas: React.FC<AccessMapCanvasProps> = ({
             variant="secondary"
             size="compact"
             ariaLabel="Reset zoom to 100%"
-            onClick={() => setCamera({ scale: 1, offsetX: 16, offsetY: 16 })}
+            onClick={resetToActualSize}
           >
             <RotateCcw size={16} aria-hidden="true" />
             <span>100%</span>
@@ -773,13 +828,13 @@ export const AccessMapCanvas: React.FC<AccessMapCanvasProps> = ({
                       {inBranches.length > 0 && (
                         <div className="access-map-port-col access-map-port-col--in">
                           <div className="access-map-port-heading">← Incoming</div>
-                          {inBranches.map(renderBranchControl)}
+                          {inBranches.map((branch) => renderBranchControl(branch, node.id, x, y))}
                         </div>
                       )}
                       {outBranches.length > 0 && (
                         <div className="access-map-port-col access-map-port-col--out">
                           <div className="access-map-port-heading">Outgoing →</div>
-                          {outBranches.map(renderBranchControl)}
+                          {outBranches.map((branch) => renderBranchControl(branch, node.id, x, y))}
                         </div>
                       )}
                     </div>

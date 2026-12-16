@@ -8,6 +8,7 @@ import {
   type AdministeredPlugin, type DeploymentPluginSettings, type PluginAvailabilityState,
 } from '../../utils/pluginSettingsApi';
 import { PluginSettingsForm } from './PluginSettingsForm';
+import { notifyPluginSettingsUpdated } from '../../utils/pluginBridge';
 import './PluginSettingsPanels.css';
 
 interface PendingStepUp { targetId: string; description: string; onToken: (token: string) => void }
@@ -63,6 +64,7 @@ export const PluginAdministrationPanel: React.FC<{ onChanged?: () => void }> = (
           await load();
           await choose(name, true);
           setMessage({ kind: 'status', text });
+          notifyPluginSettingsUpdated(name);
           onChanged?.();
         } catch (err) {
           setMessage({ kind: 'alert', text: (err as Error).message || 'The change was not saved.' });

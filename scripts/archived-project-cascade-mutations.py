@@ -35,8 +35,8 @@ CONTROLS = [
     (
         'task-where-archived-project-dropped',
         TASKS,
-        "if (!filters.includeArchived && !hasExplicitProjectFilter && !queryingArchivedStatus) {",
-        "if (false && !filters.includeArchived && !hasExplicitProjectFilter && !queryingArchivedStatus) {",
+        "if (filters.excludeArchivedProjects || (!filters.includeArchived && !hasExplicitProjectFilter && !queryingArchivedStatus)) {",
+        "if (false && (filters.excludeArchivedProjects || (!filters.includeArchived && !hasExplicitProjectFilter && !queryingArchivedStatus))) {",
     ),
     (
         'report-list-archived-project-dropped',

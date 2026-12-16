@@ -43,7 +43,8 @@ MODULES = ["relayhall_connector.py", "relayhall_connector_mcp.py", "relayhall_co
            "relayhall_connector_relay.py",
            "relayhall_connector_identity.py", "relayhall_connector_layout.py",
            "relayhall_connector_local_quotas.py",
-           "relayhall_connector_setup.py", "relayhall_connector_signing.py", "relayhall_connector_update.py"]
+           "relayhall_connector_setup.py", "relayhall_connector_signing.py", "relayhall_connector_update.py",
+           "relayhall_connector_adapters.py", "relayhall_connector_webhook.py"]
 TOKEN_NAMES = {"token", "_token", "secret", "plaintext", "line", "credential", "_credential",
                # Slice S5: a run's Agent credential, the connector's token where the ring scrubs with it, and the
                # bearer a ring Board holds.
@@ -61,7 +62,8 @@ SINK_NAMES = {"print", "say", "_note", "record", "ConnectorError", "CustodyError
               "RingError", "WebSocketError", "_record", "write_state", "_outcome", "_finish_decision",
               # Telemetry design S-B: the relay's and the telemetry switch's refusals, and the relay's state writer.
               "RelayError", "TelemetryRefusal", "TelemetryUnsupported", "_write_state",
-              "SigningError", "UpdateVerificationError", "DowngradePinConfirmationRequired"}
+              "SigningError", "UpdateVerificationError", "DowngradePinConfirmationRequired",
+              "AdapterRefusal", "WebhookRefusal"}
 SINK_ATTRS = {"write", "writelines", "debug", "info", "warning", "error", "exception", "critical", "log",
               "system", "popen", "run", "Popen", "call", "check_call", "check_output", "spawnv", "spawnve",
               "execv", "execve"}

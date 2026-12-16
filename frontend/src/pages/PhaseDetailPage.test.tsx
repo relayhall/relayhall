@@ -10,12 +10,15 @@
  * found", and nothing of them is drawn.
  */
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, configure, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 vi.setConfig({ testTimeout: 30_000 });
+// ProjectDetailPage lazy-loads sub-views (PhaseDetailPage, PhasesPage) via React.lazy;
+// give Testing Library's findBy*/waitFor 5 s instead of 1 s under loaded CI runners.
+configure({ asyncUtilTimeout: 5_000 });
 
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 vi.mock('../hooks/useWebSocket', () => ({

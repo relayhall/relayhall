@@ -51,7 +51,7 @@ function principalRow(role: string) {
 function scriptBoth(role: string, roleSnapshot: string | null) {
   queryMock.mockImplementation((sql: string) => {
     const text = String(sql);
-    if (text.includes('FROM auth_sessions s')) {
+    if (text.includes('FROM auth_sessions s') && !text.includes('FROM principals')) {
       return Promise.resolve({
         rows: [{ session_id: 'sess-parity', role_snapshot: roleSnapshot, principal_id: PRINCIPAL_ID }],
       });

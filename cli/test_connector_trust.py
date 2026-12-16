@@ -618,3 +618,65 @@ def test_the_real_installed_codex_and_claude_pass_or_refuse_by_name(tmp_path):
     print(json.dumps(outcomes))
     if shutil.which("powershell") and os.environ.get("RELAYHALL_TRUST_REAL_EXPECT_ACCEPT") == "1":
         assert all(o[0] == "accepted" for o in outcomes.values()), outcomes
+
+
+def test_msix_recheck_verifies_sha256_without_respawning_powershell_and_fails_closed_on_tamper(tree):
+    value = tree.codex()
+    calls = []
+
+    def counting_facts(_publisher):
+        calls.append(1)
+        return copy.deepcopy(value)
+
+    checker = T.TrustChecker(POLICY, tree.ledger, environ=tree.environ, platform="win32",
+                             codex_facts=counting_facts,
+                             file_signature=lambda path: copy.deepcopy(tree.claude_signature))
+    first = checker.check("codex")
+    assert len(calls) == 1
+    assert checker.recheck("codex", first) is first
+    assert checker.recheck("codex", first) is first
+    assert len(calls) == 1  # zero PowerShell respawns during pre-spawn / post-exit rechecks
+
+    runtime_bin = Path(first["runBinary"])
+    orig_bin = runtime_bin.read_bytes()
+    runtime_bin.write_bytes(orig_bin + b"X")
+    refuses("BINARY_CHANGED", checker.recheck, "codex", first)
+    runtime_bin.write_bytes(orig_bin)
+    assert checker.recheck("codex", first) is first
+
+    manifest_path = Path(str(first["_installLocation"]).replace("\\", "/")) / "AppxManifest.xml"
+    orig_manifest = manifest_path.read_bytes()
+    manifest_path.write_bytes(orig_manifest.replace(b"26.1016.8120.0", b"26.1016.8120.9"))
+    refuses("BINARY_CHANGED", checker.recheck, "codex", first)
+    manifest_path.write_bytes(orig_manifest)
+
+    blockmap_path = Path(str(first["_installLocation"]).replace("\\", "/")) / "AppxBlockMap.xml"
+    blockmap_path.unlink()
+    refuses("BINARY_CHANGED", checker.recheck, "codex", first)
+
+
+def test_powershell_defaults_to_90s_and_retries_once_on_timeout():
+    import inspect
+    from relayhall_connector_proc import ChildError
+
+    assert inspect.signature(T._powershell).parameters["timeout"].default == 90
+
+    seen_timeouts = []
+
+    def flaky_runner(argv, env, timeout, code_prefix, max_output):
+        seen_timeouts.append(timeout)
+        if len(seen_timeouts) == 1:
+            raise ChildError("PACKAGE_METADATA_TIMEOUT")
+        return 0, b'{"ok":true}'
+
+    assert T._powershell("echo 1", {}, {}, runner=flaky_runner) == {"ok": True}
+    assert seen_timeouts == [90, 90]
+
+    always_timeout = []
+
+    def timeout_runner(argv, env, timeout, code_prefix, max_output):
+        always_timeout.append(timeout)
+        raise ChildError("PACKAGE_METADATA_TIMEOUT")
+
+    refuses("PACKAGE_METADATA_TIMEOUT", T._powershell, "echo 1", {}, {}, 90, timeout_runner)
+    assert len(always_timeout) == 2

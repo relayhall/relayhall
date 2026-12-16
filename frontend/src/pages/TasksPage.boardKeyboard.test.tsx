@@ -29,8 +29,8 @@ vi.mock('../hooks/useToast', () => ({
 vi.mock('../components/tasks/FilterBar', () => ({ FilterBar: () => null }));
 vi.mock('../components/Toast', () => ({ TOAST_UNTIL_CLOSED: Number.POSITIVE_INFINITY, ToastContainer: () => null }));
 
-const makeTask = (id: string, title: string, status: string) => ({
-  id, title, status, priority: 'normal', tags: [], subtasks: [], created: '', updated: '',
+const makeTask = (id: string, title: string, status: string, created = '2026-12-13T10:00:00Z') => ({
+  id, title, status, priority: 'normal', tags: [], subtasks: [], created, updated: created,
 });
 const board = {
   success: true,
@@ -43,8 +43,8 @@ const board = {
     },
     todo: {
       items: [
-        makeTask('11111111-1111-4111-8111-000000000001', 'Todo one', 'todo'),
-        makeTask('11111111-1111-4111-8111-000000000002', 'Todo two', 'todo'),
+        makeTask('11111111-1111-4111-8111-000000000001', 'Todo one', 'todo', '2026-12-13T12:00:00Z'),
+        makeTask('11111111-1111-4111-8111-000000000002', 'Todo two', 'todo', '2026-12-13T11:00:00Z'),
       ], total: 2, offset: 0, limit: 6, hasMore: false,
     },
     'in-progress': {

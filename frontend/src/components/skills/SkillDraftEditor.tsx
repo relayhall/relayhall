@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Plus, Save, Tag, X } from 'lucide-react';
 import type { Skill, SkillProvenance, SkillVersion } from '../../types/skill';
 import type { PrincipalKind } from '../../types/task';
@@ -55,7 +55,26 @@ export interface SkillDraftEditorProps {
 export const SkillDraftEditor: React.FC<SkillDraftEditorProps> = ({ mode, skill = null, source = null, onSaved, onCancel }) => {
   const isCreate = mode === 'create';
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setErrorText] = useState<string | null>(null);
+  /* RELAYHAL-50: the error box sits at the top of a long form while Save sits
+     at the bottom, so a refused save scrolled nowhere and the draft looked
+     saved. Every failure bumps this counter; the effect below brings the
+     error into view and moves focus to it, even when the text is unchanged. */
+  const [failureCount, setFailureCount] = useState(0);
+  const errorRef = useRef<HTMLDivElement | null>(null);
+  const setError = useCallback((message: string | null) => {
+    setErrorText(message);
+    if (message) setFailureCount(n => n + 1);
+  }, []);
+  useEffect(() => {
+    if (failureCount === 0) return;
+    const el = errorRef.current;
+    if (!el) return;
+    const reduceMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' });
+    el.focus({ preventScroll: true });
+  }, [failureCount]);
   const [name, setName] = useState(isCreate ? '' : skill?.name || '');
   const [category, setCategory] = useState(source?.category || '');
   const [description, setDescription] = useState('');
@@ -82,12 +101,36 @@ export const SkillDraftEditor: React.FC<SkillDraftEditorProps> = ({ mode, skill 
     setTagInput('');
   }, [tagInput, tags]);
 
+  interface SkillDraftFieldErrors {
+    name?: string;
+    description?: string;
+    source_uri?: string;
+    skill_md?: string;
+    config?: string;
+    path?: string;
+  }
+  const [fieldErrors, setFieldErrors] = useState<SkillDraftFieldErrors>({});
+
   const saveDraft = useCallback(async () => {
-    if (!name.trim()) { setError('Skill name is required'); return; }
-    if (!isCreate && !skill) { setError('The Skill is not loaded'); return; }
+    if (!name.trim()) {
+      setFieldErrors({ name: 'Skill name is required' });
+      setError('Skill name is required');
+      return;
+    }
+    if (!isCreate && !skill) {
+      setFieldErrors({});
+      setError('The Skill is not loaded');
+      return;
+    }
     let config: Record<string, unknown>;
-    try { config = JSON.parse(configText); } catch { setError('Config must be valid JSON'); return; }
-    setSaving(true); setError(null);
+    try { config = JSON.parse(configText); } catch {
+      setFieldErrors({ config: 'Config must be valid JSON' });
+      setError('Config must be valid JSON');
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    setFieldErrors({});
     try {
       const includeFiles = !isCreate && (filesChanged || stagedFiles.length > 0);
       const body = isCreate
@@ -102,19 +145,57 @@ export const SkillDraftEditor: React.FC<SkillDraftEditorProps> = ({ mode, skill 
           'Content-Type': 'application/json', ...(!isCreate ? { 'If-Match': skill!.revision } : {}),
         }, body: JSON.stringify(body) },
       );
-      const data = await response.json();
-      if (!response.ok || !data.success || !data.skill) throw new Error(data.error || 'Unable to save Skill Version');
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.success || !data?.skill) {
+        const msg = data?.message || data?.error || 'Unable to save Skill Version';
+        const errField = typeof data?.details?.field === 'string' ? data.details.field : undefined;
+        const errCode = typeof data?.code === 'string' ? data.code : undefined;
+        const nextFieldErrors: SkillDraftFieldErrors = {};
+        if (errCode === 'INVALID_SKILL_FILE_PATH' || errField === 'path' || errField === 'files' || /path segment|companion file/i.test(msg)) {
+          nextFieldErrors.path = msg;
+        } else if (errField === 'name') {
+          nextFieldErrors.name = msg;
+        } else if (errField === 'description' || (isCreate && /\bdescription\b/i.test(msg))) {
+          nextFieldErrors.description = msg;
+        } else if (errField === 'source_uri' || /source\s*uri/i.test(msg)) {
+          nextFieldErrors.source_uri = msg;
+        } else if (errField === 'skill_md' || errField === 'usage_instructions' || /skill\.md|frontmatter/i.test(msg)) {
+          nextFieldErrors.skill_md = msg;
+        } else if (errField === 'config' || /\bconfig\b/i.test(msg)) {
+          nextFieldErrors.config = msg;
+        }
+        setFieldErrors(nextFieldErrors);
+        setError(msg);
+        return;
+      }
+      setFieldErrors({});
       onSaved(data.skill as Skill);
-    } catch (err) { setError(err instanceof Error ? err.message : 'Unable to save Skill Version'); }
-    finally { setSaving(false); }
-  }, [name, description, skillMd, category, configText, tags, provenance, sourceUri, isCreate, skill, onSaved, filesChanged, stagedFiles]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save Skill Version');
+    } finally {
+      setSaving(false);
+    }
+  }, [name, description, skillMd, category, configText, tags, provenance, sourceUri, isCreate, skill, onSaved, filesChanged, stagedFiles, setError]);
 
   return (
     <div className="skill-page-form">
-      {error && <div className="skill-page-error" role="alert"><AlertTriangle size={16} aria-hidden="true" /> {error}</div>}
+      <div aria-live="assertive" aria-atomic="true">
+        {error && (
+          <div ref={errorRef} id="skill-draft-error" className="skill-page-error" role="alert" tabIndex={-1}
+            data-testid="skill-draft-error">
+            <AlertTriangle size={16} aria-hidden="true" /> <span><strong>Draft not saved.</strong> {error}</span>
+          </div>
+        )}
+      </div>
       <div className="form-group"><label htmlFor="skill-name">Agent Skills name *</label>
         <input id="skill-name" className="form-input" value={name} disabled={!isCreate}
-          onChange={e => setName(e.target.value)} placeholder="lowercase-hyphenated-name" />
+          aria-invalid={fieldErrors.name ? 'true' : undefined}
+          aria-describedby={fieldErrors.name ? 'skill-name-error' : undefined}
+          onChange={e => {
+            setName(e.target.value);
+            setFieldErrors(prev => prev.name ? { ...prev, name: undefined } : prev);
+          }} placeholder="lowercase-hyphenated-name" />
+        {fieldErrors.name && <p id="skill-name-error" className="skill-page-field-error">{fieldErrors.name}</p>}
       </div>
       <div className="form-row skill-page-form-row">
         <div className="form-group"><label htmlFor="skill-category">Category</label>
@@ -128,20 +209,47 @@ export const SkillDraftEditor: React.FC<SkillDraftEditorProps> = ({ mode, skill 
         </div>
       </div>
       {provenance === 'imported' && <div className="form-group"><label htmlFor="skill-source">Source URI *</label>
-        <input id="skill-source" className="form-input" value={sourceUri} onChange={e => setSourceUri(e.target.value)} />
+        <input id="skill-source" className="form-input" value={sourceUri}
+          aria-invalid={fieldErrors.source_uri ? 'true' : undefined}
+          aria-describedby={fieldErrors.source_uri ? 'skill-source-error' : undefined}
+          onChange={e => {
+            setSourceUri(e.target.value);
+            setFieldErrors(prev => prev.source_uri ? { ...prev, source_uri: undefined } : prev);
+          }} />
+        {fieldErrors.source_uri && <p id="skill-source-error" className="skill-page-field-error">{fieldErrors.source_uri}</p>}
       </div>}
       {isCreate && <div className="form-group"><label htmlFor="skill-description">Description *</label>
         <textarea id="skill-description" className="form-textarea" rows={2} value={description}
-          onChange={e => setDescription(e.target.value)} />
+          aria-invalid={fieldErrors.description ? 'true' : undefined}
+          aria-describedby={fieldErrors.description ? 'skill-description-error' : undefined}
+          onChange={e => {
+            setDescription(e.target.value);
+            setFieldErrors(prev => prev.description ? { ...prev, description: undefined } : prev);
+          }} />
+        {fieldErrors.description && <p id="skill-description-error" className="skill-page-field-error">{fieldErrors.description}</p>}
       </div>}
       <div className="form-group"><label htmlFor="skill-md">{isCreate ? 'Markdown instructions' : 'Complete SKILL.md *'}</label>
         <textarea id="skill-md" className="form-textarea form-textarea-mono form-textarea-lg" rows={12}
-          value={skillMd} onChange={e => setSkillMd(e.target.value)}
+          value={skillMd}
+          aria-invalid={fieldErrors.skill_md ? 'true' : undefined}
+          aria-describedby={fieldErrors.skill_md ? 'skill-md-error' : undefined}
+          onChange={e => {
+            setSkillMd(e.target.value);
+            setFieldErrors(prev => prev.skill_md ? { ...prev, skill_md: undefined } : prev);
+          }}
           placeholder={isCreate ? 'Instructions placed after generated YAML frontmatter' : '---\nname: ...\ndescription: ...\n---\n\nInstructions'} />
+        {fieldErrors.skill_md && <p id="skill-md-error" className="skill-page-field-error">{fieldErrors.skill_md}</p>}
       </div>
       <div className="form-group"><label htmlFor="skill-config">Config (JSON)</label>
         <textarea id="skill-config" className="form-textarea form-textarea-mono" rows={4}
-          value={configText} onChange={e => setConfigText(e.target.value)} />
+          value={configText}
+          aria-invalid={fieldErrors.config ? 'true' : undefined}
+          aria-describedby={fieldErrors.config ? 'skill-config-error' : undefined}
+          onChange={e => {
+            setConfigText(e.target.value);
+            setFieldErrors(prev => prev.config ? { ...prev, config: undefined } : prev);
+          }} />
+        {fieldErrors.config && <p id="skill-config-error" className="skill-page-field-error">{fieldErrors.config}</p>}
       </div>
       <div className="form-group"><span className="skill-page-label" id="skill-tags-label"><Tag size={16} aria-hidden="true" /> Tags</span>
         <div className="skill-page-tag-list">{tags.map(tag => <span className="skill-page-tag" key={tag}>{tag}
@@ -155,11 +263,27 @@ export const SkillDraftEditor: React.FC<SkillDraftEditorProps> = ({ mode, skill 
         <SkillDraftFilesSection
           skillId={skill.id}
           files={stagedFiles}
-          onChange={setStagedFiles}
+          pathValidationError={fieldErrors.path}
+          onChange={(nextFiles) => {
+            setStagedFiles(nextFiles);
+            setFieldErrors(prev => prev.path ? { ...prev, path: undefined } : prev);
+          }}
         />
       )}
-      <div className="form-actions"><Button variant="secondary" size="compact" onClick={onCancel}>Cancel</Button>
-        <Button variant="primary" size="compact" icon={<Save size={16} />} onClick={saveDraft} disabled={saving}>{saving ? 'Saving…' : 'Save immutable draft'}</Button>
+      <div className="form-actions">
+        {error && !saving && (
+          <p id="skill-draft-save-status" className="skill-page-save-failed" role="status" aria-live="polite" data-testid="skill-draft-save-status">
+            <AlertTriangle size={16} aria-hidden="true" /> <span>Draft not saved — fix the validation error.</span>{' '}
+            <a href="#skill-draft-error" onClick={e => {
+              e.preventDefault();
+              errorRef.current?.scrollIntoView?.({ block: 'center' });
+              errorRef.current?.focus({ preventScroll: true });
+            }}>Jump to error</a>
+          </p>
+        )}
+        <Button variant="secondary" size="compact" onClick={onCancel}>Cancel</Button>
+        <Button variant="primary" size="compact" icon={<Save size={16} />} onClick={saveDraft} disabled={saving}
+          ariaDescribedBy={error && !saving ? 'skill-draft-save-status' : undefined}>{saving ? 'Saving…' : 'Save immutable draft'}</Button>
       </div>
     </div>
   );

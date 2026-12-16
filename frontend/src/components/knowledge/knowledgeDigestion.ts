@@ -6,12 +6,18 @@ import { authenticatedFetch } from '../../utils/auth';
 const API = import.meta.env.VITE_API_BASE_URL || '/api';
 
 export type DigestionEmbeddingsMode = 'off' | 'text' | 'multimodal';
+export type DigestionOcrProvider = 'tesseract' | 'local' | 'external';
+export type DigestionOcrMode = 'openai-vision' | 'ocr-json';
+export type DigestionVisionProvider = 'off' | 'local' | 'external';
 export type DigestionTranscriptionMode = 'off' | 'local' | 'external';
 
 export interface DescriptorDigestionSummary {
   ocr: boolean;
+  ocrProvider?: string;
   ocrLanguages?: string[];
   captions: boolean;
+  visionProvider?: string;
+  visionModel?: string;
   layout: 'docling' | 'text';
   embeddings?: DigestionEmbeddingsMode;
   embeddingsExternal?: boolean;
@@ -41,6 +47,24 @@ export interface DigestionSettingsPayload {
   ocr: {
     enabled: boolean;
     languages: string[];
+    provider?: DigestionOcrProvider;
+    mode?: DigestionOcrMode;
+    providerName?: string | null;
+    model?: string | null;
+    endpoint?: string | null;
+    egressRule?: string | null;
+    secretRef?: string | null;
+    maxPages?: number;
+  };
+  vision?: {
+    enabled: boolean;
+    provider: DigestionVisionProvider;
+    providerName: string | null;
+    model: string | null;
+    endpoint: string | null;
+    egressRule: string | null;
+    secretRef: string | null;
+    maxTokens: number;
   };
   transcription: {
     enabled: boolean;
@@ -83,6 +107,8 @@ export interface DigestionPreviewResult {
   warnings: string[];
   externalProviders: {
     embeddings: boolean;
+    ocr?: boolean;
+    vision?: boolean;
     transcription: boolean;
   };
   requiresStepUp: true;
@@ -104,10 +130,13 @@ export function parseDescriptorDigestion(rawDocuments: unknown): DescriptorDiges
     : undefined;
   return {
     ocr,
+    ...(typeof raw.ocrProvider === 'string' ? { ocrProvider: raw.ocrProvider } : {}),
     ...(Array.isArray(raw.ocrLanguages)
       ? { ocrLanguages: raw.ocrLanguages.filter((x): x is string => typeof x === 'string') }
       : {}),
     captions,
+    ...(typeof raw.visionProvider === 'string' ? { visionProvider: raw.visionProvider } : {}),
+    ...(typeof raw.visionModel === 'string' ? { visionModel: raw.visionModel } : {}),
     layout,
     ...(embeddings ? { embeddings } : {}),
     ...(typeof raw.embeddingsExternal === 'boolean' ? { embeddingsExternal: raw.embeddingsExternal } : {}),
@@ -153,10 +182,30 @@ export function honestBadgesFromDescriptor(digestion: DescriptorDigestionSummary
 
   if (!digestion.ocr) {
     badges.push({ label: 'OCR off', tone: 'warning' });
+  } else if (digestion.ocrProvider && digestion.ocrLanguages?.length) {
+    badges.push({
+      label: `OCR (${digestion.ocrProvider}: ${digestion.ocrLanguages.join(', ')})`,
+      tone: 'neutral',
+    });
+  } else if (digestion.ocrProvider) {
+    badges.push({ label: `OCR (${digestion.ocrProvider})`, tone: 'neutral' });
   } else if (digestion.ocrLanguages?.length) {
     badges.push({ label: `OCR (${digestion.ocrLanguages.join(', ')})`, tone: 'neutral' });
   } else {
     badges.push({ label: 'OCR on', tone: 'neutral' });
+  }
+
+  if (digestion.captions) {
+    if (digestion.visionProvider && digestion.visionModel) {
+      badges.push({
+        label: `captions (${digestion.visionProvider}: ${digestion.visionModel})`,
+        tone: 'neutral',
+      });
+    } else if (digestion.visionProvider) {
+      badges.push({ label: `captions (${digestion.visionProvider})`, tone: 'neutral' });
+    } else {
+      badges.push({ label: 'image captions on', tone: 'neutral' });
+    }
   }
   return badges;
 }

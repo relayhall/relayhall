@@ -13,6 +13,24 @@ const CACHE_TTL_MS = 60_000;
 
 export type ConnectorSelectability = 'personal' | 'on_approval' | 'shared';
 
+export interface ConnectorDeviceSummary {
+  bindingId?: string | null;
+  deviceId?: string | null;
+  bindingState: 'confirmed' | 'pending_confirmation' | 'unknown' | 'stale' | 'conflicting' | 'revoked' | 'lost' | 'retired';
+  visibleDeviceLabel?: string | null;
+  displayAlias?: string | null;
+  availability: 'online' | 'offline' | 'unknown';
+  reportingFreshness: 'fresh' | 'stale' | 'never_contacted';
+  launchReadiness: 'ready' | 'not_ready' | 'manual_only' | 'disabled';
+  launchBlockers?: string[];
+  clientVersion?: string | null;
+  enabledCapabilities?: string[];
+  lastContactAt?: string | null;
+  lastReportAt?: string | null;
+  isUnboundLiveRegistration?: boolean;
+  isViewerOwner?: boolean;
+}
+
 export interface ConnectorSummary {
   id: string;
   slug: string;
@@ -23,6 +41,8 @@ export interface ConnectorSummary {
   ownerDisplayName?: string | null;
   selectability?: ConnectorSelectability;
   automationMarked?: boolean;
+  organizationKey?: string;
+  deviceBinding?: ConnectorDeviceSummary;
   currentDescriptorVersion: number | null;
 }
 
@@ -100,6 +120,9 @@ async function fetchConnectors(): Promise<ConnectorSummary[]> {
     ...(service.selectability === 'personal' || service.selectability === 'on_approval' || service.selectability === 'shared'
       ? { selectability: service.selectability }
       : {}),
+    ...(typeof service.organizationKey === 'string' ? { organizationKey: service.organizationKey } : {}),
+    ...(service.deviceBinding && typeof service.deviceBinding === 'object' ? { deviceBinding: service.deviceBinding } : {}),
+    automationMarked: Boolean(service.automationMarked),
     currentDescriptorVersion: service.currentDescriptorVersion ?? null,
     selectability: service.selectability,
   }));

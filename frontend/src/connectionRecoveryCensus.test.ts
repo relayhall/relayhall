@@ -61,6 +61,23 @@ const ALLOWED: Array<{ value: string; why: string }> = [
     value: '${API_BASE}/credentials/${credential.id}/rotate',
     why: 'the REST path of the rotate endpoint. Not prose; never rendered.',
   },
+  // Task e40a192e: owner-only verified device binding public-key rotation controls (not bearer credential regeneration).
+  {
+    value: '/connectors/${pid}/device-bindings/${verifiedDevice.bindingId}/rotate',
+    why: 'the REST path of the owner-only device-binding key rotation endpoint. Not prose; never rendered.',
+  },
+  {
+    value: 'Device key rotated cleanly',
+    why: 'owner-only confirmation status after explicit device binding public-key rotation in DeviceBindingPanel.',
+  },
+  {
+    value: 'Rotate device key (64-hex SHA-256)',
+    why: 'input label on owner-only DeviceBindingPanel for entering a new device public key hash.',
+  },
+  {
+    value: 'Rotate key',
+    why: 'button label on owner-only DeviceBindingPanel triggering device binding public-key rotation.',
+  },
 ];
 
 const allowedSet = new Set(ALLOWED.map((entry) => normalise(entry.value)));

@@ -35,7 +35,7 @@ const LOGIN_SESSIONS = 'src/services/LoginSessionService.ts';
 const CENSUS_TEST = 'src/__tests__/ssoSessionMintCensus.test.ts';
 const LOGOUT_SERVICE = 'src/services/identity/SsoLogoutService.ts';
 const STEP_UP_SERVICE = 'src/services/StepUpService.ts';
-const WEBSOCKET = 'src/services/websocket.ts';
+const SESSION_AUTH = 'src/services/sessionAuthentication.ts';
 
 /** Run the live behavioural proofs; returns the named checks that failed. */
 function runLive() {
@@ -84,7 +84,7 @@ function runGate() {
 
 /** The A23 added-line naming sweep, run from the repository root it diffs. */
 function runAudit() {
-  const result = spawnSync('python3', [path.join(BACKEND, 'scripts', 'w3-naming-audit.py')], {
+  const result = spawnSync('python3', [path.join(BACKEND, 'scripts', 'w3-naming-audit.py'), '--base', 'HEAD'], {
     cwd: path.resolve(BACKEND, '..'), encoding: 'utf8', env: process.env,
   });
   return { status: result.status, output: `${result.stdout || ''}${result.stderr || ''}` };
@@ -203,15 +203,17 @@ const censusFailed = (name) => (output) =>
 const BEHAVIOUR_MUTATIONS = [
   {
     id: 'M-w3.1',
-    claim: 'the snapshot seam is ACCOUNT-SCOPED — the full-snapshot method would wipe every other Account',
-    file: SSO_SERVICE,
+    claim: 'the snapshot seam is ACCOUNT-SCOPED — a full-snapshot scan wipes every other Account',
+    file: GROUP_SERVICE,
     named: 'T-SS14',
-    // The exact defect T-SS14 names, reproduced verbatim: call the
-    // full-snapshot method with ONE Account's entries. It compiles, it looks
-    // reasonable, and it deletes every other Account's directory rows.
+    // ApplyDirectorySnapshot was retired into an explicit refusal after
+    // DirectoryCarriageService took ownership of the ledger permit, so this
+    // mutation turns applyAccountDirectorySnapshot's read+delete loop into
+    // an unscoped full-snapshot scan over all directory rows. It compiles and
+    // deletes any dropped group across every Account.
     edits: [[
-      'await groupService.applyAccountDirectorySnapshot(\n        provider.id,\n        link.accountPrincipalId,\n        appliedGroupIds,',
-      'await groupService.applyDirectorySnapshot(\n        provider.id,\n        appliedGroupIds.map((groupId) => ({ groupId, accountPrincipalId: link.accountPrincipalId })),',
+      "      const existing = await client.query(\n        `SELECT group_id FROM group_members\n          WHERE source = 'directory' AND account_principal_id = $1 FOR UPDATE`,\n        [accountPrincipalId],\n      );\n      let removed = 0;\n      for (const row of existing.rows) {\n        if (!wanted.has(String(row.group_id))) {\n          await client.query(\n            'DELETE FROM group_members WHERE group_id = $1 AND account_principal_id = $2',\n            [row.group_id, accountPrincipalId],\n          );",
+      "      const existing = await client.query(\n        `SELECT group_id, account_principal_id FROM group_members\n          WHERE source = 'directory' AND ($1::uuid IS NOT NULL) FOR UPDATE`,\n        [accountPrincipalId],\n      );\n      let removed = 0;\n      for (const row of existing.rows) {\n        if (!wanted.has(String(row.group_id))) {\n          await client.query(\n            'DELETE FROM group_members WHERE group_id = $1 AND account_principal_id = $2',\n            [row.group_id, row.account_principal_id],\n          );",
     ]],
     expect: liveNamed("T-SS14: another Account's directory rows are NOT touched by this login"),
   },
@@ -345,12 +347,12 @@ const CENSUS_MUTATIONS = [
     file: LOGIN_SESSIONS,
     named: 'exactly ONE production INSERT',
     edits: [[
-      '  /** Liveness touch — the ONLY column this lifecycle update is permitted. */',
+      '  touch(sessionId: string): boolean {',
       '  async shadowMint(principalId: string): Promise<void> {\n'
         + "    await pool.query('INSERT INTO auth_sessions (id, principal_id, token_hash, expires_at) VALUES ($1,$2,$3,now())',\n"
         + '      [crypto.randomUUID(), principalId, principalId]);\n'
         + '  }\n\n'
-        + '  /** Liveness touch — the ONLY column this lifecycle update is permitted. */',
+        + '  touch(sessionId: string): boolean {',
     ]],
     expect: (output) => /exactly ONE production INSERT into auth_sessions/.test(output),
     run: runCensus,
@@ -361,8 +363,9 @@ const CENSUS_MUTATIONS = [
     file: SSO_SERVICE,
     named: 'no production statement writes role_snapshot',
     edits: [[
-      '    await identityLinkService.touch(link.id);',
-      "    await pool.query('UPDATE auth_sessions SET role_snapshot = $2 WHERE id = $1', [session.sessionId, 'admin']);\n"
+      "    if (!proven) refuse('SSO_STATE_UNKNOWN', 'that authentication request is unknown, expired or already used');\n    await identityLinkService.touch(link.id);",
+      "    if (!proven) refuse('SSO_STATE_UNKNOWN', 'that authentication request is unknown, expired or already used');\n"
+        + "    await pool.query('UPDATE auth_sessions SET role_snapshot = $2 WHERE id = $1', [session.sessionId, 'admin']);\n"
         + '    await identityLinkService.touch(link.id);',
     ]],
     expect: (output) => /NO production statement writes role_snapshot/.test(output),
@@ -542,7 +545,7 @@ export const stepUpLoginSessionProbe = (token: string) => loginSessionService.re
   {
     id: 'M-ss9.12',
     claim: 'SCOPE CONTROL: an ORDINARY import and call inside an allowlisted module is NOT flagged',
-    file: WEBSOCKET,
+    file: SESSION_AUTH,
     named: 'the importer census stays green on ordinary use',
     // The other half of the ruling's repair shape, which asks for the drill in
     // BOTH directions. A rule that refused every mention of the singleton would
@@ -550,8 +553,8 @@ export const stepUpLoginSessionProbe = (token: string) => loginSessionService.re
     // blocked, so the shape that must stay green is drilled as hard as the
     // shapes that must go red.
     edits: [[
-      `import { principalService } from './PrincipalService';`,
-      `import { principalService } from './PrincipalService';
+      `import { principalService, type Principal } from './PrincipalService';`,
+      `import { principalService, type Principal } from './PrincipalService';
 
 export const ordinaryLoginSessionUse = async (token: string) => {
   const found = await loginSessionService.resolve(token);
@@ -1066,7 +1069,9 @@ function main() {
   // with no arguments every mutation runs, which is the form CI and the gate
   // record use. A filtered run announces what it is, so a partial drill can
   // never be read back as a full one.
-  const only = new Set(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const describe = argv.includes('--describe');
+  const only = new Set(argv.filter((a) => a !== '--describe'));
   const selected = (mutation) => only.size === 0 || only.has(mutation.id);
 
   // Round-6 review R3 finding `731a7f01`: a MISSPELLED id selected nothing and
@@ -1083,6 +1088,28 @@ function main() {
     process.exit(2);
   }
   if (only.size > 0) console.log(`FILTERED RUN — only ${[...only].join(', ')}; this is NOT the full drill`);
+  if (describe) {
+    const all = [...BEHAVIOUR_MUTATIONS, ...CENSUS_MUTATIONS, ...NAMING_MUTATIONS, ...REHOLLOWINGS].filter(selected);
+    const bad = [];
+    for (const m of all) {
+      const abs = path.join(BACKEND, m.file);
+      if (!fs.existsSync(abs)) {
+        bad.push(`${m.id}: missing file ${m.file}`);
+        continue;
+      }
+      const text = fs.readFileSync(abs, 'utf8');
+      for (const [find] of m.edits) {
+        const count = text.split(find).length - 1;
+        if (count !== 1) bad.push(`${m.id}: anchor matched ${count} times (${find.slice(0, 60).replace(/\n/g, '\\n')})`);
+      }
+    }
+    if (bad.length > 0) {
+      for (const b of bad) console.error('FAIL ' + b);
+      process.exit(1);
+    }
+    console.log(JSON.stringify({ ok: true, controls: all.length, ids: all.map((m) => m.id) }, null, 2));
+    return;
+  }
 
   console.log('W3 red proofs — the mechanisms this wave built, each removed and required to go red\n');
   const results = [];

@@ -9,6 +9,7 @@ import { SegmentedControl, type SegmentedOption } from '../components/ui/Segment
 import { useMyPrincipal, usePrincipals } from '../hooks/usePrincipals';
 import { authenticatedFetch } from '../utils/auth';
 import { AccessMapCanvas } from '../components/accessMap/AccessMapCanvas';
+import { AccessMapNodePicker, type AccessMapNodePickerSelection } from '../components/accessMap/AccessMapNodePicker';
 import { AccessMapSimulationApplyDialog } from '../components/accessMap/AccessMapSimulationApplyDialog';
 import { branchColorGroupOf, kindMetaOf } from '../components/accessMap/accessMapKindMeta';
 import { accessMapNodePageLink, canOpenIdentitiesSurface, type AccessMapViewerCapability } from '../components/accessMap/accessMapPageLinks';
@@ -61,6 +62,7 @@ import {
   type MapEdgeKind,
   type AccessMapPersonCardDTO,
   type MapNodeDTO,
+  type MapNodeKind,
   type NeighboursApiResponse,
   type SimulateItemsResponse,
   type SimulateSummaryResponse,
@@ -76,6 +78,42 @@ const VIEW_MODE_OPTIONS: Array<SegmentedOption<AccessMapViewMode>> = [
   { value: 'canvas', label: 'Canvas' },
   { value: 'list', label: 'List view' },
 ];
+
+const WHY_PRINCIPAL_KINDS: readonly MapNodeKind[] = ['account', 'connector', 'agent'];
+const WHY_TARGET_KINDS: readonly MapNodeKind[] = [
+  'project',
+  'task',
+  'skill',
+  'report',
+  'blueprint',
+  'group',
+  'tool',
+  'knowledge-source',
+  'personality',
+  'service',
+  'phase',
+];
+const WHY_TARGET_KINDS_PARAM = WHY_TARGET_KINDS.join(',');
+const SIM_OBJECT_KINDS: readonly MapNodeKind[] = [
+  'project',
+  'task',
+  'report',
+  'skill',
+  'blueprint',
+  'personality',
+];
+const SIM_OBJECT_KINDS_PARAM = SIM_OBJECT_KINDS.join(',');
+const SIM_RESOURCE_KINDS: readonly MapNodeKind[] = [
+  'project',
+  'task',
+  'report',
+  'skill',
+  'blueprint',
+  'personality',
+  'service',
+  'tool',
+];
+const SIM_RESOURCE_KINDS_PARAM = SIM_RESOURCE_KINDS.join(',');
 
 interface WhyVerdictDTO {
   action: string;
@@ -205,8 +243,6 @@ export const AccessMapPage: React.FC = () => {
   const [seedSearchOpen, setSeedSearchOpen] = useState(false);
   const [seedActiveIndex, setSeedActiveIndex] = useState(-1);
   const seedSearchContainerRef = useRef<HTMLDivElement | null>(null);
-  const connectFromContainerRef = useRef<HTMLDivElement | null>(null);
-  const connectToContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
@@ -215,20 +251,14 @@ export const AccessMapPage: React.FC = () => {
       if (seedSearchContainerRef.current && !seedSearchContainerRef.current.contains(target)) {
         setSeedSearchOpen(false);
       }
-      if (connectFromContainerRef.current && !connectFromContainerRef.current.contains(target)) {
-        setConnectFromOpen(false);
-        setConnectFromActiveIndex(-1);
-      }
-      if (connectToContainerRef.current && !connectToContainerRef.current.contains(target)) {
-        setConnectToOpen(false);
-        setConnectToActiveIndex(-1);
-      }
     };
     document.addEventListener('pointerdown', onPointerDown);
     return () => document.removeEventListener('pointerdown', onPointerDown);
   }, []);
 
   // Why panel state
+  const [whyPrincipalChoice, setWhyPrincipalChoice] = useState<'focused' | 'cleared' | AccessMapNodePickerSelection>('focused');
+  const [whyTargetNode, setWhyTargetNode] = useState<AccessMapNodePickerSelection | null>(null);
   const [whyTarget, setWhyTarget] = useState('');
   const [whyResult, setWhyResult] = useState<WhyApiResponse | null>(null);
   const [whyError, setWhyError] = useState<string | null>(null);
@@ -241,17 +271,10 @@ export const AccessMapPage: React.FC = () => {
     data: AccessMapRequirementsResponse | null;
     error: string | null;
   }>({ status: 'idle', targetNodeId: null, data: null, error: null });
-  const [connectFromQuery, setConnectFromQuery] = useState('');
   const [connectFromNode, setConnectFromNode] = useState<{ id: string; label: string } | null>(null);
-  const [connectFromResults, setConnectFromResults] = useState<MapNodeDTO[]>([]);
-  const [connectFromOpen, setConnectFromOpen] = useState(false);
-  const [connectFromActiveIndex, setConnectFromActiveIndex] = useState(-1);
-  const [connectToQuery, setConnectToQuery] = useState('');
   const [connectToNode, setConnectToNode] = useState<{ id: string; label: string } | null>(null);
-  const [connectToResults, setConnectToResults] = useState<MapNodeDTO[]>([]);
-  const [connectToOpen, setConnectToOpen] = useState(false);
-  const [connectToActiveIndex, setConnectToActiveIndex] = useState(-1);
   const [connectMode, setConnectMode] = useState<AccessMapPathMode>('access');
+  const [pickedNodeLabels, setPickedNodeLabels] = useState<Record<string, string>>({});
 
   // AM2-8 Simulation canvas state (Part II §B.2: all 5 change kinds, S1/S1b/S2/S3)
   const [simKind, setSimKind] = useState<SimulationChangeKind>('membership');
@@ -913,6 +936,10 @@ export const AccessMapPage: React.FC = () => {
     setMapState((prev) => foldBranch(prev, nodeId));
   };
 
+  useEffect(() => {
+    setWhyPrincipalChoice('focused');
+  }, [mapState.focusId]);
+
   const handleFocus = (nodeId: string) => {
     setWhyResult(null);
     setWhyError(null);
@@ -953,51 +980,39 @@ export const AccessMapPage: React.FC = () => {
     }
   };
 
-  const searchConnectOptions = useCallback(async (queryText: string, side: 'from' | 'to') => {
-    const trimmed = queryText.trim();
-    const setResults = side === 'from' ? setConnectFromResults : setConnectToResults;
-    const setOpen = side === 'from' ? setConnectFromOpen : setConnectToOpen;
-    const setActive = side === 'from' ? setConnectFromActiveIndex : setConnectToActiveIndex;
-    if (trimmed.length < ACCESS_MAP_SEARCH_MIN_CHARS) {
-      setResults([]);
-      setOpen(false);
-      setActive(-1);
-      return;
-    }
-    const localMatches: MapNodeDTO[] = [];
-    const lower = trimmed.toLowerCase();
-    for (const cand of identityCandidates) {
-      const seedId = seedNodeIdForPrincipal(cand);
-      if (!seedId) continue;
-      const label = cand.displayName || cand.handle;
-      if (label.toLowerCase().includes(lower) || cand.handle.toLowerCase().includes(lower)) {
-        const kind = seedId.split(':')[0] as MapNodeDTO['kind'];
-        localMatches.push({ id: seedId, kind, label, status: cand.status, attrs: {} });
+  const rememberNodeLabel = useCallback((node: { id: string; label: string }) => {
+    setPickedNodeLabels((prev) => (prev[node.id] === node.label ? prev : { ...prev, [node.id]: node.label }));
+  }, []);
+
+  const resolveSelectedNode = useCallback((nodeId: string | null | undefined): AccessMapNodePickerSelection | null => {
+    if (!nodeId) return null;
+    if (pickedNodeLabels[nodeId]) return { id: nodeId, label: pickedNodeLabels[nodeId] };
+    const onMap = mapState.nodes.get(nodeId)?.node;
+    if (onMap) return { id: onMap.id, label: onMap.label };
+    const rawId = nodeId.includes(':') ? nodeId.split(':').slice(1).join(':') : nodeId;
+    const matchedPrincipal = identityCandidates.find((p) => seedNodeIdForPrincipal(p) === nodeId || p.id === rawId);
+    if (matchedPrincipal) return { id: nodeId, label: matchedPrincipal.displayName || matchedPrincipal.handle };
+    return { id: nodeId, label: rawId };
+  }, [identityCandidates, mapState.nodes, pickedNodeLabels]);
+
+  const resolvePrincipalNode = useCallback((rawId: string | null | undefined): AccessMapNodePickerSelection | null => {
+    const trimmed = (rawId ?? '').trim();
+    if (!trimmed) return null;
+    for (const prefix of WHY_PRINCIPAL_KINDS) {
+      const candidateNodeId = `${prefix}:${trimmed}`;
+      if (pickedNodeLabels[candidateNodeId]) {
+        return { id: candidateNodeId, label: pickedNodeLabels[candidateNodeId] };
       }
+      const onMap = mapState.nodes.get(candidateNodeId)?.node;
+      if (onMap) return { id: onMap.id, label: onMap.label };
     }
-    for (const entry of mapState.nodes.values()) {
-      if (entry.node.label.toLowerCase().includes(lower) && !localMatches.some((m) => m.id === entry.node.id)) {
-        localMatches.push(entry.node);
-      }
+    const matchedPrincipal = identityCandidates.find((p) => p.id === trimmed);
+    if (matchedPrincipal) {
+      const seedId = seedNodeIdForPrincipal(matchedPrincipal) ?? `account:${trimmed}`;
+      return { id: seedId, label: matchedPrincipal.displayName || matchedPrincipal.handle };
     }
-    try {
-      const res = await authenticatedFetch(
-        `${API}/access-map/search?${new URLSearchParams({ q: trimmed, limit: '10' }).toString()}`,
-      );
-      const data = (await res.json().catch(() => null)) as { success?: boolean; nodes?: MapNodeDTO[] } | null;
-      if (res.ok && data?.success && Array.isArray(data.nodes)) {
-        for (const n of data.nodes) {
-          if (!localMatches.some((m) => m.id === n.id)) localMatches.push(n);
-        }
-      }
-    } catch {
-      // Keep local candidates when offline or unstubbed.
-    }
-    const capped = localMatches.slice(0, 12);
-    setResults(capped);
-    setOpen(true);
-    setActive(capped.length > 0 ? 0 : -1);
-  }, [identityCandidates, mapState.nodes]);
+    return { id: `account:${trimmed}`, label: trimmed };
+  }, [identityCandidates, mapState.nodes, pickedNodeLabels]);
 
   const runPathSearch = useCallback(async (
     fromNodeId: string,
@@ -1500,177 +1515,48 @@ export const AccessMapPage: React.FC = () => {
               </p>
             </div>
             <div className="access-map-connect-fields">
-              {([
-                {
-                  side: 'from' as const,
-                  inputId: 'access-map-connect-from',
-                  resultsId: 'access-map-connect-from-results',
-                  label: 'From',
-                  listboxLabel: 'From suggestions',
-                  placeholder: 'Search person, group, task or node…',
-                  containerRef: connectFromContainerRef,
-                  query: connectFromQuery,
-                  setQuery: setConnectFromQuery,
-                  selectedNode: connectFromNode,
-                  setSelectedNode: setConnectFromNode,
-                  results: connectFromResults,
-                  setResults: setConnectFromResults,
-                  open: connectFromOpen,
-                  setOpen: setConnectFromOpen,
-                  activeIndex: connectFromActiveIndex,
-                  setActiveIndex: setConnectFromActiveIndex,
-                  selectedTestId: 'connect-from-selected',
-                  quickBtn: me?.id ? {
-                    text: 'You',
-                    pick: () => {
-                      const selfId = seedNodeIdForPrincipal(me) ?? `account:${me.id}`;
-                      const label = me.displayName || me.handle || 'You';
-                      setConnectFromNode({ id: selfId, label });
-                      setConnectFromQuery(label);
-                      setConnectFromResults([]);
-                      setConnectFromOpen(false);
-                      setConnectFromActiveIndex(-1);
-                    },
-                  } : null,
-                },
-                {
-                  side: 'to' as const,
-                  inputId: 'access-map-connect-to',
-                  resultsId: 'access-map-connect-to-results',
-                  label: 'To',
-                  listboxLabel: 'To suggestions',
-                  placeholder: 'Search target person, group, skill or task…',
-                  containerRef: connectToContainerRef,
-                  query: connectToQuery,
-                  setQuery: setConnectToQuery,
-                  selectedNode: connectToNode,
-                  setSelectedNode: setConnectToNode,
-                  results: connectToResults,
-                  setResults: setConnectToResults,
-                  open: connectToOpen,
-                  setOpen: setConnectToOpen,
-                  activeIndex: connectToActiveIndex,
-                  setActiveIndex: setConnectToActiveIndex,
-                  selectedTestId: 'connect-to-selected',
-                  quickBtn: focusedNode ? {
-                    text: 'Focused',
-                    pick: () => {
-                      setConnectToNode({ id: focusedNode.id, label: focusedNode.label });
-                      setConnectToQuery(focusedNode.label);
-                      setConnectToResults([]);
-                      setConnectToOpen(false);
-                      setConnectToActiveIndex(-1);
-                    },
-                  } : null,
-                },
-              ]).map((cfg) => {
-                const pickOption = (node: MapNodeDTO) => {
-                  cfg.setSelectedNode({ id: node.id, label: node.label });
-                  cfg.setQuery(node.label);
-                  cfg.setResults([]);
-                  cfg.setOpen(false);
-                  cfg.setActiveIndex(-1);
-                };
-                const showDropdown = cfg.open && cfg.query.trim().length >= ACCESS_MAP_SEARCH_MIN_CHARS;
-                const activeOptId = showDropdown && cfg.activeIndex >= 0 && cfg.results[cfg.activeIndex]
-                  ? `${cfg.inputId}-opt-${cfg.activeIndex}`
-                  : undefined;
-                return (
-                  <div key={cfg.side} className="access-map-field access-map-connect-field" ref={cfg.containerRef}>
-                    <div className="access-map-connect-label-row">
-                      <label htmlFor={cfg.inputId}>{cfg.label}</label>
-                      {cfg.quickBtn && (
-                        <button type="button" className="access-map-connect-quick" onClick={cfg.quickBtn.pick}>
-                          {cfg.quickBtn.text}
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      id={cfg.inputId}
-                      type="search"
-                      role="combobox"
-                      aria-expanded={showDropdown}
-                      aria-controls={cfg.resultsId}
-                      aria-activedescendant={activeOptId}
-                      value={cfg.query}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        cfg.setQuery(val);
-                        if (!val.trim()) cfg.setSelectedNode(null);
-                        void searchConnectOptions(val, cfg.side);
-                      }}
-                      onFocus={() => {
-                        if (cfg.query.trim().length >= ACCESS_MAP_SEARCH_MIN_CHARS) cfg.setOpen(true);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Escape') {
-                          cfg.setOpen(false);
-                          cfg.setActiveIndex(-1);
-                          return;
-                        }
-                        if (cfg.results.length === 0) return;
-                        if (e.key === 'ArrowDown') {
-                          e.preventDefault();
-                          cfg.setOpen(true);
-                          cfg.setActiveIndex((prev) => (prev + 1) % cfg.results.length);
-                        } else if (e.key === 'ArrowUp') {
-                          e.preventDefault();
-                          cfg.setOpen(true);
-                          cfg.setActiveIndex((prev) => (prev <= 0 ? cfg.results.length - 1 : prev - 1));
-                        } else if (e.key === 'Enter' && showDropdown && cfg.activeIndex >= 0 && cfg.results[cfg.activeIndex]) {
-                          e.preventDefault();
-                          pickOption(cfg.results[cfg.activeIndex]);
-                        }
-                      }}
-                      placeholder={cfg.placeholder}
-                      autoComplete="off"
-                    />
-                    {cfg.selectedNode && (
-                      <span className="access-map-connect-selected" data-testid={cfg.selectedTestId}>
-                        Selected: {cfg.selectedNode.label}
-                      </span>
-                    )}
-                    {showDropdown && (
-                      <div id={cfg.resultsId} className="access-map-connect-results" aria-live="polite">
-                        {cfg.results.length === 0 ? (
-                          <p className="access-map-search-status">No readable nodes match.</p>
-                        ) : (
-                          <ul role="listbox" aria-label={cfg.listboxLabel}>
-                            {cfg.results.map((n, idx) => {
-                              const meta = kindMetaOf(n.kind);
-                              const colorGroup = branchColorGroupOf(n.kind);
-                              const isActive = idx === cfg.activeIndex;
-                              const isSelected = cfg.selectedNode?.id === n.id;
-                              return (
-                                <li key={`${cfg.side}-${n.id}`} role="presentation">
-                                  <button
-                                    id={`${cfg.inputId}-opt-${idx}`}
-                                    type="button"
-                                    role="option"
-                                    aria-selected={isActive || isSelected}
-                                    className={`access-map-search-option${isActive ? ' access-map-search-option--active' : ''}`}
-                                    onMouseEnter={() => cfg.setActiveIndex(idx)}
-                                    onClick={() => pickOption(n)}
-                                  >
-                                    <span
-                                      className="access-map-search-badge"
-                                      data-kind-family={meta.tone}
-                                      data-color-group={colorGroup}
-                                    >
-                                      {meta.label}
-                                    </span>
-                                    <span className="access-map-search-title">{n.label}</span>
-                                  </button>
-                                </li>
-                              );
-                            })}
-                          </ul>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+              <AccessMapNodePicker
+                id="access-map-connect-from"
+                resultsId="access-map-connect-from-results"
+                label="From"
+                listboxLabel="From suggestions"
+                placeholder="Search person, group, task or node…"
+                selectedNode={connectFromNode}
+                selectedTestId="connect-from-selected"
+                onSelect={(node) => setConnectFromNode({ id: node.id, label: node.label })}
+                onClear={() => setConnectFromNode(null)}
+                identityCandidates={identityCandidates}
+                mapNodes={mapState.nodes}
+                apiBase={API}
+                fetcher={(url) => authenticatedFetch(url)}
+                quickBtn={me?.id ? {
+                  text: 'You',
+                  onPick: () => {
+                    const selfId = seedNodeIdForPrincipal(me) ?? `account:${me.id}`;
+                    const label = me.displayName || me.handle || 'You';
+                    setConnectFromNode({ id: selfId, label });
+                  },
+                } : null}
+              />
+              <AccessMapNodePicker
+                id="access-map-connect-to"
+                resultsId="access-map-connect-to-results"
+                label="To"
+                listboxLabel="To suggestions"
+                placeholder="Search target person, group, skill or task…"
+                selectedNode={connectToNode}
+                selectedTestId="connect-to-selected"
+                onSelect={(node) => setConnectToNode({ id: node.id, label: node.label })}
+                onClear={() => setConnectToNode(null)}
+                identityCandidates={identityCandidates}
+                mapNodes={mapState.nodes}
+                apiBase={API}
+                fetcher={(url) => authenticatedFetch(url)}
+                quickBtn={focusedNode ? {
+                  text: 'Focused',
+                  onPick: () => setConnectToNode({ id: focusedNode.id, label: focusedNode.label }),
+                } : null}
+              />
               <div className="access-map-field access-map-connect-mode">
                 <div className="access-map-connect-label-row">
                   <label htmlFor="access-map-connect-mode">Mode</label>
@@ -2357,23 +2243,102 @@ export const AccessMapPage: React.FC = () => {
                 </div>
               )}
 
-              {(focusedNode.kind === 'account' || focusedNode.kind === 'connector' || focusedNode.kind === 'agent') && (
+              {(focusedNode.kind === 'account' || focusedNode.kind === 'connector' || focusedNode.kind === 'agent') && (() => {
+                const effectiveWhyPrincipal: AccessMapNodePickerSelection | null =
+                  whyPrincipalChoice === 'focused'
+                    ? { id: focusedNode.id, label: focusedNode.label }
+                    : whyPrincipalChoice === 'cleared'
+                      ? null
+                      : whyPrincipalChoice;
+                return (
                 <div className="access-map-subpanel">
                   <h3>Why can this principal reach…?</h3>
-                  <div className="access-map-field">
-                    <label htmlFor="why-object-input">Object (&lt;type&gt;:&lt;uuid&gt;)</label>
-                    <input
-                      id="why-object-input"
-                      type="text"
-                      value={whyTarget}
-                      onChange={(e) => setWhyTarget(e.target.value)}
-                      placeholder="task:<uuid>"
-                    />
-                  </div>
+                  <AccessMapNodePicker
+                    id="why-principal-picker"
+                    resultsId="why-principal-results"
+                    label="Principal"
+                    listboxLabel="Principal suggestions"
+                    placeholder="Search person, connector or agent…"
+                    selectedNode={effectiveWhyPrincipal}
+                    selectedTestId="why-principal-selected"
+                    allowedKinds={WHY_PRINCIPAL_KINDS}
+                    identityCandidates={identityCandidates}
+                    mapNodes={mapState.nodes}
+                    apiBase={API}
+                    fetcher={(url) => authenticatedFetch(url)}
+                    clearLabel="Clear"
+                    clearAriaLabel="Clear Why principal"
+                    onSelect={(node) => {
+                      rememberNodeLabel(node);
+                      setWhyPrincipalChoice({ id: node.id, label: node.label });
+                    }}
+                    onClear={() => setWhyPrincipalChoice('cleared')}
+                    quickBtn={me?.id ? {
+                      text: 'You',
+                      ariaLabel: 'Use signed-in principal as Why principal',
+                      onPick: () => {
+                        const selfId = seedNodeIdForPrincipal(me) ?? `account:${me.id}`;
+                        const selfLabel = me.displayName || me.handle || 'You';
+                        rememberNodeLabel({ id: selfId, label: selfLabel });
+                        setWhyPrincipalChoice({ id: selfId, label: selfLabel });
+                      },
+                    } : null}
+                  />
+                  <AccessMapNodePicker
+                    id="why-target-picker"
+                    resultsId="why-target-results"
+                    label="Target"
+                    listboxLabel="Target suggestions"
+                    placeholder="Search project, task, skill, report, blueprint, group or tool…"
+                    selectedNode={whyTargetNode}
+                    selectedTestId="why-target-selected"
+                    allowedKinds={WHY_TARGET_KINDS}
+                    searchKindsParam={WHY_TARGET_KINDS_PARAM}
+                    identityCandidates={identityCandidates}
+                    mapNodes={mapState.nodes}
+                    apiBase={API}
+                    fetcher={(url) => authenticatedFetch(url)}
+                    clearLabel="Clear"
+                    clearAriaLabel="Clear Why target"
+                    onSelect={(node) => {
+                      rememberNodeLabel(node);
+                      setWhyTargetNode({ id: node.id, label: node.label });
+                      setWhyTarget(node.id);
+                    }}
+                    onClear={() => {
+                      setWhyTargetNode(null);
+                      setWhyTarget('');
+                    }}
+                  />
+                  <details className="access-map-advanced-details">
+                    <summary>Advanced (raw ID)</summary>
+                    <div className="access-map-field">
+                      <label htmlFor="why-object-input">Object (&lt;type&gt;:&lt;uuid&gt;)</label>
+                      <input
+                        id="why-object-input"
+                        type="text"
+                        value={whyTarget}
+                        onChange={(e) => {
+                          setWhyTarget(e.target.value);
+                          setWhyTargetNode(null);
+                        }}
+                        placeholder="task:<uuid>"
+                      />
+                    </div>
+                  </details>
                   <div className="access-map-subpanel-actions">
                     <Button
                       type="button"
-                      onClick={() => void runWhy(focusedNode.id.split(':')[1], whyTarget.trim())}
+                      onClick={() => {
+                        const effectivePrincipalId = effectiveWhyPrincipal?.id.includes(':')
+                          ? effectiveWhyPrincipal.id.split(':').slice(1).join(':')
+                          : '';
+                        if (!effectivePrincipalId) {
+                          setWhyError('Select a principal to evaluate.');
+                          return;
+                        }
+                        void runWhy(effectivePrincipalId, whyTarget.trim());
+                      }}
                     >
                       Explain why
                     </Button>
@@ -2402,7 +2367,8 @@ export const AccessMapPage: React.FC = () => {
                     </div>
                   )}
                 </div>
-              )}
+                );
+              })()}
 
             </>
           )}
@@ -2425,8 +2391,48 @@ export const AccessMapPage: React.FC = () => {
                 </select>
               </div>
 
+              {simKind === 'grant' && (
+                <div className="access-map-field">
+                  <label htmlFor="sim-grantee-type">Grantee type</label>
+                  <select id="sim-grantee-type" value={simGranteeType} onChange={(e) => setSimGranteeType(e.target.value as 'principal' | 'group')}>
+                    <option value="group">Group</option>
+                    <option value="principal">Principal (Account)</option>
+                  </select>
+                </div>
+              )}
+
               {(simKind === 'membership' || (simKind === 'grant' && simGranteeType === 'group')) && (
                 <>
+                  <AccessMapNodePicker
+                    id="sim-group-search"
+                    resultsId="sim-group-search-results"
+                    label="Group"
+                    listboxLabel="Group suggestions"
+                    placeholder={focusedNode?.kind === 'group' ? `Focused: ${focusedNode.label} (or search another Group…)` : 'Search Group by name…'}
+                    selectedNode={simGroupId ? resolveSelectedNode(`group:${simGroupId}`) : null}
+                    selectedTestId="sim-group-selected"
+                    allowedKinds={['group']}
+                    searchKindsParam="group"
+                    identityCandidates={identityCandidates}
+                    mapNodes={mapState.nodes}
+                    apiBase={API}
+                    fetcher={(url) => authenticatedFetch(url)}
+                    clearLabel="Clear"
+                    clearAriaLabel="Clear Group"
+                    quickBtn={focusedNode?.kind === 'group' ? {
+                      text: 'Focused',
+                      ariaLabel: 'Use focused Group',
+                      onPick: () => {
+                        rememberNodeLabel(focusedNode);
+                        setSimGroupId(focusedNode.id.replace(/^group:/, ''));
+                      },
+                    } : null}
+                    onSelect={(node) => {
+                      rememberNodeLabel(node);
+                      setSimGroupId(node.id.replace(/^group:/, ''));
+                    }}
+                    onClear={() => setSimGroupId('')}
+                  />
                   {(() => {
                     const visibleGroups = Array.from(mapState.nodes.values())
                       .map((entry) => entry.node)
@@ -2452,28 +2458,51 @@ export const AccessMapPage: React.FC = () => {
                       </div>
                     );
                   })()}
-                  <div className="access-map-field">
-                    <label htmlFor="sim-group">Group UUID</label>
-                    <input
-                      id="sim-group"
-                      type="text"
-                      value={simGroupId}
-                      onChange={(e) => setSimGroupId(e.target.value)}
-                      placeholder="group UUID"
-                    />
-                  </div>
                 </>
               )}
 
               {simKind === 'membership' && (
+                <div className="access-map-field">
+                  <label htmlFor="sim-tier">Tier</label>
+                  <select id="sim-tier" value={simTier} onChange={(e) => setSimTier(e.target.value as 'use' | 'edit')}>
+                    <option value="use">use (member)</option>
+                    <option value="edit">edit (manager)</option>
+                  </select>
+                </div>
+              )}
+
+              {(simKind === 'membership' || (simKind === 'grant' && simGranteeType === 'principal')) && (
                 <>
-                  <div className="access-map-field">
-                    <label htmlFor="sim-tier">Tier</label>
-                    <select id="sim-tier" value={simTier} onChange={(e) => setSimTier(e.target.value as 'use' | 'edit')}>
-                      <option value="use">use (member)</option>
-                      <option value="edit">edit (manager)</option>
-                    </select>
-                  </div>
+                  <AccessMapNodePicker
+                    id="sim-candidate-search"
+                    resultsId="sim-candidate-search-results"
+                    label={simKind === 'membership' ? 'Candidate principal (optional)' : 'Candidate principal'}
+                    listboxLabel="Candidate principal suggestions"
+                    placeholder="Search account, connector or agent…"
+                    selectedNode={resolvePrincipalNode(simCandidate)}
+                    selectedTestId="sim-candidate-selected"
+                    allowedKinds={WHY_PRINCIPAL_KINDS}
+                    identityCandidates={identityCandidates}
+                    mapNodes={mapState.nodes}
+                    apiBase={API}
+                    fetcher={(url) => authenticatedFetch(url)}
+                    clearLabel="Clear"
+                    clearAriaLabel="Clear candidate principal"
+                    quickBtn={me?.id ? {
+                      text: 'You',
+                      ariaLabel: 'Use signed-in principal as candidate',
+                      onPick: () => {
+                        const selfId = seedNodeIdForPrincipal(me) ?? `account:${me.id}`;
+                        rememberNodeLabel({ id: selfId, label: me.displayName || me.handle || 'You' });
+                        setSimCandidate(me.id);
+                      },
+                    } : null}
+                    onSelect={(node) => {
+                      rememberNodeLabel(node);
+                      setSimCandidate(node.id.includes(':') ? node.id.split(':').slice(1).join(':') : node.id);
+                    }}
+                    onClear={() => setSimCandidate('')}
+                  />
                   {identityCandidates.length > 0 && (
                     <div className="access-map-field">
                       <label htmlFor="sim-candidate-picker">Pick candidate Account</label>
@@ -2482,26 +2511,39 @@ export const AccessMapPage: React.FC = () => {
                         size="compact"
                         value={simCandidate}
                         candidates={identityCandidates}
-                        leadingOptions={[{ value: '', label: 'Blank standard template' }]}
+                        leadingOptions={[{ value: '', label: simKind === 'membership' ? 'Blank standard template' : 'Choose an Account…' }]}
                         onChange={setSimCandidate}
                       />
                     </div>
                   )}
-                  <div className="access-map-field">
-                    <label htmlFor="sim-candidate">Candidate Account UUID (optional)</label>
-                    <input
-                      id="sim-candidate"
-                      type="text"
-                      value={simCandidate}
-                      onChange={(e) => setSimCandidate(e.target.value)}
-                      placeholder="Blank standard template if omitted"
-                    />
-                  </div>
                 </>
               )}
 
               {simKind === 'objectRole' && (
                 <>
+                  <AccessMapNodePicker
+                    id="sim-object-search"
+                    resultsId="sim-object-search-results"
+                    label="Object"
+                    listboxLabel="Object suggestions"
+                    placeholder="Search project, task, report, skill, blueprint or personality…"
+                    selectedNode={simObjectId ? resolveSelectedNode(`${simObjectType}:${simObjectId}`) : null}
+                    selectedTestId="sim-object-selected"
+                    allowedKinds={SIM_OBJECT_KINDS}
+                    searchKindsParam={SIM_OBJECT_KINDS_PARAM}
+                    identityCandidates={identityCandidates}
+                    mapNodes={mapState.nodes}
+                    apiBase={API}
+                    fetcher={(url) => authenticatedFetch(url)}
+                    clearLabel="Clear"
+                    clearAriaLabel="Clear Object"
+                    onSelect={(node) => {
+                      rememberNodeLabel(node);
+                      setSimObjectType(node.kind);
+                      setSimObjectId(node.id.includes(':') ? node.id.split(':').slice(1).join(':') : node.id);
+                    }}
+                    onClear={() => setSimObjectId('')}
+                  />
                   <div className="access-map-field">
                     <label htmlFor="sim-object-type">Object type</label>
                     <select id="sim-object-type" value={simObjectType} onChange={(e) => setSimObjectType(e.target.value)}>
@@ -2513,98 +2555,70 @@ export const AccessMapPage: React.FC = () => {
                       <option value="personality">personality</option>
                     </select>
                   </div>
-                  <div className="access-map-field">
-                    <label htmlFor="sim-object-id">Object UUID</label>
-                    <input
-                      id="sim-object-id"
-                      type="text"
-                      value={simObjectId}
-                      onChange={(e) => setSimObjectId(e.target.value)}
-                      placeholder="object UUID"
-                    />
-                  </div>
                 </>
               )}
 
               {simKind === 'phaseRole' && (
-                <div className="access-map-field">
-                  <label htmlFor="sim-phase-id">Phase UUID</label>
-                  <input
-                    id="sim-phase-id"
-                    type="text"
-                    value={simPhaseId}
-                    onChange={(e) => setSimPhaseId(e.target.value)}
-                    placeholder="phase UUID"
-                  />
-                </div>
+                <AccessMapNodePicker
+                  id="sim-phase-search"
+                  resultsId="sim-phase-search-results"
+                  label="Phase"
+                  listboxLabel="Phase suggestions"
+                  placeholder="Search Phase by name…"
+                  selectedNode={simPhaseId ? resolveSelectedNode(`phase:${simPhaseId}`) : null}
+                  selectedTestId="sim-phase-selected"
+                  allowedKinds={['phase']}
+                  searchKindsParam="phase"
+                  identityCandidates={identityCandidates}
+                  mapNodes={mapState.nodes}
+                  apiBase={API}
+                  fetcher={(url) => authenticatedFetch(url)}
+                  clearLabel="Clear"
+                  clearAriaLabel="Clear Phase"
+                  onSelect={(node) => {
+                    rememberNodeLabel(node);
+                    setSimPhaseId(node.id.replace(/^phase:/, ''));
+                  }}
+                  onClear={() => setSimPhaseId('')}
+                />
               )}
 
               {(simKind === 'objectRole' || simKind === 'phaseRole') && (
-                <>
-                  <div className="access-map-field">
-                    <label htmlFor="sim-role">Role</label>
-                    <select id="sim-role" value={simRole} onChange={(e) => setSimRole(e.target.value as 'user' | 'manager' | 'admin')}>
-                      <option value="user">user</option>
-                      <option value="manager">manager</option>
-                      <option value="admin">admin (step-up)</option>
-                    </select>
-                  </div>
-                  <div className="access-map-field">
-                    <label htmlFor="sim-subject-type">Subject kind</label>
-                    <select id="sim-subject-type" value={simSubjectType} onChange={(e) => setSimSubjectType(e.target.value as 'account' | 'group')}>
-                      <option value="account">Account</option>
-                      <option value="group">Group</option>
-                    </select>
-                  </div>
-                  <div className="access-map-field">
-                    <label htmlFor="sim-subject-id">Subject UUID (optional)</label>
-                    <input
-                      id="sim-subject-id"
-                      type="text"
-                      value={simSubjectId}
-                      onChange={(e) => setSimSubjectId(e.target.value)}
-                      placeholder="Blank standard template if omitted"
-                    />
-                  </div>
-                </>
+                <div className="access-map-field">
+                  <label htmlFor="sim-role">Role</label>
+                  <select id="sim-role" value={simRole} onChange={(e) => setSimRole(e.target.value as 'user' | 'manager' | 'admin')}>
+                    <option value="user">user</option>
+                    <option value="manager">manager</option>
+                    <option value="admin">admin (step-up)</option>
+                  </select>
+                </div>
               )}
 
               {simKind === 'grant' && (
                 <>
-                  <div className="access-map-field">
-                    <label htmlFor="sim-grantee-type">Grantee type</label>
-                    <select id="sim-grantee-type" value={simGranteeType} onChange={(e) => setSimGranteeType(e.target.value as 'principal' | 'group')}>
-                      <option value="group">Group</option>
-                      <option value="principal">Principal (Account)</option>
-                    </select>
-                  </div>
-                  {simGranteeType === 'principal' && (
-                    <>
-                      {identityCandidates.length > 0 && (
-                        <div className="access-map-field">
-                          <label htmlFor="sim-candidate-picker">Pick candidate Account</label>
-                          <IdentityPicker
-                            id="sim-candidate-picker"
-                            size="compact"
-                            value={simCandidate}
-                            candidates={identityCandidates}
-                            leadingOptions={[{ value: '', label: 'Choose an Account…' }]}
-                            onChange={setSimCandidate}
-                          />
-                        </div>
-                      )}
-                      <div className="access-map-field">
-                        <label htmlFor="sim-candidate">Candidate Account UUID</label>
-                        <input
-                          id="sim-candidate"
-                          type="text"
-                          value={simCandidate}
-                          onChange={(e) => setSimCandidate(e.target.value)}
-                          placeholder="principal UUID"
-                        />
-                      </div>
-                    </>
-                  )}
+                  <AccessMapNodePicker
+                    id="sim-resource-search"
+                    resultsId="sim-resource-search-results"
+                    label="Resource (optional wildcard)"
+                    listboxLabel="Resource suggestions"
+                    placeholder="Search project, task, skill, report, service or tool…"
+                    selectedNode={simResourceId ? resolveSelectedNode(`${simResourceType}:${simResourceId}`) : null}
+                    selectedTestId="sim-resource-selected"
+                    allowedKinds={SIM_RESOURCE_KINDS}
+                    searchKindsParam={SIM_RESOURCE_KINDS_PARAM}
+                    identityCandidates={identityCandidates}
+                    mapNodes={mapState.nodes}
+                    apiBase={API}
+                    fetcher={(url) => authenticatedFetch(url)}
+                    clearLabel="Wildcard"
+                    clearAriaLabel="Use typed wildcard for Resource"
+                    onSelect={(node) => {
+                      rememberNodeLabel(node);
+                      setSimResourceType(node.kind);
+                      setSimResourceId(node.id.includes(':') ? node.id.split(':').slice(1).join(':') : node.id);
+                    }}
+                    onClear={() => setSimResourceId('')}
+                  />
                   <div className="access-map-field">
                     <label htmlFor="sim-resource-type">Resource type</label>
                     <select id="sim-resource-type" value={simResourceType} onChange={(e) => setSimResourceType(e.target.value)}>
@@ -2617,16 +2631,6 @@ export const AccessMapPage: React.FC = () => {
                       <option value="service">service</option>
                       <option value="tool">tool</option>
                     </select>
-                  </div>
-                  <div className="access-map-field">
-                    <label htmlFor="sim-resource-id">Resource UUID (optional wildcard)</label>
-                    <input
-                      id="sim-resource-id"
-                      type="text"
-                      value={simResourceId}
-                      onChange={(e) => setSimResourceId(e.target.value)}
-                      placeholder="Leave empty for typed wildcard"
-                    />
                   </div>
                   <div className="access-map-field">
                     <label htmlFor="sim-verb">Verb</label>
@@ -2642,24 +2646,135 @@ export const AccessMapPage: React.FC = () => {
               )}
 
               {simKind === 'toolAudience' && (
+                <div className="access-map-field">
+                  <label htmlFor="sim-area">Tool area</label>
+                  <input
+                    id="sim-area"
+                    type="text"
+                    value={simArea}
+                    onChange={(e) => setSimArea(e.target.value)}
+                    placeholder="tasks"
+                  />
+                </div>
+              )}
+
+              {(simKind === 'objectRole' || simKind === 'phaseRole' || simKind === 'toolAudience') && (
                 <>
                   <div className="access-map-field">
-                    <label htmlFor="sim-area">Tool area</label>
-                    <input
-                      id="sim-area"
-                      type="text"
-                      value={simArea}
-                      onChange={(e) => setSimArea(e.target.value)}
-                      placeholder="tasks"
-                    />
-                  </div>
-                  <div className="access-map-field">
                     <label htmlFor="sim-subject-type">Subject kind</label>
-                    <select id="sim-subject-type" value={simSubjectType} onChange={(e) => setSimSubjectType(e.target.value as 'account' | 'group')}>
+                    <select
+                      id="sim-subject-type"
+                      value={simSubjectType}
+                      onChange={(e) => {
+                        setSimSubjectType(e.target.value as 'account' | 'group');
+                        setSimSubjectId('');
+                      }}
+                    >
                       <option value="account">Account</option>
                       <option value="group">Group</option>
                     </select>
                   </div>
+                  <AccessMapNodePicker
+                    id="sim-subject-search"
+                    resultsId="sim-subject-search-results"
+                    label={simSubjectType === 'group' ? 'Subject group (optional)' : 'Subject account (optional)'}
+                    listboxLabel="Subject suggestions"
+                    placeholder={simSubjectType === 'group' ? 'Search Group (blank = standard template)…' : 'Search Account (blank = standard template)…'}
+                    selectedNode={simSubjectType === 'group'
+                      ? (simSubjectId ? resolveSelectedNode(`group:${simSubjectId}`) : null)
+                      : resolvePrincipalNode(simSubjectId)}
+                    selectedTestId="sim-subject-selected"
+                    allowedKinds={simSubjectType === 'group' ? ['group'] : WHY_PRINCIPAL_KINDS}
+                    searchKindsParam={simSubjectType === 'group' ? 'group' : undefined}
+                    identityCandidates={identityCandidates}
+                    mapNodes={mapState.nodes}
+                    apiBase={API}
+                    fetcher={(url) => authenticatedFetch(url)}
+                    clearLabel="Clear"
+                    clearAriaLabel="Clear Subject"
+                    quickBtn={simSubjectType === 'account' && me?.id ? {
+                      text: 'You',
+                      ariaLabel: 'Use signed-in principal as Subject',
+                      onPick: () => {
+                        const selfId = seedNodeIdForPrincipal(me) ?? `account:${me.id}`;
+                        rememberNodeLabel({ id: selfId, label: me.displayName || me.handle || 'You' });
+                        setSimSubjectId(me.id);
+                      },
+                    } : null}
+                    onSelect={(node) => {
+                      rememberNodeLabel(node);
+                      setSimSubjectId(node.id.includes(':') ? node.id.split(':').slice(1).join(':') : node.id);
+                    }}
+                    onClear={() => setSimSubjectId('')}
+                  />
+                </>
+              )}
+
+              <details className="access-map-advanced-details">
+                <summary>Advanced (UUID)</summary>
+                {(simKind === 'membership' || (simKind === 'grant' && simGranteeType === 'group')) && (
+                  <div className="access-map-field">
+                    <label htmlFor="sim-group">Group UUID</label>
+                    <input
+                      id="sim-group"
+                      type="text"
+                      value={simGroupId}
+                      onChange={(e) => setSimGroupId(e.target.value)}
+                      placeholder="group UUID"
+                    />
+                  </div>
+                )}
+                {(simKind === 'membership' || (simKind === 'grant' && simGranteeType === 'principal')) && (
+                  <div className="access-map-field">
+                    <label htmlFor="sim-candidate">
+                      {simKind === 'membership' ? 'Candidate Account UUID (optional)' : 'Candidate Account UUID'}
+                    </label>
+                    <input
+                      id="sim-candidate"
+                      type="text"
+                      value={simCandidate}
+                      onChange={(e) => setSimCandidate(e.target.value)}
+                      placeholder={simKind === 'membership' ? 'Blank standard template if omitted' : 'principal UUID'}
+                    />
+                  </div>
+                )}
+                {simKind === 'objectRole' && (
+                  <div className="access-map-field">
+                    <label htmlFor="sim-object-id">Object UUID</label>
+                    <input
+                      id="sim-object-id"
+                      type="text"
+                      value={simObjectId}
+                      onChange={(e) => setSimObjectId(e.target.value)}
+                      placeholder="object UUID"
+                    />
+                  </div>
+                )}
+                {simKind === 'phaseRole' && (
+                  <div className="access-map-field">
+                    <label htmlFor="sim-phase-id">Phase UUID</label>
+                    <input
+                      id="sim-phase-id"
+                      type="text"
+                      value={simPhaseId}
+                      onChange={(e) => setSimPhaseId(e.target.value)}
+                      placeholder="phase UUID"
+                    />
+                  </div>
+                )}
+                {simKind === 'grant' && (
+                  <div className="access-map-field">
+                    <label htmlFor="sim-resource-id">Resource UUID (optional wildcard)</label>
+                    <input
+                      id="sim-resource-id"
+                      type="text"
+                      value={simResourceId}
+                      onChange={(e) => setSimResourceId(e.target.value)}
+                      placeholder="Leave empty for typed wildcard"
+                    />
+                  </div>
+                )}
+                {(simKind === 'objectRole' || simKind === 'phaseRole' || simKind === 'toolAudience') && (
                   <div className="access-map-field">
                     <label htmlFor="sim-subject-id">Subject UUID (optional)</label>
                     <input
@@ -2670,8 +2785,8 @@ export const AccessMapPage: React.FC = () => {
                       placeholder="Blank standard template if omitted"
                     />
                   </div>
-                </>
-              )}
+                )}
+              </details>
 
               <div className="access-map-subpanel-actions">
                 <Button type="button" disabled={busy} onClick={() => void runSimulation()}>

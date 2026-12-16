@@ -285,34 +285,37 @@
 
 /* ── opt-in: a height-bounded inline frame (bounded) ──────────────────── */
 
-.scroll-table[data-bounded] {
-  container: scroll-table-frame / inline-size;
+/* Bounded inline tables cap vertical height at every viewport (including 390px
+   mobile) so sticky column headers and the bottom horizontal scrollbar remain
+   reachable together without scrolling to the very bottom of the whole table. */
+.scroll-table[data-bounded] > .scroll-table-viewport {
+  max-block-size: min(70dvh, 48rem);
+  overflow: auto;
+  scroll-padding-block-start: var(--scroll-table-head);
 }
 
-@container scroll-table-frame (min-width: 768px) {
-  .scroll-table-viewport {
-    max-block-size: min(70dvh, 48rem);
-    overflow: auto;
-    scroll-padding-block-start: var(--scroll-table-head);
-  }
+.scroll-table[data-bounded] > .scroll-table-viewport > div > table > thead > tr > th,
+.scroll-table[data-bounded] > .scroll-table-viewport > table > thead > tr > th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background: var(--bg-elevated);
+  box-shadow: inset 0 -1px var(--border-default);
+}
 
-  .scroll-table-viewport > div > table > thead > tr > th {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 2;
-    background: var(--bg-elevated);
-    box-shadow: inset 0 -1px var(--border-default);
-  }
+.scroll-table[data-bounded] > .scroll-table-viewport > [data-sticky-columns] > table > thead > tr > :first-child:not([colspan]),
+.scroll-table[data-bounded] > .scroll-table-viewport > [data-sticky-columns='2'] > table > thead > tr > :nth-child(2):not([colspan]) {
+  z-index: 3;
+}
 
-  .scroll-table-viewport table table > thead > tr > th {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 4;
-    box-sizing: border-box;
-    height: var(--scroll-table-head);
-    background: var(--bg-elevated);
-    box-shadow: inset 0 -1px var(--border-default);
-  }
+.scroll-table[data-bounded] > .scroll-table-viewport table table > thead > tr > th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 4;
+  box-sizing: border-box;
+  height: var(--scroll-table-head);
+  background: var(--bg-elevated);
+  box-shadow: inset 0 -1px var(--border-default);
 }
 
 @media (max-width: 640px) {

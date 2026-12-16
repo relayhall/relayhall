@@ -566,7 +566,7 @@ export function buildTaskShowDetails(
       : null,
     tags: Array.isArray(task.tags) ? task.tags.map(String).filter(Boolean) : [],
     roles: [
-      buildRoleSummary('implementer', 'Assignee / Implementer'),
+      buildRoleSummary('implementer', 'Worker / Implementer'),
       buildRoleSummary('shepherd', 'Shepherd'),
       buildRoleSummary('verifier', 'Verifier'),
     ],

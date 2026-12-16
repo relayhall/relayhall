@@ -82,6 +82,11 @@ import { MCP_ROUTE_PATH } from '../mcp/httpRoute';
 import { MCP_TRANSPORT_STAMP } from '../mcp/provenance';
 import { principalService, type Principal, type PrincipalCredential } from '../services/PrincipalService';
 
+// `read-plane isolation` sweeps the full read-plane tool inventory across three
+// callers (~2.5 s uncontended); keep a bounded 60 s hang ceiling under full-suite
+// CI runner load so a busy host never hits Jest's shorter default (2087295).
+jest.setTimeout(60_000);
+
 const mcpDir = path.join(__dirname, '..', 'mcp');
 
 /** Every `.ts` under the surface, including subdirectories. */
@@ -871,6 +876,8 @@ const READ_PLANE_TOOLS = [
   // the route refuses it 403 before any pool access, symmetrically per caller.
   'relayhall_task_graph',
   'relayhall_task_content_consent_get', 'relayhall_task_stream_list', 'relayhall_task_timeline_get',
+  // Card 1f225c9f: read-only Stuck explanation, review attempts vs run retries, criteria and history (tasks:read).
+  'relayhall_task_review_controls_get',
   // Runner identity S2 (94da35d1 / 7ad3f3f0): read-only pull of signed invoker statement via POST /tasks/:id/invoker-assertion (tasks:read).
   'relayhall_task_invoker_assertion_get',
   // Card 62fc7bef (task-activity contract v2): the agent-writes read, a pure
@@ -964,6 +971,8 @@ const MUTATING_TOOLS_NOT_PROBED = [
   'relayhall_task_report_links_list',
   'relayhall_review_run', 'relayhall_review_reject',
   'relayhall_review_escalate', 'relayhall_subtask_escalate', 'relayhall_task_roles_set', 'relayhall_task_rearm', 'relayhall_task_guide',
+  // Card 1f225c9f: direct assignee Stuck, human answer, Main-connector review allowance extension, human resume.
+  'relayhall_task_stuck_raise', 'relayhall_task_stuck_respond', 'relayhall_task_review_allowance_extend', 'relayhall_task_resume',
   'relayhall_task_arm', 'relayhall_task_park',
   'relayhall_task_claim', 'relayhall_task_release', 'relayhall_task_recover',
   // Native review GET/POST and service request GET remain on the work plane;
@@ -1901,7 +1910,18 @@ const PRE_E1514_SKILL_FILES_MODEL_FACING_TEXT_DIGEST = 'sha256-93105829785c98f72
 const PRE_CODEMAP_RM5_MODEL_FACING_TEXT_DIGEST = 'sha256-19c6e78b2e65cd138b59630b51ea91b5ab84206d236dd3a6cc5b7d3e3f52f276';
 // Card 2bc7b303 Gap C: adds relayhall_task_unarchive_bulk (work plane, tasks:write, placed after relayhall_task_restore); undoing it digests back to CodeMap RM-5 HEAD.
 const PRE_BULK_UNARCHIVE_MCP_MODEL_FACING_TEXT_DIGEST = 'sha256-f81d5bedd6c9b26947b35e3ff1c76a6a62ef70a3a3d85bbdd552c7046e97e804';
-const MODEL_FACING_TEXT_DIGEST = 'sha256-89c85282f4d6138330317bd2f26b26a93b51a11330015f1d79314d92c976d19b';
+// Card 1f225c9f: adds 5 review-control & direct-Stuck tools; undoing them digests back to Gap C HEAD.
+const REVIEW_CONTROLS_1F225C9F_TOOLS = new Set([
+  'relayhall_task_review_controls_get',
+  'relayhall_task_stuck_raise',
+  'relayhall_task_stuck_respond',
+  'relayhall_task_review_allowance_extend',
+  'relayhall_task_resume',
+]);
+const PRE_REVIEW_CONTROLS_1F225C9F_MODEL_FACING_TEXT_DIGEST = 'sha256-89c85282f4d6138330317bd2f26b26a93b51a11330015f1d79314d92c976d19b';
+const MODEL_FACING_TEXT_DIGEST = 'sha256-a6d0dd4acba2b788518989df87591e01dd0f05e62206a6cc4c9523f000552a56';
+/** V-80 L3 (2087401): pins every recursive inputSchema description string across all registered MCP tools. */
+const MODEL_FACING_INPUT_SCHEMA_DESCRIPTION_DIGEST = 'sha256-0c1b9c838b5844257f5bdde0a6787aacf4c561e76c07c9ad21874054c9cada71';
 /** relayhall_principal_list as it read before card 419b1909 moved its paging to the board; the back-digests
  * below are taken with it restored. */
 const PRE_PRINCIPAL_PAGING_DESCRIPTION = 'List configured human, service and agent principals. Read-only: principal creation and update are owner-plane and have no MCP surface (design 4d961e37 §9.3).';
@@ -2248,7 +2268,69 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
       ].join('\n---\n');
       const digest = `sha256-${crypto.createHash('sha256').update(manifest, 'utf8').digest('hex')}`;
       expect(digest).toBe(MODEL_FACING_TEXT_DIGEST);
-      const undoBulkUnarchiveMcp = (list: Array<{ name: string; description: string }>) => list
+
+      const collectSchemaDescriptions = (schema: unknown, prefix = 'inputSchema'): string[] => {
+        const out: string[] = [];
+        if (!schema || typeof schema !== 'object') return out;
+        const obj = schema as Record<string, unknown>;
+        if (typeof obj.description === 'string') {
+          out.push(`${prefix}.description=${obj.description}`);
+        }
+        if (obj.properties && typeof obj.properties === 'object') {
+          const props = obj.properties as Record<string, unknown>;
+          for (const key of Object.keys(props).sort()) {
+            out.push(...collectSchemaDescriptions(props[key], `${prefix}.properties.${key}`));
+          }
+        }
+        if (obj.items) {
+          out.push(...collectSchemaDescriptions(obj.items, `${prefix}.items`));
+        }
+        for (const composite of ['oneOf', 'anyOf', 'allOf'] as const) {
+          const branches = obj[composite];
+          if (Array.isArray(branches)) {
+            branches.forEach((branch, index) => {
+              out.push(...collectSchemaDescriptions(branch, `${prefix}.${composite}[${index}]`));
+            });
+          }
+        }
+        if (obj.additionalProperties && typeof obj.additionalProperties === 'object') {
+          out.push(...collectSchemaDescriptions(obj.additionalProperties, `${prefix}.additionalProperties`));
+        }
+        return out;
+      };
+      const schemaDigestOf = (tools: Array<{ name: string; inputSchema: unknown }>) => {
+        const schemaManifest = tools
+          .map((tool) => `${tool.name}\n${collectSchemaDescriptions(tool.inputSchema).join('\n')}`)
+          .join('\n---\n');
+        return `sha256-${crypto.createHash('sha256').update(schemaManifest, 'utf8').digest('hex')}`;
+      };
+      expect(schemaDigestOf(MCP_TOOLS)).toBe(MODEL_FACING_INPUT_SCHEMA_DESCRIPTION_DIGEST);
+
+      // Mutation proof (V-80 L3): changing any inputSchema property description changes the digest.
+      const mutatedTools = (MCP_TOOLS as Array<{ name: string; inputSchema: Record<string, any> }>).map((tool, index) => (
+        index === 0
+          ? {
+              ...tool,
+              inputSchema: {
+                ...tool.inputSchema,
+                properties: {
+                  ...tool.inputSchema.properties,
+                  __mutated_probe: { type: 'string', description: 'Mutated model-facing parameter text' },
+                },
+              },
+            }
+          : tool
+      ));
+      expect(schemaDigestOf(mutatedTools)).not.toBe(MODEL_FACING_INPUT_SCHEMA_DESCRIPTION_DIGEST);
+      const undoReviewControls1f225c9f = (list: Array<{ name: string; description: string }>) => list
+        .filter((tool) => !REVIEW_CONTROLS_1F225C9F_TOOLS.has(tool.name));
+      const preReviewControlsManifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoReviewControls1f225c9f(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preReviewControlsManifest, 'utf8').digest('hex')}`).toBe(PRE_REVIEW_CONTROLS_1F225C9F_MODEL_FACING_TEXT_DIGEST);
+      const undoBulkUnarchiveMcp = (list: Array<{ name: string; description: string }>) => undoReviewControls1f225c9f(list)
         .filter((tool) => tool.name !== 'relayhall_task_unarchive_bulk');
       const preBulkUnarchiveMcpManifest = [
         `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,

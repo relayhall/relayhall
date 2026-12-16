@@ -94,6 +94,7 @@ MUST_FAIL = [
     ("retired identifier", "Query the agent_types table."),
     ("extension capitalisation", "Use the MCP tasks extension for this."),
     ("stale branding", "ClawBoard ships this surface."),
+    ("task assignee prose", "Hand the work to the task assignee for execution."),
 ]
 
 # Each entry: (label, markdown text). MUST produce zero failures.
@@ -139,6 +140,7 @@ MUST_PASS = [
     ("deployment literals in fence", "Upgrade steps:\n\n```bash\ndocker volume inspect clawboard_postgres_data\ndocker stop clawboard-db\n```\n\nThen continue."),
     ("deployment literal in span", "The old volume is `clawboard_postgres_data`."),
     ("owner authority sense", "The owner approves the gate; owner-gated actions wait."),
+    ("worker role ratified", "The Worker claims the Task; wire field `assigneePrincipalId` stays in code spans."),
     ("ci workflow english", "The CI workflow runs the migration tests; see .github/workflows/ci.yml."),
     ("workflow process english", "The recommended workflow is to branch first."),
     ("n8n connector sense", "An n8n Connector declares its own workflows as capability values."),

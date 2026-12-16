@@ -4341,3 +4341,112 @@ describe('56688033 Knowledge Graph 2-Stage Progressive Drill-Down & >60 Cluster 
   });
 });
 
+
+describe('RELAYHAL-55 Knowledge Graph "Reset view" returns to the initial Stage 1 overview', () => {
+  it('from Stage 2 focus, zoomed, filtered, searched and in List view, Reset view restores the hub overview with default zoom, pan, sort, space kind, search and view, announces it, keeps focus and passes axe', async () => {
+    const COMP_A = '44444444-4444-4444-8444-444444444444';
+    const COMP_B = '55555555-5555-4555-8555-555555555555';
+    const overviewQueries: Array<{ group: string | null; clusterOrder: string | null; clusterKind: string | null }> = [];
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://board.invalid');
+      if (url.pathname.endsWith('/knowledge-notes')) {
+        const grp = url.searchParams.get('group');
+        if (grp) {
+          overviewQueries.push({
+            group: grp,
+            clusterOrder: url.searchParams.get('clusterOrder'),
+            clusterKind: url.searchParams.get('clusterKind'),
+          });
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: SRC,
+            clusters: [
+              { clusterId: `cluster:compartment:${COMP_A}`, kind: 'compartment', label: 'Reset Alpha', category: null, compartment: COMP_A, noteCount: 64, compartmentKind: 'project' },
+              { clusterId: `cluster:compartment:${COMP_B}`, kind: 'compartment', label: 'Reset Beta', category: null, compartment: COMP_B, noteCount: 25, compartmentKind: 'project' },
+            ],
+            truncatedClusters: false,
+            notes: [],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        return respond(200, {
+          success: true,
+          protocol_version: 2,
+          status: 'list',
+          sourceId: SRC,
+          notes: url.searchParams.get('compartment') === COMP_A
+            ? [{ handle: 'kh.reset.1', noteId: 'nid-reset-1', title: 'Reset Spec', contentKind: 'docs', category: 'relaybrain:note', compartment: { id: COMP_A, label: 'Reset Alpha' } }]
+            : [],
+          truncated: false,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      if (url.pathname.endsWith('/knowledge-contents/edges')) {
+        return respond(200, { sourceId: SRC, edges: [], retrieval: { status: 'complete', reasons: [] } });
+      }
+      throw new Error(`Unexpected URL: ${url.pathname}${url.search}`);
+    });
+
+    const { container } = render(
+      <MemoryRouter>
+        <KnowledgeVaultGraphTab sources={[V6_GRAPH_SOURCE]} createWorker={makeTestWorker} />
+      </MemoryRouter>,
+    );
+    await screen.findByRole('button', { name: 'Reset Alpha (Compartment, 64 notes)' });
+    const resetButton = screen.getByRole('button', { name: 'Reset view' });
+    expect(resetButton).toHaveAccessibleDescription(/hub overview with default zoom, pan, sort and filters/i);
+    expect(within(screen.getByRole('toolbar', { name: 'Overview controls' })).getByRole('button', { name: 'Reset view' })).toBe(resetButton);
+
+    // Move away from the initial view in every dimension the tester can change.
+    fireEvent.change(screen.getByLabelText('Space kind'), { target: { value: 'project' } });
+    await waitFor(() => expect(overviewQueries.some((q) => q.clusterKind === 'project')).toBe(true));
+    fireEvent.change(screen.getByLabelText('Sort hubs'), { target: { value: 'label_asc' } });
+    await waitFor(() => expect(overviewQueries.some((q) => q.clusterOrder === 'label_asc')).toBe(true));
+    fireEvent.click(await screen.findByRole('button', { name: 'Reset Alpha (Compartment, 64 notes)' }));
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Open project graph' }));
+    await screen.findByTestId('kv-galaxy-focus-breadcrumb');
+    await screen.findByRole('button', { name: 'Reset Spec (Note)' });
+    for (let i = 0; i < 3; i += 1) fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    expect(Number.parseInt(container.querySelector('[class*="zoom-readout"]')!.textContent ?? '', 10)).toBeGreaterThan(100);
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Filter hubs and notes' }), { target: { value: 'Spec' } });
+    fireEvent.click(screen.getByRole('radio', { name: 'List view' }));
+    expect(screen.getByRole('radio', { name: 'List view' })).toBeChecked();
+
+    const queriesBeforeReset = overviewQueries.length;
+    resetButton.focus();
+    fireEvent.click(resetButton);
+
+    // Stage 1 again: no focus breadcrumb, no expanded leaf notes, canvas view.
+    await waitFor(() => expect(screen.queryByTestId('kv-galaxy-focus-breadcrumb')).toBeNull());
+    expect(screen.getByRole('radio', { name: 'Canvas' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Projects & spaces' })).toBeChecked();
+    expect(screen.getByRole('searchbox', { name: 'Filter hubs and notes' })).toHaveValue('');
+    expect(screen.getByLabelText('Sort hubs')).toHaveValue('count_desc');
+    expect(screen.getByLabelText('Space kind')).toHaveValue('all');
+    await screen.findByRole('button', { name: 'Reset Beta (Compartment, 25 notes)' });
+    expect(screen.queryByRole('button', { name: 'Reset Spec (Note)' })).toBeNull();
+    // The overview is fetched again with the default sort and no space-kind filter.
+    await waitFor(() => {
+      const latest = overviewQueries.slice(queriesBeforeReset).at(-1);
+      expect(latest).toMatchObject({ group: 'compartment', clusterOrder: 'count_desc', clusterKind: null });
+    });
+    // Default zoom: fitted, never past 100 %.
+    await waitFor(() =>
+      expect(Number.parseInt(container.querySelector('[class*="zoom-readout"]')!.textContent ?? '', 10)).toBeLessThanOrEqual(100),
+    );
+    // Announced politely, and keyboard focus stays on the control the person used.
+    await waitFor(() =>
+      expect(screen.getByTestId('kv-galaxy-reset-view-status')).toHaveTextContent(
+        'Graph view reset to the hub overview with default zoom and filters.',
+      ),
+    );
+    expect(screen.getByTestId('kv-galaxy-reset-view-status')).toHaveAttribute('aria-live', 'polite');
+    expect(document.activeElement).toBe(resetButton);
+
+    const results = await axe.run(container, { rules: { 'color-contrast': { enabled: false } } });
+    expect(results.violations).toEqual([]);
+  });
+});

@@ -8,7 +8,10 @@ on, reports §7.1 client-state cleanly, and prints a plain readiness table
 """
 import json
 import os
+import re
+import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -28,11 +31,19 @@ SESSION_START_CONTEXT = (
 )
 
 
-def session_hook_output():
+def build_session_start_context(board_url=None):
+    if isinstance(board_url, str) and board_url.strip():
+        clean = board_url.strip().rstrip("/")
+        api_base = clean if clean.endswith("/api") else f"{clean}/api"
+        return SESSION_START_CONTEXT.replace("https://<your-board>/api", api_base)
+    return SESSION_START_CONTEXT
+
+
+def session_hook_output(board_url=None):
     return json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
-            "additionalContext": SESSION_START_CONTEXT,
+            "additionalContext": build_session_start_context(board_url),
         }
     })
 
@@ -297,7 +308,7 @@ def apply_reporting_setup(rt, manifest, moment, *, folder, board_setup, requeste
                 save_manifest_fn(manifest)
                 return notes
 
-    if harness in collector_module.SOURCES and not collector_path.is_file():
+    if (harness in collector_module.SOURCES or harness == "hermes") and not collector_path.is_file():
         cfg = collector_module.discover_collector_config(harness, rt.environ, home, iso_fn(moment))
         if cfg is not None:
             _write_json_atomic(collector_path, cfg)
@@ -319,7 +330,7 @@ def apply_wake_setup(manifest, *, folder, desired_wake, ring_module, save_manife
     """Configure §4 step 5 wake receiver (receive and notify default; never switches on unattended runs)."""
     notes = []
     harness = manifest.get("harness")
-    supports_wake = harness in ("claude-code", "codex", "antigravity")
+    supports_wake = harness in ("claude-code", "codex", "antigravity", "hermes")
     ring_path = Path(folder) / ring_module.RING_FILE
     prev = manifest.get("wake") if isinstance(manifest.get("wake"), dict) else {}
     ring_generated = bool(prev.get("ringGenerated"))
@@ -496,3 +507,425 @@ def format_readiness_lines(rt, name, manifest, report, *, folder, task_state_fn,
         if not any(v == "run" for v in runs.values()):
             lines.append("Wake receiver: receive and notify only (unattended runs are off; opt in separately in ring.json).")
     return lines
+
+
+DESCRIPTOR_MODEL_RE = re.compile(r"^[A-Za-z0-9._:+\-/]{1,80}$")
+BOARD_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+HARNESS_DEFAULT_EFFORTS = {
+    "antigravity": ("low", "medium", "high", "xhigh", "max"),
+    "claude-code": ("low", "medium", "high", "max"),
+    "codex": ("low", "medium", "high", "xhigh"),
+    "hermes": ("low", "medium", "high"),
+}
+
+
+def _find_cli_binary(binary_name, extra_candidates=(), environ=None):
+    env = os.environ if environ is None else environ
+    found = shutil.which(binary_name, path=env.get("PATH"))
+    if found:
+        return Path(found)
+    for cand in extra_candidates:
+        if cand and Path(cand).is_file():
+            return Path(cand)
+    return None
+
+
+def detect_harness_cli(harness, environ=None, *, binary_override=None, runner=None):
+    """Detect and verify CLI availability & isolation readiness for agy/claude/codex/hermes."""
+    env = os.environ if environ is None else environ
+    active_runner = runner
+    if active_runner is None:
+        from relayhall_connector_proc import run_bounded
+        active_runner = run_bounded
+    home_raw = str(env.get("USERPROFILE") or env.get("HOME") or os.path.expanduser("~"))
+    home = Path(home_raw)
+    local_app = str(env.get("LOCALAPPDATA") or "").strip()
+    appdata = str(env.get("APPDATA") or "").strip()
+
+    if harness == "antigravity":
+        import relayhall_connector_antigravity as agy_mod
+        probe = agy_mod.probe_agy_health(env, home, binary_override=binary_override, runner=active_runner)
+        return {
+            "harness": "antigravity",
+            "cli": "agy",
+            "installed": bool(probe["binaryPath"]),
+            "binaryPath": probe["binaryPath"],
+            "trusted": bool(probe["binaryTrusted"]),
+            "isolated": bool(probe["isolatesCliFlags"]),
+            "installHints": ["npm install -g @google/antigravity-cli", "winget install Google.AntigravityCLI"],
+        }
+
+    if harness == "hermes":
+        import relayhall_connector_hermes as hermes_mod
+        probe = hermes_mod.probe_hermes_health(env, home, binary_override=binary_override, runner=active_runner)
+        return {
+            "harness": "hermes",
+            "cli": "hermes",
+            "installed": bool(probe["binaryFound"]),
+            "binaryPath": probe["binaryPath"],
+            "trusted": bool(probe["binaryTrusted"]),
+            "isolated": bool(probe["isolatesChatFlags"]),
+            "installHints": [f"{sys.executable} -m pip install --user hermes-agent"],
+        }
+
+    if harness == "claude-code":
+        extras = [home / ".local" / "bin" / "claude", home / ".claude" / "local" / "claude"]
+        if local_app:
+            extras.append(Path(local_app) / "Programs" / "claude" / "claude.exe")
+        if appdata:
+            extras.append(Path(appdata) / "npm" / "claude.cmd")
+        cand = Path(str(binary_override)) if binary_override else _find_cli_binary("claude", extras, env)
+        isolated = False
+        if cand and cand.is_file():
+            try:
+                code, out = active_runner([str(cand), "--help"], env, 20, "CLAUDE_HELP")
+                isolated = code == 0 and (b"--strict-mcp-config" in out or b"-p" in out)
+            except Exception:
+                isolated = False
+        return {
+            "harness": "claude-code",
+            "cli": "claude",
+            "installed": bool(cand and cand.is_file()),
+            "binaryPath": str(cand) if cand and cand.is_file() else None,
+            "trusted": bool(cand and cand.is_file()),
+            "isolated": isolated,
+            "installHints": ["npm install -g @anthropic-ai/claude-code"],
+        }
+
+    if harness == "codex":
+        extras = [home / ".local" / "bin" / "codex"]
+        if local_app:
+            extras.append(Path(local_app) / "Microsoft" / "WindowsApps" / "codex.exe")
+        if appdata:
+            extras.append(Path(appdata) / "npm" / "codex.cmd")
+        cand = Path(str(binary_override)) if binary_override else _find_cli_binary("codex", extras, env)
+        isolated = False
+        if cand and cand.is_file():
+            try:
+                code, out = active_runner([str(cand), "exec", "--help"], env, 20, "CODEX_HELP")
+                isolated = code == 0 and (b"--ignore-user-config" in out or b"-c" in out or b"--config" in out)
+            except Exception:
+                isolated = False
+        return {
+            "harness": "codex",
+            "cli": "codex",
+            "installed": bool(cand and cand.is_file()),
+            "binaryPath": str(cand) if cand and cand.is_file() else None,
+            "trusted": bool(cand and cand.is_file()),
+            "isolated": isolated,
+            "installHints": ["npm install -g @openai/codex"],
+        }
+
+    return {
+        "harness": harness,
+        "cli": None,
+        "installed": False,
+        "binaryPath": None,
+        "trusted": False,
+        "isolated": False,
+        "installHints": [],
+    }
+
+
+def install_harness_cli(harness, environ=None, *, runner=None, platform=None):
+    """Detect harness CLI and install via documented package manager when missing."""
+    env = dict(os.environ if environ is None else environ)
+    active_runner = runner
+    if active_runner is None:
+        from relayhall_connector_proc import run_bounded
+        active_runner = run_bounded
+    pre = detect_harness_cli(harness, env, runner=active_runner)
+    if pre["installed"]:
+        return {**pre, "attempted": False, "command": None, "detail": "already installed"}
+
+    plat = (platform or sys.platform).lower()
+    npm = shutil.which("npm", path=env.get("PATH"))
+    winget = shutil.which("winget", path=env.get("PATH")) if plat.startswith("win") else None
+    pip_argv = [sys.executable, "-m", "pip", "install", "--user", "hermes-agent"]
+
+    candidates = []
+    if harness == "claude-code" and npm:
+        candidates.append([npm, "install", "-g", "@anthropic-ai/claude-code"])
+    elif harness == "codex" and npm:
+        candidates.append([npm, "install", "-g", "@openai/codex"])
+    elif harness == "antigravity":
+        if winget:
+            candidates.append([winget, "install", "--silent", "--accept-package-agreements", "Google.AntigravityCLI"])
+        if npm:
+            candidates.append([npm, "install", "-g", "@google/antigravity-cli"])
+    elif harness == "hermes":
+        uv = shutil.which("uv", path=env.get("PATH"))
+        if uv:
+            candidates.append([uv, "tool", "install", "hermes-agent"])
+        candidates.append(pip_argv)
+
+    if not candidates:
+        return {
+            **pre,
+            "attempted": False,
+            "command": None,
+            "detail": f"no automated installer found for {harness}; run one of: {', '.join(pre['installHints'])}",
+        }
+
+    last_code = None
+    last_cmd = None
+    for argv in candidates:
+        last_cmd = argv
+        try:
+            code, _out = active_runner(argv, env, 180, "HARNESS_INSTALL")
+            last_code = code
+        except Exception as error:
+            last_code = str(error)
+            continue
+        if code == 0:
+            post = detect_harness_cli(harness, env, runner=active_runner)
+            if post["installed"]:
+                return {**post, "attempted": True, "command": argv, "detail": "installed"}
+    post = detect_harness_cli(harness, env, runner=active_runner)
+    return {
+        **post,
+        "attempted": True,
+        "command": last_cmd,
+        "detail": f"install command exited with {last_code}",
+    }
+
+
+def check_isolated_harness_auth(harness, environ, home, policy=None):
+    """Non-secret check that isolated per-run HOME / auth file exists cleanly."""
+    env = os.environ if environ is None else environ
+    home_path = Path(home)
+    pol = policy if isinstance(policy, dict) else {}
+
+    if harness == "antigravity":
+        cfg_file = (pol.get("antigravity") or {}).get("authFile")
+        auth_path = Path(str(cfg_file)) if cfg_file else (home_path / ".gemini" / "auth.json")
+        ok = bool(auth_path.is_file() and not auth_path.is_symlink() and auth_path.stat().st_size > 0)
+        return {"harness": harness, "ok": ok, "authPath": str(auth_path),
+                "detail": "isolated auth ready" if ok else "auth.json missing or empty"}
+
+    if harness == "claude-code":
+        cdir = env.get("CLAUDE_CONFIG_DIR")
+        base = Path(cdir) if cdir else (home_path / ".claude")
+        for cand in (base / ".credentials.json", home_path / ".claude.json"):
+            if cand.is_file() and not cand.is_symlink() and cand.stat().st_size > 0:
+                return {"harness": harness, "ok": True, "authPath": str(cand), "detail": "isolated auth ready"}
+        return {"harness": harness, "ok": False, "authPath": str(base / ".credentials.json"),
+                "detail": "claude auth missing"}
+
+    if harness == "codex":
+        codex_home = Path(env.get("CODEX_HOME")) if env.get("CODEX_HOME") else (home_path / ".codex")
+        auth_path = codex_home / "auth.json"
+        ok = bool(auth_path.is_file() and not auth_path.is_symlink() and auth_path.stat().st_size > 0)
+        return {"harness": harness, "ok": ok, "authPath": str(auth_path),
+                "detail": "isolated auth ready" if ok else "codex auth.json missing"}
+
+    if harness == "hermes":
+        cfg_file = (pol.get("hermes") or {}).get("authFile")
+        hermes_home = Path(env.get("HERMES_HOME")) if env.get("HERMES_HOME") else (home_path / ".hermes")
+        auth_path = Path(str(cfg_file)) if cfg_file else (hermes_home / "auth.json")
+        ok = bool(auth_path.is_file() and not auth_path.is_symlink() and auth_path.stat().st_size > 0)
+        return {"harness": harness, "ok": ok, "authPath": str(auth_path),
+                "detail": "isolated auth ready" if ok else "hermes auth.json missing"}
+
+    return {"harness": harness, "ok": True, "authPath": None, "detail": "not required"}
+
+
+def build_valid_ring_policy(
+    harness,
+    *,
+    ring_module,
+    enabled=True,
+    unattended=False,
+    workdirs=None,
+    existing=None,
+    auth_file=None,
+    binary_path=None,
+    service_id=None,
+):
+    """Build and validate a compliant `ring.json` payload without leaving invalid fields."""
+    base = dict(existing) if isinstance(existing, dict) else {}
+    kinds = dict(base.get("kinds") or {})
+    if unattended:
+        kinds.setdefault("implement", "run")
+        kinds.setdefault("verify", "run")
+        kinds.setdefault("stuck", "notify")
+        if kinds.get("implement") != "run":
+            kinds["implement"] = "run"
+        if kinds.get("verify") != "run":
+            kinds["verify"] = "run"
+    else:
+        kinds.setdefault("implement", "notify")
+        kinds.setdefault("verify", "notify")
+        kinds.setdefault("stuck", "notify")
+
+    dir_rules = [
+        {"path": r["path"], "projects": r.get("projects")}
+        for r in (base.get("workdirs") or [])
+        if isinstance(r, dict) and isinstance(r.get("path"), str)
+    ]
+    seen_paths = {r["path"] for r in dir_rules}
+    for wd in workdirs or ():
+        resolved = str(Path(wd).resolve())
+        if resolved not in seen_paths:
+            seen_paths.add(resolved)
+            dir_rules.append({"path": resolved, "projects": None})
+
+    payload = {
+        "schemaVersion": ring_module.RING_SCHEMA,
+        "enabled": bool(enabled),
+        "kinds": kinds,
+        "workdirs": dir_rules,
+    }
+    if isinstance(service_id, str) and ring_module.UUID_SHAPE.fullmatch(service_id):
+        payload["serviceId"] = service_id
+    elif isinstance(base.get("serviceId"), str) and ring_module.UUID_SHAPE.fullmatch(base["serviceId"]):
+        payload["serviceId"] = base["serviceId"]
+    for keep_key in ("maxConcurrentRuns", "runTimeoutMinutes", "approvedWorkdirRoots",
+                     "customAdapters", "webhook", "maxShepherdRuns",
+                     "shepherdCooldownMinutes", "shepherdRunTimeoutMinutes"):
+        if keep_key in base:
+            payload[keep_key] = base[keep_key]
+
+    if harness == "antigravity":
+        ag_cfg = dict(base.get("antigravity") or {})
+        if binary_path and Path(str(binary_path)).is_absolute():
+            ag_cfg["binary"] = str(binary_path)
+        if auth_file and Path(str(auth_file)).is_absolute():
+            ag_cfg["authFile"] = str(auth_file)
+        if ag_cfg:
+            payload["antigravity"] = ag_cfg
+    elif harness == "hermes":
+        h_cfg = dict(base.get("hermes") or {})
+        if binary_path and Path(str(binary_path)).is_absolute():
+            h_cfg["binary"] = str(binary_path)
+        if auth_file and Path(str(auth_file)).is_absolute():
+            h_cfg["authFile"] = str(auth_file)
+        if h_cfg:
+            payload["hermes"] = h_cfg
+
+    ring_module.validate_policy(payload)
+    return payload
+
+
+def discover_live_models(harness, environ=None, *, binary_override=None, runner=None):
+    """Discover live model ids from the installed harness CLI (`agy models`, etc.)."""
+    env = os.environ if environ is None else environ
+    if harness == "antigravity":
+        import relayhall_connector_antigravity as agy_mod
+        return agy_mod.discover_agy_models(
+            env, binary_override=binary_override, runner=runner, include_enum_fallback=True,
+        )
+    if harness == "hermes":
+        import relayhall_connector_hermes as hermes_mod
+        active_runner = runner
+        if active_runner is None:
+            from relayhall_connector_proc import run_bounded
+            active_runner = run_bounded
+        try:
+            bin_path = hermes_mod.resolve_hermes_binary(binary_override, env)
+            verified = hermes_mod.verify_hermes_binary(bin_path)
+            for argv in ([str(verified["runBinary"]), "models", "--json"], [str(verified["runBinary"]), "models"]):
+                try:
+                    code, data = active_runner(argv, env, 15, "HERMES_MODELS")
+                except Exception:
+                    continue
+                if code == 0:
+                    from relayhall_connector_antigravity import _parse_models_output
+                    models = _parse_models_output(data)
+                    if models:
+                        return models
+        except Exception:
+            pass
+    return []
+
+
+def merge_live_models_into_descriptor(existing_descriptor, models, harness=None):
+    """Return a ServiceDescriptor dict carrying live `model` (and convention `effort`) choices cleanly."""
+    clean_models = []
+    seen = set()
+    for m in models or ():
+        if isinstance(m, str) and DESCRIPTOR_MODEL_RE.fullmatch(m) and m not in seen:
+            seen.add(m)
+            clean_models.append(m)
+    base = dict(existing_descriptor) if isinstance(existing_descriptor, dict) else {}
+    existing_options = [dict(opt) for opt in (base.get("options") or []) if isinstance(opt, dict)]
+
+    non_model = [opt for opt in existing_options if opt.get("key") != "model"]
+    prev_model = next((opt for opt in existing_options if opt.get("key") == "model"), {})
+    prev_default = prev_model.get("default")
+    model_option = {
+        "key": "model",
+        "type": "enum",
+        "label": prev_model.get("label") or "Model",
+        "values": [{"value": m, "label": m} for m in clean_models],
+        "default": prev_default if prev_default in seen else clean_models[0],
+    }
+
+    has_effort = any(opt.get("key") == "effort" for opt in non_model)
+    next_options = [model_option, *non_model]
+    if not has_effort and harness in HARNESS_DEFAULT_EFFORTS:
+        efforts = [e for e in HARNESS_DEFAULT_EFFORTS[harness] if e in BOARD_EFFORT_LEVELS]
+        if efforts:
+            next_options.append({
+                "key": "effort",
+                "type": "enum",
+                "label": "Effort",
+                "values": [{"value": e, "label": e} for e in efforts],
+                "default": "high" if "high" in efforts else efforts[-1],
+            })
+
+    base["options"] = next_options
+    return base
+
+
+def publish_connector_descriptor(
+    rt, name, manifest, token, *, board_json_fn, board_setup=None, policy=None, runner=None,
+):
+    """Best-effort publish of live harness models into the Connector's Service capability descriptor."""
+    board = manifest.get("board")
+    harness = manifest.get("harness")
+    setup = board_setup if isinstance(board_setup, dict) else fetch_board_setup(board_json_fn, rt, board, token)
+    service_id = (setup or {}).get("serviceId") if isinstance(setup, dict) else None
+    if not service_id:
+        return {"ok": False, "skipped": True, "reason": "NO_SERVICE_ID"}
+
+    binary_override = None
+    if isinstance(policy, dict):
+        if harness == "antigravity":
+            binary_override = (policy.get("antigravity") or {}).get("binary")
+        elif harness == "hermes":
+            binary_override = (policy.get("hermes") or {}).get("binary")
+
+    models = discover_live_models(harness, rt.environ, binary_override=binary_override, runner=runner)
+    if not models:
+        return {"ok": False, "skipped": True, "reason": "NO_LIVE_MODELS"}
+
+    svc_status, svc_body = board_json_fn(rt, board, "GET", f"/services/{service_id}", token)
+    if svc_status != 200 or not isinstance(svc_body, dict) or not isinstance(svc_body.get("service"), dict):
+        return {"ok": False, "status": svc_status, "reason": "SERVICE_READ_FAILED", "models": models}
+    svc = svc_body["service"]
+    revision = svc.get("revision")
+
+    existing_descriptor = None
+    if svc.get("currentDescriptorVersion") is not None:
+        desc_status, desc_body = board_json_fn(rt, board, "GET", f"/services/{service_id}/descriptor", token)
+        if desc_status == 200 and isinstance(desc_body, dict):
+            ver_obj = desc_body.get("descriptorVersion") if isinstance(desc_body.get("descriptorVersion"), dict) else {}
+            if isinstance(ver_obj.get("descriptor"), dict):
+                existing_descriptor = ver_obj["descriptor"]
+
+    next_descriptor = merge_live_models_into_descriptor(existing_descriptor, models, harness=harness)
+    if existing_descriptor is not None and json.dumps(existing_descriptor, sort_keys=True) == json.dumps(next_descriptor, sort_keys=True):
+        return {"ok": True, "unchanged": True, "serviceId": service_id, "models": models}
+
+    headers = {"If-Match": str(revision)} if revision else None
+    put_status, put_body = board_json_fn(
+        rt, board, "PUT", f"/services/{service_id}/descriptor", token,
+        payload={"descriptor": next_descriptor}, headers=headers,
+    )
+    if put_status in (200, 201):
+        ver = ((put_body or {}).get("descriptorVersion") or {}).get("version") if isinstance(put_body, dict) else None
+        return {"ok": True, "published": True, "serviceId": service_id, "version": ver, "models": models}
+    if put_status == 409 and isinstance(put_body, dict) and put_body.get("code") == "DESCRIPTOR_UNCHANGED":
+        return {"ok": True, "unchanged": True, "serviceId": service_id, "models": models}
+    return {"ok": False, "status": put_status, "serviceId": service_id, "reason": "PUBLISH_REFUSED", "models": models}

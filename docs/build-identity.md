@@ -49,7 +49,7 @@ value to both image builds. Docker Compose forwards it as
   The tooling should check the stricter policy pattern
   `^1\.0\.0-beta\.[1-9][0-9]*$` before it builds.
 - **Unset or empty.** The build is not a release. The writer records
-  `<package.json version>+unreleased`, today `1.0.0-beta.255+unreleased`, and
+  `<package.json version>+unreleased`, today `1.0.0-beta.285+unreleased`, and
   About labels it "unreleased build". A bare package version is never shown
   as a deployed version.
 - **Build time only.** The value reaches the manifests and, in the frontend
@@ -102,6 +102,13 @@ docker build \
 After the deploy, the read-back should confirm that `/release-manifest.json`
 `version` and `GET /api/` `version` both equal the version passed, that
 `GET /api/` `build.sha` equals the commit, and that `builtAt` parses.
+
+Host-side deployment pin tooling (for example `tst-repin` and target-host
+`.env` or release-marker checks) lives outside this public repository;
+`scripts/check-version-truth.py` enforces the repository half of this contract
+(`write-release-manifest.cjs`, `/release-manifest.json`, and `GET /api/`), which
+host release chains reconcile against the target host's pinned `.env` and
+release marker after each rehearsal and rollout.
 
 ## How About reads the facts
 

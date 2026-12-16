@@ -80,7 +80,7 @@ const CLASS_WORDS: Record<ExecutionDriftClass, string> = {
   PIN_BEHIND: 'Newer options available',
 };
 
-const ROLE_WORDS: Record<string, string> = { implementer: 'Assignee', shepherd: 'Shepherd', verifier: 'Verifier' };
+const ROLE_WORDS: Record<string, string> = { implementer: 'Worker', shepherd: 'Shepherd', verifier: 'Verifier' };
 
 /** "4 Task roles, 1 Project default" from the counts per holder kind. */
 export function holderCountsText(counts: DriftHolderCounts | undefined): string {

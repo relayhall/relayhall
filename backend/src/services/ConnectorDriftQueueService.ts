@@ -6,7 +6,7 @@
  * execution choices the caller may read - an open Task's role, a Project or
  * Phase default, a Blueprint draft or review version - is judged by the one
  * drift engine (ExecutionDriftService), and the findings are grouped by
- * (Connector, withdrawn address). Nothing is stored.
+ * (Connector, withdrawn address). No queue rows are stored.
  *
  * WHO SEES WHAT.
  *   - Holders are admitted by the caller's own read authority BEFORE anything is
@@ -35,10 +35,14 @@
  * item: its id would be descriptor detail, and the tab the item links to is a
  * Connector reader's page.
  */
+import { createHash } from 'node:crypto';
+import { Pool } from 'pg';
+import { AccessMapLruCache } from './AccessMapCache';
+import { readExecutionChoicesEnforced } from '../utils/executionOptionsPolicy';
 import { authorizationRepository } from './AuthorizationRepository';
 import { authorizationService, type AuthorizationActor, type AuthorizationAction } from './AuthorizationService';
 import { BlueprintRegistryService } from './BlueprintRegistryService';
-import { canReadConnectorService, type Queryable } from './ConnectorSelectabilityService';
+import { canReadConnectorService, readableConnectorServiceIds, type Queryable } from './ConnectorSelectabilityService';
 import { OPEN_TASK_STATUSES } from './DescriptorPublishImpact';
 import { executionDriftService, type DriftedRole } from './ExecutionDriftService';
 import { BLOCKING_DRIFT_CLASSES, DRIFT_CLASSES, type DriftClass, type DriftItem, type DriftRole } from '../utils/optionDrift';
@@ -213,21 +217,37 @@ export function decodeDriftCursor(raw: unknown): string | null | 'invalid' {
 
 const blueprintRegistry = new BlueprintRegistryService(jsonBodyOptions);
 
+type CollectionOptions = { serviceId?: string | null; action: 'read' | 'change' };
+interface AdjustGroup {
+  counts: DriftHolderCounts;
+  // Current computed membership only. No caller's stored seen mark is cached.
+  members: Buffer;
+}
+
+// Even a 15,000-role scan fits. A larger answer is still served in full,
+// without adding it to the process cache (at most 32 MiB of packed data).
+const ADJUST_CACHE_ENTRIES = 32;
+const ADJUST_CACHE_MAX_MEMBERS = 32_768;
+const ADJUST_CACHE_TTL_MS = 60_000;
+
+interface Candidates {
+  tasks: Map<string, { title: string; project_id: string | null }>;
+  defaults: Array<{ scope_id: string; scope_type: 'project' | 'phase'; name: string; project_id: string }>;
+  capped: boolean;
+}
+
 export class ConnectorDriftQueueService {
   /**
    * Every drifted holder role the caller may read (or, with `action: 'change'`,
    * change), optionally on one Connector. Authority is decided BEFORE drift
    * is judged, so nothing unadmitted is ever counted.
    */
-  private async collect(
-    q: Queryable,
-    viewer: DriftQueueViewer,
-    options: { serviceId?: string | null; action: 'read' | 'change' },
-  ): Promise<{ entries: Entry[]; capped: boolean }> {
+  private async candidates(q: Queryable, viewer: DriftQueueViewer, options: CollectionOptions): Promise<Candidates> {
     const { actor } = viewer;
     const serviceId = options.serviceId ? options.serviceId.toLowerCase() : null;
     const ceiling = (scope: 'tasks:read' | 'projects:read' | 'phases:read' | 'blueprints:write') => authorizationService.authorizeRoute(actor, scope).allowed;
-    const entries: Entry[] = [];
+    const tasks: Candidates['tasks'] = new Map();
+    const defaults: Candidates['defaults'] = [];
     let capped = false;
 
     // Open Tasks: only those with a Connector holder are candidates (a worker with no
@@ -264,17 +284,9 @@ export class ConnectorDriftQueueService {
         const writable = await viewer.narrow('task', 'write', [...admitted]);
         admitted = new Set([...admitted].filter((id) => writable.has(id)));
       }
-      const byId = new Map(rows.map((r: any) => [String(r.id).toLowerCase(), r]));
-      const drifted = await executionDriftService.driftedRolesForTasks(q, [...admitted]);
-      for (const [taskId, roles] of drifted) {
-        if (!admitted.has(taskId)) continue;
-        const row = byId.get(taskId);
-        for (const d of roles) {
-          entries.push(this.entry({
-            kind: 'task', id: taskId, role: d.role, title: String(row?.title ?? ''),
-            href: `/tasks/${taskId}`, projectId: row?.project_id ?? null,
-          }, d));
-        }
+      for (const row of rows) {
+        const id = String(row.id).toLowerCase();
+        if (admitted.has(id)) tasks.set(id, row);
       }
     }
 
@@ -306,20 +318,55 @@ export class ConnectorDriftQueueService {
         if (!(isProject ? admittedProjects : admittedPhases).has(id)) continue;
         // Setting a default is the Project owner's act (DEFAULT_ROLE_PROFILE_REQUIRES_OWNER).
         if (options.action === 'change' && (!actor.principalId || String(r.owner_id ?? '') !== String(actor.principalId).toLowerCase())) continue;
-        const drifted = await executionDriftService.driftedScopeDefaults(q, isProject ? 'project' : 'phase', id);
-        for (const d of drifted) {
+        defaults.push(r);
+      }
+    }
+    return { tasks, defaults, capped };
+  }
+
+  private async collect(
+    q: Queryable,
+    viewer: DriftQueueViewer,
+    options: CollectionOptions,
+    admitted?: Candidates,
+    writableBlueprints?: Set<string>,
+    enforced?: boolean,
+  ): Promise<{ entries: Entry[]; capped: boolean }> {
+    const { tasks, defaults, capped } = admitted ?? await this.candidates(q, viewer, options);
+    const { actor } = viewer;
+    const serviceId = options.serviceId ? options.serviceId.toLowerCase() : null;
+    const entries: Entry[] = [];
+    if (tasks.size > 0) {
+      const drifted = await executionDriftService.driftedRolesForTasks(q, [...tasks.keys()], enforced);
+      for (const [taskId, roles] of drifted) {
+        if (!tasks.has(taskId)) continue;
+        const row = tasks.get(taskId);
+        for (const d of roles) {
           entries.push(this.entry({
-            kind: isProject ? 'projectDefault' : 'phaseDefault', id, role: d.role, title: String(r.name ?? ''),
-            href: `/projects?open=${encodeURIComponent(String(r.project_id ?? id))}`, projectId: r.project_id ?? null,
+            kind: 'task', id: taskId, role: d.role, title: String(row?.title ?? ''),
+            href: `/tasks/${taskId}`, projectId: row?.project_id ?? null,
           }, d));
         }
       }
     }
 
+    for (const r of defaults) {
+      const id = String(r.scope_id).toLowerCase();
+      const isProject = r.scope_type === 'project';
+      const drifted = await executionDriftService.driftedScopeDefaults(q, isProject ? 'project' : 'phase', id, enforced);
+      for (const d of drifted) {
+        entries.push(this.entry({
+          kind: isProject ? 'projectDefault' : 'phaseDefault', id, role: d.role, title: String(r.name ?? ''),
+          href: `/projects?open=${encodeURIComponent(String(r.project_id ?? id))}`, projectId: r.project_id ?? null,
+        }, d));
+      }
+    }
+
     // Blueprint drafts and review versions: judged inside the registry; a Connector this
     // caller cannot read is not judged there at all, so it never reaches a group.
-    if (ceiling('blueprints:write')) {
-      const holders = await blueprintRegistry.driftHolders(q as any, actor, (ids) => viewer.narrow('blueprint', 'write', ids.map((id) => id.toLowerCase())));
+    if (authorizationService.authorizeRoute(actor, 'blueprints:write').allowed && writableBlueprints?.size !== 0) {
+      const holders = await blueprintRegistry.driftHolders(q as any, actor, async (ids) =>
+        writableBlueprints ?? viewer.narrow('blueprint', 'write', ids.map((id) => id.toLowerCase())));
       for (const bp of holders) {
         for (const mark of bp.marks) {
           if (!mark.serviceId || mark.currentVersion === undefined) continue;
@@ -530,41 +577,138 @@ export class ConnectorDriftQueueService {
     return out;
   }
 
-  /**
-   * The Action Center's `adjust` kind: per Connector the caller can read, the
-   * holders whose drift HOLDS automatic runs and that the caller may change.
-   * Needs `services:read` (no item is shown about a Connector otherwise).
-   */
-  async adjustSummaries(q: Queryable, actor: AuthorizationActor): Promise<AdjustSummary[]> {
-    if (!authorizationService.authorizeRoute(actor, 'services:read').allowed) return [];
-    const { entries } = await this.collect(q, { actor, narrow: actorDriftNarrowing(actor, q) }, { action: 'change' });
-    const blocking = entries.filter((e) => e.blocksAutoRun);
-    if (blocking.length === 0) return [];
-    const connectors = await this.connectorsFor(q, actor, blocking.map((e) => e.serviceId));
-    const byConnector = new Map<string, { counts: DriftHolderCounts; seen: Set<string>; version: number }>();
-    for (const e of blocking) {
-      if (!connectors.get(e.serviceId)?.readable) continue;
-      const c = byConnector.get(e.serviceId) ?? { counts: emptyCounts(), seen: new Set<string>(), version: e.currentVersion };
-      const hk = holderKey(e.holder);
-      if (!c.seen.has(hk)) {
-        c.seen.add(hk);
-        c.counts[e.holder.kind] += 1;
-        c.counts.total += 1;
-      }
-      byConnector.set(e.serviceId, c);
-    }
-    if (byConnector.size === 0) return [];
-    const since = await q.query(
-      `SELECT s.id::text AS id, v.created_at
-         FROM services s
-         JOIN service_descriptor_versions v ON v.service_id = s.id AND v.version = s.current_descriptor_version
-        WHERE s.id = ANY($1::uuid[])`,
-      [[...byConnector.keys()]],
+  // Retain only counts and opaque membership. The caller's grants, marks,
+  // Connector names and holder content stay out of the cache. The TTL bounds
+  // retention, never the freshness of a decision.
+  private readonly adjustCache = new WeakMap<Pool, AccessMapLruCache<Map<string, AdjustGroup>>>();
+
+  private async adjustInputs(q: Queryable, viewer: DriftQueueViewer, candidates: Candidates) {
+    const { actor } = viewer;
+    const blueprints = authorizationService.authorizeRoute(actor, 'blueprints:write').allowed
+      ? (await q.query(
+        `SELECT blueprint_id::text AS id, version, content_sha256, xmin::text AS revision, ctid::text AS tuple
+           FROM blueprint_versions
+          WHERE status IN ('draft', 'review')
+          ORDER BY blueprint_id, version`,
+      )).rows
+      : [];
+    const writable = await viewer.narrow('blueprint', 'write', [...new Set(blueprints.map((v) => String(v.id)))]);
+    const drafts = blueprints.filter((v) => writable.has(v.id));
+    if (!candidates.tasks.size && !candidates.defaults.length && !drafts.length) return null;
+
+    // Read lightweight MVCC tuple identities, never role options or whole
+    // Blueprint documents. xmin + ctid changes even for two edits with the
+    // same updated_at. Include inherited defaults and the principal kinds the
+    // engine uses to distinguish a Person from a Connector.
+    const revisions = await q.query(
+      `SELECT 'task' AS kind, t.id::text AS id, p.role,
+              ROW(t.xmin, t.ctid, p.xmin, p.ctid, sp.kind, vp.kind)::text AS revision
+         FROM tasks t
+         LEFT JOIN task_role_profiles p ON p.task_id = t.id
+         LEFT JOIN principals sp ON sp.id = t.shepherd_principal_id
+         LEFT JOIN principals vp ON vp.id = t.verifier_principal_id
+        WHERE t.id = ANY($1::uuid[])
+        UNION ALL
+       SELECT d.scope_type, d.scope_id::text, d.role,
+              ROW(d.xmin, d.ctid, ph.xmin, ph.ctid, p.xmin, p.ctid, sp.kind, vp.kind)::text
+         FROM scope_default_role_profiles d
+         LEFT JOIN phases ph ON d.scope_type = 'phase' AND ph.id = d.scope_id
+         JOIN projects p ON p.id = COALESCE(ph.project_id, d.scope_id)
+         LEFT JOIN principals sp ON sp.id = COALESCE(ph.default_shepherd_principal_id, p.default_shepherd_principal_id)
+         LEFT JOIN principals vp ON vp.id = COALESCE(ph.default_verifier_principal_id, p.default_verifier_principal_id)
+        WHERE (d.scope_type = 'project' AND d.scope_id = ANY($2::uuid[]))
+           OR (d.scope_type = 'phase' AND d.scope_id = ANY($3::uuid[]))
+        ORDER BY 1, 2, 3`,
+      [[...candidates.tasks.keys()],
+        candidates.defaults.filter((d) => d.scope_type === 'project').map((d) => d.scope_id),
+        candidates.defaults.filter((d) => d.scope_type === 'phase').map((d) => d.scope_id)],
     );
-    const sinceOf = new Map(since.rows.map((r: any) => [String(r.id).toLowerCase(), new Date(r.created_at).toISOString()]));
-    return [...byConnector.entries()]
-      .filter(([sid]) => sinceOf.has(sid))
-      .map(([sid, c]) => ({ serviceId: sid, connectorName: connectors.get(sid)!.name, since: sinceOf.get(sid)!, counts: c.counts }))
+    // Blueprint references can use a slug or id. Include the complete catalog
+    // and every version's retirement in the fingerprint, even if the previous
+    // poll found no drift. A new holder or a newly readable Connector must miss.
+    const catalog = (await q.query(
+      `SELECT s.id::text AS id, s.name, s.slug, s.kind, s.status, s.principal_id, s.current_descriptor_version,
+              s.xmin::text AS service_revision, s.ctid::text AS service_tuple,
+              v.version, v.created_at, v.retired_at, v.content_hash, v.xmin::text AS revision, v.ctid::text AS tuple
+         FROM services s
+         LEFT JOIN service_descriptor_versions v ON v.service_id = s.id
+        ORDER BY s.id, v.version`,
+    )).rows;
+    const readable = await readableConnectorServiceIds(q, actor, [...new Set(catalog.map((r) => String(r.id)))]);
+    const connectors = new Map<string, { name: string; since: string }>();
+    for (const row of catalog) {
+      if (!readable.has(row.id) || row.version == null || row.version !== row.current_descriptor_version) continue;
+      connectors.set(row.id, { name: row.name ?? row.slug ?? row.id, since: new Date(row.created_at).toISOString() });
+    }
+    if (!connectors.size) return null;
+    const enforced = await readExecutionChoicesEnforced(q);
+    const key = createHash('sha256').update(JSON.stringify([
+      actor.principalId, actor.authMethod, actor.role, actor.scopes, actor.suppressAdministratorArm, actor.delegation,
+      revisions.rows, drafts, catalog, [...readable].sort(), enforced,
+    ])).digest('hex');
+    return { key, connectors, writable, enforced };
+  }
+
+  /**
+   * The Action Center's `adjust` kind. Re-run every authorization predicate
+   * before consulting the cache. A hit avoids loading profiles, parsing draft
+   * documents, judging every role and reading each Connector separately.
+   */
+  async adjustSummaries(
+    q: Queryable,
+    actor: AuthorizationActor,
+    // The private seen-mark input travels separately from the returned DTO.
+    membership?: (serviceId: string, members: Buffer) => void,
+  ): Promise<AdjustSummary[]> {
+    if (!actor.principalId || !authorizationService.authorizeRoute(actor, 'services:read').allowed) return [];
+    const viewer = { actor, narrow: actorDriftNarrowing(actor, q) };
+    const options = { action: 'change' } as const;
+    const candidates = await this.candidates(q, viewer, options);
+    const inputs = await this.adjustInputs(q, viewer, candidates);
+    if (!inputs) return [];
+    const { key, connectors, writable } = inputs;
+    // A client can be reused after ROLLBACK. Only a pool's autocommit
+    // reads may populate (or consult) a shared cache.
+    let cache = q instanceof Pool ? this.adjustCache.get(q) : undefined;
+    if (!cache && q instanceof Pool) {
+      cache = new AccessMapLruCache(ADJUST_CACHE_ENTRIES, ADJUST_CACHE_TTL_MS);
+      this.adjustCache.set(q, cache);
+    }
+    let groups = cache?.get(key);
+    if (!groups) {
+      const { entries } = await this.collect(q, viewer, options, candidates, writable, inputs.enforced);
+      const pending = new Map<string, { counts: DriftHolderCounts; digests: Set<string> }>();
+      let total = 0;
+      for (const entry of entries) {
+        if (!entry.blocksAutoRun || !connectors.has(entry.serviceId)) continue;
+        const group = pending.get(entry.serviceId) ?? { counts: emptyCounts(), digests: new Set<string>() };
+        // Same identity as holderKey(), scoped to this principal and descriptor
+        // occurrence. JSON tuples avoid relying on a delimiter in Blueprint keys.
+        const h = entry.holder;
+        const digest = createHash('sha256').update(JSON.stringify([
+          'relayhall:adjust-holder:v1', actor.principalId, entry.serviceId, entry.currentVersion,
+          h.kind, h.id, h.role, h.taskKey ?? null, h.version ?? null,
+        ])).digest('hex');
+        if (group.digests.has(digest)) continue;
+        group.digests.add(digest);
+        group.counts[h.kind] += 1;
+        group.counts.total += 1;
+        total += 1;
+        pending.set(entry.serviceId, group);
+      }
+      groups = new Map();
+      for (const [serviceId, { counts, digests }] of pending) {
+        groups.set(serviceId, { counts, members: Buffer.from([...digests].sort().join(''), 'hex') });
+      }
+      if (total <= ADJUST_CACHE_MAX_MEMBERS && groups.size <= 200) cache?.set(key, groups);
+    }
+    return [...groups.entries()]
+      .filter(([serviceId]) => connectors.has(serviceId))
+      .map(([serviceId, group]) => {
+        const connector = connectors.get(serviceId)!;
+        membership?.(serviceId, Buffer.from(group.members));
+        return { serviceId, connectorName: connector.name, since: connector.since, counts: { ...group.counts } };
+      })
       .sort((a, b) => (a.since < b.since ? -1 : a.since > b.since ? 1 : a.serviceId < b.serviceId ? -1 : 1));
   }
 }

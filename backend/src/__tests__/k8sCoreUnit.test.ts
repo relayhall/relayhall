@@ -100,6 +100,54 @@ class MockPgListenClient extends EventEmitter implements PgListenClientLike {
   }
 }
 
+/** Connect a WebSocket test client with an event-driven waiter for non-`connected` frames. */
+async function connectTestWsClient(
+  port: number,
+  opened: WebSocket[],
+  headers: Record<string, string>,
+  query = '',
+) {
+  const sock = new WebSocket(`ws://127.0.0.1:${port}/ws${query}`, { headers });
+  opened.push(sock);
+  const frames: any[] = [];
+  const waiters: Array<() => void> = [];
+  sock.on('message', (raw) => {
+    frames.push(JSON.parse(raw.toString()));
+    while (waiters.length > 0) waiters.shift()!();
+  });
+  await new Promise<void>((resolve, reject) => {
+    sock.once('open', () => resolve());
+    sock.once('error', reject);
+  });
+  const waitFor = async (predicate: () => boolean, timeoutMs: number, label: string) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`Timed out waiting for ${label}`);
+      await new Promise<void>((resolve) => {
+        const onMessage = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          const idx = waiters.indexOf(onMessage);
+          if (idx >= 0) waiters.splice(idx, 1);
+          resolve();
+        }, remaining);
+        waiters.push(onMessage);
+      });
+    }
+  };
+  await waitFor(() => frames.length > 0, 2_000, 'initial connected frame');
+  const nonConnectedFrames = () => frames.filter((f) => f.type !== 'connected');
+  return {
+    sock,
+    frames: nonConnectedFrames,
+    waitForFrames: (count: number, timeoutMs = 5_000) =>
+      waitFor(() => nonConnectedFrames().length >= count, timeoutMs, `${count} event frame(s)`),
+  };
+}
+
 describe('RealtimeTransport mode, config, and compact envelope bounds', () => {
   it('selects memory by default and validates postgres vs invalid modes', () => {
     expect(resolveRealtimeTransportMode({})).toBe('memory');
@@ -406,29 +454,17 @@ describe('PgListenNotifyTransport liveness, reconnect, and R2-N4 batching', () =
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
       const port = (server.address() as { port: number }).port;
 
-      const openSocket = async (headers: Record<string, string>, query = '') => {
-        const sock = new WebSocket(`ws://127.0.0.1:${port}/ws${query}`, { headers });
-        opened.push(sock);
-        const frames: any[] = [];
-        sock.on('message', (raw) => frames.push(JSON.parse(raw.toString())));
-        await new Promise<void>((resolve, reject) => {
-          sock.once('open', () => resolve());
-          sock.once('error', reject);
-        });
-        const deadline = Date.now() + 2_000;
-        while (frames.length === 0 && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 5));
-        }
-        return { sock, frames: () => frames.filter((f) => f.type !== 'connected') };
-      };
+      const openSocket = (headers: Record<string, string>, query = '') =>
+        connectTestWsClient(port, opened, headers, query);
 
       const aliceSock = await openSocket({ Cookie: 'relayhall_session=sess-alice' });
       const bobSock = await openSocket({ Cookie: 'relayhall_session=sess-bob' });
       const nullSock = await openSocket({}, '?token=legacy-null');
       await transport.start();
       taskManager.emit('task.updated', tasks.get(task1));
-      await new Promise((r) => setTimeout(r, 30));
       await wiring.flush();
+      await aliceSock.waitForFrames(3);
+      await new Promise((r) => setImmediate(r));
 
       // R2-N4: 3 tasks in envelope x 2 connected principals -> ONLY 2 authorizedIds calls (1 per principal),
       // and getTask called 3 times (once per taskId), NOT 3*2=6 times.
@@ -440,8 +476,12 @@ describe('PgListenNotifyTransport liveness, reconnect, and R2-N4 batching', () =
 
       // Simulate PG connection drop -> auto-reconnect emits payload-free tasks.updated + project.authority_changed
       clients[0].emit('end');
-      await new Promise((r) => setTimeout(r, 60));
+      await Promise.all([
+        aliceSock.waitForFrames(5),
+        bobSock.waitForFrames(2),
+      ]);
       await wiring.flush();
+      await new Promise((r) => setImmediate(r));
 
       const alicePostReconnect = aliceSock.frames().slice(3);
       const bobPostReconnect = bobSock.frames();
@@ -708,21 +748,8 @@ describe('E925 rework regressions: authority scope gates, envelope validation, t
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
       const port = (server.address() as { port: number }).port;
 
-      const openSocket = async (headers: Record<string, string>, query = '') => {
-        const sock = new WebSocket(`ws://127.0.0.1:${port}/ws${query}`, { headers });
-        opened.push(sock);
-        const frames: any[] = [];
-        sock.on('message', (raw) => frames.push(JSON.parse(raw.toString())));
-        await new Promise<void>((resolve, reject) => {
-          sock.once('open', () => resolve());
-          sock.once('error', reject);
-        });
-        const deadline = Date.now() + 2_000;
-        while (frames.length === 0 && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 5));
-        }
-        return { sock, frames: () => frames.filter((f) => f.type !== 'connected') };
-      };
+      const openSocket = (headers: Record<string, string>, query = '') =>
+        connectTestWsClient(port, opened, headers, query);
 
       const aliceValid = await openSocket({ Cookie: 'relayhall_session=sess-alice-valid' });
       const aliceNarrowed = await openSocket({ Cookie: 'relayhall_session=sess-alice-narrowed' });
@@ -740,12 +767,13 @@ describe('E925 rework regressions: authority scope gates, envelope validation, t
       try {
         await transport.start();
         clients[0].emit('end');
-        await new Promise((r) => setTimeout(r, 60));
+        await aliceValid.waitForFrames(2);
         await wiring.flush();
 
         wiring.publishProjectAuthorityChanged([aliceId, eveId]);
-        await new Promise((r) => setTimeout(r, 30));
+        await aliceValid.waitForFrames(3);
         await wiring.flush();
+        await new Promise((r) => setImmediate(r));
       } finally {
         errSpy.mockRestore();
       }
@@ -1241,6 +1269,7 @@ describe('E925 rework regressions: authority scope gates, envelope validation, t
     const pdbYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'pdb.yaml'), 'utf8');
     const hpaYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'hpa.yaml'), 'utf8');
     const netPolYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'networkpolicy.yaml'), 'utf8');
+    const rbRemoteYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'relaybrain-remote.yaml'), 'utf8');
     const docsK8s = fs.readFileSync(path.join(repoRoot, 'docs', 'kubernetes.md'), 'utf8');
 
     const yamlLib = require('yaml') as { parse: (src: string) => Record<string, any> };
@@ -1254,7 +1283,23 @@ describe('E925 rework regressions: authority scope gates, envelope validation, t
     expect(baseVals.database?.directPort).toBe(5432);
     expect(baseVals.database?.pooledPort).toBe(6432);
     expect(baseVals.hpa?.enabled).toBe(false);
+    expect(baseVals.strategy?.type).toBe('RollingUpdate');
     expect(baseVals.relaybrainRemote?.enabled).toBe(false);
+    expect(baseVals.relaybrainRemote?.manageManifests).toBe(false);
+    expect(baseVals.relaybrainRemote?.s3?.verifyRdStrict).toBe(true);
+    expect(baseVals.relaybrainRemote?.clock?.provider).toBe('k8s-remote-pg');
+    expect(baseVals.relaybrainRemote?.leaderLeaseMode).toBe('pg-advisory-lock');
+
+    expect(deployYaml).toContain('strategy:');
+    expect(rbRemoteYaml).toContain('RELAYBRAIN_CAS_BACKEND');
+    expect(rbRemoteYaml).toContain('RELAYBRAIN_CAS_VERIFY_RD');
+    expect(rbRemoteYaml).toContain('RELAYBRAIN_CLOCK_PROVIDER');
+    expect(rbRemoteYaml).toContain('RELAYBRAIN_LEADER_LEASE_MODE');
+    expect(rbRemoteYaml).toContain('readOnlyRootFilesystem: true');
+    expect(remoteVals.relaybrainRemote?.manageManifests).toBe(true);
+    expect(remoteVals.relaybrainRemote?.leaderLeaseMode).toBe('pg-advisory-lock');
+    expect(docsK8s).toContain('drill-k8s-multi-replica.py');
+    expect(docsK8s).toContain('strategy.type=Recreate');
 
     expect(deployYaml).toContain('name: RELAYHALL_REALTIME_TRANSPORT');
     expect(deployYaml).toContain('if eq .Values.realtime.transport "pg"');

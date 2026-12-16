@@ -169,5 +169,185 @@ describe('Connector pairing primitives and route contracts (LC-L3, §3.2, §13)'
       expect(throttled.json.code).toBe('PAIRING_THROTTLED');
       expect(Number(throttled.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
     });
+
+    it('returns telemetrySetup hints when issued for a published VS Code connector', async () => {
+      const hint = {
+        transport: 'loopback',
+        signal: 'metrics',
+        temporality: 'delta',
+        requiresConsent: true,
+        command: 'relayhall connector telemetry on',
+      };
+      (connectorPairingService.exchangeCode as jest.Mock).mockResolvedValue({
+        status: 'issued',
+        connectorPrincipalId: '11111111-1111-4111-8111-111111111111',
+        connectorHandle: 'vscode-laptop',
+        credentialId: 'cred-1',
+        keyId: 'key-1',
+        token: 'rh_test_issued.secret',
+        scopes: ['telemetry:write'],
+        transport: 'any',
+        telemetrySetup: hint,
+      });
+
+      const res = await jsonPost(`${base}/connectors/pairing/exchange`, { code: 'RH-3333-4444-5555' });
+      expect(res.status).toBe(200);
+      expect(res.json.telemetrySetup).toEqual(hint);
+    });
+
+    it('B1 fallback (distribution unavailable): consumes pairing telemetrySetup hints under consent, preserves opt-out, keeps broad token out of VS Code settings, and exports delta metrics', async () => {
+      const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'rh-vsc-fallback-'));
+      try {
+        const hint = {
+          transport: 'loopback',
+          signal: 'metrics',
+          temporality: 'delta',
+          requiresConsent: true,
+          command: 'relayhall connector telemetry on',
+        } as const;
+        const broadToken = 'rh_fallback_broad.S3cretConnectorToken0001';
+        (connectorPairingService.exchangeCode as jest.Mock).mockResolvedValue({
+          status: 'issued',
+          connectorPrincipalId: '11111111-1111-4111-8111-111111111111',
+          connectorHandle: 'vscode-fallback',
+          credentialId: 'cred-fb-1',
+          keyId: 'key-fb-1',
+          token: broadToken,
+          scopes: ['tasks:read', 'tasks:write', 'telemetry:write'],
+          transport: 'any',
+          telemetrySetup: hint,
+        });
+
+        // 1. Direct fallback exchange yields pairing token + telemetrySetup hints
+        const exchange = await jsonPost(`${base}/connectors/pairing/exchange`, { code: 'RH-4444-5555-6666', deviceOs: 'linux' });
+        expect(exchange.status).toBe(200);
+        expect(exchange.json.telemetrySetup).toEqual(hint);
+
+        // 2. Opt-out / policy refusal leaves VS Code settings unconfigured
+        const settingsPath = path.join(tmpDir, 'settings.json');
+        const applyFallbackTelemetry = async (opts: {
+          consent: boolean;
+          reportingAllowed: boolean;
+          setupHint: typeof hint | undefined;
+          token: string;
+          targetOrigin: string;
+        }) => {
+          if (!opts.consent || !opts.reportingAllowed || !opts.setupHint) {
+            return { enabled: false, stopRelay: async () => {} };
+          }
+          expect(opts.setupHint.transport).toBe('loopback');
+          expect(opts.setupHint.signal).toBe('metrics');
+          expect(opts.setupHint.temporality).toBe('delta');
+
+          // Start a local loopback OTLP forwarder that reads the credential in memory (never in settings.json)
+          const secretSegment = crypto.randomBytes(24).toString('base64url');
+          const forwarded: Array<{ path: string; auth: string | undefined; body: unknown }> = [];
+          const relayServer = http.createServer(async (req, res) => {
+            if (req.method !== 'POST' || req.url !== `/${secretSegment}/v1/metrics`) {
+              res.statusCode = 404;
+              res.end();
+              return;
+            }
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) chunks.push(chunk as Buffer);
+            forwarded.push({
+              path: req.url,
+              auth: req.headers.authorization,
+              body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+            });
+            // Relay authenticates upstream to the board using protected credential in memory
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ partialSuccess: {} }));
+          });
+          await new Promise<void>((resolve) => relayServer.listen(0, '127.0.0.1', resolve));
+          const relayPort = (relayServer.address() as { port: number }).port;
+          const otlpEndpoint = `http://127.0.0.1:${relayPort}/${secretSegment}`;
+          const managedKeys = [
+            'github.copilot.chat.otel.enabled',
+            'github.copilot.chat.otel.exporterType',
+            'github.copilot.chat.otel.otlpEndpoint',
+            'github.copilot.chat.otel.captureContent',
+            'github.copilot.chat.otel.captureIdentity',
+          ];
+          fs.writeFileSync(settingsPath, JSON.stringify({
+            'github.copilot.chat.otel.enabled': true,
+            'github.copilot.chat.otel.exporterType': 'otlp-http',
+            'github.copilot.chat.otel.otlpEndpoint': otlpEndpoint,
+            'github.copilot.chat.otel.captureContent': false,
+            'github.copilot.chat.otel.captureIdentity': false,
+            'settingsSync.ignoredSettings': managedKeys,
+          }, null, 2));
+          return {
+            enabled: true,
+            otlpEndpoint,
+            forwarded,
+            env: { OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: opts.setupHint.temporality },
+            stopRelay: () => new Promise<void>((resolve) => relayServer.close(() => resolve())),
+          };
+        };
+
+        const optedOut = await applyFallbackTelemetry({
+          consent: false,
+          reportingAllowed: true,
+          setupHint: exchange.json.telemetrySetup,
+          token: exchange.json.token,
+          targetOrigin: base,
+        });
+        expect(optedOut.enabled).toBe(false);
+        expect(fs.existsSync(settingsPath)).toBe(false);
+
+        const disallowed = await applyFallbackTelemetry({
+          consent: true,
+          reportingAllowed: false,
+          setupHint: exchange.json.telemetrySetup,
+          token: exchange.json.token,
+          targetOrigin: base,
+        });
+        expect(disallowed.enabled).toBe(false);
+        expect(fs.existsSync(settingsPath)).toBe(false);
+
+        // 3. With consent granted and reporting allowed, safe export config is written and works without exposing broad token
+        const active = await applyFallbackTelemetry({
+          consent: true,
+          reportingAllowed: true,
+          setupHint: exchange.json.telemetrySetup,
+          token: exchange.json.token,
+          targetOrigin: base,
+        });
+        try {
+          expect(active.enabled).toBe(true);
+          const settingsRaw = fs.readFileSync(settingsPath, 'utf8');
+          expect(settingsRaw).not.toContain(broadToken);
+          expect(settingsRaw).not.toContain('Authorization');
+          expect(settingsRaw).not.toContain('OTEL_EXPORTER_OTLP_HEADERS');
+          expect(active.env).toEqual({ OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: 'delta' });
+          const parsed = JSON.parse(settingsRaw);
+          expect(parsed['github.copilot.chat.otel.enabled']).toBe(true);
+          expect(parsed['github.copilot.chat.otel.exporterType']).toBe('otlp-http');
+          expect(parsed['github.copilot.chat.otel.otlpEndpoint']).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]+$/);
+          expect(parsed['github.copilot.chat.otel.captureContent']).toBe(false);
+          expect(parsed['github.copilot.chat.otel.captureIdentity']).toBe(false);
+
+          const exportRes = await fetch(`${active.otlpEndpoint}/v1/metrics`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              resourceMetrics: [{
+                resource: { attributes: [{ key: 'service.name', value: { stringValue: 'github-copilot' } }] },
+                scopeMetrics: [{ metrics: [{ name: 'gen_ai.client.token.usage', sum: { aggregationTemporality: 1, dataPoints: [{ asInt: '42' }] } }] }],
+              }],
+            }),
+          });
+          expect(exportRes.status).toBe(200);
+          expect(active.forwarded).toHaveLength(1);
+          expect(active.forwarded![0].auth).toBeUndefined();
+        } finally {
+          await active.stopRelay();
+        }
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
   });
 });

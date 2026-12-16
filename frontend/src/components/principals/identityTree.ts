@@ -49,6 +49,8 @@ export interface BuildIdentityTreeOptions<P extends IdentityTreePrincipal> {
    *  Connector (usually the whole directory the surface already read). */
   context?: readonly IdentityTreePrincipal[];
   showHidden?: boolean;
+  /** Keep active Agent principals (including spawned ones) visible by default. */
+  showActiveAgents?: boolean;
   /** Lower-cased search text; empty shows everything. */
   query?: string;
   /** Candidate ids shown even when hidden by default (the current value). */
@@ -110,6 +112,7 @@ export function buildIdentityTree<P extends IdentityTreePrincipal>(
     candidates,
     context = [],
     showHidden = false,
+    showActiveAgents = false,
     query = '',
     keepVisible = new Set<string>(),
   } = options;
@@ -139,6 +142,11 @@ export function buildIdentityTree<P extends IdentityTreePrincipal>(
     return chain;
   };
 
+  const candidateHidden = (p: IdentityTreePrincipal): boolean =>
+    showActiveAgents && p.kind === 'agent' && (p.status ?? 'active') === 'active'
+      ? false
+      : isHiddenByDefault(p);
+
   const included = new Set<string>();
   let hiddenCount = 0;
   let shownCount = 0;
@@ -147,7 +155,7 @@ export function buildIdentityTree<P extends IdentityTreePrincipal>(
     const passesQuery = identityMatches(candidate, labelFor(candidate), needle)
       || ancestors.some((a) => identityMatches(a, labelFor(a), needle));
     if (!passesQuery) continue;
-    if (!showHidden && isHiddenByDefault(candidate) && !keepVisible.has(candidate.id)) {
+    if (!showHidden && candidateHidden(candidate) && !keepVisible.has(candidate.id)) {
       hiddenCount += 1;
       continue;
     }
@@ -162,7 +170,7 @@ export function buildIdentityTree<P extends IdentityTreePrincipal>(
     nodes.set(id, {
       principal: principal as P,
       selectable: candidateIds.has(id),
-      hiddenByDefault: isHiddenByDefault(principal),
+      hiddenByDefault: candidateHidden(principal),
       depth: 0,
       children: [],
     });

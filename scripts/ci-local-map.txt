@@ -47,6 +47,12 @@ require skill-ownership name=skill_ownership_ci_local_test db=skill_ownership_[a
 # Task activity mutation controls (scripts/task-activity-mutations.py): 127.0.0.1
 # or localhost and exactly this name.
 require task-activity name=relayhall_task_activity_test db=relayhall_task_activity_test sig=relayhall_task_activity_test
+# Task agent writes mutation controls (scripts/task-agent-writes-mutations.py):
+# 127.0.0.1 or localhost and exactly this name.
+require task-agent-writes name=relayhall_task_agent_writes_test db=relayhall_task_agent_writes_test sig=relayhall_task_agent_writes_test
+# Grants list paging and origin suite (backend/src/__tests__/grantsListLive.test.ts):
+# localhost or 127.0.0.1 and exactly this name.
+require grants-list name=relayhall_grants_list_test db=relayhall_grants_list_test sig=relayhall_grants_list_test
 # The completion reference lifecycle job keeps its own service database name
 # (mixed_cleanup_test_lifecycle), which its local entry guard already admits.
 
@@ -56,6 +62,7 @@ require task-activity name=relayhall_task_activity_test db=relayhall_task_activi
 cionly blueprint-profile sig=blueprints_contract_20260906 note=the step passes --profile ci, which admits only the CI service; run the script with --profile local and its own fixture database instead
 
 known relayhall_ci the CI service database name (CI arm only)
+known relayhall_test explicit local test database name in t3c/t3d guards (alongside *_test)
 known relayhall_dev a deployment database name every live guard refuses
 known relayhall_tst a deployment database name every live guard refuses
 known relayhall_prod a deployment database name every live guard refuses

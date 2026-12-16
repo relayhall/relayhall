@@ -2,7 +2,7 @@
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 vi.mock('./auth',()=>({authenticatedFetch:vi.fn(async()=>({ok:true,json:async()=>({schemaVersion:'rh.plugin.bridge/1'})}))}));
 import {authenticatedFetch} from './auth';
-import {attachPluginBridge,attachPluginOpen,PLUGIN_OPEN_TARGETS,trustedPluginMessage} from './pluginBridge';
+import {attachPluginBridge,attachPluginOpen,notifyPluginSettingsUpdated,PLUGIN_OPEN_TARGETS,trustedPluginMessage} from './pluginBridge';
 describe('plugin bridge lifecycle',()=>{
  afterEach(()=>{vi.clearAllMocks();document.body.innerHTML='';vi.useRealTimers();});
  it('validates origin and exact source window',()=>{
@@ -52,6 +52,31 @@ describe('plugin bridge lifecycle',()=>{
   window.dispatchEvent(new CustomEvent('relayhall:appearance-updated'));
   await vi.advanceTimersByTimeAsync(1);
   expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+ });
+ it('re-polls bridge immediately on notifyPluginSettingsUpdated for the matching plugin even when a poll is already in flight',async()=>{
+  vi.useFakeTimers();
+  let resolveFirst!: (val: Response) => void;
+  const mockedFetch=vi.mocked(authenticatedFetch);
+  mockedFetch
+   .mockImplementationOnce(()=>new Promise((resolve)=>{resolveFirst=resolve;}) as Promise<Response>)
+   .mockResolvedValueOnce({ok:true,json:async()=>({schemaVersion:'rh.plugin.bridge/1',settings:{values:{design:'classic'}}})} as Response);
+  const frame=document.createElement('iframe');document.body.append(frame);
+  const posted:unknown[]=[];
+  Object.defineProperty(frame,'contentWindow',{configurable:true,value:{postMessage:(msg:unknown)=>{posted.push(msg);}}});
+  const stop=attachPluginBridge(frame,'relayhall-orb','/api');
+  await vi.advanceTimersByTimeAsync(1);
+  expect(mockedFetch).toHaveBeenCalledTimes(1);
+
+  // Unrelated plugin event does not trigger a second poll.
+  notifyPluginSettingsUpdated('other-plugin');
+  // Matching plugin event while first poll is in flight queues an immediate follow-up poll.
+  notifyPluginSettingsUpdated('relayhall-orb');
+  resolveFirst({ok:true,json:async()=>({schemaVersion:'rh.plugin.bridge/1',settings:{values:{design:'relayhall'}}})} as Response);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(mockedFetch).toHaveBeenCalledTimes(2);
+  expect(posted).toHaveLength(2);
+  expect((posted[1] as any).payload.settings.values.design).toBe('classic');
+  stop();
  });
 });
 

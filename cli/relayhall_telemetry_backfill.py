@@ -8,40 +8,45 @@ so repeat runs are idempotently deduplicated server-side (`ON CONFLICT
 (idempotency_key) DO NOTHING`) and never double-count rollups.
 """
 
+import calendar
+from contextlib import contextmanager
+from dataclasses import dataclass
 import datetime
 import hashlib
+import http.client
 import json
 import os
 import re
-import sys
+import ssl
+import stat
+import tempfile
 import time
-import urllib.error
-import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
-
-try:
-    from relayhall_http import safe_urlopen
-except ModuleNotFoundError as _http_missing:
-    if _http_missing.name != "relayhall_http":
-        raise
-    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-    from relayhall_http import safe_urlopen
 
 BATCH_MAX_RECORDS = 500
 BATCH_MAX_BYTES = 950_000
 BATCH_SPACING_S = 10.5
-RETRY_MAX = 3
-RETRY_CAP_S = 30.0
 
-WATERMARK_SCHEMA = 1
+WATERMARK_SCHEMA = 2
+HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9._:@+\-]{1,200}$")
 CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9._:@+\-]{1,128}$")
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:+\-/]{1,80}$")
 VERSION_RE = re.compile(r"^v?\d{1,6}(\.\d{1,6}){0,3}([.\-+][A-Za-z0-9.\-]{1,24})?$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$")
-DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ISO_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?"
+    r"(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"
+)
+MAX_WIRE_INTEGER = (1 << 53) - 1
+NANOSECONDS = 1_000_000_000
+MAX_CODEX_LINE = 16 * 1024 * 1024
+CODEX_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
+CODEX_CACHE_WRITE = "cache_write_input_tokens"
+CODEX_TAIL_TIMESTAMP = re.compile(r'^\s*\{\s*"timestamp"\s*:\s*"([^"]+)"')
+DATE_ONLY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 CLAUDE_ADAPTER = "claude-code-transcript"
 CODEX_ADAPTER = "codex-transcript"
@@ -53,50 +58,64 @@ class BackfillError(Exception):
     """Named CLI/transport failure without echoing untrusted text."""
 
 
-def _plain_file(path):
+def _local_type(path, checker):
     try:
-        return path.is_file() and not path.is_symlink()
+        info = path.lstat()
+        return checker(info.st_mode) and not (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
     except OSError:
         return False
+
+
+def _plain_file(path):
+    return _local_type(path, stat.S_ISREG)
 
 
 def _plain_dir(path):
-    try:
-        return path.is_dir() and not path.is_symlink()
-    except OSError:
-        return False
+    return _local_type(path, stat.S_ISDIR)
 
 
 def _non_neg_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _wire_uint(value):
+    return _non_neg_int(value) and value <= MAX_WIRE_INTEGER
+
+
 def _iso_normal(raw):
     if not isinstance(raw, str) or len(raw) > 64:
         return None
     text = raw.strip()
-    if not ISO_RE.fullmatch(text):
+    match = ISO_RE.fullmatch(text)
+    if not match:
         return None
     try:
         dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
+        dt_utc = dt.astimezone(datetime.timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None:
-        return None
-    dt_utc = dt.astimezone(datetime.timezone.utc)
     if dt_utc.timestamp() < MIN_TS_EPOCH:
         return None
-    if dt_utc.microsecond:
-        return dt_utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt_utc.microsecond:06d}Z"
-    return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    tail = (match[1] or "")[1:].ljust(9, "0")[6:]
+    base = dt_utc.strftime("%Y-%m-%dT%H:%M:%S")
+    if tail != "000":
+        return f"{base}.{dt_utc.microsecond:06d}{tail}Z"
+    return f"{base}.{dt_utc.microsecond:06d}Z" if dt_utc.microsecond else f"{base}Z"
 
 
 def _epoch(iso):
     if not iso:
         return None
     try:
-        return datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+        match = ISO_RE.fullmatch(iso)
+        if not match:
+            return None
+        stamp = datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        fraction = int((match[1] or "")[1:].ljust(9, "0"))
+        return calendar.timegm(stamp.utctimetuple()) * NANOSECONDS + fraction
+    except (ValueError, OverflowError):
         return None
 
 
@@ -105,13 +124,15 @@ def parse_bound(raw, end_of_day=False):
         return None
     text = str(raw).strip()
     if DATE_ONLY_RE.fullmatch(text):
-        dt = datetime.datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
-        if end_of_day:
-            dt = dt + datetime.timedelta(days=1) - datetime.timedelta(microseconds=1)
-        return dt.timestamp()
+        try:
+            dt = datetime.datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
+        except ValueError:
+            raise BackfillError("Invalid date bound") from None
+        start = calendar.timegm(dt.utctimetuple()) * NANOSECONDS
+        return start + 86_400 * NANOSECONDS - 1 if end_of_day else start
     norm = _iso_normal(text)
     if norm is None:
-        raise BackfillError(f"Timestamp must be YYYY-MM-DD or RFC3339: {text!r}")
+        raise BackfillError("Timestamp must be YYYY-MM-DD or RFC3339")
     return _epoch(norm)
 
 
@@ -181,33 +202,91 @@ def default_watermark_path(environ=None):
     return Path(home) / ".relayhall" / "telemetry-backfill-watermarks.json"
 
 
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _json_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return value
+
+
 def load_watermarks(path):
-    p = Path(path)
-    if not _plain_file(p):
-        return {"schemaVersion": WATERMARK_SCHEMA, "files": {}}
+    empty = {"schemaVersion": WATERMARK_SCHEMA, "destinations": {}}
+    if not path.exists() and not path.is_symlink():
+        return empty
+    if not _plain_file(path):
+        raise BackfillError("Backfill receipt state is unavailable")
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"schemaVersion": WATERMARK_SCHEMA, "files": {}}
-    if not isinstance(data, dict) or data.get("schemaVersion") != WATERMARK_SCHEMA:
-        return {"schemaVersion": WATERMARK_SCHEMA, "files": {}}
-    files = data.get("files")
-    if not isinstance(files, dict):
-        return {"schemaVersion": WATERMARK_SCHEMA, "files": {}}
-    cleaned = {}
-    for k, v in files.items():
-        if isinstance(k, str) and re.fullmatch(r"[0-9a-f]{64}", k) and isinstance(v, dict):
-            if _non_neg_int(v.get("size")) and _non_neg_int(v.get("mtimeNs")):
-                cleaned[k] = {"size": v["size"], "mtimeNs": v["mtimeNs"], "events": int(v.get("events") or 0)}
-    return {"schemaVersion": WATERMARK_SCHEMA, "files": cleaned}
+        data = json.loads(path.read_bytes(), object_pairs_hook=_json_object)
+        if data == {"schemaVersion": 1, "files": {}}:
+            return empty
+        if isinstance(data, dict) and data.get("schemaVersion") == 1:
+            raise BackfillError("Legacy backfill markers lack destination and receipt proof; reconcile before uploading")
+        if type(data["schemaVersion"]) is not int or data["schemaVersion"] != WATERMARK_SCHEMA:
+            raise ValueError
+        for scope, destination in data["destinations"].items():
+            if not HASH_RE.fullmatch(scope) or not HASH_RE.fullmatch(destination["owner"]):
+                raise ValueError
+            for product, source in destination["sources"].items():
+                if product not in ("claude-code", "codex"):
+                    raise ValueError
+                if source["pending"] is not None and not HASH_RE.fullmatch(source["pending"]):
+                    raise ValueError
+                if not all(HASH_RE.fullmatch(key) and HASH_RE.fullmatch(digest) for key, digest in source["verified"].items()):
+                    raise ValueError
+        return data
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise BackfillError("Backfill receipt state is unreadable or unsupported; preserve it for reconciliation") from None
 
 
-def save_watermarks(path, state):
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True, ensure_ascii=True), encoding="utf-8")
-    os.replace(tmp, p)
+@contextmanager
+def _receipt_lock(path):
+    """Hold one OS lock across reading, sending and persisting receipt state."""
+    lock = path.with_name(path.name + ".lock")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        if lock.is_symlink():
+            raise OSError
+        handle = os.fdopen(os.open(lock, flags, 0o600), "r+b")
+    except OSError:
+        raise BackfillError("Backfill receipt lock is unavailable") from None
+    with handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise BackfillError("Another backfill holds the receipt state") from None
+        yield
+
+
+def save_watermarks(path, data):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as out:
+            temporary = Path(out.name)
+            json.dump(data, out, sort_keys=True, separators=(",", ":"))
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+        if os.name != "nt":
+            fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except OSError:
+        raise BackfillError("Could not durably save backfill receipt state") from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def discover_claude_code_files(custom_path=None, environ=None):
@@ -243,9 +322,13 @@ def _discover_jsonl(root):
         return [root] if root.suffix == ".jsonl" else []
     if not _plain_dir(root):
         return []
+
+    def walk_error(_error):
+        raise BackfillError("Backfill could not read every selected history directory")
+
     found = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if not (Path(dirpath) / d).is_symlink())
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if _plain_dir(Path(dirpath) / d))
         for name in sorted(filenames):
             if not name.endswith(".jsonl"):
                 continue
@@ -482,176 +565,228 @@ def parse_claude_code_file(path, minor=2):
     return events, ignored_lines
 
 
-def _stem_session_id(path):
-    stem = Path(path).stem
-    match = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$", stem)
-    if match:
-        return match.group(1).lower()
-    return _safe_correlation_id(stem)
+def _codex_identity(value):
+    if isinstance(value, str) and CORRELATION_ID_RE.fullmatch(value):
+        return value.lower() if UUID_RE.fullmatch(value) else value
+    return None
 
 
-def parse_codex_file(path, minor=2):
-    """Parse one Codex session JSONL file into deduplicated Tier-0 envelopes."""
-    p = Path(path)
-    session_id = _stem_session_id(p)
-    adapter_version = None
-    default_provider = "openai"
-    current_model = None
-    current_effort = None
-    timestamps = []
-    model_events = []
-    prev_totals = None
-    step_idx = 0
-    ignored_lines = 0
+def _codex_counters(raw, *, summary=False):
+    if not isinstance(raw, dict) or not set(raw) <= {*CODEX_FIELDS, CODEX_CACHE_WRITE, "total_tokens"}:
+        raise BackfillError("Unsupported Codex usage fields")
+    if not summary and not raw.keys() >= set(CODEX_FIELDS):
+        raise BackfillError("Incomplete Codex cumulative counters")
+    if not raw or not all(_wire_uint(n) for n in raw.values()):
+        raise BackfillError("Invalid Codex usage counters outside the exact wire range")
+    counts = tuple(raw.get(field, 0) for field in CODEX_FIELDS)
+    inputs, cached, outputs, reasoning = counts
+    if cached > inputs or reasoning > outputs:
+        raise BackfillError("Invalid Codex usage subsets")
+    if not _wire_uint(inputs + outputs):
+        raise BackfillError("Codex token total exceeds the exact wire range")
+    if "total_tokens" in raw and raw["total_tokens"] != inputs + outputs:
+        raise BackfillError("Inconsistent Codex token total")
+    if raw.get(CODEX_CACHE_WRITE, 0) and not summary:
+        raise BackfillError("Nonzero Codex cumulative cache writes need a supported accounting format")
+    if summary and not any(field in raw for field in (*CODEX_FIELDS, CODEX_CACHE_WRITE)):
+        raise BackfillError("Codex completed turn has no measured usage")
+    return counts
 
+
+def _settings_noop(last, cumulative, previous, preceded_by_settings, context_window):
+    fields = {*CODEX_FIELDS, CODEX_CACHE_WRITE, "total_tokens"}
+    if not isinstance(last, dict) or last.keys() != fields:
+        return False
+    size = last["total_tokens"]
+    if not (_wire_uint(size) and size > 0 and
+            all(type(last[key]) is int and last[key] == 0 for key in fields - {"total_tokens"})):
+        return False
+    if (not preceded_by_settings or previous is None or previous.keys() != fields or
+            cumulative != previous or not _wire_uint(context_window) or
+            size > min(context_window, cumulative["total_tokens"])):
+        raise BackfillError("Invalid Codex settings usage marker")
+    return True
+
+
+def _codex_records(path, until_epoch):
     try:
-        with p.open("r", encoding="utf-8", errors="replace") as handle:
-            for raw_line in handle:
-                text = raw_line.strip()
-                if not text:
+        if not _plain_file(path):
+            raise BackfillError("Unreadable Codex history")
+        with path.open("r", encoding="utf-8") as handle:
+            before = os.fstat(handle.fileno())
+            after_cutoff = False
+            while line := handle.readline(MAX_CODEX_LINE + 1):
+                if len(line) > MAX_CODEX_LINE:
+                    raise BackfillError("Codex history record exceeds the supported size")
+                if not line.strip():
                     continue
                 try:
-                    rec = json.loads(text)
+                    record = json.loads(line, object_pairs_hook=_json_object)
+                except json.JSONDecodeError:
+                    tail = CODEX_TAIL_TIMESTAMP.match(line)
+                    tail_epoch = _epoch(_iso_normal(tail[1])) if tail else None
+                    if (not line.endswith("\n") and until_epoch is not None and
+                            tail_epoch is not None and tail_epoch > until_epoch):
+                        break
+                    raise BackfillError("Malformed or incomplete Codex history record") from None
                 except ValueError:
-                    ignored_lines += 1
+                    raise BackfillError("Codex history record contains duplicate JSON fields") from None
+                stamp = _iso_normal(record.get("timestamp")) if isinstance(record, dict) else None
+                if stamp is None:
+                    raise BackfillError("Codex history record has no valid time")
+                epoch = _epoch(stamp)
+                if until_epoch is not None and epoch > until_epoch:
+                    after_cutoff = True
                     continue
-                if not isinstance(rec, dict):
-                    ignored_lines += 1
-                    continue
+                if after_cutoff:
+                    raise BackfillError("Codex history returned to the selected interval")
+                yield record, stamp, epoch
+            after = os.fstat(handle.fileno())
+            if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
+                raise BackfillError("Codex history changed while reading; preview a stable file")
+    except (OSError, UnicodeError):
+        raise BackfillError("Unreadable Codex history") from None
 
-                ts = _iso_normal(rec.get("timestamp"))
-                if ts:
-                    timestamps.append((_epoch(ts), ts))
 
-                rtype = rec.get("type")
-                payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+def parse_codex_file(path, minor=2, until_epoch=None):
+    """Return only measured Codex calls, named by the rollout's own identity."""
+    path = Path(path)
+    filename_id = _codex_identity(path.stem[-36:]) if UUID_RE.fullmatch(path.stem[-36:]) else None
+    session_id = parent_id = session_start = adapter_version = None
+    provider = "openai"
+    current_model = current_effort = None
+    previous, previous_last, previous_usage = (0, 0, 0, 0), (0, 0, 0, 0), None
+    last_measured_at = dialect = legacy_turn = None
+    events = []
+    settings = inherited = False
 
-                if rtype == "session_meta":
-                    sid = _safe_correlation_id(payload.get("id"))
-                    if sid:
-                        session_id = sid
-                    if payload.get("cli_version"):
-                        adapter_version = _safe_version(payload.get("cli_version"))
-                    if isinstance(payload.get("model_provider"), str) and MODEL_NAME_RE.fullmatch(payload["model_provider"]):
-                        default_provider = payload["model_provider"].lower()
-                    meta_ts = _iso_normal(payload.get("timestamp"))
-                    if meta_ts:
-                        timestamps.append((_epoch(meta_ts), meta_ts))
-                elif rtype == "turn_context":
-                    m = _safe_model(payload.get("model"))
-                    if m:
-                        current_model = m
-                    eff = _safe_effort(payload.get("effort") or payload.get("reasoning_effort"))
-                    if eff:
-                        current_effort = eff
-                elif rtype == "event_msg" and payload.get("type") == "token_count":
-                    info = payload.get("info")
-                    if not isinstance(info, dict) or ts is None:
-                        continue
-                    total_u = info.get("total_token_usage")
-                    last_u = info.get("last_token_usage")
-                    delta = None
-                    if isinstance(total_u, dict):
-                        cur = (
-                            total_u.get("input_tokens") if _non_neg_int(total_u.get("input_tokens")) else 0,
-                            total_u.get("cached_input_tokens") if _non_neg_int(total_u.get("cached_input_tokens")) else 0,
-                            total_u.get("output_tokens") if _non_neg_int(total_u.get("output_tokens")) else 0,
-                            total_u.get("reasoning_output_tokens") if _non_neg_int(total_u.get("reasoning_output_tokens")) else 0,
-                        )
-                        if prev_totals is None:
-                            delta = cur
-                            prev_totals = cur
-                        elif cur == prev_totals:
-                            # Codex emits duplicate token_count lines ~200ms apart with unchanged totals.
-                            continue
-                        elif all(cur[i] >= prev_totals[i] for i in range(4)):
-                            delta = tuple(cur[i] - prev_totals[i] for i in range(4))
-                            prev_totals = cur
-                        else:
-                            prev_totals = cur
-                    if delta is None and isinstance(last_u, dict):
-                        delta = (
-                            last_u.get("input_tokens") if _non_neg_int(last_u.get("input_tokens")) else 0,
-                            last_u.get("cached_input_tokens") if _non_neg_int(last_u.get("cached_input_tokens")) else 0,
-                            last_u.get("output_tokens") if _non_neg_int(last_u.get("output_tokens")) else 0,
-                            last_u.get("reasoning_output_tokens") if _non_neg_int(last_u.get("reasoning_output_tokens")) else 0,
-                        )
-                    if not delta or sum(delta) == 0:
-                        continue
-                    step_idx += 1
-                    usage = {
-                        "requests": 1,
-                        "input_tokens": delta[0],
-                        "cached_read_tokens": delta[1],
-                        "output_tokens": delta[2],
-                        "reasoning_tokens": delta[3],
-                    }
-                    model = None
-                    if current_model or current_effort:
-                        model = {"operation": "chat"}
-                        prov = _infer_provider(current_model, default_provider)
-                        if prov:
-                            model["provider"] = prov
-                        if current_model:
-                            model["resolved"] = current_model
-                        if current_effort:
-                            model["reasoning_effort"] = current_effort
-                    model_events.append((step_idx, ts, model, usage))
-                elif rtype == "thread.started":
-                    tid = _safe_correlation_id(rec.get("thread_id"))
-                    if tid:
-                        session_id = tid
-                elif rtype == "turn.completed" and ts is not None and isinstance(rec.get("usage"), dict):
-                    u = rec["usage"]
-                    step_idx += 1
-                    usage = {"requests": 1}
-                    for src_k, dst_k in (
-                        ("input_tokens", "input_tokens"),
-                        ("cached_input_tokens", "cached_read_tokens"),
-                        ("cache_write_input_tokens", "cached_write_tokens"),
-                        ("output_tokens", "output_tokens"),
-                        ("reasoning_output_tokens", "reasoning_tokens"),
-                    ):
-                        if _non_neg_int(u.get(src_k)):
-                            usage[dst_k] = u[src_k]
-                    model_events.append((step_idx, ts, {"provider": default_provider, "operation": "chat"}, usage))
-    except OSError:
-        return [], ignored_lines
+    for record, stamp, epoch in _codex_records(path, until_epoch):
+        rtype = record.get("type")
+        payload = record.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        preceded_by_settings = settings
+        settings = rtype == "event_msg" and payload.get("type") == "thread_settings_applied"
 
-    if not session_id or not timestamps:
-        return [], ignored_lines
+        if rtype in ("session_meta", "thread.started"):
+            meta = payload if rtype == "session_meta" else record
+            sid = _codex_identity(meta.get("id" if rtype == "session_meta" else "thread_id"))
+            if session_id is not None:
+                if sid is None or sid not in (session_id, parent_id):
+                    raise BackfillError("Conflicting Codex rollout identity")
+                # Embedded ancestor metadata must never rename the rollout or change its model.
+                if sid == parent_id:
+                    inherited_at = _epoch(_iso_normal(meta.get("timestamp")))
+                    if inherited or last_measured_at is not None or inherited_at is None or inherited_at > session_start:
+                        raise BackfillError("Conflicting Codex ancestor metadata")
+                    inherited = True
+                elif "forked_from_id" in meta and _codex_identity(meta["forked_from_id"]) != parent_id:
+                    raise BackfillError("Conflicting Codex parent identity")
+                continue
+            if sid is None or (filename_id is not None and sid != filename_id):
+                raise BackfillError("Codex rollout identity does not match its metadata")
+            if meta.get("forked_from_id") is not None:
+                parent_id = _codex_identity(meta["forked_from_id"])
+                if parent_id is None or parent_id == sid:
+                    raise BackfillError("Invalid Codex parent identity")
+            session_id = sid
+            session_start = _epoch(_iso_normal(meta["timestamp"])) if "timestamp" in meta else epoch
+            if session_start is None:
+                raise BackfillError("Invalid Codex rollout start time")
+            adapter_version = _safe_version(meta.get("cli_version"))
+            if "model_provider" in meta:
+                declared = _safe_model(meta["model_provider"])
+                if declared is None:
+                    raise BackfillError("Invalid Codex model provider")
+                provider = declared.lower()
+            continue
 
-    timestamps.sort(key=lambda item: item[0])
-    min_ts = timestamps[0][1]
-    max_ts = timestamps[-1][1]
+        if rtype == "turn_context":
+            if session_start is not None and epoch >= session_start:
+                current_model = _safe_model(payload.get("model"))
+                current_effort = _safe_effort(payload.get("effort", payload.get("reasoning_effort")))
+            continue
 
-    events = [
-        _make_envelope(
-            "codex", CODEX_ADAPTER,
-            _safe_event_id("codex-hist", session_id, "start"),
-            "session", "started", min_ts, session_id,
-            adapter_version=adapter_version, minor=minor,
-        )
-    ]
-    for idx, ts, model, usage in model_events:
-        events.append(
-            _make_envelope(
-                "codex", CODEX_ADAPTER,
-                _safe_event_id("codex-hist", session_id, "step", idx),
-                "model_call", "completed", ts, session_id,
-                adapter_version=adapter_version, model=model, usage=usage,
-                outcome_status="ok", minor=minor,
-            )
-        )
-    events.append(
-        _make_envelope(
-            "codex", CODEX_ADAPTER,
-            _safe_event_id("codex-hist", session_id, "end"),
-            "session", "completed", max_ts, session_id,
-            adapter_version=adapter_version, minor=minor,
-        )
-    )
-    return events, ignored_lines
+        is_snapshot = rtype == "event_msg" and payload.get("type") == "token_count"
+        is_turn = rtype == "turn.completed" and "usage" in record
+        if not (is_snapshot or is_turn):
+            continue
+        if is_snapshot and "info" in payload and payload["info"] is None:
+            continue
+        if session_id is None or epoch < session_start:
+            raise BackfillError("Codex usage has no unambiguous rollout time or identity")
+        current_dialect = "snapshot" if is_snapshot else "turn"
+        if dialect is not None and current_dialect != dialect:
+            raise BackfillError("Codex history mixes cumulative and per-turn usage")
+        dialect = current_dialect
+
+        if is_snapshot:
+            if last_measured_at is not None and epoch < last_measured_at:
+                raise BackfillError("Codex usage has no unambiguous rollout time or identity")
+            last_measured_at = epoch
+            info = payload.get("info")
+            if not isinstance(info, dict) or not {"total_token_usage", "last_token_usage"} & info.keys():
+                raise BackfillError("Codex token count has no supported usage object")
+            cumulative = info.get("total_token_usage")
+            last = info.get("last_token_usage")
+            if cumulative is None:
+                raise BackfillError("Codex token count is missing cumulative usage")
+            total = _codex_counters(cumulative)
+            if _settings_noop(last, cumulative, previous_usage, preceded_by_settings, info.get("model_context_window")):
+                continue
+            recorded_last = _codex_counters(last) if last is not None else None
+            if (recorded_last is not None and (CODEX_CACHE_WRITE in cumulative) != (CODEX_CACHE_WRITE in last)):
+                raise BackfillError("Codex cumulative and last usage have different cache-write formats")
+            delta = tuple(value - prior for value, prior in zip(total, previous))
+            if any(value < 0 for value in delta):
+                raise BackfillError("Codex cumulative usage reset or decreased")
+            if total == previous:
+                if recorded_last not in (None, (0, 0, 0, 0), previous_last):
+                    raise BackfillError("Codex repeated cumulative usage changed its last measurement")
+                previous_usage = cumulative
+                continue
+            if recorded_last is not None and recorded_last != delta:
+                raise BackfillError("Codex cumulative delta disagrees with last usage")
+            _codex_counters(dict(zip(CODEX_FIELDS, delta)))
+            previous, previous_last, previous_usage = total, delta, cumulative
+            usage = dict(zip(("input_tokens", "cached_read_tokens", "output_tokens", "reasoning_tokens"), delta))
+        else:
+            raw_usage = record["usage"]
+            _codex_counters(raw_usage, summary=True)
+            usage = {
+                dst: raw_usage[src] for src, dst in zip(
+                    (*CODEX_FIELDS, CODEX_CACHE_WRITE),
+                    ("input_tokens", "cached_read_tokens", "output_tokens", "reasoning_tokens", "cached_write_tokens"),
+                ) if src in raw_usage
+            }
+
+        usage["requests"] = 1
+        model = {"operation": "chat", "provider": _infer_provider(current_model, provider)}
+        if current_model:
+            model["resolved"] = current_model
+        if current_effort:
+            model["reasoning_effort"] = current_effort
+        if is_turn:
+            turn = _codex_identity(record.get("turn_id"))
+            if "turn_id" in record and turn is None:
+                raise BackfillError("Invalid legacy Codex turn identity")
+            measurement = (turn, stamp, usage, model)
+            if legacy_turn is not None:
+                if turn is None or legacy_turn[0] is None:
+                    raise BackfillError("Multiple legacy Codex completions lack enough turn identity to verify repeats")
+                if turn != legacy_turn[0]:
+                    raise BackfillError("Multiple legacy Codex turns lack a proven per-turn usage format")
+                if measurement != legacy_turn:
+                    raise BackfillError("Legacy Codex turn ID has conflicting measurements")
+                continue
+            legacy_turn = measurement
+            last_measured_at = epoch
+
+        events.append(_make_envelope(
+            "codex", CODEX_ADAPTER, _safe_event_id("codex-hist", session_id, "step", len(events) + 1),
+            "model_call", "completed", stamp, session_id, adapter_version=adapter_version,
+            parent_session_id=parent_id, model=model, usage=usage, minor=minor,
+        ))
+    return events, 0
 
 
 def filter_events_by_window(events, since_epoch=None, until_epoch=None):
@@ -670,19 +805,23 @@ def filter_events_by_window(events, since_epoch=None, until_epoch=None):
     return out
 
 
+def _encoded(row):
+    return (json.dumps(row, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+
+
 def chunk_ndjson_batches(items, max_records=BATCH_MAX_RECORDS, max_bytes=BATCH_MAX_BYTES):
-    """Group (file_key, event) pairs into bounded NDJSON payloads."""
+    """Group (key, event) pairs with an exact request byte and line limit."""
     batches = []
     cur_lines = []
     cur_keys = set()
     cur_bytes = 0
     for file_key, event in items:
-        encoded = (json.dumps(event, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+        encoded = _encoded(event)
+        if len(encoded) > max_bytes:
+            raise BackfillError("A backfill record exceeds the request size limit")
         if cur_lines and (len(cur_lines) >= max_records or cur_bytes + len(encoded) > max_bytes):
             batches.append((b"".join(cur_lines), sorted(cur_keys), len(cur_lines)))
-            cur_lines = []
-            cur_keys = set()
-            cur_bytes = 0
+            cur_lines, cur_keys, cur_bytes = [], set(), 0
         cur_lines.append(encoded)
         cur_keys.add(file_key)
         cur_bytes += len(encoded)
@@ -691,19 +830,232 @@ def chunk_ndjson_batches(items, max_records=BATCH_MAX_RECORDS, max_bytes=BATCH_M
     return batches
 
 
-def post_backfill_batch(api_url, token, body_bytes):
-    url = f"{api_url.rstrip('/')}/telemetry/events/batch?mode=backfill"
-    req = urllib.request.Request(url, data=body_bytes, method="POST")
-    req.add_header("Content-Type", "application/x-ndjson")
-    req.add_header("Accept", "application/json")
-    req.add_header("Authorization", f"Bearer {token}")
+def _server_uuid(value):
+    return isinstance(value, str) and value == value.lower() and UUID_RE.fullmatch(value) is not None
+
+
+def _decode(data, error):
     try:
-        with safe_urlopen(req, timeout=30) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="replace"), dict(resp.headers)
-    except urllib.error.HTTPError as err:
-        return err.code, err.read().decode("utf-8", errors="replace"), dict(err.headers)
-    except (urllib.error.URLError, OSError) as err:
-        raise BackfillError(f"Transport error posting backfill batch: {err}") from None
+        decoded = json.loads(data, object_pairs_hook=_json_object)
+    except (ValueError, UnicodeError):
+        raise BackfillError(error) from None
+    if not isinstance(decoded, dict):
+        raise BackfillError(error)
+    return decoded
+
+
+@dataclass(frozen=True)
+class BackfillExchange:
+    request_digest: str
+    status: int
+    body: bytes
+    response_digest: str
+
+
+@dataclass(frozen=True)
+class BackfillBinding:
+    connector: str
+    account: str
+    registry_id: str
+    descriptor_version: int
+    descriptor_hash: str
+
+
+class BackfillDestination:
+    """Direct same-origin transport from identity verification through receipt."""
+    def __init__(self, api_url, token):
+        try:
+            endpoint = urlsplit(api_url)
+            port = endpoint.port
+        except ValueError:
+            raise BackfillError("Invalid backfill destination") from None
+        scheme, host = endpoint.scheme, endpoint.hostname
+        if (not host or endpoint.username is not None or endpoint.query or endpoint.fragment or
+                scheme not in ("http", "https") or (scheme == "http" and host not in ("localhost", "127.0.0.1", "::1"))):
+            raise BackfillError("Backfill requires an HTTPS destination or local loopback")
+        if scheme == "http" and host == "localhost":
+            host = "127.0.0.1"
+        self.scheme, self.host = scheme, host
+        self.port = port if port is not None else (443 if scheme == "https" else 80)
+        self.path = endpoint.path.rstrip("/")
+        origin = f"[{host}]" if ":" in host else host
+        self.url = urlunsplit((scheme, f"{origin}:{self.port}", self.path, "", ""))
+        self.token = token
+
+    def _request(self, method, path, payload=None):
+        if self.scheme == "https":
+            if "SSLKEYLOGFILE" in os.environ:
+                raise BackfillError("TLS key logging prevents backfill")
+            context = ssl.create_default_context()
+            if context.keylog_filename is not None or not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
+                raise BackfillError("Backfill TLS verification is unavailable")
+            connection = http.client.HTTPSConnection(self.host, self.port, timeout=30, context=context)
+        else:
+            connection = http.client.HTTPConnection(self.host, self.port, timeout=30)
+        try:
+            headers = {"Accept": "application/json", "Authorization": f"Bearer {self.token}"}
+            if payload is not None:
+                headers["Content-Type"] = "application/x-ndjson"
+            connection.request(method, self.path + path, body=payload, headers=headers)
+            response = connection.getresponse()
+            if response.status != 200:
+                raise BackfillError(f"Backfill {method} refused (HTTP {response.status})")
+            if (response.getheader("Content-Type") or "").split(";", 1)[0].strip().lower() != "application/json":
+                raise BackfillError("Backfill received an unexpected response type")
+            data = response.read(BATCH_MAX_BYTES + 1)
+            if not 0 < len(data) <= BATCH_MAX_BYTES or response.length not in (0, None):
+                raise BackfillError("Backfill response is incomplete or too large")
+            return response.status, data
+        except (OSError, http.client.HTTPException, ValueError):
+            raise BackfillError("Backfill transport did not return a complete response") from None
+        finally:
+            connection.close()
+
+    def _get(self, path):
+        _, payload = self._request("GET", path)
+        result = _decode(payload, "Invalid backfill preflight response")
+        if result.get("success") is not True:
+            raise BackfillError("Backfill destination refused the identity or capability check")
+        return result
+
+    def principal(self):
+        identity = self._get("/principals/me")
+        principal, scopes, authority = identity.get("principal"), identity.get("scopes"), identity.get("authority")
+        if not isinstance(principal, dict) or not isinstance(scopes, list) or "telemetry:write" not in scopes:
+            raise BackfillError("Backfill needs a Connector credential with telemetry write access")
+        actor = principal.get("id")
+        account = authority.get("accountPrincipalId") if isinstance(authority, dict) else None
+        if not _server_uuid(account):
+            raise BackfillError("Backfill could not verify the server-derived owning Account")
+        if (not _server_uuid(actor) or actor == account or
+                principal.get("kind") != "service" or principal.get("status") != "active"):
+            raise BackfillError("Backfill could not verify an active owned Connector")
+        return actor, account
+
+    def verify(self, products):
+        actor, account = self.principal()
+        services = self._get("/services?kind=connector&status=published").get("services")
+        if not isinstance(services, list):
+            raise BackfillError("Backfill could not verify the Connector registry")
+        matched = [service for service in services if isinstance(service, dict) and service.get("principalId") == actor]
+        if len(matched) != 1:
+            raise BackfillError("Backfill could not verify the requesting Connector in the registry")
+        service = matched[0]
+        if (not _server_uuid(service.get("id")) or service.get("kind") != "connector" or
+                service.get("status") != "published" or service.get("ownerPrincipalId") not in (None, account) or
+                not _wire_uint(service.get("currentDescriptorVersion")) or not service["currentDescriptorVersion"]):
+            raise BackfillError("Backfill registry identity or descriptor is inconsistent")
+        version = self._get(f"/services/{service['id']}/descriptor?connectorOnly=true").get("descriptorVersion")
+        if (not isinstance(version, dict) or type(version.get("version")) is not int or
+                version["version"] != service["currentDescriptorVersion"] or version.get("retiredAt") is not None):
+            raise BackfillError("Backfill could not verify the published descriptor version")
+        hash_value = version.get("contentHash")
+        if not isinstance(hash_value, str) or not HASH_RE.fullmatch(hash_value):
+            raise BackfillError("Backfill could not verify the published descriptor content hash")
+        desc = version.get("descriptor")
+        policy = desc.get("telemetry") if isinstance(desc, dict) else None
+        if (not isinstance(policy, dict) or policy.get("tier") not in ("presence", "full") or
+                not isinstance(policy.get("products"), list) or any(p not in policy["products"] for p in products)):
+            raise BackfillError("Connector descriptor does not admit every selected backfill product")
+        return BackfillBinding(actor, account, service["id"], version["version"], hash_value)
+
+    def post(self, payload):
+        digest = _digest(payload)
+        status, response = self._request("POST", "/telemetry/events/batch?mode=backfill", payload)
+        return BackfillExchange(digest, status, response, _digest(response))
+
+
+def _verify_receipt(exchange, sent, count, actor, previously_stored):
+    if (not isinstance(exchange, BackfillExchange) or type(exchange.status) is not int or exchange.status != 200 or
+            type(exchange.body) is not bytes or not 0 < len(exchange.body) <= BATCH_MAX_BYTES or
+            exchange.request_digest != _digest(sent) or exchange.response_digest != _digest(exchange.body)):
+        raise BackfillError("Backfill receipt does not match the submitted exchange")
+    body = _decode(exchange.body, "Backfill response is not a valid receipt")
+    fields = ("received", "accepted", "duplicates", "refused")
+    if body.get("success") is not True or not all(_wire_uint(body.get(key)) for key in fields):
+        raise BackfillError("Backfill receipt has invalid counts")
+    results = body.get("results")
+    if (body["received"] != count or sum(body[key] for key in fields[1:]) != count or
+            not isinstance(results, list) or len(results) != count):
+        raise BackfillError("Backfill receipt does not cover the entire batch")
+    if body["refused"] or body["duplicates"]:
+        reason = ("Backfill receipt refused records" if body["refused"] else
+                  "Backfill receipt reported overlap without local payload proof")
+        error = BackfillError(reason)
+        error.reported_counts = {key: body[key] for key in ("duplicates", "refused")}
+        raise error
+    event_ids, raw_refs = previously_stored
+    for index, row in enumerate(results):
+        if (not isinstance(row, dict) or type(row.get("index")) is not int or row["index"] != index or
+                row.get("accepted") is not True or row.get("duplicate") is not False):
+            raise BackfillError("Backfill receipt is missing an ordered acceptance")
+        eid, ref = row.get("eventId"), row.get("rawRef")
+        if (not _server_uuid(eid) or eid in event_ids or not isinstance(ref, str) or ref in raw_refs or
+                not ref.startswith(f"rhraw/1:{actor}:") or not HASH_RE.fullmatch(ref.rsplit(":", 1)[-1]) or
+                ref != f"rhraw/1:{actor}:{ref.rsplit(':', 1)[-1]}"):
+            raise BackfillError("Backfill receipt does not prove custody of every record")
+        event_ids.add(eid)
+        raw_refs.add(ref)
+
+
+def _check_binding(destination, product, expected):
+    actual = destination.verify((product,))
+    if (actual.connector, actual.account) != (expected.connector, expected.account):
+        raise BackfillError("Backfill Connector identity or owning Account changed")
+    if actual != expected:
+        raise BackfillError("Backfill published Connector descriptor changed")
+
+
+def _send_backfill(destination, plan, watermark, summary, sleep_fn, spacing_s):
+    binding = destination.verify(plan)
+    identity = _digest(_encoded([destination.url, binding.connector]))
+    owner = _digest(binding.account.encode("ascii"))
+    posted_ids = (set(), set())
+    with _receipt_lock(watermark):
+        state = load_watermarks(watermark)
+        dest = state["destinations"].setdefault(identity, {"owner": owner, "sources": {}})
+        if dest["owner"] != owner:
+            raise BackfillError("Backfill Connector ownership changed; reconcile the existing state")
+        sources = dest["sources"]
+        awaiting = []
+        known_files, sending_files = set(), set()
+        for product, records in plan.items():
+            source = sources.setdefault(product, {"pending": None, "verified": {}})
+            if source["pending"] is not None:
+                raise BackfillError("A previous backfill batch is unresolved; reconcile its receipt before any retry")
+            queued = []
+            for key, (file_key, event, digest) in records.items():
+                prior = source["verified"].get(key)
+                if prior is not None:
+                    if prior != digest:
+                        raise BackfillError("A previously accepted event ID has a different payload")
+                    summary["alreadyVerified"] += 1
+                    known_files.add(file_key)
+                    continue
+                queued.append((key, event))
+                sending_files.add(file_key)
+            awaiting.extend((product, source, records, batch) for batch in chunk_ndjson_batches(queued))
+        summary["filesSkippedWatermark"] = len(known_files - sending_files)
+
+        for product, source, records, (body, keys, count) in awaiting:
+            if summary["batchesSent"] and spacing_s > 0:
+                sleep_fn(spacing_s)
+            _check_binding(destination, product, binding)
+            source["pending"] = _digest(body)
+            save_watermarks(watermark, state)
+            summary["batchesSent"] += 1
+            summary["eventsAttempted"] += count
+            try:
+                exchange = destination.post(body)
+                _verify_receipt(exchange, body, count, binding.connector, posted_ids)
+                _check_binding(destination, product, binding)
+            except BackfillError as exc:
+                summary.update(getattr(exc, "reported_counts", {"duplicates": None, "refused": None}))
+                raise
+            source["verified"].update({key: records[key][2] for key in keys})
+            source["pending"] = None
+            save_watermarks(watermark, state)
+            summary["accepted"] += count
 
 
 def run_backfill(
@@ -714,13 +1066,13 @@ def run_backfill(
     dry_run=False,
     reset_watermarks=False,
     watermark_path=None,
-    post_fn=None,
+    destination=None,
     sleep_fn=time.sleep,
     environ=None,
     spacing_s=BATCH_SPACING_S,
 ):
     if product not in ("claude-code", "codex", "all"):
-        raise BackfillError(f"Unsupported product: {product}")
+        raise BackfillError("Unsupported backfill product")
     if custom_path is not None and product == "all":
         raise BackfillError("--path requires --product claude-code or --product codex")
 
@@ -730,15 +1082,15 @@ def run_backfill(
         raise BackfillError("--since must not be after --until")
 
     wm_path = Path(watermark_path) if watermark_path else default_watermark_path(environ)
-    watermarks = {"schemaVersion": WATERMARK_SCHEMA, "files": {}} if reset_watermarks else load_watermarks(wm_path)
-
+    # Every run now reads the chosen window. The legacy reset flag remains a rescan
+    # alias for scripts and cannot erase a verified receipt or unresolved attempt.
     discovered = []
     if product in ("claude-code", "all"):
-        for f in discover_claude_code_files(custom_path if product == "claude-code" else None, environ):
-            discovered.append(("claude-code", f))
+        for path in discover_claude_code_files(custom_path if product == "claude-code" else None, environ):
+            discovered.append(("claude-code", path))
     if product in ("codex", "all"):
-        for f in discover_codex_files(custom_path if product == "codex" else None, environ):
-            discovered.append(("codex", f))
+        for path in discover_codex_files(custom_path if product == "codex" else None, environ):
+            discovered.append(("codex", path))
 
     summary = {
         "product": product,
@@ -748,112 +1100,58 @@ def run_backfill(
         "filesProcessed": 0,
         "ignoredLines": 0,
         "eventsPrepared": 0,
+        "eventsAttempted": 0,
+        "alreadyVerified": 0,
+        "localRepeats": 0,
         "batchesSent": 0,
         "accepted": 0,
         "duplicates": 0,
         "refused": 0,
-        "tokens": {
-            "input": 0,
-            "output": 0,
-            "cachedRead": 0,
-            "cachedWrite": 0,
-            "reasoning": 0,
-        },
-        "watermarkPath": str(wm_path),
+        "tokens": dict.fromkeys(("input", "output", "cachedRead", "cachedWrite", "reasoning"), 0),
     }
 
-    queued = []
-    pending_marks = {}
-    file_batch_remaining = {}
+    plan = {}
+    metered = {"input": "input_tokens", "output": "output_tokens", "cachedRead": "cached_read_tokens",
+               "cachedWrite": "cached_write_tokens", "reasoning": "reasoning_tokens"}
+    total_tokens = 0
+    try:
+        for prod, path in discovered:
+            events, ignored = (parse_claude_code_file(path) if prod == "claude-code" else
+                               parse_codex_file(path, until_epoch=until_epoch))
+            filtered = filter_events_by_window(events, since_epoch=since_epoch, until_epoch=until_epoch)
+            summary["filesProcessed"] += 1
+            summary["ignoredLines"] += ignored
+            file_key = _path_key(path)
+            for event in filtered:
+                records = plan.setdefault(prod, {})
+                key = _digest(event["event_id"].encode("ascii"))
+                digest = _digest(_encoded(event))
+                if key in records:
+                    if records[key][2] != digest:
+                        raise BackfillError("Selected histories reuse an event ID with different measurements")
+                    summary["localRepeats"] += 1
+                    continue
+                usage = event.get("usage") or {}
+                if not all(_wire_uint(usage[field]) for field in (*metered.values(), "requests") if field in usage):
+                    raise BackfillError("A backfill usage counter exceeds the exact wire range")
+                base = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+                if prod == "claude-code":
+                    base += usage.get("cached_read_tokens", 0) + usage.get("cached_write_tokens", 0)
+                next_total = total_tokens + base
+                next_tokens = {label: summary["tokens"][label] + usage.get(field, 0) for label, field in metered.items()}
+                if not _wire_uint(next_total) or not all(_wire_uint(n) for n in next_tokens.values()):
+                    raise BackfillError("Backfill measured totals exceed the exact wire range")
+                records[key] = (file_key, event, digest)
+                summary["eventsPrepared"] += 1
+                summary["tokens"] = next_tokens
+                total_tokens = next_total
 
-    for prod, fpath in discovered:
-        try:
-            st = fpath.stat()
-        except OSError:
-            continue
-        fkey = _path_key(fpath)
-        prev = watermarks["files"].get(fkey)
-        if not reset_watermarks and prev and prev["size"] == st.st_size and prev["mtimeNs"] == st.st_mtime_ns:
-            summary["filesSkippedWatermark"] += 1
-            continue
-
-        events, ignored = (
-            parse_claude_code_file(fpath) if prod == "claude-code" else parse_codex_file(fpath)
-        )
-        summary["ignoredLines"] += ignored
-        filtered = filter_events_by_window(events, since_epoch=since_epoch, until_epoch=until_epoch)
-        summary["filesProcessed"] += 1
-        pending_marks[fkey] = {"size": st.st_size, "mtimeNs": st.st_mtime_ns, "events": len(filtered)}
-        for ev in filtered:
-            u = ev.get("usage") or {}
-            summary["tokens"]["input"] += int(u.get("input_tokens") or 0)
-            summary["tokens"]["output"] += int(u.get("output_tokens") or 0)
-            summary["tokens"]["cachedRead"] += int(u.get("cached_read_tokens") or 0)
-            summary["tokens"]["cachedWrite"] += int(u.get("cached_write_tokens") or 0)
-            summary["tokens"]["reasoning"] += int(u.get("reasoning_tokens") or 0)
-            queued.append((fkey, ev))
-
-    summary["eventsPrepared"] = len(queued)
-    batches = chunk_ndjson_batches(queued)
-    if dry_run or not batches:
-        return summary
-
-    if post_fn is None:
-        raise BackfillError("post_fn is required when dry_run is False")
-
-    for _, fkeys, _ in batches:
-        for fk in fkeys:
-            file_batch_remaining[fk] = file_batch_remaining.get(fk, 0) + 1
-
-    for idx, (body_bytes, fkeys, _) in enumerate(batches):
-        if idx > 0 and spacing_s > 0:
-            sleep_fn(spacing_s)
-        status, text, headers = _post_with_retry(post_fn, body_bytes, sleep_fn)
-        if status >= 400:
-            code = "HTTP_ERROR"
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, dict) and isinstance(parsed.get("code"), str):
-                    code = parsed["code"]
-            except ValueError:
-                pass
-            raise BackfillError(f"Backfill batch rejected (HTTP {status}, {code})")
-        try:
-            body = json.loads(text)
-        except ValueError:
-            raise BackfillError("Board returned non-JSON response for backfill batch") from None
-        if not isinstance(body, dict) or body.get("success") is not True:
-            raise BackfillError("Board returned unsuccessful response for backfill batch")
-
-        summary["batchesSent"] += 1
-        summary["accepted"] += int(body.get("accepted") or 0)
-        summary["duplicates"] += int(body.get("duplicates") or 0)
-        refused_here = int(body.get("refused") or 0)
-        summary["refused"] += refused_here
-
-        # Only advance watermarks for files whose batches completed with zero refused events.
-        for fk in fkeys:
-            if refused_here == 0:
-                file_batch_remaining[fk] -= 1
-                if file_batch_remaining[fk] == 0:
-                    watermarks["files"][fk] = pending_marks[fk]
-            else:
-                file_batch_remaining[fk] = -1
-        if refused_here == 0:
-            save_watermarks(wm_path, watermarks)
-
+        if not dry_run and plan:
+            if destination is None:
+                raise BackfillError("Backfill requires a verified Connector destination")
+            _send_backfill(destination, plan, wm_path, summary, sleep_fn, spacing_s)
+    except BackfillError as exc:
+        summary["eventsUnresolved"] = summary["eventsAttempted"] - summary["accepted"]
+        exc.summary = summary
+        raise
     return summary
-
-
-def _post_with_retry(post_fn, body_bytes, sleep_fn):
-    for attempt in range(RETRY_MAX + 1):
-        status, text, headers = post_fn(body_bytes)
-        if status != 429 or attempt == RETRY_MAX:
-            return status, text, headers
-        retry_after = headers.get("Retry-After") or headers.get("retry-after")
-        try:
-            wait_s = min(RETRY_CAP_S, max(0.5, float(retry_after)))
-        except (TypeError, ValueError):
-            wait_s = BATCH_SPACING_S
-        sleep_fn(wait_s)
-    return status, text, headers

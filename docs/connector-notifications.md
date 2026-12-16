@@ -192,7 +192,7 @@ event names. The events evaluated are those that can open such an item: a
 move to `review` or `stuck`, a Verifier change, `task.review_requested` and
 `task.stuck`. The Verify item addressed to an Account owner because a Task
 has no usable Verifier never rings a Connector. A Connector is never rung to
-verify a Task it is the execution Connector of, or whose Assignee is the
+verify a Task it is the execution Connector of, or whose Worker is the
 Connector or one of its Agents. Frames are identifiers only, every frame is
 sent only while the Connector could pull the item at that moment (it is re-read
 under the Connector's current credential before each send), and a wake is

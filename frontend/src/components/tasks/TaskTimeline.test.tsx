@@ -354,12 +354,12 @@ test('maps storage roles to owner-facing labels and keeps principal-only attribu
     event({ id: 'principal-only', title: 'Principal-only event', actorDetail: { principalId: '12345678-1234-1234-1234-123456789abc', handle: null, role: 'claimant' } }),
   ]);
 
-  expect(await screen.findByText('ada · Assignee')).toBeInTheDocument();
+  expect(await screen.findByText('ada · Worker')).toBeInTheDocument();
   expect(screen.getByText('sam · Shepherd')).toBeInTheDocument();
   expect(screen.getByText('vera · Verifier')).toBeInTheDocument();
   expect(screen.getByText('ollie')).toBeInTheDocument();
   expect(screen.getByText('nora')).toBeInTheDocument();
-  expect(screen.getByText('12345678…9abc · Assignee')).toBeInTheDocument();
+  expect(screen.getByText('12345678…9abc · Worker')).toBeInTheDocument();
   expect(screen.queryByText(/claimant|reviewer|Attributed principal/)).not.toBeInTheDocument();
   expect(document.getElementById('event-other')).not.toHaveTextContent('other');
 });

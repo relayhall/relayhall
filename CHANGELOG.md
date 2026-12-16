@@ -2,6 +2,286 @@
 
 All notable changes to RelayHall.
 
+## [v1.0.0-beta.285] — 2026-12-16
+
+### Public-Release Residue Scrub & Packaging Parity
+
+- **Public-Release Residue Scrub (`ab799cd8`)**: Replaced internal deployment domain strings, workstation fixture labels, and launchd identifier (`com.relayhall.connector.<name>`) across CLI tests, example scripts, `scripts/drill-cs5-auth.py`, and frontend connection/session unit tests with neutral `.example.org` / `.example.test` / placeholder fixtures.
+
+## [v1.0.0-beta.284] — 2026-12-16
+
+### Wave 14 Assigned Verifier Subtask Skip Authority, Antigravity Effort/Doctor Discovery, and Evidence Gate Quote Hygiene
+
+- **Assigned Verifier Subtask Skip Authority (`773b4c22`, Track 14D)**: Exported `hasIndependentVerifierStanding()` in `TaskCompletionAuthority.ts` and allowed assigned independent Verifier agents in `TaskManagerDB.updateSubtaskStatusById()` to set `skipped` (preserving skip notes in `subtasks.note` and marking `verdictEligible` true) while keeping non-Verifier agents and owner-claimants restricted with `403`.
+- **Antigravity `--effort` Compatibility & `doctor` WinGet Discovery (`5c55678b`, Track 14E)**: Added `_agy_model_supports_effort()` in `cli/relayhall_connector_antigravity.py` so `gemini-pro-orchestrator*` and tier-suffixed models omit `--effort`, extended `resolve_agy_binary()` for WinGet `Microsoft/WinGet/Links` and `Packages/Google.AntigravityCLI_*` paths, and aligned `connector doctor` `harnessCli` and `harnessEnvironments["antigravity"]` discovery in `cli/relayhall_connector.py`.
+- **Evidence Gate Remaining Benign Phrases (`829d9402`, Track 14F)**: Expanded per-line `BENIGN_NEGATIVE_TOPIC_PATTERN` scrubbing in `TaskReviewerService.ts` (preserving Owner ruling E762) for `failure alert/toast/notice/indicator/warning` phrases, meta-signal taxonomy quotes, and negated-finding clauses while keeping genuine failure and mixed lines rejected.
+
+## [v1.0.0-beta.283] — 2026-12-16
+
+### Wave 14 Evidence Gate Signal Hygiene & Antigravity Connector CLI Isolation
+
+- **Evidence Gate False-Positive Fix (`fefeba5b`, Track 14A)**: Stripped inline markdown formatting before test-signal evaluation in `TaskReviewerService.extractReportSignals()` and added `hasNegativeTestSignal()` so zero-count test summaries and benign compound topic phrases (`fail-closed`, `failure-handling`, `failed5xx=[]`) pass cleanly while mixed or genuine failure lines remain caught.
+- **Antigravity Connector Isolation & Mode Flags (`08200f41`, Track 14B)**: Added optional `merge_stderr=False` support to `OwnedChild` and `run_bounded` in `cli/relayhall_connector_proc.py`, updated `agy_isolates()` in `cli/relayhall_connector_antigravity.py` to capture `--help` output emitted on `stderr` (with 4-arg stub runner fallback), and updated `AGY_MODES` (`accept-edits`, `auto`, `plan`) so non-implement runs pass `--mode plan` instead of unrecognized `--mode default`.
+
+## [v1.0.0-beta.282] — 2026-12-16
+
+### Wave 13 Access Map Trace Path Clean-Exhaustion, Symmetry & Direction-Guard Fix
+
+- **Access Map Trace Path Clean-Exhaustion & Symmetry (`37c1af53`, Track 13A-v2)**: Added `SYMMETRIC_EXPLORER_TARGETS` clean-exhaustion early termination per side (`backwardTruncated` / `forwardTruncated`) in `AccessMapService.path()` so high-degree unconnected account-to-object queries exit after reverse-BFS exhaustion (`0` forward expansions in `mode === 'access'`, targeted `home-group` / `knowledge-attached` check via `checkRelationPrincipalAsymmetricFromStart()` in `mode === 'relation'`) while preserving full traversal on asymmetric targets (`tool`, `tool-area`, `knowledge-compartment`, `knowledge-source`, `group`) or truncated backward searches. Added `wantDir` (`pageHint.direction`) guards across `collectNeighbours()`, `wantForExpand` noisy principal-arm gating in `expandAdmittedNode`, and depth-0 tier-0 direct-hit fast-path without altering `/access-map/neighbours` or R5 parity (`No connection you can see`).
+
+## [v1.0.0-beta.281] — 2026-12-16
+
+### Wave 13 Access Map Trace Path Timeout Fix, Viewport Fold/Load-More Anchoring, and Searchable Why & Simulate Pickers
+
+- **Access Map Trace Path Timeout Fix (`f484cbec`, Track 13A)**: Updated `AccessMapService.path()` to expand `backwardLayer` first whenever non-empty on `mode === 'access'` from principals to non-principal objects, guard principal forward expansion (`restrictPrincipalForward`) to structural edges or direct target matches, and return shortest-hop paths cleanly within a `3,000 ms` soft budget while keeping E1325 uniform `504 ACCESS_MAP_TIMEOUT` on zero paths past the hard deadline.
+- **Access Map Viewport Tile Anchoring (`8883e664`, Track 13B)**: Added `pendingAnchorRef` + synchronous `useLayoutEffect` camera-offset preservation in `AccessMapCanvas.tsx` so toggling, loading more, or loading all branch tiles keeps the interacted tile pinned at the same viewport coordinates across async updates while resetting cleanly on `Fit`, `100%`, `Fold all`, `centreId` changes, or new traced paths.
+- **Access Map Searchable Why & Simulate Pickers (`c3b5bbbb`, Track 13C)**: Extracted `AccessMapNodePicker` and replaced raw UUID forms in `Why can this principal reach…?` (Principal + Target searchable pickers) and all five `Simulate change` modes (`membership`, `objectRole`, `phaseRole`, `grant`, `toolAudience`), moving manual UUID inputs into collapsed `Advanced` details sections.
+
+## [v1.0.0-beta.280] — 2026-12-15
+
+### Wave 12 Codex Verifier Reliability, Branded OS Notifications, Step 3 Setup Order, Human Directory Last-Seen & Sorting, Telemetry Freshness, Knowledge Coverage, and About Links
+
+- **Codex Verifier Reliability & Reconcile Starvation Fix (`376c3061`)**: Required non-empty `tools/list` in `McpProxy` before writing `mcp-ready.json`, tracked monotonic `toolCalls`, mapped zero-tool-call or unready verification exits to transient `RUN_MCP_UNREACHABLE`, skipped settled `VERIFY_ALREADY_ATTEMPTED` entries at zero `PULL_PER_PASS` cost in `reconcile()`, and re-verified when `task.updatedAt` advances.
+- **Branded RelayHall OS Notifications (`58f0fbfa`, `8e671641`)**: Bundled `cli/relayhall-icon.png` and `cli/relayhall-icon.ico` into `.pyz` and top-level payloads (`cli/relayhall_connector_notify.py`), added per-user Windows `HKCU\Software\Classes\AppUserModelId\RelayHall.Connector` toast cards with `appLogoOverride` and `Open Task` deep-links, plus Linux `notify-send -a RelayHall -i` and macOS `osascript` parity without Task free-text exposure.
+- **Connect Agent Wizard Step 3 Tab Order (`4b6426d2`)**: Aligned `PairingSetupPane` Step 3 (`Connect`) ahead of `Invite to Project` (`#4b6426d2` layout) across wizard and My Connections tests.
+- **Admin Identities Human `Last seen` & Sortable Headers (`f7521e57`)**: Propagated live `LoginSessionService.mint`/`touch` updates to `principalService.bumpLastSeen`, computed `GREATEST(principals.last_seen_at, MAX(auth_sessions.last_seen_at))` in `PrincipalService`, added bidirectional asc/desc keyset-cursor sorting across `kind`/`handle`/`role`/`harness`/`status`/`last-seen`, and added clickable sortable column headers in `PrincipalsPage`.
+- **Sessions Detail Card Polish & Stale `COLLECTOR_ERROR` Retirement (`e09df1aa`)**: Recorded healthy `local-quotas` snapshots cleanly, retired generic silent `COLLECTOR_ERROR` rows older than 5 minutes after newer OTLP/native telemetry to `stale`, and rendered bordered metadata/usage summary cards, `formatModelCallDuration`, and model chips on `SessionsPage`.
+- **Knowledge Coverage, Timeout Partial-Answer Surface & Bootstrap Skill Clarification (`a80ac3b0`)**: Preserved `sourcesConsulted` / `sourcesTimedOut` provenance through `KnowledgeFanoutExecutor` and `KnowledgeCoverage` for partial answers and clarified `relayhall-connector-bootstrap` reporting boundaries.
+- **About Page Links Polish (`cb02b520`)**: Pointed `Documentation` (`DOCS_URL`) to `https://relayhall.com/docs/` and replaced the About blueprint guide link with `Training videos` (`TRAINING_VIDEOS_URL` = `https://relayhall.com/training/`) while keeping `BLUEPRINT_GUIDE_URL` exported for `BlueprintsPage`.
+
+## [v1.0.0-beta.279] — 2026-12-15
+
+### Wave 11 Auto-Warrant Task Delete Fix, Windows UTF-8 CLI & Same-Digest Client Refresh, and Antigravity Runner Role Readiness
+
+- **Auto-Warrant Task Delete Fix (`c8c7c503`, Migration `257_auto_warrant_task_delete_fix.sql`)**: Fixed `DELETE /tasks/:id` `DB_CHECK_VIOLATION` by widening `warrants_auto_managed_fields_ck` for revoked/expired auto-managed warrants, installing `trg_tasks_revoke_auto_warrants_before_delete`, and revoking task auto-warrants inside `TaskManagerDB.deleteTaskWithin`.
+- **Windows CLI UTF-8 File Reads & Fallback Parity (`ecb014c1`, `849bf3b9`)**: Forced `encoding="utf-8"` across remaining text `open()` paths in `cli/relayhall` so Windows runs without `-X utf8` handle UTF-8 token, config, and `--file`/`--usage-file` inputs cleanly alongside verified HTTPS CLI guidance.
+- **Antigravity Unattended Runner Doctor Readiness & Live Handshake Coverage (`11b11f29`, `5a0511d6`)**: Surfaced `roleReadiness` (`worker`, `shepherd`, `verifier`) with scope widening hints in `relayhall connector doctor`, added live stdio MCP handshake, Shepherd tool filtering, Windows `.cmd` binary checks, and `scripts/antigravity-runner-mutations.py`.
+- **Same-`sourceDigest` Connector Update Refresh (`d1c4e344`)**: Updated `cli/relayhall_connector_layout.py` (`_refresh_existing_app_dir`) to atomically refresh verified `manifest.json`, `manifest.json.sig`, `runtime.ref`, and `board.json` history when a release preserves an existing `sourceDigest`, with deterministic `ZipInfo` test fixtures.
+
+## [v1.0.0-beta.278] — 2026-12-15
+
+### Wave 10 Review Controls, Owner Self-Approval, Connections Banner Collapse, Report-Link 500 Fix, and VS Code Fallback Telemetry
+
+- **Verifier-Escalated Stuck Guard (`1f225c9f`, `b22f634c`)**: Refused generic `PATCH /tasks/:id` from bypassing Verifier-escalated `Stuck` tasks (`TaskManagerDB`), preserving dedicated review/escalation resume controls with live and unit test coverage.
+- **Account Owner Authority-Edit Self-Approval (`bf5e865d`, `d06ac72e`, `0ebd4542`)**: Enabled Account Owners to self-approve connector `authority-edit` requests strictly within held standing authority (`authorityEditStanding`, `ApprovalService`, `ApprovalHubService`, `AuthorityEditExecutor`, `MyRequestsService`), updating Approvals Queue and `UnifiedApprovalReviewCard` decidability.
+- **Connections Health Banner Default Collapse (`c5a18dae`, `262934f4`)**: Changed `ConnectorHealthNotice` on `Settings -> My connections` to start collapsed by default while keeping expand-on-demand, summary counts, and persistent `Acknowledge & close` behavior.
+- **Report-Task Linking 500 Fix & Role-Vehicle Recompute Guard (`0854bb00`)**: Mapped `AssignmentAccessError` on `POST /reports`, `PATCH /reports/:id`, and `POST /tasks/:id/report-links` to HTTP error status/code/field (`reports.ts`, `tasks.ts`) and guarded `AccessVehicleService.recompute` against stale/dead assigners or exhausted warrants via `conferralSkipReason` and `grant.reference_skipped` audit with unit and PG16 live tests.
+- **VS Code Fallback Onboarding Telemetry Setup (`141ef6f4` B1, `c2f60dcc`)**: Completed Option 2 fallback telemetry prompt setup (`vscodeFallbackTelemetrySteps`) consuming `telemetrySetup` hints with opt-out and credential-isolation guardrails, verified across CLI pytest, Express `connectorPairing`, and `ConnectAgentWizard` Vitest tests.
+
+## [v1.0.0-beta.277] — 2026-12-15
+
+### Hotfix: Connector Device Inventory JSONB Scopes & Transport Casting (`DEVICE_INVENTORY_FAILED`)
+
+- **Connector Device Inventory SQL Fix (`2c2f403a`)**: Fixed `ConnectorDeviceBindingService.listInventory` (`backend/src/services/ConnectorDeviceBindingService.ts`) to cast `pc.transport::text` and expand `principal_credentials.scopes` (`JSONB`) via `LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(pc.scopes) = 'array' THEN pc.scopes ELSE '[]'::jsonb END)` instead of `unnest(pc.scopes)`, eliminating `HTTP 500 DEVICE_INVENTORY_FAILED` on `GET /api/connectors/device-inventory` with live PostgreSQL 16 coverage (`connectorDeviceInventoryLive.test.ts`).
+
+## [v1.0.0-beta.276] — 2026-12-15
+
+### Connector Ring & Bootstrap Hardening, Persisted Health Notice Dismissals, Sidebar Display Name, and QA Fixes
+
+- **Connector Ring Immediate Wake, MCP Ready Handshake & Bootstrap CLI (`51ceb09b`)**: Removed transient wake delay via immediate ring wake on valid triggers, verified MCP readiness before proceeding, derived dynamic origin and descriptor sync cleanly, added `agy` doctor readiness checks, and standardized bootstrap documentation (`skills/relayhall-connector-bootstrap/SKILL.md`).
+- **Persisted Connector Health Notice Dismissals & Connect Wizard Hardening (`fd32b262`, `7c8eb87d`)**: Added migration `256_connector_health_notice_dismissals.sql` and `ConnectorHealthNoticeService` to persist dismissible health/version notices per principal, classified API-only and `metrics:read` connectors cleanly, fixed `retireService` SQL column handling, and hardened `ConnectAgentWizard` origin and draft cleanup.
+- **Role Owner Invoke, Access Ceiling Search, Sessions Bounds & Sidebar Identity (`963e406a`, `ed79f637`)**: Fixed role-profile owner invocation (`RELAYHAL-87`), bounded Sessions page horizontal/table scrolling (`RELAYHAL-74`), improved Access Manager ceiling-rule search (`RELAYHAL-97`), and surfaced signed-in account `displayName` (falling back to handle) in desktop and mobile Sidebar headers (`70809fb8`).
+- **Review Evidence UI Refinement & Wave 10 Regression Coverage (`6f6a7e02`, `6753b833`)**: Added collapsible disclosures and Markdown rendering to `NativeReviewPanel` (`1083e8af`), and closed Wave 10 enterprise appearance & orb regression test assertions (`18f8c523`, `e21e49ad`).
+
+## [v1.0.0-beta.275] — 2026-12-15
+
+### Wave 8–10 Unified 3-Role Workflow, Cross-Device Connectors, Antigravity Unattended Runner, and Telemetry & Evidence Hardening
+
+- **Unified 3-Role Workflow, Default Worker Role & Warrant Scoping (`e1073c6e`, `50126c66`, `144cacb0`, `24168497`, `c48bf655`)**: Unified Worker, Shepherd, and Verifier role profiles across backend (migration `255_default_worker_role.sql`) and frontend (`TaskRoleProfilesSection`, `DefaultRolesSection`, `RolePermissionPicker`, `ExecutionProfileEditor` read-only guard), accepted top-level `shepherdWarrantId`/`verifierWarrantId` on `POST /tasks`, and filtered Shepherd and Verifier warrant queries strictly by `connectorPrincipalId`.
+- **Cross-Device Connector Contacts, Health Notices & Ring Reliability (`79f9d6ec`, `18e139d9`, `bfb05e42`, `f194f595`, `b76b89ea`)**: Persisted service contact platform, capabilities, and `adapterQualification` readiness via connector device-bindings heartbeats, surfaced connector health and version-drift notices in UI, fixed CLI notification/toast task links to `/dashboard/tasks`, eliminated trust-check recheck hangs, marked MCP readiness, and deferred `attempted` on transient ring outcomes.
+- **Unattended Antigravity Runner & CodeMap Skill Parity (`2c393207`, `aa20381c`)**: Added the isolated unattended Antigravity runner adapter across all roles and updated the `relayhall-code-map` skill with CLI parity and no-local-graphify enforcement.
+- **Wave 10 Skill Validation, Reporting, Shepherd Recovery, and Telemetry End-to-End Fixes (`ccce9e39`, `e57fd214`, `f5c89e68`, `1dd923b7`)**: Surfaced field-level skill draft validation errors beside invalid fields (`RELAYHAL-50`), added `RELAYHAL-44` owner/admin/revoked refusal tests and multi-host Reporting sources indicator, added live PostgreSQL 16 and rendered UI evidence assertions for Shepherd recovery (`1083e8af`), and prevented `/sessions` `reportedUsage` self-shedding with end-to-end trace tests (`2884af02`).
+
+## [v1.0.0-beta.274] — 2026-12-14
+
+### Wave 7 Live Connector Runtime Fixes, Kanban Search+Sort SQL Fix, and Access Map Bidirectional Path Tracing
+
+- **Codex MCP Auto-Approval, Windows Toast Labels & Hermes Ephemeral Auth / Run-State (`cb15a1cd`)**: Added `default_tools_approval_mode="approve"` to Codex's inline `mcp_servers.relayhall` config for `codex exec`, extended `KIND_TEXT` and made `toast_xml` fall back cleanly for protocol-3 wake kinds (`armable`, `orchestrate`, `possibly_stalled`, `review_waiting`, `guidance`), staged Hermes Docker `auth.json` ephemerally (`0o700` `hermes-home`, `0o600` `O_EXCL`) with zero-wipe scrub in `remove_run_folder`, and switched Hermes Docker mount/home paths to `/rh-run-state` while scanning `agent.log`, `gateway.log`, and `mcp-stderr.log`.
+- **Kanban Search+Sort SQL Binding & Access Map Bidirectional Path Tracing (`6fcbe24a`)**: Fixed `TaskManagerDB.buildTaskWhere` so the 7 search-relevance `ORDER BY` parameters are pushed only when `!filters.sortBy` across all 5 callers (`queryBoardColumns`, `selectTasks`, `queryTaskIds`, `queryScopeRows`, `queryArchivedFinishedScopeRows`), and upgraded `AccessMapService.path()` with pre-admission edge filtering and layer-by-layer meet-in-the-middle bidirectional BFS (`bounds`, `504` budget, P1 completeness, and concealment preserved).
+
+## [v1.0.0-beta.273] — 2026-12-14
+
+### Wave 6 Unattended Runners, Header & Kanban Grouping UI, Windows UTF-8 CLI / Skills, and Map & Activity Coherence
+
+- **Codex Unattended `approval_policy="never"` & Hermes Docker Option A Runner (`c3d42ea3`)**: Updated `cli/relayhall_connector_ring.py` to pass `-c approval_policy="never"` on read-only/non-implement Codex runs so MCP calls execute unattended; added Docker container runner support (`dockerImage`, `model`, `provider`, `authFile`, `envFile`, `dockerBinary`, fail-closed `RUN_UNISOLATED`, `stream-json` parsing) and `scripts/build-hermes-runner-image.sh`.
+- **Task Detail Header Alignment & Unified Kanban `Group` Dropdown (`937bd663`)**: Aligned `.task-detail-labeled-control` prefix and `<select>` vertical centers across desktop/tablet/mobile (`frontend/src/pages/TaskDetailPage.css`) and replaced the standalone `Group by person` toggle with one compact `Group tasks by` dropdown (`none`, `person`, `phase`, `project-phase` with nested Phase headers, `?group=` URL sync, and non-virtualized grouped columns).
+- **Windows `cp1252` CLI UTF-8 Fix & HTTPS CLI Fallback Guidance (`45c058f3`, `ecb014c1`)**: Reconfigured `sys.stdout`/`sys.stderr` to UTF-8 at startup in `cli/relayhall`, launched Windows `relayhall.cmd` with `-X utf8 -I` (`scripts/build-connector-bundle.py`), and documented zero-MCP/zero-SSH local HTTPS `relayhall` CLI usage across `skills/relayhall-connector-bootstrap/SKILL.md` and `cli/relayhall_connection_skill.py` (`connection-skill-block.json`).
+- **Map Project Tile Stats & Cross-Platform Activity Coherence (`6cb45716`, `a766ec52`)**: Defaulted `GET /tasks/graph?includeArchived=true` to include `'archived'`, derived Organic Project/lane/band `facts` from original nodes while placing archived tiles in `ORGANIC_CORE`, preserved `archivedFinished` across delta reconciles, removed the `envelope_correlation` bypass from `SessionTaskLinkService.ts` `isFocusedTask`, and unified muted `Active elsewhere` / `Referenced` UI & glow states (`TaskCard`, `TaskSessionLine`, `TaskAgentSessionsPanel`, `mapActivityGlow.ts`).
+
+## [v1.0.0-beta.272] — 2026-12-14
+
+### Wave 5 CLI Codex `--disable apps` Isolation & Hermes `stderr_sink` Fix (`ea1fb3aa`)
+
+- **Codex Store `0.177.4` `codex_apps` isolation (`cli/relayhall_connector_ring.py`)**: Added `_CODEX_DISABLE_RE` and `codex_isolation_caps(binary, env, runner=None)` to detect `--disable` support cleanly on `codex exec --help` while keeping `codex_isolates` intact, and updated `harness_invocation` + `Ring._run`/`Ring._work` to pass `--disable apps` alongside `--ignore-user-config` on capable Codex builds (omitted cleanly on legacy builds without `--disable`).
+- **Hermes `stderr_sink` supervision wiring (`cli/relayhall_connector_ring.py:1114`)**: Extended `supervise(...)` to pass `stderr_sink` for both `codex` and `hermes` so `summarise_stderr` invokes `hermes_module.summarise_hermes_stderr(...)` and captures Hermes `mcpServers` / `model` verdicts.
+- **Tests & Mutation Anchors (`cli/test_connector_ring_shepherd.py`, `cli/test_connector_hermes.py`, `scripts/connector-ring-mutations.py`)**: Added unit tests for `codex_isolation_caps`/`--disable apps` and Hermes `stderr_sink` supervision, and updated the 3 Codex mutation anchors in `scripts/connector-ring-mutations.py`.
+
+## [v1.0.0-beta.271] — 2026-12-14
+
+### Wave 5 Core Hardening, K1 Race, Native Guard & P1 CI Controls (`9b761f09`)
+
+- **Core Hardening & Verifier Profile Controls (`78642764`)**: Hardened K1 lease/takeover race behavior, documented/aligned MCP action schema digests (`docs/mcp.md`, `c4McpPostureGate.test.ts`, `c4McpSurface.test.ts`), enforced native execution guard (`nativeExecutionLive.test.ts`), added verifier profile connector negative-control drill (`scripts/verifier-profile-connector-mutations.py`), and preserved unified blueprint runtime drill anchors.
+- **P1 Batch A Controls & CI Parity (`476bc336`)**: Hardened Batch A negative controls (`9b761f09`) while preserving full-tier CI parity.
+- **P1 Batch B: No-CSP DOMPurify, Disposable Drills, Planner Cost, Workflow Continuation & Specific Refusals (`f71780bc`)**: Added no-CSP Playwright DOMPurify browser proof (`scripts/dompurify-no-csp-browser-test.mjs`), converted 20 mutation drills to disposable git checkouts (`scripts/drill_copy.py`), added JIT/`jit_above_cost` and shrunk-board planner controls (`scripts/authorization-planner-cost-mutations.py`), enforced `ci-run-all.py` + `verdict` gate continuation across all workflows (`scripts/check-workflow-shape.py`), and tightened per-arm error-code assertions across 4 live suites.
+
+## [v1.0.0-beta.270] — 2026-12-14
+
+### Auto-Warrants, Wave 3 (K8s Scale, E1516 UI, Knowledge Deadline, B1–B7), and Wave 4 Hardening
+
+- **Auto-Warrants (`6b8cd289`, migration `254_auto_task_role_warrants.sql`)**: Added automatic narrow single-task `auto_managed` Warrants for `Permission: Auto` Worker, Shepherd, and Verifier roles (pinned Task/Reports/Project/Phase read+act profile, role-narrowed mintable scopes, `max_concurrent = 1`, `4h`/`2h` age caps, on-demand mint/dispatch refresh, automatic revocation on `completed`/`archived`/role-change/`verification_none`, manual Warrant precedence, immutable `AUTO_WARRANT_IMMUTABLE` guard on `warrant.edit`, `All`/`Auto`/`Manual` `/warrants` origin filter, and `G(Task)` separation of duties).
+- **Multi-Replica Kubernetes Scale & W135-B Rolling-Deploy Guard (`eeb383da`)**: Added configurable rolling-update/Recreate Helm strategy, RelayBrain `k8s-remote` S3 CAS / PostgreSQL advisory-lock leader-lease manifests, round-robin LB + live PG16 `LISTEN/NOTIFY` multi-replica drill (`scripts/drill-k8s-multi-replica.py`), and W135-B >100-reader scoped deletion verification.
+- **E1516 Companion OCR/Vision UI & Descriptor v11 Parity (`7ccea40c`)**: Added config-driven OCR (`tesseract`/`local`/`external`, protocol mode, page cap), Vision captioning (`off`/`local`/`external`, token cap), local transcription endpoint validation, E1259 consent warnings, and Descriptor v11 `lifecycle-state-digest` parity.
+- **Knowledge Search Deadline, Coverage & Neighbourhood Docs (`593eb779`, `1fd5de08`)**: Prioritized fast Board execution ahead of slow remote sources, added bounded per-leg `caller_deadline` vs `source_deadline` diagnostics, added `Retry incomplete sources` recovery, wired cancellation across UI/MCP, documented non-full depth-2 curator omission (`docs/knowledge-search.md`), and added Core HTTP depth-2 parity coverage.
+- **B1–B7 Connector & Runner Security (`141ef6f4`, `94da35d1`)**: Emitted `telemetrySetup` hints in `POST /connectors/pairing/exchange`, aligned CLI `service client-status` diagnostics, enforced Core Ed25519 invoker-assertion group allowlist in `examples/semaphore-runner`, and refreshed signed 5-platform connector client bundles (`1.0.0-beta.270`).
+- **Query Plans, CS-5 Auth Drill, Tools v1.2 Spec & CI Hardening (`2bc7b303`, `9b761f09`, `dac2ca71`)**: Eliminated `objectRoleSharingLive` Report predicate plan blowup via exact/wildcard Grant split and `EXISTS` semi-join (`61513a5c`), factored `AccessExplorerService` `delegation-chain` gates via two-pass `CROSS JOIN LATERAL` (`~11x` faster `verdict()`), added reproducible CS-5 §14 auth & step-up drill (`scripts/drill-cs5-auth.py`, wired in full-tier CI), published reconciled `docs/tools.md` (`Tools v1.2`), documented Windows `R-C2` Codex telemetry (`docs/observability.md`), stabilized 8 fast-CI async/timing tests (`6afd0902`), enforced `--describe` across all 114 mutation drills + `w3-red-proofs.js`, hardened `notifications-timeline-mutations.py` cleanup, updated `mcpDerivedSessionsLive` allowlist, and synced `scripts/ci-local.py` with `docs/ci.md`.
+
+## [v1.0.0-beta.269] — 2026-12-13
+
+### Wave 2 Cross-OS Unified Connector, Hermes Harness, Runner Contract, and Nginx Client Proxy
+
+- **Cross-OS Unified Connector for macOS & Linux (`0a28749d`)**: Added macOS Keychain + `launchd` and Linux Secret Service / fail-closed `0600` `$XDG_DATA_HOME/relayhall/connector` custody + `systemd --user` registration, native `osascript` / `notify-send` alerts, 5-platform `pairing` (`windows-x64`, `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`), and reproducible `python-build-standalone` bundle builds with POSIX permission preservation.
+- **Hermes Harness Integration (`cf90c166`)**: Added `--harness hermes` setup/MCP YAML block management, isolated per-run `HERMES_HOME` unattended ring runs (`hermes chat -q --source tool-task-<taskId>`), read-only `HermesCollector` SQLite session telemetry, and `relayhall connector doctor` diagnostics.
+- **Workflow Runner Contract & Reference Semaphore Runner (`7ad3f3f0`)**: Published `docs/workflow-runner-contract.md`, aligned harness support documentation, and hardened `examples/semaphore-runner` blueprint enum binding, `pack.secretOnce` emission, and claimant verification parity.
+- **Direct `/connectors/client/` Nginx Proxy Fix (`3b610871`)**: Added `location ^~ /connectors/client/` in `frontend/nginx.conf` (`gzip off;`, origin headers, 300s timeouts) so client `/connectors/client/...` bundle and served-set fetches route cleanly to the backend without `/api`.
+
+## [v1.0.0-beta.268] — 2026-12-13
+
+### Wave 1 UI Coherence, Worker Rename, Default Criteria, Bundle Signing, and PR 9 Integration
+
+- **Worker Rename, 1-Click Claim & Role Card Borders (`93086741`)**: Renamed user-facing task worker labels to `Worker` across tasks/filters/timeline while preserving wire compatibility, enabled 1-click Task claim when `autoStart=false` for eligible owners/connectors, and added crisp solid outer frames vs dashed inner dividers on Role Cards.
+- **Kanban FilterBar Sort, Group by Person & Hierarchical Worker Picker (`88ed0d78`)**: Added server-backed `Sort tasks by` (`Time added`, `Recent activity`, `Priority`, `Project`) + ascending/descending toggle, `Group by person` column sections rolling connectors/agents under owning humans, and searchable `IdentityPicker` (`owner_subtree` recursion).
+- **Map Aggregate Tile Coherence (`6c3afaf2`)**: Split active vs in-review task counts, aligned the `stuck` state tile, and included archived finished tasks in `Done`.
+- **Details Expanded Masonry & Sticky Timeline Header (`96eb5f87`)**: Restored expanded Details masonry packing and aligned Column 3 sticky Timeline date headers.
+- **Stats Stacked Area Chart Fix (`b4748ca1`)**: Prevented zero-value stacked area series from overdrawing active strokes and dots.
+- **Built-in Default Success Criteria & End-to-End Doorbells (`f4c8c785`)**: Synthesized default baseline success criteria when custom criteria are absent and enabled connector-agnostic Verifier dispatch + RingBell / HMAC-SHA256 webhook role doorbells.
+- **Connector Publisher Signing & Bundle Distribution (`1ebfc8f6`)**: Added offline Ed25519 publisher key tooling, reproducible signed `windows-x64` bundle manifest generation (`scripts/setup-connector-distribution.py`), and server distribution checks (`check-server`).
+- **PR 9 Integration (`a18597ed`)**: Integrated `origin/codex/pr9-internal` Copilot OTLP metrics/spans, opt-in `--all-signals` relay, signed pairing trust-root propagation, Knowledge processing overview, and Appearance upload/runtime/favicon fixes.
+
+## [v1.0.0-beta.267] — 2026-12-13
+
+### Credential Expiry & Stale Alerts, Unified Dispatch/Review Coherence, CLI & UI Parity
+
+- **Credential Expiry & Stale Connector Alerts (`125fbef7`, Migration `243`)**: Added fail-closed `ConnectorAlertsService` (`RELAYHALL_EXPIRY_STALE_ALERTS_ENABLED=false` default), 7-day expiry warnings and 30-day expired grace on non-held connectors/agents, 24-hour stale telemetry alerts after prior success, owner-only `PATCH /principals/me/connectors/:id/alerts` mute toggle, Action Center/Bell surfacing, and advisory-locked ID-only webhooks.
+- **Task Shepherd & Report Reference Cleanup (`TaskShepherdRecoveryService`)**: Updated `verifyReportOnTask` to query live `task_references` (`kind = 'report'`, `target_id = r.id`, `unlinked_at IS NULL`) and `r.deleted_at IS NULL`, with live PG16 regression coverage (`test:shepherd-refs`).
+- **Unified Review/Shepherd Coherence & Connector-Agnostic Dispatch (Migration `253`)**: Eliminated contradictory `In Progress: no recent activity` banners during active work, deduplicated Shepherd attempt counters (`showCounts`), added neutral/recovery/danger semantic card borders, and generalized Verifier dispatch & Shepherd recovery to any eligible non-held connector (`task_role_profiles` / `scope_default_role_profiles`) while preserving human-only routing.
+- **Core Docker Image Retention Tooling (`0ce4c73a`)**: Added dry-run-default `scripts/core-image-retention.py` (retains latest 3 complete Core pairs + 7-day window + rollback/pinned/running/shared-alias protections; zero automatic deletion or timers) and test coverage (`scripts/test-core-image-retention.py`).
+- **RelayHall CLI Telemetry Backfill Hardening (`90fdd2c7`)**: Enforced HTTPS/loopback destination checks (`SSLKEYLOGFILE` guard), binding authority pinning, ordered receipt custody verification (`rhraw/1`), and strict ambiguous-usage rejection in `cli/relayhall_telemetry_backfill.py`.
+- **Task Detail Column 3 Timeline Sticky Header**: Unified Column 3 (`Timeline`) header styling, `--col-pad-x` padding, and responsive `@media (min-width: 1280px)` sticky surface alignment with the Details and Work columns.
+
+## [v1.0.0-beta.266] — 2026-12-13
+
+### QA Fix-Forwards & Task Session Coherence
+
+- **Task Verify Dispatch (`RELAYHAL-83`)**: Aligned `TaskVerifyDispatchService` queries with the live `task_references` and `connector_holds` schema, resolved dynamic subtask scope selection in `VerifyDispatchPanel.tsx`, and added live PG16 regression coverage (`verifyDispatch89b72105Live.test.ts`, zero schema migrations).
+- **Task Detail Status & Recovery (`89ce8441`, `RELAYHAL-80`)**: Aligned Task Detail work chip, stalled header notices, and `TaskAgentSessionsPanel` notes with active `envelope_correlation` reporter telemetry in `taskWorkState.ts`, and formatted review/Shepherd remaining attempt counters as `used / limit (remaining remaining)`.
+- **Stats Tables & Reporting Sources (`RELAYHAL-82`, `RELAYHAL-81`)**: Added `telemetry-table` spacing and numeric alignment across Stats Usage & Cost and Pricing Catalogue tables, and enabled metadata wrapping on Sessions Reporting Sources tiles so device readiness labels render unclipped at desktop and mobile widths.
+
+## [v1.0.0-beta.265] — 2026-12-13
+
+### Knowledge Board Statistics & Verification Parity
+
+- Repaired Knowledge Board statistics JIT/scan behavior in `KnowledgeBoardStatistics.ts` (`knowledgeContentStatistics.test.ts`).
+- Repaired live parity tests and fixtures across `toolsPageV16Live.test.ts`, `detailFieldLeaksLive.test.ts`, `listPointParityObjectsLive.test.ts`, and `mintCeilingParityLive.test.ts` (zero schema migrations).
+
+## [v1.0.0-beta.264] — 2026-12-13
+
+### Usage Analytics & Model Pricing
+
+- Added model usage, inference duration breakdown, historical cost attribution, and editable model pricing catalogue (`250_model_pricing_and_usage_attribution.sql`), with Stats Usage Cost and Pricing tabs.
+
+### Task Verification Dispatch
+
+- Added independent background Task and isolated subtask verification dispatch (`251_task_verify_dispatch.sql`), caller standing and bucket isolation (`verify-buckets`), stale-evidence hash checks, and owner human verdict boundaries.
+
+### Action Center Reconciliation
+
+- Added Action Center backlog reconciliation, snapshot/verify workflow, and per-project opt-in staged rollout preview and policy controls (`252_action_queue_reconciliation.sql`).
+
+## [v1.0.0-beta.263] — 2026-12-13
+
+### Tasks, Review Controls & Shepherd Recovery
+
+- Added Stuck Task explanation, atomic review rework charging, and bounded human rework extension (`247_task_review_controls.sql`), including Verifier approve/request-changes controls on Task detail.
+- Added bounded Claude Code Shepherd recovery (up to three automated recovery attempts before human escalation, `248_task_shepherd_recovery.sql`), pre-resume availability confirmation for `access_missing` / `device_offline` blockers, and unseen escalation routing in Action Center.
+
+### Connectors & Device Routing
+
+- Added per-account and per-organization connector device binding inventory across Setup, Registry, Assignment, and Sessions (`249_connector_device_bindings.sql`), separate reporting freshness vs launch readiness, fail-closed device routing without name-based failover, and owner-session device lifecycle controls.
+
+## [v1.0.0-beta.262] — 2026-12-13
+
+### Agent Sessions & Task Linkage
+
+- Added verified cross-channel session linkage (`245_session_cross_channel_links.sql`), `POST /api/telemetry/session-links` (strictly Account, Organization, and Connector matched), `POST /api/telemetry/session-links/:id/revoke`, and prospective link details placed below the bounded session timeline so session context remains height-bounded.
+
+### Knowledge & Board Publication
+
+- Added the Board-to-RelayBrain v2 publication pilot schema and admission control (`246_board_publication_pilot.sql`, inactive `off` by default on all existing deployments), current-reader object release checks, non-bypassable revocation ledger, and administrator step-up rollback routes.
+
+### Windows Connector
+
+- Added the Windows connector launch contract (`docs/WINDOWS-CONNECTOR-LAUNCH-CONTRACT.md`), signed loopback webhook receiver and wake/catch-up deduplication, provider capability contract (`relayhall connector matrix --json`), bundle rollback (`rollback`), and distribution trust preflight (`trust-check`).
+
+## [v1.0.0-beta.261] — 2026-12-13
+
+### Agent Sessions
+
+- Selected sessions keep the active row, compact usage summary and event column headings visible while only the event timeline scrolls vertically in both inline and expanded views, reserving event viewport space even when many model labels are shown.
+
+### Knowledge
+
+- Replaced the literal orphan type filter with a server-filtered connectivity list and paginated unlinked-items breakdown that pairs reader-scoped counts with matching items, explains self-links, dangling references, access filtering and aggregate reasons, and separates Board indexing, Board-to-RelayBrain publication, document processing and graph connectivity.
+- Added an accessible Reset view control on the Knowledge Graph tab to return to the initial Stage 1 cluster overview, zoom, pan and filters.
+
+### Administration, Skills & Connections
+
+- Fixed Clear Custom CSS audit action formatting in Enterprise Appearance so clearing custom CSS succeeds after step-up verification and appends cleanly to Version History.
+- Surfaced Skill draft validation failures inline near Save immutable draft and scrolled/focused the live validation alert so failed drafts cannot appear saved.
+- Applied saved Plugin settings changes immediately across the live plugin bridge without requiring a page reload.
+- Allowed human connector owners to save device settings on their own connectors via `PATCH /principals/me/connectors/:id/device` while preserving owner-only and session-only enforcement.
+
+## [v1.0.0-beta.260] — 2026-12-13
+
+### Agent Sessions
+
+- Expanded sessions can show positive token subtotals from the session itself when detailed usage is unavailable. Missing measurements stay unknown. The detail view distinguishes partial counts, events without token measurements and an empty event history.
+- Each Retry usage button names its reporting channel for screen readers.
+- Session lists and details now match fully specified sessions directly when looking up usage. This reduces repeated reads on busy reporting sources. A lookup can still reach its time limit.
+
+## [v1.0.0-beta.259] — 2026-12-12
+
+### Knowledge
+
+- If an incomplete search returns no results and the RelayHall Board answered in full, you can choose an eligible word from your query and search the Board alone. This retry keeps your submitted filters and runs only when you request it.
+
+### Agent Sessions
+
+- Select a reporting source to see reported models and token counts. When a native channel's summary is missing, RelayHall checks access for each batch as it reads the last seven days of retained events. These reads have limits. New reports or retention changes during the read can affect totals. Missing measurements and unfinished totals stay unavailable. Board calls alone provide no model or token counts.
+
+## [v1.0.0-beta.258] — 2026-12-12
+
+### Dashboard
+
+- Find connectors, models, harnesses, projects and actions by typing in the Stats filters.
+- Agent Sessions shows reported models and token usage and explains when telemetry is partial or missing.
+
+## [v1.0.0-beta.257] — 2026-12-12
+
+### Action Center and agent sessions
+
+- A connector alert returns to unread when another assignment needs adjustment, even if the connector version and the number of affected assignments stay the same. Removing an assignment alone keeps the alert read.
+- Action Center reuses drift calculations for unchanged assignments and rechecks access on each request.
+- On narrow screens, long session labels now shorten before the State column. The disclosure arrow and status indicator remain accessible in the inline and expanded tables.
+- Migration 244 adds a private, optional membership snapshot to adjustment read marks. Existing marks for those alerts may appear unread once. Other alert types are unchanged.
+
+## [v1.0.0-beta.256] — 2026-12-12
+
+### VS Code connector onboarding and Copilot metrics (no SQL migrations)
+
+- Pairing prompts check the signed client distribution before installation and explain how to opt in to telemetry. The setup response distinguishes optional reporting from reporting disabled by policy.
+- The connector can forward Copilot metrics over a local relay while keeping the board credential in protected storage. The receiver recognises both stock Copilot service names under the declared VS Code product and explains when a token histogram requires DELTA temporality.
+- Client distribution status lists missing signing and publisher keys and unavailable platform bundles.
+
 ## [v1.0.0-beta.255] — 2026-12-09
 
 ### Map 2-Tier Activity Glow (`3ca8260b`) and Task Detail Relations & Expanded Details Grid (`49a50d06`) (0 SQL migrations)

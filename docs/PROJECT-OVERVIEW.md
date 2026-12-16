@@ -48,7 +48,7 @@ Browser / CLI / external agent
 ## Core surfaces
 
 - Dashboard
-- Tasks (Kanban, subtasks, dependencies, Assignees, review gates)
+- Tasks (Kanban, subtasks, dependencies, Workers, review gates)
 - Projects and links
 - Reports
 - Personalities

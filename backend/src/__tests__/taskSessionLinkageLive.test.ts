@@ -483,15 +483,17 @@ describe('M-LINK-2 / M-LINK-3: the two read gates', () => {
     expect((await call(A.reader, 'GET', '/tasks/session-activity?ids=not-a-uuid')).status).toBe(400);
   });
 
-  it('lastTaskActivityAt & isFocusedTask: single-session handoff flips >3s, envelope_correlation keeps parallel focus, and TQ5 isolates other Accounts', async () => {
+  it('lastTaskActivityAt & isFocusedTask: single-session handoff flips >3s across mcp_write and envelope_correlation, <=3s keeps parallel focus, and TQ5 isolates other Accounts', async () => {
     const taskA = await makeTask(A, `Focus A ${tag()}`);
     const taskB = await makeTask(A, `Focus B ${tag()}`);
     const taskC = await makeTask(A, `Corr C ${tag()}`);
     const taskD = await makeTask(A, `Corr D ${tag()}`);
+    const taskE = await makeTask(A, `Corr E ${tag()}`);
 
     const sessionHandoff = telemetrySessionReference('claude-code', { conversation_id: `handoff-${tag()}` });
     const sessionCorr = telemetrySessionReference('codex', { conversation_id: `corr-${tag()}` });
     const t0 = new Date(Date.now() - 20_000);
+    const tWithin3s = new Date(t0.getTime() + 8_000);
     const t1 = new Date(t0.getTime() + 10_000);
 
     const bindingA = { accountId: A.accountId, connectorId: ALPHA.principalId, agentId: null };
@@ -502,9 +504,13 @@ describe('M-LINK-2 / M-LINK-3: the two read gates', () => {
       binding: bindingA, sourceProduct: 'claude-code', sessionRef: sessionHandoff, taskId: taskB, write: true, observedAt: t1,
     });
 
-    // Multi-task envelope_correlation keeps parallel focus on both taskC & taskD even when taskD has a later event.
+    // Uniform focus-window rule across envelope_correlation: >3s behind newest global event (taskD at t1) drops
+    // taskC (t0) to isFocusedTask: false, while <=3s (taskE at t1 - 2s) keeps parallel focus.
     await sessionTaskLinkService.linkEnvelope({
       binding: bindingA, sourceProduct: 'codex', sessionRef: sessionCorr, taskIds: [taskC, taskD], observedAt: t0,
+    });
+    await sessionTaskLinkService.linkEnvelope({
+      binding: bindingA, sourceProduct: 'codex', sessionRef: sessionCorr, taskIds: [taskE], observedAt: tWithin3s,
     });
     await sessionTaskLinkService.linkEnvelope({
       binding: bindingA, sourceProduct: 'codex', sessionRef: sessionCorr, taskIds: [taskD], observedAt: t1,
@@ -516,7 +522,7 @@ describe('M-LINK-2 / M-LINK-3: the two read gates', () => {
       sourceProduct: 'claude-code', sessionRef: sessionHandoff, taskId: shared, write: true, observedAt: new Date(t1.getTime() + 10_000),
     });
 
-    const act = await call(A.reader, 'GET', `/tasks/session-activity?ids=${taskA},${taskB},${taskC},${taskD}`);
+    const act = await call(A.reader, 'GET', `/tasks/session-activity?ids=${taskA},${taskB},${taskC},${taskD},${taskE}`);
     expect(act.status).toBe(200);
     expect(act.json.staleAfterMs).toBe(540_000);
     const byId = new Map<string, any>(act.json.activity.map((r: any) => [r.taskId, r]));
@@ -531,17 +537,29 @@ describe('M-LINK-2 / M-LINK-3: the two read gates', () => {
     expect(byId.get(taskC).sessions[0]).toMatchObject({
       linkSource: 'envelope_correlation',
       lastTaskActivityAt: t0.toISOString(),
-      isFocusedTask: true,
+      isFocusedTask: false,
     });
     expect(byId.get(taskD).sessions[0]).toMatchObject({
       linkSource: 'envelope_correlation',
       lastTaskActivityAt: t1.toISOString(),
       isFocusedTask: true,
     });
+    expect(byId.get(taskE).sessions[0]).toMatchObject({
+      linkSource: 'envelope_correlation',
+      lastTaskActivityAt: tWithin3s.toISOString(),
+      isFocusedTask: true,
+    });
 
     const detailA = await call(A.reader, 'GET', `/tasks/${taskA}/sessions`);
     expect(detailA.status).toBe(200);
     expect(detailA.json.sessions[0]).toMatchObject({
+      lastTaskActivityAt: t0.toISOString(),
+      isFocusedTask: false,
+    });
+
+    const detailC = await call(A.reader, 'GET', `/tasks/${taskC}/sessions`);
+    expect(detailC.status).toBe(200);
+    expect(detailC.json.sessions[0]).toMatchObject({
       lastTaskActivityAt: t0.toISOString(),
       isFocusedTask: false,
     });
@@ -745,5 +763,37 @@ describe('M-FRAME-1: adapter and collector health are honest', () => {
     expect(ids).not.toContain(BRAVO.principalId);
     const theirs = await call(B.reader, 'GET', '/telemetry/adapter-health');
     expect(theirs.json.connectors.map((c: any) => c.connectorId)).not.toContain(quiet.principalId);
+  });
+
+  it('a healthy POST /telemetry/quotas snapshot clears a prior legacy COLLECTOR_ERROR while preserving active refusals', async () => {
+    const conn = await makeConnector(A.accountId, `Linkage Quota Recovery ${tag()}`,
+      { tier: 'full', products: ['claude-code'], scopes: ['telemetry:write'], transport: 'api' });
+    // Legacy collector emitted an untyped error cycle (`outcome.status: 'error'` without `connector.collector.refused.<CODE>`).
+    expect((await postEvent(conn, collectorHealth('claude-code', { status: 'error' }))).status).toBe(200);
+    const degraded = await connectorHealth(conn.principalId);
+    const degradedRow = degraded.adapters.find((a: any) => a.source === 'collector');
+    expect([degradedRow.status, degradedRow.reasonCode, degraded.status]).toEqual(['degraded', 'COLLECTOR_ERROR', 'degraded']);
+
+    // Local quota collector posts a valid healthy quota snapshot via POST /telemetry/quotas
+    // (clear per-principal receiver interval fixture just like postEvent() does above).
+    await pool.query('DELETE FROM telemetry_rate_limits WHERE principal_id = $1', [conn.principalId]);
+    const nowIso = new Date().toISOString();
+    const quotaPost = await call(conn, 'POST', '/telemetry/quotas', {
+      schemaVersion: 'rh.usage-quota/1',
+      sourceProduct: 'claude-code',
+      provider: 'anthropic',
+      providerAccountId: `acct-${tag()}`,
+      label: 'Claude Plan',
+      observedAt: nowIso,
+      checkedAt: nowIso,
+      status: 'reported',
+      windows: [{ id: 'five_hour', label: '5h', unit: 'percent', used: 12, limit: 100 }],
+    });
+    expect(quotaPost.status).toBe(200);
+
+    const healed = await connectorHealth(conn.principalId);
+    const healedRow = healed.adapters.find((a: any) => a.source === 'collector');
+    expect([healedRow.status, healedRow.reasonCode, healed.status, healed.quotaCollection])
+      .toEqual(['healthy', null, 'healthy', 'collected']);
   });
 });

@@ -25,8 +25,26 @@ function useAutoGrow(value: string) {
  * Cancel on one row. The server's hint controls presentation; the writer
  * rechecks authority.
  */
-export function TaskSuccessCriteria({ task, onSaved }: { task: Task; onSaved: () => Promise<void> }) {
+export interface DefaultCriteriaFallback {
+  usingDefaultCriteria?: boolean;
+  items?: string[];
+}
+
+export function TaskSuccessCriteria({
+  task,
+  defaultCriteria,
+  onSaved,
+}: {
+  task: Task;
+  defaultCriteria?: DefaultCriteriaFallback;
+  onSaved: () => Promise<void>;
+}) {
   const values = Array.isArray(task.successCriteria) ? task.successCriteria : task.successCriteria ? [task.successCriteria] : [];
+  const usingDefault = values.length === 0
+    && task.verificationNone !== true
+    && Boolean(defaultCriteria?.usingDefaultCriteria)
+    && (defaultCriteria?.items?.length ?? 0) > 0;
+  const effectiveValues = values.length > 0 ? values : (usingDefault ? defaultCriteria!.items! : []);
   const allowed = task.successCriteriaAccess?.allowed === true;
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
@@ -48,8 +66,17 @@ export function TaskSuccessCriteria({ task, onSaved }: { task: Task; onSaved: ()
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Success criteria could not be saved.'); }
     finally { setSaving(false); }
   };
-  const list = values.length
-    ? <ul className="task-detail-structured-list task-detail-criteria-list">{values.map((value, index) => <li key={index}>{value}</li>)}</ul>
+  const list = effectiveValues.length
+    ? <>
+        <p className="task-detail-advisory" data-testid="task-success-criteria-source">
+          {usingDefault
+            ? 'Built-in default baseline criteria active (save custom lines to override).'
+            : 'Custom success criteria.'}
+        </p>
+        <ul className="task-detail-structured-list task-detail-criteria-list">
+          {effectiveValues.map((value, index) => <li key={index}>{value}</li>)}
+        </ul>
+      </>
     : <p className="task-detail-empty-line">No success criteria are stored for the Verifier.</p>;
   return <div className="task-detail-verifier-block">
     <h3 className="task-detail-verifier-subheading">Success criteria</h3>

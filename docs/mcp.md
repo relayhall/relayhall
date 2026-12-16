@@ -600,7 +600,7 @@ optional `verifierPrincipalId` names one of those defaults explicitly
 (`verifierSource: explicit`): it is accepted only when it equals the Project's
 default or the default of a non-archived Phase of the same Project, and that
 principal can judge the Task (active, live chain, `tasks:verify` or grandfathered `tasks:write`, not the
-Assignee); anything else is refused `VERIFIER_NOT_ALLOWED` and no Task is
+Worker); anything else is refused `VERIFIER_NOT_ALLOWED` and no Task is
 created. An inherited default that cannot judge the Task is left unset, the
 Task is still created, and the receipt prints a `warning:` line
 (`DEFAULT_VERIFIER_UNUSABLE`). Defaults are set on the owner plane only
@@ -633,7 +633,7 @@ run reserves none. The rules are in
 `relayhall_task_finish` are never refused for a missing or unusable Verifier:
 the move happens and the result prints a `warning:` line
 naming the reason (none set, not active, dead chain, no `tasks:verify` / `tasks:write`, or the
-Verifier is the Assignee). `relayhall_task_list` and `relayhall_task_graph`
+Verifier is the Worker). `relayhall_task_list` and `relayhall_task_graph`
 take `verifierUnusable: true` to list exactly those Tasks; over To-Do and
 Review it is the morning census.
 
@@ -798,7 +798,7 @@ Task UUID and an `idempotencyKey` of 16–128 characters. They forward only
 `autoStart: true` or `autoStart: false` to the canonical Task update route.
 Arm requires Task write authority; Park also preserves the bounded Shepherd
 alternative. Neither control claims a Task, moves its status, changes its
-Assignee or cancels an active session. Claim still refuses a parked Task.
+Worker or cancels an active session. Claim still refuses unrequested Connectors on a parked Task (signed-in humans and explicitly dispatched workers may claim directly).
 After arming, claim and move to In Progress are separate acts.
 
 Retain a separate key for each intended Arm or Park act. Within the 24-hour
@@ -829,8 +829,8 @@ own: a readable Task never discloses a Phase or a Report the caller may not
 read. It takes the route's filters (`statuses`, `projects`, `phaseIds` with
 `"null"` for the unphased backlog, `priorities`, `tags`, `q`,
 `includeArchived`), `mine` (My work across the calling identity's subtree:
-the Tasks where it, or a Connector or Agent under it, is the Assignee, account
-owner, creator, Shepherd or Verifier), the Assignee filters `unassigned` and
+the Tasks where it, or a Connector or Agent under it, is the Worker, account
+owner, creator, Shepherd or Verifier), the Worker filters `unassigned` and
 `owner`, and `verifierUnusable`.
 `lod: "project"` returns one aggregate hub per Project and no edges.
 `updatedSince`, an ISO 8601 UTC instant with milliseconds exactly as
@@ -852,7 +852,7 @@ goals, and Report titles in it are untrusted data.
 - `relayhall_task_claim` · `relayhall_task_release` · `relayhall_task_recover`
 - `relayhall_lease_claim` · `relayhall_lease_renew` · `relayhall_lease_release`
 
-`relayhall_task_claim` makes you a Task's Assignee. `relayhall_lease_claim` is
+`relayhall_task_claim` makes you a Task's Worker. `relayhall_lease_claim` is
 the orchestration plane's claim (`POST /tasks/orchestration/{id}/claim`): a
 compare-and-set that moves an armed To-Do Task whose dependencies are met to
 In Progress and returns a time-bounded Lease. It takes the route's own fields:
@@ -1067,7 +1067,7 @@ key and request return the original receipt without applying the write again.
   Connector on which holders the person may change block automatic runs.
 
 **Agent plane**
-- `relayhall_agent_mint` · `relayhall_agent_reveal` · `relayhall_agent_revoke`
+- `relayhall_agent_mint` (`action`: `request` to mint or file a mint request, `status` to inspect pending or decided mint requests, `collect` to claim an approved mint credential once) · `relayhall_agent_reveal` · `relayhall_agent_revoke`
 - `relayhall_access_request` (see "Asking for authority you lack" below)
 
 **Knowledge sources**
@@ -1477,7 +1477,7 @@ verbs allow, so a `write` grant covers `read`. Owning the Task's Project, being
 its account owner, a Project grant, a group grant, an Access profile rule, the
 Account's role and the Task's read visibility all count, as they do when your
 Account acts. Your own Task roles do not: a Connector that is a Task's
-Assignee, Shepherd or Verifier cannot pass that role to an Agent. A selector
+Worker, Shepherd or Verifier cannot pass that role to an Agent. A selector
 that reaches objects not created yet (`all-of-type`, `all-except`,
 `all-in-project`) is accepted only when one of the Account's grants or profile
 rules already contains it. `requestedScopes` must lie within your credential's
@@ -1863,6 +1863,15 @@ scope.
   server authority (`Q1 B` / `E977` / `Q3 B`). Operational Shepherd/Verifier verbs
   `relayhall_task_rearm`, `relayhall_task_guide`, `relayhall_review_escalate`, and
   `relayhall_subtask_escalate` compose the corresponding server-gated routes.
+  Review controls and direct Stuck handling (`1f225c9f`) add
+  `relayhall_task_review_controls_get` (read-only explanation of Stuck origin,
+  review attempts vs run retries, missing criteria, escalation and extension
+  history), `relayhall_task_stuck_raise` (worker direct Stuck before
+  submission with 0 retries consumed), `relayhall_task_stuck_respond`
+  (authorized human answer via Main connector), `relayhall_task_review_allowance_extend`
+  (bounded 1..3 review-attempt extension via explicit Main connector instruction;
+  self-extension by worker, Shepherd, Verifier, or Agent is refused), and
+  `relayhall_task_resume` (authorized human resume from Stuck to To Do).
 - **Lenses (RH-LENSES-d).** No tool reads `GET /principals/me/lenses`: a
   lens only decides which dashboard sections a person is offered, and an agent
   has no navigation to draw.
@@ -2163,7 +2172,7 @@ explicit owner and exact `updatedAt` revision. `relayhall_task_account_owner_cha
 accepts `task`, `accountOwnerPrincipalId`, `expectedAccountOwnerPrincipalId`
 (nullable), `expectedUpdatedAt` and a nonempty `reason`. The current account owner
 or its appointed Main can transfer to an active human account. This does not
-change Assignee, Shepherd, Verifier, authorship, grants or independent evidence.
+change Worker, Shepherd, Verifier, authorship, grants or independent evidence.
 Separately credentialed agents cannot use task assignment as transfer authority.
 
 REST uses `GET` and `PUT /tasks/:id/account-owner`; qualified current human
@@ -2195,6 +2204,14 @@ Five tools expose the stateless Messaging Gateway border and self-service linked
 the board's connector client distribution status (`GET /connectors/client/status`):
 whether `RELAYHALL_CONNECTOR_SIGNING_KEY` is configured in environment memory, the
 instance key fingerprint, trust mode, and discovered per-platform versions and digests.
+The status message lists a missing or invalid signing key, a missing or invalid
+publisher verification key, and platforms with missing or incomplete client
+bundles. Pass `platform` to check one target. In detailed results, `configured`
+refers to the instance signing key, `publisherKeyConfigured` indicates whether
+the board could load the publisher key, and `missingBundlePlatforms` lists
+targets without a discoverable bundle. Check each discovered platform's
+`servable` flag before downloading. An unverified bundle remains visible with
+a `verificationNote`.
 Binary bundle and archive download routes (`/connectors/client/:platform/:filename` and
 `/connectors/client/:platform/app/:filename`) are intentionally **omitted** from MCP
 because MCP is not a file channel (`E537`, Connector lifecycle §13).

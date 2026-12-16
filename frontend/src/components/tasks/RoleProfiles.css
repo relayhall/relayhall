@@ -11,6 +11,13 @@
   color: var(--text-primary);
 }
 
+.task-role-tile {
+  padding: var(--space-3);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+}
+
 .task-role-tile .task-role-card-header h3 {
   margin: var(--space-0);
   font-size: var(--text-sm);
@@ -39,7 +46,7 @@
   gap: var(--space-3);
   padding: var(--space-3);
   background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
 }
 
@@ -70,8 +77,9 @@
 }
 
 .task-role-execution {
+  margin-top: var(--space-1);
   padding-top: var(--space-2);
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px dashed var(--border-subtle);
 }
 
 .task-role-part-label {
@@ -101,8 +109,9 @@
 }
 
 .task-role-permission {
+  margin-top: var(--space-1);
   padding-top: var(--space-2);
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px dashed var(--border-subtle);
 }
 
 .task-role-permission-row {
@@ -195,9 +204,15 @@
 
 .default-roles-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-4);
   align-items: stretch;
+}
+
+@media (max-width: 1023px) {
+  .default-roles-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 767px) {
@@ -208,11 +223,12 @@
 
 .default-role-card {
   display: grid;
+  align-content: start;
   gap: var(--space-3);
   min-width: 0;
   padding: var(--space-4);
   background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
 }
 
@@ -242,8 +258,9 @@
 }
 
 .default-role-execution {
+  margin-top: var(--space-1);
   padding-top: var(--space-3);
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px dashed var(--border-subtle);
 }
 
 .default-role-field-label {

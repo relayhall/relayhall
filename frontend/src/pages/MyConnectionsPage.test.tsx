@@ -184,9 +184,9 @@ describe('My connections', () => {
     await waitFor(() => expect(screen.getByText('Laptop')).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: /Setup/ }));
     expect(screen.getByRole('tablist', { name: 'Setup options' })).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('tab', { name: /2\. Agent Bootstrap/ }));
+    expect(screen.getByTestId('wizard-tab-bootstrap')).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByTestId('setup-bootstrap-prompt')).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('tab', { name: /3\. Technical details/ }));
+    await userEvent.click(screen.getByRole('tab', { name: /3\. Manual advanced configuration/ }));
     await waitFor(() => {
       expect(screen.getByText('Paste this into your agent and let it configure itself.')).toBeInTheDocument();
     });
@@ -210,6 +210,7 @@ describe('My connections', () => {
     renderPage();
     await waitFor(() => expect(screen.getByText('Laptop')).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: /Setup/ }));
+    await userEvent.click(screen.getByRole('tab', { name: /2\. Step-by-step & Download/ }));
     const line = await screen.findByTestId('install-line');
     expect(line.textContent).toBe('relayhall connector install --harness claude-code --board https://board.example');
     // The token was shown once at creation; this page has no copy of it.
@@ -223,8 +224,9 @@ describe('My connections', () => {
     renderPage();
     await waitFor(() => expect(screen.getByText('Laptop')).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: /Setup/ }));
+    await userEvent.click(screen.getByRole('tab', { name: /2\. Step-by-step & Download/ }));
     expect(screen.queryByTestId('install-line')).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole('tab', { name: /3\. Technical details/ }));
+    await userEvent.click(screen.getByRole('tab', { name: /3\. Manual advanced configuration/ }));
     await waitFor(() => {
       expect(screen.getByText('Paste this into your agent and let it configure itself.')).toBeInTheDocument();
     });
@@ -894,9 +896,9 @@ describe('connection permissions entry and live agents', () => {
     await user.click(await screen.findByRole('button', { name: 'Setup' }));
     expect(screen.queryByRole('button', { name: 'Edit permissions' })).not.toBeInTheDocument();
     expect(screen.queryByRole('combobox', { name: 'Credential to edit' })).not.toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: /1\. Step-by-step & Download/ })).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getByRole('tab', { name: /2\. Agent Bootstrap/ })).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: /3\. Technical details/ })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /1\. Bootstrap prompt/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: /2\. Step-by-step & Download/ })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /3\. Manual advanced configuration/ })).toBeInTheDocument();
     await user.click(await screen.findByRole('button', { name: 'Advanced' }));
     expect(screen.getByText('Scopes on this credential')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save permissions' })).toBeDisabled();

@@ -171,7 +171,7 @@ export const ExecutionChoicesSwitchPanel: React.FC = () => {
             >
               Requires Tasks and Blueprints to use governed Automation Connectors and valid
               execution profile choices instead of legacy free-form runs. Turning this on does
-              not remove existing assignees.
+              not remove existing workers.
             </HelpTip>
           </div>
           <p className="csc-subtitle">

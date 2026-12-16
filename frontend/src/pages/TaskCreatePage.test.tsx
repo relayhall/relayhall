@@ -34,11 +34,31 @@ const fixtures = vi.hoisted(() => ({
 }));
 vi.mock('../components/tasks/ExecutionProfileEditor', () => ({
   __esModule: true,
-  // Card d7d19694: the per-role panels mount their own editor, named by its id stem.
   default: ({ value, onChange, idPrefix }: any) => (
-    <button onClick={() => onChange({ serviceId: 'connector-1', descriptorVersion: 2, options: {} })}>
-      {`${idPrefix && idPrefix !== 'execution' ? `${idPrefix}: ` : ''}${value?.serviceId ? `connector:${value.serviceId}` : 'Pick connector'}`}
-    </button>
+    <div>
+      <button onClick={() => onChange({ serviceId: 'connector-1', descriptorVersion: 2, options: {} })}>
+        {`${idPrefix && idPrefix !== 'execution' ? `${idPrefix}: ` : ''}${value?.serviceId ? `connector:${value.serviceId}` : 'Pick connector'}`}
+      </button>
+      {value?.serviceId ? (
+        <label>
+          <span>Effort</span>
+          <select
+            aria-label={`${idPrefix || 'execution'} effort`}
+            value={String(value.options?.effort ?? '')}
+            onChange={(e) =>
+              onChange({
+                ...value,
+                options: { ...(value.options || {}), effort: e.target.value || undefined },
+              })
+            }
+          >
+            <option value="">Default</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+          </select>
+        </label>
+      ) : null}
+    </div>
   ),
 }));
 vi.mock('../components/tasks/PhaseSelect', async () => {
@@ -82,6 +102,7 @@ const renderCreate = (entry = '/tasks/new') => {
 };
 
 beforeEach(() => {
+  clearConnectorOptionCaches();
   created.length = 0;
   fixtures.projects = [{ id: 'p1', name: 'RelayHall' }];
   fixtures.phases = [
@@ -95,6 +116,31 @@ beforeEach(() => {
     }
     if (url.endsWith('/personalities')) {
       return new Response(JSON.stringify({ success: true, personalities: [{ id: 'per1', slug: 'generalist', name: 'Generalist' }] }), { status: 200 });
+    }
+    if (url.includes('/services?')) {
+      return new Response(JSON.stringify({
+        success: true,
+        services: [
+          {
+            id: 'connector-1',
+            slug: 'runner-connector',
+            name: 'Runner Connector',
+            principalId: 'conn-1-p',
+            ownerPrincipalId: 'h-1',
+            currentDescriptorVersion: 2,
+          },
+        ],
+      }), { status: 200 });
+    }
+    if (url.endsWith('/principals')) {
+      return new Response(JSON.stringify({
+        success: true,
+        principals: [
+          { id: 'h-1', kind: 'human', handle: 'ada', displayName: 'Ada Human', status: 'active', parentPrincipalId: null },
+          { id: 'g-1', kind: 'group', handle: 'ops', displayName: 'Ops Group', status: 'active', parentPrincipalId: null },
+          { id: 'conn-1-p', kind: 'service', handle: 'runner-connector', displayName: 'Runner Connector', status: 'active', parentPrincipalId: 'h-1' },
+        ],
+      }), { status: 200 });
     }
     if (url.endsWith('/tasks') && init?.method === 'POST') {
       const body = JSON.parse(String(init.body));
@@ -155,35 +201,37 @@ describe('routed create mode (§7)', () => {
     await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/tasks/99999999-9999-4999-8999-999999999999'));
   });
 
-  test('a connector execution profile strips the board-native model/personality/thinking (F4)', async () => {
+  test('unified Worker selector hides execution fields for Human/Group and attaches executionProfile for Connector (F4)', async () => {
     renderCreate();
     fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Connector task' } });
-    fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'some-model' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Pick connector' }));
-    // The board-native execution fields leave the form once a connector owns
-    // execution.
-    expect(screen.queryByLabelText('Model')).toBeNull();
-    expect(screen.queryByLabelText('Personality')).toBeNull();
+    const workerPicker = await screen.findByLabelText('Worker');
+    await waitFor(() => expect(identityRowTexts(workerPicker).some(t => t.includes('Ops Group'))).toBe(true));
+    chooseIdentityValue(workerPicker, 'g-1');
+    expect(screen.queryByLabelText(/Model|Personality/i)).toBeNull();
+    chooseIdentityValue(workerPicker, 'conn-1-p');
+    await waitFor(() => expect(screen.getByLabelText('task-create-role-implementer-execution effort')).toBeInTheDocument());
     fireEvent.click(screen.getByRole('button', { name: 'Create Task' }));
     await waitFor(() => expect(created).toHaveLength(1));
     expect(created[0].executionProfile).toMatchObject({ serviceId: 'connector-1' });
     expect(created[0].model).toBeUndefined();
   });
 
-  test('per-role execution: filled roles ride POST /tasks as roleProfiles, empty ones are left to the defaults (d7d19694)', async () => {
-    renderCreate();
+  test('per-role execution: filled Connector roles ride POST /tasks as roleProfiles, empty/human ones stay clean (d7d19694)', async () => {
+    fixtures.projects = [{ id: 'p1', name: 'RelayHall', defaultVerifierPrincipalId: 'conn-1-p' }];
+    renderCreate('/tasks/new?project=RelayHall');
     fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Roles task' } });
-    // Without a Connector the Assignee's profile is the Execution section's.
-    expect(screen.queryByLabelText('Assignee model')).toBeNull();
-    fireEvent.change(screen.getByLabelText('Verifier effort'), { target: { value: 'xhigh' } });
-    fireEvent.click(screen.getByRole('button', { name: 'task-create-role-verifier-execution: Pick connector' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Pick connector' }));
-    fireEvent.change(screen.getByLabelText('Assignee effort'), { target: { value: 'high' } });
+    const workerPicker = await screen.findByLabelText('Worker');
+    const verifierPicker = await screen.findByLabelText('Verifier');
+    await waitFor(() => expect(identityRowTexts(workerPicker).some(t => t.includes('Runner Connector'))).toBe(true));
+    chooseIdentityValue(workerPicker, 'conn-1-p');
+    chooseIdentityValue(verifierPicker, 'conn-1-p');
+    fireEvent.change(await screen.findByLabelText('task-create-role-verifier-execution effort'), { target: { value: 'xhigh' } });
+    fireEvent.change(await screen.findByLabelText('task-create-role-implementer-execution effort'), { target: { value: 'high' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create Task' }));
     await waitFor(() => expect(created).toHaveLength(1));
     expect(created[0].executionProfile).toMatchObject({ serviceId: 'connector-1' });
     expect(created[0].roleProfiles).toEqual({
-      verifier: { serviceId: 'connector-1', descriptorVersion: 2, options: {}, unitRef: null, model: null, effort: 'xhigh', personalityId: null },
+      verifier: { serviceId: 'connector-1', descriptorVersion: 2, options: { effort: 'xhigh' }, unitRef: null, model: null, effort: 'xhigh', personalityId: null },
       implementer: { model: null, effort: 'high', personalityId: null },
     });
     expect(created[0].roleProfiles).not.toHaveProperty('shepherd');
@@ -378,8 +426,7 @@ describe('shared field editors (review 52990b8e B1)', () => {
     expect(formSource).toContain('ThinkingSelect');
     expect(detailSource).toContain('TaskRoleProfilesSection');
     expect(roleSectionSource).toContain('RoleProfileEditor');
-    expect(roleEditorSource).toContain("from './taskFieldEditors'");
-    expect(roleEditorSource).toContain('THINKING_LEVEL_OPTIONS');
+    expect(roleEditorSource).toContain('ExecutionProfileEditor');
     expect(detailSource).toContain('parseTagsInput');
     // One vocabulary, declared once.
     expect(editorsSource).toContain('TASK_STATUS_OPTIONS');
@@ -553,7 +600,19 @@ describe('People section on Task create (BP-FORM §4.1)', () => {
       const url = String(input);
       if (url.includes('/services?')) {
         serviceListCalls += 1;
-        return new Response(JSON.stringify({ success: true, services: [] }), { status: 200 });
+        return new Response(JSON.stringify({
+          success: true,
+          services: [
+            {
+              id: 'connector-1',
+              slug: 'runner-connector',
+              name: 'Runner Connector',
+              principalId: 'conn-1-p',
+              ownerPrincipalId: 'h-1',
+              currentDescriptorVersion: 2,
+            },
+          ],
+        }), { status: 200 });
       }
       if (url.includes('/warrants/suggestions')) {
         warrantCalls.push(url);
@@ -567,9 +626,15 @@ describe('People section on Task create (BP-FORM §4.1)', () => {
 
     renderCreate('/tasks/new?project=RelayHall');
     await waitFor(() => expect((screen.getByLabelText('Phase') as HTMLSelectElement).value).toBe('phase-inbox'));
-    fireEvent.click(screen.getByRole('button', { name: 'Pick connector' }));
-    await waitFor(() => expect(screen.getByText(/Inbox Warrant/)).toBeInTheDocument());
-    expect(warrantCalls).toEqual(['/api/warrants/suggestions?phaseId=phase-inbox']);
+    const workerPicker = await screen.findByLabelText('Worker');
+    await waitFor(() => expect(identityRowTexts(workerPicker).some(t => t.includes('Runner Connector'))).toBe(true));
+    chooseIdentityValue(workerPicker, 'conn-1-p');
+    await waitFor(() => expect(warrantCalls).toEqual(['/api/warrants/suggestions?phaseId=phase-inbox']));
+    const workerCard = screen.getByRole('region', { name: 'Worker role' });
+    fireEvent.click(workerCard.querySelector('input[type="radio"][value="warrant"]')!);
+    const warrantBtn = await screen.findByRole('button', { name: /Worker warrant/ });
+    fireEvent.click(warrantBtn);
+    await waitFor(() => expect(screen.getByRole('option', { name: /Inbox Warrant/ })).toBeInTheDocument());
     expect(serviceListCalls).toBe(1);
   });
 });

@@ -691,8 +691,9 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
     // knowledge-contents:read, read-only, composing ONE GET of /knowledge-notes.
     const listTool = toolByName('relayhall_knowledge_note_list')!;
     expect([listTool.plane, listTool.scope, listTool.readOnly]).toEqual(['work', 'knowledge-contents:read', true]);
-    expect(Object.keys((listTool.inputSchema as { properties: Record<string, unknown> }).properties)).toEqual(['source', 'compartment', 'category', 'type', 'group', 'order', 'after']);
+    expect(Object.keys((listTool.inputSchema as { properties: Record<string, unknown> }).properties)).toEqual(['source', 'compartment', 'category', 'type', 'group', 'connectivity', 'order', 'after']);
     expect((listTool.inputSchema as { properties: Record<string, { enum?: unknown }> }).properties.group.enum).toEqual(['compartment', 'category', 'moc']);
+    expect((listTool.inputSchema as { properties: Record<string, { enum?: unknown }> }).properties.connectivity.enum).toEqual(['all', 'unlinked', 'linked']);
     expect((listTool.inputSchema as { properties: Record<string, { enum?: unknown }> }).properties.order.enum).toEqual(['title', 'path']);
     const listStart = registrySource.indexOf("name: 'relayhall_knowledge_note_list'");
     const listHandler = registrySource.slice(listStart, registrySource.indexOf('\n  },\n', listStart));
@@ -958,18 +959,102 @@ describe('docs/mcp.md and the registry cannot drift', () => {
     for (const removed of REMOVED_V1_TOOLS) expect(docs).toContain(removed);
   });
 
-  it('documents every action enum value served by consolidated tools', () => {
-    const missing: Array<{ tool: string; action: string }> = [];
-    for (const tool of MCP_TOOLS) {
-      const actionProp = (tool.inputSchema as { properties?: Record<string, { enum?: unknown }> })?.properties?.action;
-      const enumValues = Array.isArray(actionProp?.enum) ? actionProp.enum.filter((v): v is string => typeof v === 'string') : [];
-      for (const action of enumValues) {
-        if (!docs.includes(`\`${action}\``) && !docs.includes(`"${action}"`)) {
-          missing.push({ tool: tool.name, action });
+  const collectActionEnums = (schema: unknown, prefix = ''): Array<{ path: string; values: string[] }> => {
+    const out: Array<{ path: string; values: string[] }> = [];
+    if (!schema || typeof schema !== 'object') return out;
+    const obj = schema as Record<string, unknown>;
+    if (obj.properties && typeof obj.properties === 'object') {
+      for (const [key, val] of Object.entries(obj.properties as Record<string, unknown>)) {
+        const pathKey = prefix ? `${prefix}.${key}` : key;
+        const prop = val as { enum?: unknown } | undefined;
+        if (key === 'action' && Array.isArray(prop?.enum)) {
+          out.push({ path: pathKey, values: prop.enum.filter((v): v is string => typeof v === 'string') });
+        }
+        out.push(...collectActionEnums(val, pathKey));
+      }
+    }
+    if (obj.items) out.push(...collectActionEnums(obj.items, `${prefix}[]`));
+    for (const composite of ['oneOf', 'anyOf', 'allOf'] as const) {
+      const branches = obj[composite];
+      if (Array.isArray(branches)) {
+        branches.forEach((branch, index) => {
+          out.push(...collectActionEnums(branch, `${prefix}.${composite}[${index}]`));
+        });
+      }
+    }
+    return out;
+  };
+
+  const toolDocumentationBlocks = (toolName: string, markdown: string): string => {
+    const blocks: string[] = [];
+    const token = `\`${toolName}\``;
+    const subHeaderPrefix = '\n### ';
+    let subPos = 0;
+    while ((subPos = markdown.indexOf(subHeaderPrefix, subPos)) !== -1) {
+      const nextSub = markdown.indexOf(subHeaderPrefix, subPos + subHeaderPrefix.length);
+      const subText = markdown.slice(subPos, nextSub === -1 ? markdown.length : nextSub);
+      const bodyAfterHeading = subText.replace(/^\n### [^\n]+\n+/, '');
+      if (bodyAfterHeading.startsWith(token)) {
+        blocks.push(subText);
+      }
+      subPos += subHeaderPrefix.length;
+    }
+
+    let pos = 0;
+    while ((pos = markdown.indexOf(token, pos)) !== -1) {
+      const lineStart = markdown.lastIndexOf('\n', pos) + 1;
+      const trimmed = markdown.slice(lineStart, pos).trim();
+      if (trimmed === '' || trimmed === '-') {
+        const after = markdown.slice(pos + token.length);
+        const stops = [
+          after.search(/\n- `relayhall_/),
+          after.search(/\n#{1,3} /),
+          after.search(/\n\n/),
+        ].filter((idx) => idx !== -1);
+        const relEnd = stops.length > 0 ? Math.min(...stops) : after.length;
+        blocks.push(markdown.slice(lineStart, pos + token.length + relEnd));
+      }
+      pos += token.length;
+    }
+    return blocks.join('\n');
+  };
+
+  const findUndocumentedToolActions = (
+    tools: Array<{ name: string; inputSchema: unknown }>,
+    markdown: string,
+  ): Array<{ tool: string; path: string; action: string }> => {
+    const missing: Array<{ tool: string; path: string; action: string }> = [];
+    for (const tool of tools) {
+      const groups = collectActionEnums(tool.inputSchema);
+      if (groups.length === 0) continue;
+      const section = toolDocumentationBlocks(tool.name, markdown);
+      for (const group of groups) {
+        for (const action of group.values) {
+          if (!section.includes(`\`${action}\``) && !section.includes(`"${action}"`)) {
+            missing.push({ tool: tool.name, path: group.path, action });
+          }
         }
       }
     }
-    expect(missing).toEqual([]);
+    return missing;
+  };
+
+  it('documents every action enum value inside its own tool section in docs/mcp.md (2087369)', () => {
+    expect(findUndocumentedToolActions(MCP_TOOLS, docs)).toEqual([]);
+
+    // Mutation proof: removing an action from one tool's own section must fail even
+    // when that action name appears elsewhere in docs/mcp.md.
+    const withoutMintStatus = docs.replace('`status` to inspect pending or decided mint requests, ', '');
+    expect(withoutMintStatus).not.toBe(docs);
+    expect(withoutMintStatus).toContain('`status`');
+    expect(findUndocumentedToolActions(MCP_TOOLS, withoutMintStatus)).toEqual([
+      { tool: 'relayhall_agent_mint', path: 'action', action: 'status' },
+    ]);
+
+    const withoutPreviewBulk = docs.split('`preview_bulk`').join('`preview_REMOVED`').split('"preview_bulk"').join('"preview_REMOVED"');
+    expect(findUndocumentedToolActions(MCP_TOOLS, withoutPreviewBulk)).toEqual([
+      { tool: 'relayhall_access_request', path: 'action', action: 'preview_bulk' },
+    ]);
   });
 
   it('does not describe the retired out-of-process adapter', () => {

@@ -711,7 +711,7 @@ export const MAP_LEGEND_NOT_EXPLAINED: Readonly<Record<string, { why: string; pa
     why: 'the rule that makes the card layer transparent',
     paint: 'background: transparent; border-color: transparent',
   },
-  '.map-plane[data-plane-lod] :is(.map-aggregate-lane:not(.map-aggregate-kicker), .map-aggregate-count, .map-lane-counter:not(.map-lane-counter--done):not(.map-lane-counter--live):not(.map-lane-counter--stuck):not(.map-lane-counter--next))': {
+  '.map-plane[data-plane-lod] :is(.map-aggregate-lane:not(.map-aggregate-kicker), .map-aggregate-count, .map-lane-counter:not(.map-lane-counter--done):not(.map-lane-counter--live):not(.map-lane-counter--review):not(.map-lane-counter--stuck):not(.map-lane-counter--next))': {
     why: 'keeps plain text legible on a tint: not a state',
     paint: 'color: var(--text-primary)',
   },
@@ -882,6 +882,10 @@ export const MAP_LEGEND_NOT_EXPLAINED: Readonly<Record<string, { why: string; pa
   '.task-card--map-detail .task-card-map-agent:not(.task-card-map-agent--quiet):not(.task-card-map-agent--api-write):not(.task-card-map-agent--api-read) .task-card-map-agent-dot:not(.task-card-map-agent-dot--hollow)': {
     why: 'active-agent emerald glow halo on the badge-agent dot',
     paint: 'background: var(--status-success); box-shadow: 0 0 8px var(--status-success), 0 0 14px var(--status-success-soft)',
+  },
+  '.task-card-map-agent--quiet .task-card-map-agent-dot': {
+    why: 'passive/unfocused quiet pills keep a muted static dot when not hollowed (overridden by .task-card-map-agent-dot--hollow for stale hollow rings in badge-agent-quiet)',
+    paint: 'background: var(--text-tertiary); animation: none',
   },
   '@media (prefers-reduced-motion: reduce) | .task-card--map-tile[data-agent-glow="working"]::after': {
     why: 'reduced motion stops the pulse while keeping the steady active-agent glow',

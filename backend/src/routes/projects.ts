@@ -43,7 +43,14 @@ import { filterVisibleReports, reportListVisibility } from '../services/ReportVi
 import { lifecyclePolicyDenialEnvelope } from '../services/LifecyclePolicyService';
 import { pathUuidParam } from '../middleware/validate';
 import { setDefaultVerifier, listDefaultVerifierCandidates } from './defaultVerifierRoute';
-import { setDefaultShepherd, listDefaultShepherdCandidates, getDefaultRoleProfiles, setDefaultRoleProfile } from './defaultRoleDefaultsRoute';
+import {
+  setDefaultShepherd,
+  listDefaultShepherdCandidates,
+  setDefaultWorker,
+  listDefaultWorkerCandidates,
+  getDefaultRoleProfiles,
+  setDefaultRoleProfile,
+} from './defaultRoleDefaultsRoute';
 import { filterReadablePhases } from './phases';
 
 const router = Router();
@@ -1639,6 +1646,16 @@ router.put('/:id/default-shepherd', async (req: Request, res: Response): Promise
 router.get('/:id/default-shepherd/candidates', async (req: Request, res: Response): Promise<void> => {
   if (!checkQueryKeys(req, res, [])) return;
   await listDefaultShepherdCandidates(req, res);
+});
+
+router.put('/:id/default-worker', async (req: Request, res: Response): Promise<void> => {
+  if (!checkQueryKeys(req, res, [])) return;
+  await setDefaultWorker(req, res, 'project');
+});
+
+router.get('/:id/default-worker/candidates', async (req: Request, res: Response): Promise<void> => {
+  if (!checkQueryKeys(req, res, [])) return;
+  await listDefaultWorkerCandidates(req, res, 'project');
 });
 
 router.get('/:id/default-role-profiles', async (req: Request, res: Response): Promise<void> => {

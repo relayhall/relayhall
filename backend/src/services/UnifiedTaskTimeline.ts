@@ -101,6 +101,8 @@ const KNOWN_SYSTEM_TYPES = new Set([
   'shepherd.override',
   // Runner identity S2 (A-3, A-9): signed statement issue & armed snapshot staleness
   'invoker.assertion.issued', 'invoker.stale',
+  // Card 1f225c9f: direct Stuck, owner response, review-allowance extension, resume guidance
+  'task.stuck_raised', 'task.stuck_answered', 'task.review_limit_extended', 'task.guidance',
   // 086 legacy-backfill field names
   'status', 'priority', 'notes', 'title', 'subtask', 'created', 'autoStart',
   'archived', 'claimed', 'released',
@@ -198,6 +200,10 @@ function humanizeStreamType(eventType: string): string {
     case 'invoker.stale': return 'Execution profile changed since armed';
     case 'task.report_linked': return 'Report linked';
     case 'task.report_unlinked': return 'Report unlinked';
+    case 'task.stuck_raised': return 'Stuck raised by assignee';
+    case 'task.stuck_answered': return 'Stuck question answered';
+    case 'task.review_limit_extended': return 'Review attempts extended';
+    case 'task.guidance': return 'Human guidance';
     case 'status': return 'Status changed';
     default: return eventType.replace(/[._]/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
   }

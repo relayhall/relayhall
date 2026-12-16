@@ -31,7 +31,7 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
  * "Other", last, with plain words (card 5854f0d6 review): the bell's number
  * is the server's total, so every row it counts must be a row it shows.
  */
-export const ACTION_KINDS = ['decision', 'verify', 'stuck', 'skill', 'adjust'] as const;
+export const ACTION_KINDS = ['decision', 'verify', 'stuck', 'skill', 'adjust', 'credential_expiry', 'connector_stale'] as const;
 export type ActionKind = (typeof ACTION_KINDS)[number];
 /** A group: one of the known kinds, or "other" for every kind this client does not know. */
 export type ActionGroupKind = ActionKind | 'other';
@@ -42,6 +42,8 @@ export const ACTION_GROUPS: ReadonlyArray<{ kind: ActionGroupKind; heading: stri
   { kind: 'verify', heading: 'Verify' },
   { kind: 'stuck', heading: 'Stuck' },
   { kind: 'skill', heading: 'Skill reviews' },
+  { kind: 'credential_expiry', heading: 'Expiring credentials' },
+  { kind: 'connector_stale', heading: 'Stale telemetry' },
   { kind: 'adjust', heading: 'Needs adjustment' },
   { kind: 'other', heading: 'Other' },
 ];
@@ -102,6 +104,8 @@ export async function fetchActions(signal?: AbortSignal): Promise<ActionsSummary
       stuck: Number(counts.stuck) || 0,
       skill: Number(counts.skill) || 0,
       adjust: Number(counts.adjust) || 0,
+      credential_expiry: Number(counts.credential_expiry) || 0,
+      connector_stale: Number(counts.connector_stale) || 0,
       total,
       // A server without the seen mark has no unseen count: every item is unseen.
       unseen: typeof counts.unseen === 'number' ? counts.unseen : total,
@@ -112,6 +116,8 @@ export async function fetchActions(signal?: AbortSignal): Promise<ActionsSummary
       stuck: capped.stuck === true,
       skill: capped.skill === true,
       adjust: capped.adjust === true,
+      credential_expiry: capped.credential_expiry === true,
+      connector_stale: capped.connector_stale === true,
       other: Object.entries(capped).some(([kind, value]) => !isKind(kind) && value === true),
     },
   };
@@ -228,6 +234,20 @@ export function actionReason(item: ActionItem): string {
       return words.length > 0 ? `In Review. ${words.join('. ')}` : 'In Review, waiting on you to verify';
     }
     case 'stuck': {
+      const origin = text(item.detail.origin);
+      const question = text(item.detail.question);
+      const category = text(item.detail.blockerCategory);
+      if (origin === 'shepherd_recovery_exhausted') {
+        const used = typeof item.detail.shepherdAttemptsUsed === 'number' ? item.detail.shepherdAttemptsUsed : 3;
+        return question ? `Shepherd escalated (${used}/3): ${question}` : `Shepherd escalated after ${used}/3 attempts`;
+      }
+      if (origin === 'shepherd_early_escalation') {
+        return question ? `Early Shepherd escalation: ${question}` : 'Early Shepherd escalation awaits your decision';
+      }
+      if (origin === 'assignee_blocker') {
+        const prefix = category ? `Direct Stuck [${category}]` : 'Direct Stuck';
+        return question ? `${prefix}: ${question}` : `${prefix} awaits your decision`;
+      }
       if (item.reasons.includes('status')) return 'Its status is Stuck';
       return STUCK_REASONS[text(item.detail.reason) ?? ''] ?? 'Stuck: no activity';
     }
@@ -238,6 +258,17 @@ export function actionReason(item: ActionItem): string {
     }
     case 'adjust':
       return adjustReason(item);
+    case 'credential_expiry': {
+      const state = text(item.detail.state);
+      const expiresAt = text(item.detail.expiresAt);
+      const principalKind = text(item.detail.principalKind) === 'agent' ? 'Agent' : 'Connector';
+      const when = expiresAt ? ` (${expiresAt.slice(0, 10)})` : '';
+      return state === 'expired'
+        ? `${principalKind} credential expired${when}; review or revoke in My connections`
+        : `${principalKind} credential expires soon${when}; review or replace in My connections`;
+    }
+    case 'connector_stale':
+      return 'No telemetry reported for over 24h after prior activity; check the connector or mute alerts in My connections';
     default:
       return 'Waits for your action. This dashboard does not know this kind of item yet; open it to see what it needs.';
   }
@@ -271,3 +302,14 @@ export const timeAgo = (dateStr: string): string => {
   if (mins > 0) return `${mins}m ago`;
   return 'Just now';
 };
+export type WorkTriageBucket = 'agent_pending' | 'agent_working' | 'human_required';
+
+export function workBucketOf(item: ActionItem): WorkTriageBucket {
+  const status = typeof item.detail?.agentStatus === 'string' ? item.detail.agentStatus : '';
+  if (status === 'agent_working') return 'agent_working';
+  if (status === 'agent_pending') return 'agent_pending';
+  if (item.kind === 'verify' && !item.reasons.includes('no-verifier') && item.reasons.includes('native-review')) {
+    return 'agent_pending';
+  }
+  return 'human_required';
+}

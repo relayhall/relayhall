@@ -1,9 +1,19 @@
 import React, { useState, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react';
-import { Search, X, Filter, ChevronDown, ChevronUp, UserCheck, ShieldAlert } from 'lucide-react';
-import { Task, TaskPriority, TaskStatus } from '../../types/task';
+import { ArrowDown, ArrowUp, Search, X, Filter, ChevronDown, ChevronUp, UserCheck, ShieldAlert } from 'lucide-react';
+import { Principal, Task, TaskPriority, TaskStatus } from '../../types/task';
 import { Select } from '../ui/Select';
 import { Button } from '../Button';
 import { IconButton } from '../ui/IconButton';
+import { IdentityPicker, type IdentityTreePrincipal } from '../principals/IdentityPicker';
+import {
+  DEFAULT_TASK_GROUP_BY,
+  DEFAULT_TASK_SORT_BY,
+  DEFAULT_TASK_SORT_DIR,
+  type TaskGroupBy,
+  type TaskSortDirection,
+  type TaskSortField,
+} from './taskBoardArrangement';
+export type { TaskGroupBy, TaskSortDirection, TaskSortField } from './taskBoardArrangement';
 import {
   BACKLOG_PHASE_FILTER,
   groupPhasesByProject,
@@ -33,6 +43,10 @@ export interface TaskFilters {
   unassigned?: boolean;
   /** Card 41e24358: only Tasks without a usable Verifier (server-side). */
   verifierUnusable?: boolean;
+  /** Board sort and grouping (88ed0d78). */
+  sortBy?: TaskSortField;
+  sortDir?: TaskSortDirection;
+  groupBy?: TaskGroupBy;
 }
 
 interface FilterBarProps {
@@ -41,8 +55,10 @@ interface FilterBarProps {
   onFiltersChange: (filters: TaskFilters) => void;
   availableTags?: string[];
   availableProjects?: string[];
-  /** Handles offered by the Assignee filter; empty hides the control entirely. */
+  /** Handles offered by the Worker filter; empty hides the control unless availablePrincipals is given. */
   availableOwners?: string[];
+  /** Full principal directory for hierarchical worker tree picking (Human -> Connector -> Active Agent). */
+  availablePrincipals?: readonly Principal[];
   /** False until the caller resolves a principal — "Mine" is meaningless then. */
   canFilterMine?: boolean;
   /** Every Phase the board can filter by (RH-P2.4), from the board page's
@@ -282,9 +298,18 @@ const FilterDropdown: React.FC<FilterDropdownProps> = ({
   );
 };
 
+const SORT_FIELD_LABELS: Record<TaskSortField, string> = {
+  time_added: 'Time added',
+  recent_activity: 'Recent activity',
+  priority: 'Priority',
+  project: 'Project',
+};
+
+const NO_PRINCIPALS: readonly Principal[] = [];
+
 export const FilterBar: React.FC<FilterBarProps> = ({
   tasks, filters, onFiltersChange, availableTags: availableTagsProp, availableProjects: availableProjectsProp,
-  availableOwners = [], canFilterMine = false,
+  availableOwners = [], availablePrincipals = NO_PRINCIPALS, canFilterMine = false,
   availablePhases = NO_PHASES, phaseProjects = null, phaseScopeNotice = null, onDismissPhaseScopeNotice,
 }) => {
   const [searchInput, setSearchInput] = useState(filters.searchQuery);
@@ -404,9 +429,34 @@ export const FilterBar: React.FC<FilterBarProps> = ({
       mine: false,
       owner: null,
       unassigned: false,
-      verifierUnusable: false
+      verifierUnusable: false,
+      ...(filters.sortBy !== undefined ? { sortBy: filters.sortBy } : {}),
+      ...(filters.sortDir !== undefined ? { sortDir: filters.sortDir } : {}),
+      ...(filters.groupBy !== undefined ? { groupBy: filters.groupBy } : {}),
     });
   };
+
+  const sortBy: TaskSortField = filters.sortBy ?? DEFAULT_TASK_SORT_BY;
+  const sortDir: TaskSortDirection = filters.sortDir ?? DEFAULT_TASK_SORT_DIR;
+  const groupBy: TaskGroupBy = filters.groupBy ?? DEFAULT_TASK_GROUP_BY;
+
+  const { workerCandidates, workerContext } = useMemo(() => {
+    if (availablePrincipals.length > 0) {
+      return {
+        workerCandidates: availablePrincipals as readonly IdentityTreePrincipal[],
+        workerContext: availablePrincipals as readonly IdentityTreePrincipal[],
+      };
+    }
+    const synthetic: IdentityTreePrincipal[] = availableOwners.map(handle => ({
+      id: handle,
+      kind: 'human',
+      handle,
+      displayName: handle,
+      status: 'active',
+      parentPrincipalId: null,
+    }));
+    return { workerCandidates: synthetic, workerContext: synthetic };
+  }, [availablePrincipals, availableOwners]);
 
   /** One list filter's own clear (owner ruling E395): the state unticking
    *  each of its selected items leaves, and nothing else changes. */
@@ -610,27 +660,31 @@ export const FilterBar: React.FC<FilterBarProps> = ({
           </Button>
         )}
 
-        {availableOwners.length > 0 && (
-          <Select
-            className="filter-owner-select"
-            // The three Assignee filters are one mutually-exclusive choice
-            // server-side, so they share one control: "Any assignee", a handle,
-            // or "Unassigned".
-            value={filters.unassigned ? '__unassigned__' : (filters.owner || '')}
-            onChange={(e) => {
-              const value = e.target.value;
-              if (value === '__unassigned__') setOwnership({ unassigned: true });
-              else setOwnership({ owner: value || null });
-            }}
-            aria-label="Filter by Assignee"
-            title="Filter by Assignee principal"
-          >
-            <option value="">Any assignee</option>
-            <option value="__unassigned__">Unassigned</option>
-            {availableOwners.map(handle => (
-              <option key={handle} value={handle}>{handle}</option>
-            ))}
-          </Select>
+        {workerCandidates.length > 0 && (
+          <div className="filter-worker-picker">
+            <IdentityPicker
+              className="filter-owner-select"
+              value={filters.unassigned ? '__unassigned__' : (filters.owner || '')}
+              onChange={(nextValue) => {
+                if (nextValue === '__unassigned__') setOwnership({ unassigned: true });
+                else setOwnership({ owner: nextValue || null });
+              }}
+              candidates={workerCandidates}
+              context={workerContext}
+              valueFor={(principal) => principal.handle}
+              labelFor={(principal) => principal.displayName || principal.handle}
+              leadingOptions={[
+                { value: '', label: 'Any worker' },
+                { value: '__unassigned__', label: 'Unassigned' },
+              ]}
+              placeholder="Any worker"
+              searchPlaceholder="Search people, connectors and agents..."
+              showActiveAgents
+              aria-label="Filter by worker"
+              title="Filter by worker (person, connector, or active agent)"
+              size="compact"
+            />
+          </div>
         )}
 
         {/* Card 41e24358: the morning census is this filter over To-Do and
@@ -646,6 +700,47 @@ export const FilterBar: React.FC<FilterBarProps> = ({
         >
           Without a usable Verifier
         </Button>
+
+        <div className="filter-bar-arrangement">
+          <Select
+            className="filter-sort-select"
+            value={sortBy}
+            onChange={(e) => {
+              const nextField = e.target.value as TaskSortField;
+              const nextDir = filters.sortDir ?? (nextField === 'project' ? 'asc' : 'desc');
+              onFiltersChange({ ...filters, sortBy: nextField, sortDir: nextDir });
+            }}
+            aria-label="Sort tasks by"
+            title="Sort tasks by"
+          >
+            <option value="time_added">Time added</option>
+            <option value="recent_activity">Recent activity</option>
+            <option value="priority">Priority</option>
+            <option value="project">Project</option>
+          </Select>
+          <IconButton
+            className="filter-sort-direction"
+            variant="secondary"
+            ariaLabel={sortDir === 'asc'
+              ? `Sort ascending (${SORT_FIELD_LABELS[sortBy]}). Switch to descending`
+              : `Sort descending (${SORT_FIELD_LABELS[sortBy]}). Switch to ascending`}
+            title={sortDir === 'asc' ? 'Ascending — click for descending' : 'Descending — click for ascending'}
+            icon={sortDir === 'asc' ? <ArrowUp size={16} aria-hidden="true" /> : <ArrowDown size={16} aria-hidden="true" />}
+            onClick={() => onFiltersChange({ ...filters, sortBy, sortDir: sortDir === 'asc' ? 'desc' : 'asc' })}
+          />
+          <Select
+            className="filter-sort-select filter-group-select"
+            value={groupBy}
+            onChange={(e) => onFiltersChange({ ...filters, groupBy: e.target.value as TaskGroupBy })}
+            aria-label="Group tasks by"
+            title="Group tasks inside each column"
+          >
+            <option value="none">No grouping</option>
+            <option value="person">Group by person</option>
+            <option value="phase">Group by phase</option>
+            <option value="project-phase">Group by project &amp; phase</option>
+          </Select>
+        </div>
 
         {/* Clear All Button */}
         {activeFilterCount > 0 && (

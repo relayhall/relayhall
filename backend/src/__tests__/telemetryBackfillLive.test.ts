@@ -5,6 +5,9 @@
  * and TelemetryProjectionService.
  */
 import crypto from 'crypto';
+import { execFile } from 'node:child_process';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import express from 'express';
 import http from 'http';
 import type { AddressInfo } from 'net';
@@ -38,11 +41,14 @@ process.env.RELAYHALL_TELEMETRY_ACTIVE_PEPPER = process.env.RELAYHALL_TELEMETRY_
 const { pool: defaultPool } = require('../db/connection');
 const { TelemetryProjectionService, resetTelemetryRollupModeCache } = require('../services/TelemetryProjectionService');
 const telemetryRouter = require('../routes/telemetry').default;
+const principalsRouter = require('../routes/principals').default;
+const servicesRouter = require('../routes/services').default;
 
 jest.setTimeout(60_000);
 
 const ACCT = '11111111-0000-4000-8000-00000000bf01';
 const CONN = '22222222-0000-4000-8000-00000000bf01';
+const INTERMEDIATE = '22222222-0000-4000-8000-00000000bf02';
 const SLUG = 'q3b-conn-backfill-live';
 const SCOPE: TelemetryReadScope = { kind: 'account', accountId: ACCT };
 
@@ -61,14 +67,33 @@ describe('Q3b historical backfill live PG16 rollups & idempotent dedup', () => {
 
     const app = express();
     app.use(express.json());
+    // Synthetic authentication supplies a nested authority response without
+    // bypassing the database's parentless-Account constraint for new Connectors.
+    // The real identity and receiver routes read the same chain head.
     app.use((req, _res, next) => {
-      (req as unknown as Record<string, unknown>).principal = { id: CONN, handle: 'bf-conn', kind: 'service' };
-      (req as unknown as Record<string, unknown>).delegationLinks = [
-        { principalId: CONN, kind: 'service', role: null, parentPrincipalId: ACCT, boundTaskId: null, legacyIdentity: false, ownExpression: null },
+      const actor = req as unknown as Record<string, unknown>;
+      const scopes = ['telemetry:write', 'telemetry:read', 'services:read', 'principals:read'];
+      actor.principal = {
+        id: CONN, handle: 'bf-conn', kind: 'service', status: 'active',
+        parentPrincipalId: INTERMEDIATE, role: null,
+      };
+      actor.userId = 'bf-conn';
+      actor.authMethod = 'principal_api_key';
+      actor.scopes = scopes;
+      actor.credentialAuthority = {
+        source: 'credential', accountPrincipalId: ACCT, accountRole: null,
+        narrowedScopes: [], storedScopes: scopes, ownerControl: false,
+        oauthMainTransition: false, mintCeiling: scopes,
+      };
+      actor.delegationLinks = [
+        { principalId: CONN, kind: 'service', role: null, parentPrincipalId: INTERMEDIATE, boundTaskId: null, legacyIdentity: false, ownExpression: { scopes: 'parent', objects: 'parent' } },
+        { principalId: INTERMEDIATE, kind: 'service', role: null, parentPrincipalId: ACCT, boundTaskId: null, legacyIdentity: false, ownExpression: { scopes: 'parent', objects: 'parent' } },
         { principalId: ACCT, kind: 'human', role: null, parentPrincipalId: null, boundTaskId: null, legacyIdentity: false, ownExpression: null },
       ];
       next();
     });
+    app.use('/principals', principalsRouter);
+    app.use('/services', servicesRouter);
     app.use('/telemetry', telemetryRouter);
     await new Promise<void>((resolve) => {
       server = app.listen(0, '127.0.0.1', () => {
@@ -102,15 +127,16 @@ describe('Q3b historical backfill live PG16 rollups & idempotent dedup', () => {
       [CONN, SLUG],
     );
     await pool.query('DELETE FROM services WHERE principal_id = $1 OR slug = $2', [CONN, SLUG]);
-    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [[CONN, ACCT]]);
+    await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [[CONN, INTERMEDIATE, ACCT]]);
   }
 
   async function seed() {
     await pool.query(
       `INSERT INTO principals (id, kind, handle, display_name, parent_principal_id) VALUES
         ($1, 'human', 'q3b-acct', 'Q3b Account', NULL),
-        ($2, 'service', 'q3b-conn', 'Q3b Connector', $1)`,
-      [ACCT, CONN],
+        ($2, 'service', 'q3b-intermediate', 'Q3b Intermediate', $1),
+        ($3, 'service', 'q3b-conn', 'Q3b Connector', $1)`,
+      [ACCT, INTERMEDIATE, CONN],
     );
     const service = await pool.query(
       `INSERT INTO services (slug, name, description, kind, status, principal_id, current_descriptor_version)
@@ -264,4 +290,70 @@ describe('Q3b historical backfill live PG16 rollups & idempotent dedup', () => {
       allTokens: 1675,
     });
   });
+
+  test('stock CLI ships measured fork histories once and the projections agree', async () => {
+    await cleanup();
+    await seed();
+    const now = new Date();
+    const started = new Date(now.getTime() - 2 * 86_400_000).toISOString();
+    const measured = new Date(new Date(started).getTime() + 31_000).toISOString();
+    const whoami = await fetch(`${base}/principals/me`);
+    expect(whoami.status).toBe(200);
+    expect(await whoami.json()).toMatchObject({
+      principal: { id: CONN, parentPrincipalId: INTERMEDIATE },
+      authority: { accountPrincipalId: ACCT },
+    });
+    const cliDir = path.join(__dirname, '../../../cli');
+    const fixture = [
+      'import json, sys, tempfile',
+      'from pathlib import Path',
+      'sys.path.insert(0, sys.argv[1])',
+      'from relayhall_telemetry_backfill import BackfillDestination, run_backfill',
+      'base, started, measured = sys.argv[2:]',
+      'parent, child = "11111111-0000-4000-8000-00000000aa01", "11111111-0000-4000-8000-00000000aa02"',
+      'def metadata(sid, **extra):',
+      '    return dict(type="session_meta", timestamp=started, payload=dict(id=sid, timestamp=started, **extra))',
+      'def records(sid, input_count, output_count, cached_count, reasoning_count):',
+      '    heads = [metadata(sid, forked_from_id=parent), metadata(parent)] if sid == child else [metadata(sid)]',
+      '    usage = dict(input_tokens=input_count, output_tokens=output_count, cached_input_tokens=cached_count,',
+      '                 reasoning_output_tokens=reasoning_count, cache_write_input_tokens=0)',
+      '    context = dict(type="turn_context", timestamp=started, payload=dict(model="gpt-fixture", effort="medium"))',
+      '    measured_row = dict(type="event_msg", timestamp=measured, payload=dict(type="token_count",',
+      '        info=dict(total_token_usage=usage, last_token_usage=usage)))',
+      '    return heads + [context, measured_row, measured_row]',
+      'with tempfile.TemporaryDirectory() as folder:',
+      '    root = Path(folder)',
+      '    for sid, values in [(parent, (70, 12, 20, 3)), (child, (90, 18, 40, 4))]:',
+      '        (root / f"rollout-{sid}.jsonl").write_text("".join(json.dumps(r) + "\\n" for r in records(sid, *values)))',
+      '    opts = dict(product="codex", custom_path=root, watermark_path=root / "state.json", since=measured, until=measured)',
+      '    target = BackfillDestination(base, "synthetic-fixture-token")',
+      '    preview = run_backfill(dry_run=True, **opts)',
+      '    write = run_backfill(destination=target, **opts)',
+      '    replay = run_backfill(destination=target, reset_watermarks=True, **opts)',
+      '    print(json.dumps([preview, write, replay]))',
+    ].join('\n');
+    const { stdout } = await promisify(execFile)(
+      'python3', ['-I', '-B', '-c', fixture, cliDir, base, started, measured], { timeout: 15_000 },
+    );
+    const [preview, write, replay] = JSON.parse(stdout);
+    expect(preview).toMatchObject({ eventsPrepared: 2, eventsAttempted: 0, accepted: 0 });
+    expect(write).toMatchObject({ eventsPrepared: 2, eventsAttempted: 2, accepted: 2, batchesSent: 1 });
+    expect(replay).toMatchObject({ eventsPrepared: 2, eventsAttempted: 0, accepted: 0, alreadyVerified: 2 });
+    const stats = await projection.stats(statsScopeFromOwn(SCOPE), SCOPE, { windowDays: 7, now });
+    expect(stats.totals).toMatchObject({
+      events: 2, sessions: 2, requests: 2, inputTokens: 160, outputTokens: 30,
+      cachedReadTokens: 60, reasoningTokens: 7, totalTokens: 190, allTokens: 190,
+    });
+    const sessions = await projection.sessions(SCOPE, {
+      connectorId: CONN, sourceProduct: 'codex', includeShort: true, windowDays: 7, now,
+    });
+    expect(sessions.sessions).toHaveLength(2);
+    expect(sessions.sessions.map(s => [s.inputTokens, s.outputTokens]).sort()).toEqual([[70, 12], [90, 18]]);
+    const stored = await pool.query(
+      'SELECT event_kind, observed_at FROM session_events WHERE connector_id = $1 ORDER BY observed_at',
+      [CONN],
+    );
+    expect(stored.rows).toEqual(Array(2).fill({ event_kind: 'model_call', observed_at: new Date(measured) }));
+  });
+
 });

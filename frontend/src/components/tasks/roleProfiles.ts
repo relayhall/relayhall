@@ -12,14 +12,14 @@
 import type { TaskExecutionProfile } from '../../types/task';
 
 export type ProfileRole = 'implementer' | 'shepherd' | 'verifier';
-export type DefaultProfileRole = Exclude<ProfileRole, 'implementer'>;
+export type DefaultProfileRole = ProfileRole;
 
 export const PROFILE_ROLES: readonly ProfileRole[] = ['implementer', 'shepherd', 'verifier'];
-export const DEFAULT_PROFILE_ROLES: readonly DefaultProfileRole[] = ['shepherd', 'verifier'];
+export const DEFAULT_PROFILE_ROLES: readonly DefaultProfileRole[] = ['implementer', 'shepherd', 'verifier'];
 
 /** The role as the dashboard names it (the wire keeps `implementer`). */
 export const PROFILE_ROLE_LABEL: Record<ProfileRole, string> = {
-  implementer: 'Assignee',
+  implementer: 'Worker',
   shepherd: 'Shepherd',
   verifier: 'Verifier',
 };
@@ -37,6 +37,7 @@ export interface StoredRoleProfile {
   model?: string | null;
   effort?: string | null;
   personalityId?: string | null;
+  personalityName?: string | null;
   warrantId?: string | null;
   setByPrincipalId?: string | null;
   updatedByPrincipalId?: string | null;
@@ -53,10 +54,11 @@ export interface RoleProfileDraft {
   model: string;
   effort: string;
   personalityId: string;
+  warrantId?: string | null;
 }
 
 export const EMPTY_ROLE_PROFILE_DRAFT: RoleProfileDraft = {
-  execution: null, unitRef: '', unitInputs: {}, model: '', effort: '', personalityId: '',
+  execution: null, unitRef: '', unitInputs: {}, model: '', effort: '', personalityId: '', warrantId: null,
 };
 
 export function storedRoleProfiles(raw: unknown): StoredRoleProfiles {
@@ -71,6 +73,9 @@ export function storedRoleProfiles(raw: unknown): StoredRoleProfiles {
 
 export function draftFromStored(profile: StoredRoleProfile | null | undefined): RoleProfileDraft {
   if (!profile) return { ...EMPTY_ROLE_PROFILE_DRAFT };
+  const mergedOptions: Record<string, string | number | boolean> = { ...(profile.options || {}) };
+  if (profile.model && mergedOptions.model === undefined) mergedOptions.model = profile.model;
+  if (profile.effort && mergedOptions.effort === undefined) mergedOptions.effort = profile.effort;
   return {
     execution: profile.serviceId
       ? {
@@ -78,15 +83,16 @@ export function draftFromStored(profile: StoredRoleProfile | null | undefined): 
           ...(typeof profile.descriptorVersion === 'number' ? { descriptorVersion: profile.descriptorVersion } : {}),
           ...(profile.unitRef ? { unitRef: profile.unitRef } : {}),
           ...(profile.unitInputs && Object.keys(profile.unitInputs).length > 0 ? { unitInputs: { ...profile.unitInputs } } : {}),
-          options: { ...(profile.options || {}) },
+          options: mergedOptions,
           ...(profile.parameters && Object.keys(profile.parameters).length > 0 ? { parameters: profile.parameters } : {}),
         }
       : null,
     unitRef: profile.unitRef || '',
     unitInputs: profile.unitInputs ? { ...profile.unitInputs } : {},
-    model: profile.model || '',
-    effort: profile.effort || '',
+    model: profile.model || (typeof profile.options?.model === 'string' ? profile.options.model : ''),
+    effort: profile.effort || (typeof profile.options?.effort === 'string' ? profile.options.effort : ''),
     personalityId: profile.personalityId || '',
+    warrantId: profile.warrantId ?? null,
   };
 }
 
@@ -116,15 +122,17 @@ const orNull = (value: string): string | null => (value.trim() === '' ? null : v
  */
 export function roleProfileBody(
   draft: RoleProfileDraft,
-  { connector }: { connector: boolean },
+  { connector, includeWarrant = false }: { connector: boolean; includeWarrant?: boolean },
 ): Record<string, unknown> {
+  const execution = draft.execution;
+  const optModel = typeof execution?.options?.model === 'string' ? orNull(execution.options.model) : null;
+  const optEffort = typeof execution?.options?.effort === 'string' ? orNull(execution.options.effort) : null;
   const body: Record<string, unknown> = {
-    model: orNull(draft.model),
-    effort: draft.effort || null,
+    model: orNull(draft.model) ?? (connector ? optModel : null),
+    effort: (draft.effort || null) ?? (connector ? optEffort : null),
     personalityId: draft.personalityId || null,
   };
   if (!connector) return body;
-  const execution = draft.execution;
   if (execution?.serviceId) {
     body.serviceId = execution.serviceId;
     if (typeof execution.descriptorVersion === 'number') body.descriptorVersion = execution.descriptorVersion;
@@ -136,8 +144,14 @@ export function roleProfileBody(
     if (resolvedUnit && inputs && Object.keys(inputs).length > 0) {
       body.unitInputs = inputs;
     }
+    if (includeWarrant) {
+      body.warrantId = draft.warrantId || null;
+    }
   } else {
     body.serviceId = null;
+    if (includeWarrant) {
+      body.warrantId = null;
+    }
   }
   return body;
 }
@@ -190,7 +204,7 @@ export function createRoleProfilesPayload(
   { assigneeHasConnector }: { assigneeHasConnector: boolean },
 ): Record<string, Record<string, unknown>> | undefined {
   const out: Record<string, Record<string, unknown>> = {};
-  for (const role of DEFAULT_PROFILE_ROLES) {
+  for (const role of ['shepherd', 'verifier'] as const) {
     const draft = drafts[role];
     if (draft && !isEmptyDraft(draft)) out[role] = roleProfileBody(draft, { connector: true });
   }

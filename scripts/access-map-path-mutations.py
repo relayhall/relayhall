@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from drill_copy import disposable_checkout
 ROOT = Path(__file__).resolve().parent.parent
 SERVICE = ROOT / "backend" / "src" / "services" / "AccessMapService.ts"
 
@@ -42,26 +43,28 @@ def check_anchors() -> None:
 def run_live() -> None:
     if not os.environ.get("RELAYHALL_TEST_DB_URL"):
         raise SystemExit("RELAYHALL_TEST_DB_URL is required for live mutation drill.")
-    orig = SERVICE.read_text(encoding="utf-8")
-    try:
-        for ctrl in CONTROLS:
-            assert orig.count(ctrl["anchor"]) == 1
-            mutated = orig.replace(ctrl["anchor"], ctrl["replacement"], 1)
-            SERVICE.write_text(mutated, encoding="utf-8")
-            proc = subprocess.run(
-                ["npx", "jest", "--runInBand", "src/__tests__/accessMapV2PathLive.test.ts"],
-                cwd=ROOT / "backend",
-                capture_output=True,
-                text=True,
-            )
-            if proc.returncode == 0:
-                print(proc.stdout)
-                print(proc.stderr, file=sys.stderr)
-                raise SystemExit(f"SURVIVED mutant {ctrl['id']}")
-            print(f"KILLED {ctrl['id']} (exit={proc.returncode})")
-    finally:
-        SERVICE.write_text(orig, encoding="utf-8")
-        print("Baseline restored.")
+    with disposable_checkout(ROOT) as work:
+        svc = work / SERVICE.relative_to(ROOT)
+        orig = svc.read_text(encoding="utf-8")
+        try:
+            for ctrl in CONTROLS:
+                assert orig.count(ctrl["anchor"]) == 1
+                mutated = orig.replace(ctrl["anchor"], ctrl["replacement"], 1)
+                svc.write_text(mutated, encoding="utf-8")
+                proc = subprocess.run(
+                    ["npx", "jest", "--runInBand", "src/__tests__/accessMapV2PathLive.test.ts"],
+                    cwd=work / "backend",
+                    capture_output=True,
+                    text=True,
+                )
+                if proc.returncode == 0:
+                    print(proc.stdout)
+                    print(proc.stderr, file=sys.stderr)
+                    raise SystemExit(f"SURVIVED mutant {ctrl['id']}")
+                print(f"KILLED {ctrl['id']} (exit={proc.returncode})")
+        finally:
+            svc.write_text(orig, encoding="utf-8")
+            print("Baseline restored.")
 
 
 def main() -> None:

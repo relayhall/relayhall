@@ -310,7 +310,8 @@ test('S4 arm refuses when the parent is no longer the Shepherd', async () => {
   });
   // ... and over the real route: the act is refused once the Shepherd changed.
   await pool.query('UPDATE tasks SET shepherd_principal_id = $2 WHERE id = $1', [w.taskId, other.id]);
-  expect((await rest(run, 'POST', `/tasks/${w.taskId}/arm`, {})).status).not.toBe(200);
+  const armed = await rest(run, 'POST', `/tasks/${w.taskId}/arm`, {});
+  expect([armed.status, armed.body?.code]).toEqual([403, 'FORBIDDEN']);
   expect((await taskRow(w.taskId)).auto_start).toBe(false);
 });
 
@@ -402,6 +403,7 @@ test('S4 mint: via approval and an omitted via with no containing Warrant are SH
   const approval = await rest(w.C, 'POST', '/delegation/agent-mints', mintBody(w.taskId, { via: 'approval' }));
   expect([approval.status, approval.body?.code]).toEqual([422, 'SHEPHERD_MINT_WARRANT_ONLY']);
   await pool.query(`UPDATE warrants SET status = 'revoked', revoked_at = NOW() WHERE id = $1`, [w.warrantId]);
+  await pool.query(`UPDATE tasks SET shepherd_principal_id = NULL WHERE id = $1`, [w.taskId]);
   const { via: _via, ...omitted } = mintBody(w.taskId);
   const fallback = await rest(w.C, 'POST', '/delegation/agent-mints', omitted);
   expect([fallback.status, fallback.body?.code]).toEqual([422, 'SHEPHERD_MINT_WARRANT_ONLY']);

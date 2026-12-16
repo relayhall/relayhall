@@ -378,6 +378,7 @@ const EXPECTED_EXEMPT_TOOLS = [
   'relayhall_usage_hold_list', // E603: the read-only holds list, GET /connector-holds under services:read; no hold write tool exists.
   'relayhall_usage_quota_list', // F7-QUOTA S1: the read-only usage-quota list, GET /telemetry/quotas under services:read.
   'relayhall_quota_get', // F7-QUOTA S2: effective limits and headroom, ONE GET /principals/{me|id}/quotas; no limit is written over MCP (V-F7Q-1).
+  'relayhall_task_review_controls_get', // Task 1f225c9f: read-only Stuck explanation, attempts vs run retries, missing criteria and history.
   'relayhall_warrant_list',
 ];
 

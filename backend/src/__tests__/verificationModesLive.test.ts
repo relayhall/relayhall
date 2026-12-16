@@ -520,38 +520,38 @@ test('S4b a verifier Agent of the service Verifier, minted under its live Warran
 // The arm's negatives run on Tasks with NO stored Shepherd: on a shepherded Task the shepherd step's verdict
 // exemption (only an Agent whose parent is the Verifier) refuses each of them first with 409 TASK_SHEPHERDED, whatever
 // the arm decides, and the test measured nothing (ci-drills run 9803, job 33310).
-const refusedByTheArm = async (taskId: string, authorization: string) => {
+const refusedByTheArm = async (taskId: string, authorization: string, expected: [number, string]) => {
   const done = await complete(taskId, authorization);
-  expect(done.status).not.toBe(200);
+  expect([done.status, done.json?.code]).toEqual(expected);
   expect(done.json?.code).not.toBe('TASK_SHEPHERDED');
 };
 test('S4b the verifier-agent arm refuses a wrong parent, the wrong role, another Task, a dead Warrant and a human Verifier', async () => {
   // Wrong parent: an Agent of another connector, even under the Verifier's own Warrant.
   { const { v, t } = await reviewFixture({ unshepherded: true }); const other = await connector();
     const a = await agent(other.id, t.id, 'verifier', await warrant(v.id));
-    await refusedByTheArm(t.id, a.authorization); expect((await row(t.id)).status).toBe('review'); }
+    await refusedByTheArm(t.id, a.authorization, [403, 'FORBIDDEN']); expect((await row(t.id)).status).toBe('review'); }
   // Wrong role: bound as shepherd.
   { const { v, t } = await reviewFixture({ unshepherded: true });
     const a = await agent(v.id, t.id, 'shepherd', await warrant(v.id));
-    await refusedByTheArm(t.id, a.authorization); expect((await row(t.id)).status).toBe('review'); }
+    await refusedByTheArm(t.id, a.authorization, [403, 'SHEPHERD_RUN_ACT_REFUSED']); expect((await row(t.id)).status).toBe('review'); }
   // Another Task: bound to a sibling Task.
   { const { v, t } = await reviewFixture({ unshepherded: true }); const elsewhere = await task({ status: 'todo' });
     const a = await agent(v.id, elsewhere.id, 'verifier', await warrant(v.id));
-    await refusedByTheArm(t.id, a.authorization); expect((await row(t.id)).status).toBe('review'); }
+    await refusedByTheArm(t.id, a.authorization, [403, 'VERIFIER_ACT_CAP']); expect((await row(t.id)).status).toBe('review'); }
   // Dead Warrant: revoked, then expired; and no Warrant (an Approval mint).
   for (const dead of [{ status: 'revoked' }, { expired: true }, null]) {
     const { v, t } = await reviewFixture({ unshepherded: true });
     const a = await agent(v.id, t.id, 'verifier', dead ? await warrant(v.id, dead) : null);
-    await refusedByTheArm(t.id, a.authorization); expect((await row(t.id)).status).toBe('review');
+    await refusedByTheArm(t.id, a.authorization, [403, 'FORBIDDEN']); expect((await row(t.id)).status).toBe('review');
   }
   // A Warrant held by someone else.
   { const { v, t } = await reviewFixture({ unshepherded: true }); const someone = await account();
     const a = await agent(v.id, t.id, 'verifier', await warrant(someone));
-    await refusedByTheArm(t.id, a.authorization); expect((await row(t.id)).status).toBe('review'); }
+    await refusedByTheArm(t.id, a.authorization, [403, 'FORBIDDEN']); expect((await row(t.id)).status).toBe('review'); }
   // A human Verifier: the arm needs a service Verifier, even for her own Agent under her own Warrant.
   { const { verifierId, t } = await reviewFixture({ verifierKind: 'human', unshepherded: true });
     const a = await agent(verifierId, t.id, 'verifier', await warrant(verifierId));
-    await refusedByTheArm(t.id, a.authorization); expect((await row(t.id)).status).toBe('review'); }
+    await refusedByTheArm(t.id, a.authorization, [403, 'FORBIDDEN']); expect((await row(t.id)).status).toBe('review'); }
 });
 
 test('S4b a verifier Agent of the implementing connector is refused, and so is that connector as exact Verifier', async () => {
@@ -565,8 +565,10 @@ test('S4b a verifier Agent of the implementing connector is refused, and so is t
   await pool.query('UPDATE tasks SET owner_principal_id=$2 WHERE id=$1', [t.id, other]);
   expect((await guardedPrincipalIds(pool, t.id)).has(v.id)).toBe(true);
   const a = await agent(v.id, t.id, 'verifier', await warrant(v.id));
-  expect((await complete(t.id, a.authorization)).status).not.toBe(200);
-  expect((await complete(t.id, v.authorization)).status).not.toBe(200);
+  const byAgent = await complete(t.id, a.authorization);
+  expect([byAgent.status, byAgent.json?.code]).toEqual([403, 'TASK_COMPLETION_FORBIDDEN']);
+  const byConnector = await complete(t.id, v.authorization);
+  expect([byConnector.status, byConnector.json?.code]).toEqual([403, 'TASK_COMPLETION_FORBIDDEN']);
   expect((await row(t.id)).status).toBe('review');
   const rejected = await call('POST', `/tasks/reviewer/${t.id}/reject`, a.authorization, { reason: 'no' });
   expect(rejected.status).toBe(403);

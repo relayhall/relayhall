@@ -184,7 +184,14 @@ export interface MyRequestsViewer {
   handle: string | null;
   actor: AuthorizationActor;
   /** null for a bearer: it decides nothing, and its rows carry no decidableByYou / openIn. */
-  decider: { isRoot: boolean; administratorOk: boolean; authMethod: string | null } | null;
+  decider: {
+    isRoot: boolean;
+    administratorOk: boolean;
+    authMethod: string | null;
+    scopes?: string[] | null;
+    actorRole?: string | null;
+    principalKind?: string | null;
+  } | null;
 }
 
 export interface MyRequestRef { id: string; title: string | null }
@@ -326,7 +333,15 @@ export async function myRequestItems(viewer: MyRequestsViewer, records: ChainRec
           principalId: viewer.principalId, isRoot: viewer.decider.isRoot, administratorOk: viewer.decider.administratorOk,
           authMethod: viewer.decider.authMethod,
         }, raw)).standing
-        : approvalDeciderStanding({ isRoot: viewer.decider.isRoot, administratorOk: viewer.decider.administratorOk }, kind, targetType);
+        : approvalDeciderStanding({
+          principalId: viewer.principalId,
+          isRoot: viewer.decider.isRoot,
+          administratorOk: viewer.decider.administratorOk,
+          actorRole: viewer.decider.actorRole,
+          scopes: viewer.decider.scopes,
+          authMethod: viewer.decider.authMethod,
+          principalKind: viewer.decider.principalKind,
+        }, kind, targetType, kind === 'authority-edit' ? { record: raw, ownsSubtree: true } : undefined);
       decidable = standing !== null && standing !== undefined && live;
     }
     // forWhom: the requester projection's grantee only. A change carries its

@@ -20,6 +20,7 @@ import {
   type TaskSessionActivity,
   type TaskSessionTotals,
 } from './SessionTaskLinkService';
+import { sessionChannelLinkService, type SessionChannelLinkService } from './SessionChannelLinkService';
 import { telemetryProjectionService, type TelemetryProjectionService } from './TelemetryProjectionService';
 import type { TelemetryReadScope } from './TelemetryReadScope';
 
@@ -45,6 +46,11 @@ export class TaskSessionActivityService {
   constructor(
     private readonly links: Pick<SessionTaskLinkService, 'linksForTasks' | 'connectorNames'> = sessionTaskLinkService,
     private readonly projection: Pick<TelemetryProjectionService, 'linkedSessionSummaries'> = telemetryProjectionService,
+    private readonly channelLinks: Pick<SessionChannelLinkService, 'connectedPeersForTaskLinks'> | null = (
+      links === sessionTaskLinkService && projection === telemetryProjectionService
+        ? sessionChannelLinkService
+        : null
+    ),
   ) {}
 
   private async read(
@@ -66,6 +72,9 @@ export class TaskSessionActivityService {
     const all = [...links.values()].flat();
     const summaries = await this.projection.linkedSessionSummaries(viewerScope, all);
     const names = detail ? await this.links.connectorNames(all.map((l) => l.connectorId)) : new Map<string, string | null>();
+    const peerData = detail && this.channelLinks && all.length > 0
+      ? await this.channelLinks.connectedPeersForTaskLinks(viewerScope, all, now)
+      : null;
     return taskIds.map((taskId) => composeTaskSessions({
       taskId,
       links: links.get(taskId) ?? [],
@@ -75,6 +84,7 @@ export class TaskSessionActivityService {
       now,
       recent,
       truncated: truncated.has(taskId),
+      ...(peerData ? { connectedPeers: peerData.byLinkedKey, connectedSummaries: peerData.deduplicatedSummaries } : {}),
     }));
   }
 

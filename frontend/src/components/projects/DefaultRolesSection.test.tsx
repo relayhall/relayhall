@@ -3,9 +3,32 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { authenticatedFetch } from '../../utils/auth';
+import { chooseIdentityValue } from '../principals/identityPickerTestUtils';
 import { DefaultRolesSection } from './DefaultRolesSection';
 
 vi.mock('../../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
+vi.mock('../../hooks/usePrincipals', () => ({
+  useMyPrincipal: () => ({
+    me: { id: '22222222-2222-4222-8222-222222222222', kind: 'human', handle: 'ada', displayName: 'Ada', role: 'admin', status: 'active' },
+    scopes: ['root'],
+  }),
+  usePrincipals: () => ({ principals: [], loading: false, error: null }),
+}));
+
+const mockDescriptor = {
+  version: 3,
+  retired: false,
+  options: [
+    { key: 'model', type: 'string' as const, label: 'Model' },
+    {
+      key: 'effort',
+      type: 'enum' as const,
+      label: 'Effort',
+      values: [{ value: 'low' }, { value: 'high' }],
+    },
+  ],
+};
+
 vi.mock('../../hooks/useConnectorOptions', () => ({
   useConnectors: () => ({
     connectors: [
@@ -16,12 +39,19 @@ vi.mock('../../hooks/useConnectorOptions', () => ({
         principalId: '33333333-3333-4333-8333-333333333333',
         currentDescriptorVersion: 3,
       },
+      {
+        id: 'svc-empty',
+        slug: 'empty',
+        name: 'Plain Connector',
+        principalId: '44444444-4444-4444-8444-444444444444',
+        currentDescriptorVersion: 1,
+      },
     ],
     loading: false,
     error: null,
   }),
-  useConnectorDescriptor: () => ({
-    descriptor: { version: 3, retired: false, options: [] },
+  useConnectorDescriptor: (serviceId: string | null) => ({
+    descriptor: serviceId === 'svc-empty' ? { version: 1, retired: false, options: [] } : mockDescriptor,
     loading: false,
     error: null,
   }),
@@ -30,7 +60,9 @@ vi.mock('../../hooks/useConnectorOptions', () => ({
 const PROJECT = '11111111-1111-4111-8111-111111111111';
 const PHASE = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const PERSON = '22222222-2222-4222-8222-222222222222';
+const GROUP = '55555555-5555-4555-8555-555555555555';
 const CONNECTOR_PRINCIPAL = '33333333-3333-4333-8333-333333333333';
+const EMPTY_CONNECTOR_PRINCIPAL = '44444444-4444-4444-8444-444444444444';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
@@ -39,7 +71,9 @@ const stored = {
   profiles: {
     shepherd: {
       role: 'shepherd',
-      serviceId: null,
+      serviceId: 'svc-1',
+      descriptorVersion: 3,
+      options: { model: 'watch-model', effort: 'low' },
       model: 'watch-model',
       effort: 'low',
       personalityId: null,
@@ -47,7 +81,7 @@ const stored = {
   },
 };
 
-const candidates = {
+const baseCandidates = {
   success: true,
   candidates: [
     { id: PERSON, kind: 'human', handle: 'ada', displayName: 'Ada', parentPrincipalId: null },
@@ -55,9 +89,24 @@ const candidates = {
       id: CONNECTOR_PRINCIPAL,
       kind: 'service',
       handle: 'review-bot',
-      displayName: 'Review Bot',
+      displayName: 'Review Connector',
       parentPrincipalId: null,
     },
+    {
+      id: EMPTY_CONNECTOR_PRINCIPAL,
+      kind: 'service',
+      handle: 'plain-conn',
+      displayName: 'Plain Connector',
+      parentPrincipalId: null,
+    },
+  ],
+};
+
+const workerCandidates = {
+  success: true,
+  candidates: [
+    ...baseCandidates.candidates,
+    { id: GROUP, kind: 'group', handle: 'ops-team', displayName: 'Ops Team', parentPrincipalId: null },
   ],
 };
 
@@ -72,8 +121,9 @@ function arm({
     const url = String(input);
     if (init?.method === 'PUT') return onPut ? onPut(url, init) : json({ success: true });
     if (url.endsWith('/default-role-profiles')) return json(profilesBody);
+    if (url.endsWith('/default-worker/candidates')) return json(workerCandidates);
     if (url.endsWith('/default-verifier/candidates') || url.endsWith('/default-shepherd/candidates')) {
-      return json(candidates);
+      return json(baseCandidates);
     }
     if (url.endsWith('/personalities')) return json({ success: true, personalities: [] });
     return json({ success: true });
@@ -87,9 +137,11 @@ function renderSection(overrides: Partial<Parameters<typeof DefaultRolesSection>
     projectId: PROJECT,
     revision: 'rev-1',
     projectName: 'Alpha',
-    shepherdPrincipalId: null,
+    workerPrincipalId: null,
+    shepherdPrincipalId: CONNECTOR_PRINCIPAL,
     verifierPrincipalId: null,
     canEdit: true,
+    onWorkerSaved: vi.fn(),
     onShepherdSaved: vi.fn(),
     onVerifierSaved: vi.fn(),
     onProfileSaved: vi.fn(),
@@ -98,7 +150,11 @@ function renderSection(overrides: Partial<Parameters<typeof DefaultRolesSection>
     ...overrides,
   };
   const view = render(<DefaultRolesSection {...props} />);
-  return { ...props, rerenderSection: (next: Partial<Parameters<typeof DefaultRolesSection>[0]>) => view.rerender(<DefaultRolesSection {...props} {...next} />) };
+  return {
+    ...props,
+    rerenderSection: (next: Partial<Parameters<typeof DefaultRolesSection>[0]>) =>
+      view.rerender(<DefaultRolesSection {...props} {...next} />),
+  };
 }
 
 const putCalls = () => vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === 'PUT');
@@ -112,17 +168,52 @@ afterEach(() => {
 });
 
 describe('DefaultRolesSection', () => {
-  test('renders both role cards with identity pickers and calm default copy', async () => {
+  test('renders all three unified role cards (Worker, Shepherd, Verifier) with Who executes and Auto permission', async () => {
     arm();
-    renderSection();
+    renderSection({ workerPrincipalId: GROUP });
     expect(screen.getByRole('heading', { name: 'Default Roles & Execution' })).toBeInTheDocument();
+
+    expect(card('Default Worker')).toBeInTheDocument();
+    expect(card('Default Shepherd')).toBeInTheDocument();
+    expect(card('Default Verifier')).toBeInTheDocument();
+
+    await waitFor(() =>
+      expect(within(card('Default Worker')).getByLabelText('Default Worker')).toHaveTextContent('Ops Team'),
+    );
+    expect(within(card('Default Worker')).queryByText('Execution')).not.toBeInTheDocument();
+    expect(within(card('Default Worker')).getByText(/Direct role access/)).toBeInTheDocument();
+
     expect(await within(card('Default Shepherd')).findByText('watch-model')).toBeInTheDocument();
-    expect(within(card('Default Verifier')).getByText('Using default execution options')).toBeInTheDocument();
-    expect(within(card('Default Shepherd')).getByLabelText('Default Shepherd')).toHaveTextContent('Inherit from Project (Alpha)');
+    expect(within(card('Default Shepherd')).getByText('Auto')).toBeInTheDocument();
+
     expect(within(card('Default Verifier')).getByLabelText('Default Verifier')).toHaveTextContent('Inherit from Project (Alpha)');
+    expect(within(card('Default Verifier')).queryByText('Execution')).not.toBeInTheDocument();
   });
 
-  test('binds Connector automatically for a Connector Verifier without a redundant Connector dropdown', async () => {
+  test('saves Default Worker Group selection via PUT /default-worker', async () => {
+    arm({
+      profilesBody: { success: true, profiles: {} },
+      onPut: () => json({
+        success: true,
+        phase: { id: PHASE, projectId: PROJECT, defaultWorkerPrincipalId: GROUP, revision: 'rev-2' },
+      }),
+    });
+    const props = renderSection({ target: 'phases', objectId: PHASE, shepherdPrincipalId: null });
+    const workerPicker = await within(card('Default Worker')).findByLabelText('Default Worker');
+    await waitFor(() => expect(workerPicker).toBeEnabled());
+    chooseIdentityValue(workerPicker, GROUP);
+
+    await waitFor(() =>
+      expect(props.onWorkerSaved).toHaveBeenCalledWith({
+        revision: 'rev-2',
+        defaultWorkerPrincipalId: GROUP,
+      }),
+    );
+    expect(putCalls()[0][0]).toBe(`/api/phases/${PHASE}/default-worker`);
+    expect(JSON.parse(String(putCalls()[0][1]?.body))).toEqual({ principalId: GROUP });
+  });
+
+  test('renders only Connector-declared options on Connector role and never sends warrantId', async () => {
     arm({
       profilesBody: { success: true, profiles: {} },
       onPut: () =>
@@ -132,6 +223,7 @@ describe('DefaultRolesSection', () => {
             role: 'verifier',
             serviceId: 'svc-1',
             descriptorVersion: 3,
+            options: { effort: 'high' },
             model: null,
             effort: 'high',
             personalityId: null,
@@ -142,65 +234,50 @@ describe('DefaultRolesSection', () => {
     const props = renderSection({
       target: 'projects',
       objectId: PROJECT,
+      shepherdPrincipalId: null,
       verifierPrincipalId: CONNECTOR_PRINCIPAL,
     });
     await waitFor(() =>
-      expect(within(card('Default Verifier')).getByLabelText('Default Verifier')).toHaveTextContent('Review Bot (Connector)'),
+      expect(within(card('Default Verifier')).getByLabelText('Default Verifier')).toHaveTextContent('Review Connector'),
     );
     fireEvent.click(screen.getByRole('button', { name: 'Edit execution options for Verifier' }));
     expect(screen.queryByLabelText('Verifier Connector')).not.toBeInTheDocument();
-    expect(within(card('Default Verifier')).getByText('Using Connector: Review Connector')).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('Verifier effort'), { target: { value: 'high' } });
+    fireEvent.change(within(card('Default Verifier')).getByLabelText('Effort'), { target: { value: 'high' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save execution options for Verifier' }));
     await waitFor(() => expect(props.onProfileSaved).toHaveBeenCalledWith({ revision: 'rev-2' }));
     const [url, init] = putCalls()[0];
     expect(url).toBe(`/api/projects/${PROJECT}/default-role-profiles/verifier`);
     expect((init?.headers as Record<string, string>)['If-Match']).toBe('rev-1');
-    expect(JSON.parse(String(init?.body))).toEqual({
+    const body = JSON.parse(String(init?.body));
+    expect(body).toEqual({
       serviceId: 'svc-1',
       descriptorVersion: 3,
-      options: {},
+      options: { effort: 'high' },
       unitRef: null,
       model: null,
       effort: 'high',
       personalityId: null,
     });
+    expect(body).not.toHaveProperty('warrantId');
     expect(await within(card('Default Verifier')).findByText('Review Connector · v3')).toBeInTheDocument();
   });
 
-  test('hides Connector picker and sends serviceId: null when Verifier is a person', async () => {
-    arm({
-      profilesBody: { success: true, profiles: {} },
-      onPut: () =>
-        json({
-          success: true,
-          profile: { role: 'verifier', serviceId: null, model: 'judge-model', effort: 'medium', personalityId: null },
-          revision: 'rev-2',
-        }),
-    });
-    const props = renderSection({
+  test('hides execution fields for a person and renders zero extra fields for an empty Connector', async () => {
+    arm({ profilesBody: { success: true, profiles: {} } });
+    renderSection({
       target: 'projects',
       objectId: PROJECT,
+      shepherdPrincipalId: EMPTY_CONNECTOR_PRINCIPAL,
       verifierPrincipalId: PERSON,
     });
     await waitFor(() =>
       expect(within(card('Default Verifier')).getByLabelText('Default Verifier')).toHaveTextContent('Ada'),
     );
-    fireEvent.click(screen.getByRole('button', { name: 'Edit execution options for Verifier' }));
-    expect(screen.queryByLabelText('Verifier Connector')).not.toBeInTheDocument();
-    expect(
-      within(card('Default Verifier')).getByText('Select a Connector as Default Verifier above to set Connector options.'),
-    ).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('Verifier model'), { target: { value: 'judge-model' } });
-    fireEvent.change(screen.getByLabelText('Verifier effort'), { target: { value: 'medium' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save execution options for Verifier' }));
-    await waitFor(() => expect(props.onProfileSaved).toHaveBeenCalledWith({ revision: 'rev-2' }));
-    expect(JSON.parse(String(putCalls()[0][1]?.body))).toEqual({
-      serviceId: null,
-      model: 'judge-model',
-      effort: 'medium',
-      personalityId: null,
-    });
+    expect(within(card('Default Verifier')).queryByRole('button', { name: 'Edit execution options for Verifier' })).not.toBeInTheDocument();
+    expect(within(card('Default Verifier')).queryByLabelText(/model|effort/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit execution options for Shepherd' }));
+    expect(within(card('Default Shepherd')).queryByLabelText(/model|effort|personality/i)).not.toBeInTheDocument();
   });
 
   test('re-fetches default role profiles when revision or verifier identity changes', async () => {
@@ -219,6 +296,7 @@ describe('DefaultRolesSection', () => {
                     role: 'verifier',
                     serviceId: 'svc-1',
                     descriptorVersion: 3,
+                    options: {},
                     model: null,
                     effort: null,
                     personalityId: null,
@@ -227,8 +305,9 @@ describe('DefaultRolesSection', () => {
               },
         );
       }
+      if (url.endsWith('/default-worker/candidates')) return json(workerCandidates);
       if (url.endsWith('/default-verifier/candidates') || url.endsWith('/default-shepherd/candidates')) {
-        return json(candidates);
+        return json(baseCandidates);
       }
       return json({ success: true });
     });
@@ -237,9 +316,10 @@ describe('DefaultRolesSection', () => {
       target: 'projects',
       objectId: PROJECT,
       revision: 'rev-1',
+      shepherdPrincipalId: null,
       verifierPrincipalId: PERSON,
     });
-    expect(await within(card('Default Verifier')).findByText('Using default execution options')).toBeInTheDocument();
+    await waitFor(() => expect(profileFetchCount).toBe(1));
 
     rerenderSection({ revision: 'rev-2', verifierPrincipalId: CONNECTOR_PRINCIPAL });
     expect(await within(card('Default Verifier')).findByText('Review Connector · v3')).toBeInTheDocument();
@@ -252,7 +332,7 @@ describe('DefaultRolesSection', () => {
     await screen.findByText('watch-model');
     fireEvent.click(screen.getByRole('button', { name: 'Clear execution options for Shepherd' }));
     await waitFor(() =>
-      expect(within(card('Default Shepherd')).getByText('Using default execution options')).toBeInTheDocument(),
+      expect(within(card('Default Shepherd')).getByText('Using default Connector options')).toBeInTheDocument(),
     );
     expect(putCalls()[0][0]).toBe(`/api/phases/${PHASE}/default-role-profiles/shepherd`);
     expect(JSON.parse(String(putCalls()[0][1]?.body))).toEqual({});
@@ -285,19 +365,16 @@ describe('DefaultRolesSection', () => {
 
   test('read-only users see disabled controls and perform zero writes', async () => {
     arm();
-    renderSection({ canEdit: false });
+    renderSection({ canEdit: false, verifierPrincipalId: CONNECTOR_PRINCIPAL });
     await screen.findByText('watch-model');
     expect(screen.getByRole('button', { name: 'Edit execution options for Verifier' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Clear execution options for Shepherd' })).toBeDisabled();
+    expect(within(card('Default Worker')).getByLabelText('Default Worker')).toBeDisabled();
     expect(within(card('Default Shepherd')).getByLabelText('Default Shepherd')).toBeDisabled();
     expect(within(card('Default Verifier')).getByLabelText('Default Verifier')).toBeDisabled();
     expect(putCalls()).toHaveLength(0);
   });
 
-  // Card e8abb985 OL-2c (design §4.4, C2): the defaults read answers a
-  // per-role drift block; the panel puts each line under its field and says
-  // "Needs adjustment" once, and a reader without read on the Connector gets
-  // only that the default needs adjustment.
   describe('Needs adjustment on the defaults panel (OL-2c)', () => {
     const driftedVerifier = {
       success: true,
@@ -319,18 +396,18 @@ describe('DefaultRolesSection', () => {
 
     test('a reader of the Connector sees the withdrawn label under the Model field, once, and one Adjust button', async () => {
       arm({ profilesBody: { ...driftedVerifier, needsAdjustment: detail } });
-      renderSection();
+      renderSection({ verifierPrincipalId: CONNECTOR_PRINCIPAL });
       const note = await within(card('Default Verifier')).findByRole('note', { name: 'Default Verifier needs adjustment' });
       expect(note).toHaveAttribute('data-drift-field', 'model');
       expect(note).toHaveTextContent('Needs adjustment: Old Model was withdrawn in v3 (3 Dec 2026). Pick a replacement.');
       expect((card('Default Verifier').textContent ?? '').match(/Needs adjustment/g)).toHaveLength(1);
-      expect(within(card('Default Verifier')).getByRole('button', { name: 'Edit execution options for Verifier' })).toHaveTextContent('Adjust execution options');
+      expect(within(card('Default Verifier')).getByRole('button', { name: 'Edit execution options for Verifier' })).toHaveTextContent('Adjust execution');
       expect(within(card('Default Shepherd')).queryByRole('note')).toBeNull();
     });
 
     test('C2: the concealed block names no label and no version', async () => {
       arm({ profilesBody: { ...driftedVerifier, needsAdjustment: { verifier: { blocksAutoRun: true, classes: ['CHOICE_WITHDRAWN'] } } } });
-      renderSection();
+      renderSection({ verifierPrincipalId: CONNECTOR_PRINCIPAL });
       const note = await within(card('Default Verifier')).findByRole('note', { name: 'Default Verifier needs adjustment' });
       expect(note).toHaveTextContent('Needs adjustment: a Connector choice this role holds is no longer offered.');
       expect(note.textContent).not.toMatch(/Old Model|v\d/);
@@ -338,10 +415,10 @@ describe('DefaultRolesSection', () => {
 
     test('a defaults read without a drift block shows no note', async () => {
       arm({ profilesBody: driftedVerifier });
-      renderSection();
+      renderSection({ verifierPrincipalId: CONNECTOR_PRINCIPAL });
       await within(card('Default Verifier')).findByText('old-model');
       expect(screen.queryByRole('note')).toBeNull();
-      expect(within(card('Default Verifier')).getByRole('button', { name: 'Edit execution options for Verifier' })).toHaveTextContent('Edit execution options');
+      expect(within(card('Default Verifier')).getByRole('button', { name: 'Edit execution options for Verifier' })).toHaveTextContent('Edit execution');
     });
   });
 });

@@ -129,6 +129,8 @@ const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClas
   // CodeMap v2, slice RM-1b (E961(b)): the CodeMap reads of a repository record,
   // served to sessions and rh_ bearers alike (MCP tools from RM-6), so 'any'.
   { pattern: /^\/code-map(\/|$)/, transport: 'any' },
+  // Task 778bb8e5 (BOARD-ADMISSION-DESIGN-v2.md): pilot v2 Board publication routes.
+  { pattern: /^\/board-publication(\/|$)/, transport: 'any' },
   { pattern: /^\/grants(\/|$)/, transport: 'any' },
   { pattern: /^\/groups(\/|$)/, transport: 'any' },
   // RH-LENSES-a (card 74e02a05) -- the remote-group catalog. 'any', like

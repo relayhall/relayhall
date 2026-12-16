@@ -248,6 +248,12 @@ const MEMBER_REGISTER: RegisterEntry[] = [
       + 'group_members. This migration reads neither and writes neither.',
   },
   {
+    file: 'migrations/246_board_publication_pilot.sql',
+    classes: ['schema'],
+    why: 'Task 778bb8e5: AFTER INSERT OR UPDATE OR DELETE statement-level trigger trg_bp_authz_group_members '
+      + 'advances board_publication_deployments.authz_generation on group_members mutations; reads or alters no carriage.',
+  },
+  {
     file: 'services/GrantService.ts',
     classes: ['authorization'],
     why: 'the ACTIVE-member group arm of activeGrantCondition -- the 078 seam, joined at query time',
@@ -396,6 +402,26 @@ const MEMBER_REGISTER: RegisterEntry[] = [
     file: 'services/InvokerAssertionService.ts',
     classes: ['disclosure'],
     why: 'Runner identity S2 (A-2, A-3, A-6; cards 94da35d1 / 7ad3f3f0): live active group_members + active Group intersection for the Connector invoker pull statement and introspection; writes nothing and names no carriage table.',
+  },
+  {
+    file: 'routes/stats.ts',
+    classes: ['disclosure'],
+    why: 'Task de79d9cd: resolves current group_memberships of the caller Account to filter visible group pricing rules; writes nothing and names no carriage table.',
+  },
+  {
+    file: 'services/UsageCostAnalyticsService.ts',
+    classes: ['disclosure'],
+    why: 'Task de79d9cd: scopes usage-cost group breakdowns to active group_memberships of the caller Account; writes nothing and names no carriage table.',
+  },
+  {
+    file: 'services/TaskLifecycleAccess.ts',
+    classes: ['authorization'],
+    why: "Wave 8 Track 8A (572888df): claim-readiness arm checks human caller active group_members membership for an active Group intended_assignee_principal_id; reads no carriage table and writes nothing.",
+  },
+  {
+    file: 'services/TaskManagerDB.ts',
+    classes: ['authorization'],
+    why: "Wave 8 Track 8A (572888df): claimTask checks active group_members membership for an active Group intended_assignee_principal_id under FOR UPDATE lock; reads no carriage table and writes nothing.",
   },
 ];
 

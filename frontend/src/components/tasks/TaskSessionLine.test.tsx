@@ -92,6 +92,31 @@ describe('the words', () => {
     expect(rendered.container.querySelector('[data-sessions] .task-card-map-agent-dot')).toHaveClass('task-card-map-agent-dot--hollow');
   });
 
+  test('unfocused (active elsewhere) sessions show calm quiet Active elsewhere wording and hollow dot without emerald glow', () => {
+    const elsewhere = activity([{
+      ...session('antigravity', 'active', 200_000),
+      linkSource: 'mcp_write',
+      isFocusedTask: false,
+      lastWriteAt: null,
+      lastTaskActivityAt: ago(200_000),
+    }]);
+    expect(sessionActivityWords(elsewhere)).toEqual({
+      tone: 'quiet',
+      sentence: 'Active elsewhere (1 session — paused on this Task) · antigravity · 42.1k tok',
+    });
+
+    const reviewCard = card({ status: 'review', sessionActivity: elsewhere });
+    expect(reviewCard.container.querySelector('.task-session-line')).toBeNull();
+    reviewCard.unmount();
+
+    const mapTile = tile(elsewhere, true, 'in-progress');
+    expect(mapTile.container.querySelector('.task-card')).toHaveAttribute('data-agent-active', 'false');
+    expect(mapTile.container.querySelector('.task-card')).toHaveAttribute('data-agent-glow', 'none');
+    expect(mapTile.container.querySelector('[data-sessions]')).toHaveClass('task-card-map-agent--quiet');
+    expect(mapTile.container.querySelector('[data-sessions] .task-card-map-agent-dot')).toHaveClass('task-card-map-agent-dot--hollow');
+    expect(mapTile.container.querySelector('.task-card-map-agent-name')?.textContent).toContain('Active elsewhere · antigravity');
+  });
+
   test.each([[0, '0'], [950, '950'], [42_100, '42.1k'], [3_200_000, '3.2M']])('%i tokens read %s', (tokens, text) => {
     expect(formatTokenSpend(tokens)).toBe(text);
   });
@@ -199,10 +224,28 @@ describe('the Map tile', () => {
     expect(activeStuck.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
     activeStuck.unmount();
 
-    const activeReview = tile(TWO_ACTIVE, true, 'review');
-    expect(activeReview.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
-    expect(activeReview.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'working');
-    activeReview.unmount();
+    const verifierReview = tile(
+      activity([{ ...session('claude-code', 'active'), agentRole: 'verifier' }]),
+      true,
+      'review',
+    );
+    expect(verifierReview.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+    expect(verifierReview.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'working');
+    verifierReview.unmount();
+
+    const nonVerifierReview = tile(TWO_ACTIVE, true, 'review');
+    expect(nonVerifierReview.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+    expect(nonVerifierReview.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'api-write');
+    nonVerifierReview.unmount();
+
+    const passiveCorrelatedReview = tile(
+      activity([{ ...session('antigravity', 'active'), linkSource: 'envelope_correlation', agentRole: null }]),
+      true,
+      'review',
+    );
+    expect(passiveCorrelatedReview.container.querySelector('article')).toHaveAttribute('data-agent-active', 'false');
+    expect(passiveCorrelatedReview.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'none');
+    passiveCorrelatedReview.unmount();
 
     const activeArchived = tile(TWO_ACTIVE, true, 'archived');
     expect(activeArchived.container.querySelector('article')).toHaveAttribute('data-agent-active', 'false');

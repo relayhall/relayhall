@@ -39,18 +39,12 @@ def replace_once(source, before, after):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output-dir', required=True, type=Path)
+    parser.add_argument('--output-dir', type=Path)
+    parser.add_argument('--describe', action='store_true')
     args = parser.parse_args()
+    if not args.describe and not args.output_dir:
+        parser.error('--output-dir is required unless --describe is set')
     root = Path(__file__).resolve().parents[1]
-    out = args.output_dir.resolve()
-    if out == root or root in out.parents:
-        raise ValueError('Evidence must remain outside the source tree')
-    out.mkdir(parents=True, exist_ok=False)
-    env = dict(os.environ)
-    for key in list(env):
-        if key.startswith(('DB_', 'PG')) or key in ['DATABASE_URL', 'RELAYHALL_TEST_DB_URL']:
-            env.pop(key)
-    env.update(NODE_ENV='test', DB_HOST='127.0.0.1', DB_PORT='59999', DB_NAME='none')
     tests = ['src/__tests__/blueprintDocumentBoundaries.test.ts', 'src/__tests__/blueprintSchemaBoundaryControls.test.ts']
     controls = [
         ('d3-reference-name-substitution', 'function substitutable(path: string[]): boolean {',
@@ -65,6 +59,21 @@ def main():
          "  walk(d, (v, path) => {\n    if (path.length === 4 && path[0] === 'tasks' && /^\\d+$/.test(path[1]) && path[2] === 'roles' && path[3] === 'verifier' && BLUEPRINT_FORBIDDEN_LITERAL_SHAPES.uuid.test(v)) return;",
          ['Blueprint document checkpoints D12 ' + point + ' refuses UUID in roles.verifier' for point in ['save', 'publish', 'export']]),
     ]
+    doc_src = (root / 'backend/src/utils/blueprintDocument.ts').read_text()
+    for name, old, _new, _expected in controls:
+        assert doc_src.count(old) == 1, name + ': anchor missing or ambiguous'
+    if args.describe:
+        print(json.dumps([{'control': name, 'file': 'backend/src/utils/blueprintDocument.ts', 'expected': expected} for name, _old, _new, expected in controls], indent=2))
+        return
+    out = args.output_dir.resolve()
+    if out == root or root in out.parents:
+        raise ValueError('Evidence must remain outside the source tree')
+    out.mkdir(parents=True, exist_ok=False)
+    env = dict(os.environ)
+    for key in list(env):
+        if key.startswith(('DB_', 'PG')) or key in ['DATABASE_URL', 'RELAYHALL_TEST_DB_URL']:
+            env.pop(key)
+    env.update(NODE_ENV='test', DB_HOST='127.0.0.1', DB_PORT='59999', DB_NAME='none')
     receipts = []
     with tempfile.TemporaryDirectory(prefix='rh-blueprint-schema-') as temporary:
         copied = Path(temporary) / 'backend'

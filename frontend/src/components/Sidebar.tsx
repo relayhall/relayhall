@@ -56,6 +56,21 @@ function widgetLabel(name: string): string {
   return words ? words[0].toUpperCase() + words.slice(1) : name;
 }
 
+type AccountIdentity = { displayName?: string | null; handle?: string | null } | null | undefined;
+
+/** Visible name for the signed-in account: displayName when non-blank, otherwise handle. */
+export function accountDisplayLabel(me: AccountIdentity): string {
+  return me?.displayName?.trim() || me?.handle?.trim() || '';
+}
+
+/** Hover tooltip for the signed-in account row/chip showing both display name and @handle when distinct. */
+export function accountTooltip(me: AccountIdentity): string | undefined {
+  const displayName = me?.displayName?.trim() || '';
+  const handle = me?.handle?.trim() || '';
+  if (displayName && handle && displayName !== handle) return `${displayName} (@${handle})`;
+  return displayName || handle || undefined;
+}
+
 /**
  * P1.3 (F11): the observation-fed sidebar surfaces left with the observer
  * stack — usage-limit bars, harness runtime cards, the live agent-session
@@ -80,6 +95,8 @@ export function Sidebar({ connected }: SidebarProps) {
   const { plugins, pluginSidebarItems, loading: pluginsLoading } = usePlugins();
   const { runtime: appearanceRuntime } = useRelayHallConfig();
   const { me, scopes } = useMyPrincipal();
+  const accountLabel = accountDisplayLabel(me);
+  const accountTitle = accountTooltip(me);
   // RH-LENSES-d (card 4e159741): the sections are drawn for the server's lens
   // answer, which decides nothing but what is rendered.
   const { lenses } = useMyLenses();
@@ -197,10 +214,10 @@ export function Sidebar({ connected }: SidebarProps) {
           the 4rem band `PluginFrame.css` reserves for the host's floating
           chrome still clears both; `PluginFrame.geometry.test.ts` now
           measures the two pieces of chrome rather than one. */}
-      {mobileLayout && !mobileOpen && me?.handle && (
-        <span className="sidebar-mobile-account sidebar-mobile-account--beside-bell" title={me.handle}>
-          <span className="sidebar-mobile-account-avatar" aria-hidden="true">{me.handle.slice(0, 1).toUpperCase()}</span>
-          <span className="sidebar-mobile-account-handle">{me.handle}</span>
+      {mobileLayout && !mobileOpen && accountLabel && (
+        <span className="sidebar-mobile-account sidebar-mobile-account--beside-bell" title={accountTitle}>
+          <span className="sidebar-mobile-account-avatar" aria-hidden="true">{accountLabel.slice(0, 1).toUpperCase()}</span>
+          <span className="sidebar-mobile-account-handle">{accountLabel}</span>
         </span>
       )}
 
@@ -219,7 +236,7 @@ export function Sidebar({ connected }: SidebarProps) {
           chip, and the bell then stands alone in that corner. Withheld from
           an identity with no resolved principal, as the row is. */}
       {mobileLayout && !mobileOpen && me && (
-        <NotificationBell className={me.handle ? 'sidebar-mobile-bell sidebar-mobile-bell--in-chip' : 'sidebar-mobile-bell'} />
+        <NotificationBell className={accountLabel ? 'sidebar-mobile-bell sidebar-mobile-bell--in-chip' : 'sidebar-mobile-bell'} />
       )}
       </div>
 
@@ -259,13 +276,13 @@ export function Sidebar({ connected }: SidebarProps) {
             it already shipped with still works against the rail's whole scroll
             range. */}
           {me && (
-            <div className="sidebar-account" title={me.handle || undefined}>
+            <div className="sidebar-account" title={accountTitle}>
               <span className="sidebar-account-avatar" aria-hidden="true">
-                {me.handle ? me.handle.slice(0, 1).toUpperCase() : <User size={16} />}
+                {accountLabel ? accountLabel.slice(0, 1).toUpperCase() : <User size={16} />}
               </span>
-              {me.handle && (
+              {accountLabel && (
                 <span className="sidebar-account-text">
-                  <strong className="sidebar-account-handle">{me.handle}</strong>
+                  <strong className="sidebar-account-handle">{accountLabel}</strong>
                 </span>
               )}
               {/* THE BELL (card b1e3b16d, lane L1; design T2): a control in the

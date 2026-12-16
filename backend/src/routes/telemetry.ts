@@ -16,9 +16,10 @@
  * server-side effect: an accepted frame changes telemetry_frames and
  * nothing else.
  */
+import { createHash } from 'node:crypto';
 import express, { Router, Request, Response } from 'express';
 import type { AuthRequest } from '../middleware/auth';
-import { pollReadCache } from '../middleware/pollCache';
+import { authorityKey, pollReadCache } from '../middleware/pollCache';
 import {
   telemetryService,
   TELEMETRY_FRAME_KINDS,
@@ -44,7 +45,10 @@ import { auditService } from '../services/AuditService';
 import { logCaughtFailure, logCaughtWarning } from '../utils/secretSafeLog';
 import { actorFromRequest } from '../middleware/sharedAuthorization';
 import {
+  clampBound,
   decodeSessionCursor,
+  TELEMETRY_PROJECTION_DEFAULT_WINDOW_DAYS,
+  TELEMETRY_PROJECTION_MAX_WINDOW_DAYS,
   isTelemetrySeriesBy,
   isTelemetrySeriesRange,
   TELEMETRY_SERIES_BY,
@@ -55,11 +59,13 @@ import {
   TelemetrySeriesRowBoundExceededError,
   telemetryProjectionService,
   telemetrySessionKeyString,
+  telemetryUsageKeyString,
   type TelemetrySessionKey,
   type TelemetrySessionListOptions,
 } from '../services/TelemetryProjectionService';
 import { taskAttributionAuthorityService } from '../services/TaskAttributionAuthorityService';
-import { sessionTaskLinkService } from '../services/SessionTaskLinkService';
+import { sessionTaskLinkService, type SessionTaskLinkDetail } from '../services/SessionTaskLinkService';
+import { sessionChannelLinkService } from '../services/SessionChannelLinkService';
 import type { TelemetryTier0Record } from '../services/TelemetryPolicyEngine';
 import { filterAuthorizedResources } from '../middleware/sharedAuthorization';
 import { scopesSatisfy } from '../utils/scopeMap';
@@ -213,6 +219,14 @@ router.post('/quotas', async (req: Request, res: Response) => {
     const limit = await telemetryRateLimitService.tryAccept(derived.binding.connectorId, 'events');
     if (!limit.accepted) { res.status(429).json({code:'RATE_LIMITED'}); return; }
     const outcome = await usageQuotaService.store(derived.binding.accountId, derived.binding.connectorId, snapshot);
+    if (outcome !== 'conflict' && snapshot.status === 'reported' && !snapshot.errorCode) {
+      await telemetryAdapterHealthService.recordCollector({
+        connectorId: derived.binding.connectorId,
+        product: snapshot.sourceProduct,
+        code: null,
+        adapterVersion: 'local-quotas',
+      }).catch((err) => logCaughtWarning('[Telemetry API] collector quota health write failed:', err));
+    }
     res.status(outcome === 'conflict' ? 409 : 200).json({schemaVersion:'rh.usage-quota/1',outcome});
   } catch (err) {
     const errorId = logCaughtFailure('[Telemetry] quota write failed', err);
@@ -725,11 +739,94 @@ router.post(
  * references). `telemetry-contents:read`, its selector machinery and its
  * per-read audit are TW5 scope, and this card does not claim any of it exists.
  */
-router.get('/presence', pollReadCache('telemetry-presence', { groups: ['telemetry'] }), async (req: Request, res: Response): Promise<void> => {
+const cachedPresence = pollReadCache('telemetry-presence', { groups: ['telemetry'] });
+const SOURCE_USAGE_QUERY_KEYS = new Set([
+  'includeUsage', 'whose', 'usageConnectorId', 'usageSourceProduct', 'usageAnchor', 'usageBefore', 'usageScope',
+]);
+
+function hasSourceUsageSelection(req: Request): boolean {
+  return ['usageConnectorId', 'usageSourceProduct', 'usageAnchor', 'usageBefore', 'usageScope']
+    .some((key) => req.query[key] !== undefined);
+}
+
+function sourceUsageReadContext(authority: string, view: TelemetryWhoseScope): string {
+  // authorityKey hashes server-resolved authorization metadata. This separate
+  // digest binds the UI's view; every request still resolves actual access.
+  return createHash('sha256').update(JSON.stringify([
+    'telemetry-source-read-context-v1', authority, view.scope, view.whose,
+  ])).digest('hex');
+}
+
+function sourceUsageSelection(req: Request, now: Date) {
+  const { usageConnectorId, usageSourceProduct, usageAnchor, usageBefore, usageScope } = req.query;
+  if (Object.keys(req.query).some((key) => !SOURCE_USAGE_QUERY_KEYS.has(key))
+    || !wantsReportedUsage(req) || typeof usageConnectorId !== 'string' || !isValidTaskId(usageConnectorId)
+    || typeof usageSourceProduct !== 'string' || !PRODUCT_RE.test(usageSourceProduct)) return null;
+  const first = usageAnchor === undefined && usageBefore === undefined && usageScope === undefined;
+  if (!first && (typeof usageAnchor !== 'string' || typeof usageBefore !== 'string' || typeof usageScope !== 'string'
+    || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(usageAnchor)
+    || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/.test(usageBefore)
+    || !/^[a-f0-9]{64}$/.test(usageScope))) return null;
+  const anchor = first ? now.toISOString() : usageAnchor as string;
+  const before = first ? anchor : usageBefore as string;
+  const asOf = Date.parse(anchor);
+  const cursor = Date.parse(before);
+  const start = asOf - TELEMETRY_PROJECTION_DEFAULT_WINDOW_DAYS * 86_400_000;
+  if (!Number.isFinite(cursor) || !Number.isFinite(asOf) || asOf > now.getTime() || now.getTime() - asOf > 90_000
+    || new Date(asOf).toISOString() !== anchor
+    || (!first && new Date(cursor).toISOString() !== `${before.slice(0, 23)}Z`)
+    || cursor < start || cursor > asOf || (!first && before >= anchor.replace('Z', '000Z'))) return null;
+  return {
+    key: { connectorId: usageConnectorId.toLowerCase(), sourceProduct: usageSourceProduct },
+    anchor, before, windowStart: new Date(start),
+    previousScope: first ? undefined : usageScope as string,
+  };
+}
+
+router.get('/presence', (req, res, next) => {
+  // Manual scoped recovery re-evaluates current authority on every page, and
+  // an unavailable page must not be replayed as a fresh successful read.
+  if (hasSourceUsageSelection(req)) next();
+  else cachedPresence(req, res, next);
+}, async (req: Request, res: Response): Promise<void> => {
   const whose = whoseOption(req, res);
   if (!whose) return;
+  if (hasSourceUsageSelection(req)) {
+    const selected = sourceUsageSelection(req, new Date());
+    if (!selected) {
+      res.status(400).json({ success: false, code: 'INVALID_SOURCE_USAGE_SELECTION', error: 'Select one reporting channel and a valid recovery cursor.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const controller = new AbortController();
+    const disconnected = () => controller.abort();
+    res.once('close', disconnected);
+    try {
+      await serveProjection(req, res, 'presence', async (scope, view) => {
+        const authority = authorityKey(req);
+        if (!authority) return {};
+        const scopeTag = createHash('sha256').update(JSON.stringify([
+          authority, scope, view.whose, selected.key, selected.anchor,
+        ])).digest('hex');
+        if (selected.previousScope !== undefined && selected.previousScope !== scopeTag) return {};
+        const page = await telemetryProjectionService.reportedSourceUsagePage(
+          scope, selected.key, selected.windowStart, selected.anchor, selected.before, controller.signal,
+        );
+        return page ? {
+          sourceUsageContext: sourceUsageReadContext(authority, view),
+          sourceUsage: { ...page, ...selected.key, anchor: selected.anchor, scopeTag },
+        } : {};
+      }, whose);
+    } finally {
+      res.off('close', disconnected);
+    }
+    return;
+  }
   await serveProjection(req, res, 'presence', async (scope, view) => {
-    const rows = await telemetryProjectionService.presence(scope, projectionOptions(req));
+    const options = { ...projectionOptions(req), now: new Date() };
+    const rows = await telemetryProjectionService.presence(scope, options);
+    const windowDays = clampBound(options.windowDays, TELEMETRY_PROJECTION_DEFAULT_WINDOW_DAYS, TELEMETRY_PROJECTION_MAX_WINDOW_DAYS);
+    const windowStart = new Date(options.now.getTime() - windowDays * 86_400_000);
     const sources = await withOwningAccount(rows, view, (row) => row.accountId);
     // Design v3 section 3.3 item 3: each source row carries its Connector's
     // adapter health, read from session_adapter_health under the SAME
@@ -744,6 +841,11 @@ router.get('/presence', pollReadCache('telemetry-presence', { groups: ['telemetr
           telemetryProjectionService.activeSessionCounts(scope),
         ])
       : [[], new Map<string, number>()];
+    const includeUsage = wantsReportedUsage(req);
+    const usage = includeUsage
+      ? await optionalReportedUsage(scope, rows, windowStart)
+      : null;
+    const authority = includeUsage ? authorityKey(req) : null;
     const byConnector = new Map(health.map((h) => [h.connectorId, h.adapters.map((adapter) => ({
       source: adapter.source,
       status: adapter.status,
@@ -751,8 +853,10 @@ router.get('/presence', pollReadCache('telemetry-presence', { groups: ['telemetr
       lastErrorCode: adapter.lastErrorCode,
     }))]));
     return {
+      ...(authority ? { sourceUsageContext: sourceUsageReadContext(authority, view) } : {}),
       sources: sources.map((source) => ({
         ...source,
+        ...(usage ? { reportedUsage: usage.get(telemetryUsageKeyString(source)) } : {}),
         activeSessionCount: activeBySource.get(`${source.connectorId}:${source.sourceProduct}`) ?? 0,
         adapterHealth: byConnector.get(source.connectorId) ?? [],
       })),
@@ -823,13 +927,30 @@ router.get('/sessions', pollReadCache('telemetry-sessions', { groups: ['telemetr
     const page = await telemetryProjectionService.sessions(scope, options);
     // The SAME narrowed scope reads the links, so a row's linked Tasks never
     // come from a wider read than the row itself.
-    const linked = await linkedTasksFor(req, scope, page.sessions);
-    const owners = view.whose === 'all'
-      ? await telemetryProjectionService.sessionAccounts(scope, page.sessions)
+    // Fetch foreground session metadata before the optional usage read (matching
+    // GET /presence) so sibling queries on the same warming pool never trip
+    // `waitingCount > 0` and shed `reportedUsage` on idle cold pools.
+    const [linkedSummary, connected, owners] = await Promise.all([
+      linkedTaskDetailsFor(req, scope, page.sessions),
+      sessionChannelLinkService.connectedSessionsFor(scope, page.sessions, req),
+      view.whose === 'all'
+        ? telemetryProjectionService.sessionAccounts(scope, page.sessions)
+        : Promise.resolve(null),
+    ]);
+    const usage = wantsReportedUsage(req)
+      ? await optionalReportedUsage(scope, page.sessions, page.windowStart)
       : null;
-    const sessions = page.sessions.map((session) => ({
-      ...session, linkedTasks: linked.get(telemetrySessionKeyString(session)) ?? [],
-    }));
+    const sessions = page.sessions.map((session) => {
+      const key = telemetrySessionKeyString(session);
+      const taskSummary = linkedSummary.get(key);
+      return {
+        ...(usage ? { reportedUsage: usage.get(telemetryUsageKeyString(session)) } : {}),
+        ...session,
+        linkedTasks: taskSummary?.taskIds ?? [],
+        linkDetails: taskSummary?.details ?? [],
+        connectedSessions: connected.get(key) ?? [],
+      };
+    });
     return {
       ...page,
       sessions: await withOwningAccount(sessions, view,
@@ -922,12 +1043,133 @@ router.get('/sessions/:sessionRef', pollReadCache('telemetry-session', { groups:
       { ...projectionOptions(req), events: numericQuery(req.query.events) },
     );
     if (!detail) return null;
-    const linked = await linkedTasksFor(req, scope, [detail.session]);
+    const [linkedSummary, connected] = await Promise.all([
+      linkedTaskDetailsFor(req, scope, [detail.session]),
+      sessionChannelLinkService.connectedSessionsFor(scope, [detail.session], req),
+    ]);
+    const key = telemetrySessionKeyString(detail.session);
+    const taskSummary = linkedSummary.get(key);
     return {
       ...detail,
-      session: { ...detail.session, linkedTasks: linked.get(telemetrySessionKeyString(detail.session)) ?? [] },
+      session: {
+        ...detail.session,
+        linkedTasks: taskSummary?.taskIds ?? [],
+        linkDetails: taskSummary?.details ?? [],
+        connectedSessions: connected.get(key) ?? [],
+      },
     };
   });
+});
+
+/**
+ * POST /telemetry/session-links — Task 89ce8441 prospective cross-channel binding.
+ * Connects an active Board MCP session to a native runtime session ONLY when backed
+ * by a verified prospective bootstrap attestation under the same Account, active
+ * Organization root, and Connector. Never infers historical links.
+ */
+router.post('/session-links', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const authReq = req as AuthRequest;
+    const derived = await telemetryPrincipalService.derive({
+      actingPrincipalId: authReq.principal?.id,
+      delegationLinks: authReq.delegationLinks,
+    });
+    if (!derived.ok) {
+      const status = derived.code === 'TELEMETRY_PRINCIPAL_REQUIRED' ? 400 : 403;
+      res.status(status).json({ success: false, code: derived.code, error: derived.message });
+      return;
+    }
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ success: false, code: 'INVALID_SESSION_LINK_BODY', error: 'Request body must be a JSON object.' });
+      return;
+    }
+    const allowedKeys = new Set([
+      'mcpSessionRef', 'bindingToken', 'nativeProduct', 'nativeSessionRef', 'nativeSessionId', 'organizationId',
+    ]);
+    for (const key of Object.keys(body as Record<string, unknown>)) {
+      if (!allowedKeys.has(key)) {
+        res.status(400).json({ success: false, code: 'UNKNOWN_SESSION_LINK_FIELD', error: `Unexpected field: ${key}` });
+        return;
+      }
+    }
+    const payload = body as Record<string, unknown>;
+    const mcpSessionRef = typeof payload.mcpSessionRef === 'string' ? payload.mcpSessionRef : '';
+    const bindingToken = typeof payload.bindingToken === 'string' ? payload.bindingToken : '';
+    const nativeProduct = typeof payload.nativeProduct === 'string' ? payload.nativeProduct : '';
+    const nativeSessionRef = typeof payload.nativeSessionRef === 'string' ? payload.nativeSessionRef : undefined;
+    const nativeSessionId = typeof payload.nativeSessionId === 'string' ? payload.nativeSessionId : undefined;
+    const claimedOrganizationId = typeof payload.organizationId === 'string' ? payload.organizationId : undefined;
+
+    if (!mcpSessionRef || !bindingToken || !nativeProduct || (!nativeSessionRef && !nativeSessionId)) {
+      res.status(400).json({
+        success: false,
+        code: 'INCOMPLETE_SESSION_LINK_REQUEST',
+        error: 'mcpSessionRef, bindingToken, nativeProduct, and nativeSessionRef or nativeSessionId are required.',
+      });
+      return;
+    }
+    if (!productIsDeclared(derived.descriptor, nativeProduct)) {
+      res.status(403).json({
+        success: false,
+        code: 'TELEMETRY_PRODUCT_NOT_DECLARED',
+        error: 'nativeProduct is not in the owning Connector descriptor declared product list.',
+      });
+      return;
+    }
+    const result = await sessionChannelLinkService.bindProspectiveMcpNative({
+      binding: derived.binding,
+      claimedOrganizationId,
+      mcpSessionRef,
+      bindingToken,
+      nativeProduct,
+      nativeSessionRef,
+      nativeSessionId,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ success: false, code: result.code, error: result.error });
+      return;
+    }
+    res.status(result.created ? 201 : 200).json({ success: true, link: result });
+  } catch (err) {
+    const errorId = logCaughtFailure('[Telemetry API] session link creation failed:', err);
+    res.status(500).json({
+      success: false,
+      code: 'SESSION_LINK_FAILED',
+      error: 'Failed to create prospective cross-channel session link',
+      errorId,
+    });
+  }
+});
+
+router.post('/session-links/:linkId/revoke', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const linkId = String(req.params.linkId ?? '');
+    if (!/^[1-9][0-9]{0,18}$/.test(linkId)) {
+      res.status(400).json({ success: false, code: 'INVALID_LINK_ID', error: 'linkId must be a positive integer string.' });
+      return;
+    }
+    const authReq = req as AuthRequest;
+    const actor = authReq.authorizationActor ?? actorFromRequest(authReq);
+    const scope = telemetryReadScopeFor(actor);
+    if (!scope) { sendReadScopeRequired(res); return; }
+    const actorPrincipalId = authReq.principal?.id ?? actor.principalId ?? null;
+    if (!actorPrincipalId) { sendReadScopeRequired(res); return; }
+    const revoked = await sessionChannelLinkService.revokeLink(scope, actorPrincipalId, linkId);
+    if (!revoked) {
+      res.status(404).json({ success: false, code: 'SESSION_LINK_NOT_FOUND', error: 'No active session link found in scope.' });
+      return;
+    }
+    res.json({ success: true, revoked: true, linkId });
+  } catch (err) {
+    const errorId = logCaughtFailure('[Telemetry API] session link revocation failed:', err);
+    res.status(500).json({
+      success: false,
+      code: 'SESSION_LINK_REVOKE_FAILED',
+      error: 'Failed to revoke cross-channel session link',
+      errorId,
+    });
+  }
 });
 
 /** One query parameter as a non-empty string, or null. Arrays take the first. */
@@ -995,6 +1237,17 @@ function sessionListOptions(req: Request): TelemetrySessionListOptions | null {
 }
 
 /** Narrow-only request bounds; the service clamps them against its ceilings. */
+function optionalReportedUsage(...args: Parameters<typeof telemetryProjectionService.reportedUsage>) {
+  return telemetryProjectionService.reportedUsage(...args).catch((error) => {
+    logCaughtWarning('[Telemetry] Optional reported usage read failed:', error);
+    return null;
+  });
+}
+
+function wantsReportedUsage(req: Request): boolean {
+  return req.query.includeUsage === 'true';
+}
+
 function projectionOptions(req: Request): { windowDays?: number; limit?: number } {
   return {
     windowDays: numericQuery(req.query.windowDays),
@@ -1262,19 +1515,25 @@ async function recordCollectorHealth(connectorId: string, record: TelemetryTier0
  * caller's telemetry narrowing, and the Task ids are then cut to the Tasks the
  * caller may read — none at all without `tasks:read`.
  */
-async function linkedTasksFor(
+async function linkedTaskDetailsFor(
   req: Request, scope: TelemetryReadScope, sessions: TelemetrySessionKey[],
-): Promise<Map<string, string[]>> {
-  const out = new Map<string, string[]>();
+): Promise<Map<string, { taskIds: string[]; details: SessionTaskLinkDetail[] }>> {
+  const out = new Map<string, { taskIds: string[]; details: SessionTaskLinkDetail[] }>();
   if (sessions.length === 0) return out;
   const authReq = req as AuthRequest;
   if (!scopesSatisfy(authReq.scopes, 'tasks:read')) return out;
-  const links = await sessionTaskLinkService.linksForSessions(scope, sessions);
-  const all = [...new Set([...links.values()].flat())];
+  const detailsBySession = await sessionTaskLinkService.linkDetailsForSessions(scope, sessions);
+  const all = [...new Set([...detailsBySession.values()].flat().map((d) => d.taskId))];
   const readable = new Set(all.length > 0
     ? await filterAuthorizedResources(authReq, 'read', all, (id) => ({ type: 'task', id }))
     : []);
-  for (const [key, taskIds] of links) out.set(key, taskIds.filter((id) => readable.has(id)));
+  for (const [key, details] of detailsBySession) {
+    const filtered = details.filter((d) => readable.has(d.taskId));
+    out.set(key, {
+      taskIds: filtered.map((d) => d.taskId),
+      details: filtered,
+    });
+  }
   return out;
 }
 

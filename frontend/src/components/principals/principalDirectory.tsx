@@ -13,6 +13,30 @@ export interface DirectoryPrincipal {
   parentPrincipalId?: string | null;
 }
 
+export async function fetchPrincipalsDirectoryList(): Promise<DirectoryPrincipal[]> {
+  const [baseResponse, groupResponse] = await Promise.all([
+    authenticatedFetch(`${API_BASE_URL}/principals`),
+    authenticatedFetch(`${API_BASE_URL}/principals?kind=group`).catch(() => null),
+  ]);
+  const baseData = await baseResponse.json().catch(() => ({}));
+  if (!baseResponse.ok || !baseData.success) {
+    throw new Error(baseData.message || 'Principals could not be loaded.');
+  }
+  const byId = new Map<string, DirectoryPrincipal>();
+  for (const principal of (baseData.principals || []) as DirectoryPrincipal[]) {
+    byId.set(principal.id, principal);
+  }
+  if (groupResponse && groupResponse.ok) {
+    const groupData = await groupResponse.json().catch(() => ({}));
+    if (groupData?.success && Array.isArray(groupData.principals)) {
+      for (const principal of groupData.principals as DirectoryPrincipal[]) {
+        if (!byId.has(principal.id)) byId.set(principal.id, principal);
+      }
+    }
+  }
+  return Array.from(byId.values());
+}
+
 /** Grant-aware principal lookup (design 986be411 §8): resolves ids to display
  *  names once per surface. A failed or forbidden listing degrades to the
  *  truthful short-id fallback — never a fabricated name. */
@@ -21,11 +45,9 @@ export function usePrincipalDirectory() {
     queryKey: ['principal-directory'],
     staleTime: 60_000,
     queryFn: async (): Promise<Map<string, DirectoryPrincipal>> => {
-      const response = await authenticatedFetch(`${API_BASE_URL}/principals`);
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok || !data.success) throw new Error(data.message || 'Principals could not be loaded.');
+      const list = await fetchPrincipalsDirectoryList();
       const map = new Map<string, DirectoryPrincipal>();
-      for (const principal of (data.principals || []) as DirectoryPrincipal[]) map.set(principal.id, principal);
+      for (const principal of list) map.set(principal.id, principal);
       return map;
     },
   });

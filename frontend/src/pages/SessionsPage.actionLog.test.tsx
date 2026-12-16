@@ -26,7 +26,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 
 import { authenticatedFetch } from '../utils/auth';
-import { MCP_ACTION_ERROR_LABELS, describeActionOutcome } from '../utils/telemetryProjection';
+import { MCP_ACTION_ERROR_LABELS, describeActionOutcome, type TelemetrySessionRow, type TelemetryPresenceRow } from '../utils/telemetryProjection';
 import { SessionsPage } from './SessionsPage';
 
 // A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
@@ -77,16 +77,21 @@ function jsonResponse(body: unknown, ok = true, status = 200) {
   return { ok, status, json: async () => body } as Response;
 }
 
-function wire(detailFor: (ref: string) => Record<string, unknown>) {
+function wire(
+  detailFor: (ref: string) => Record<string, unknown>,
+  sessions: TelemetrySessionRow[] = [MCP_SESSION, CC_SESSION],
+  sources: TelemetryPresenceRow[] = [SOURCE],
+) {
   mockFetch.mockImplementation(async (url: string) => {
     const path = String(url);
-    if (path.includes('/telemetry/presence')) return jsonResponse({ success: true, sources: [SOURCE] });
+    if (path.includes('/telemetry/presence')) return jsonResponse({ success: true, sources });
+    if (path.includes('/connectors/device-inventory')) return jsonResponse({ success: true, items: [] });
     for (const ref of [MCP_REF, CC_REF]) {
       if (path.includes(`/telemetry/sessions/${ref}`)) return jsonResponse({ success: true, ...detailFor(ref) });
     }
     if (path.includes('/telemetry/sessions')) {
       return jsonResponse({
-        success: true, sessions: [MCP_SESSION, CC_SESSION], hiddenCount: 0, shortCount: 0, total: 2,
+        success: true, sessions, hiddenCount: 0, shortCount: 0, total: sessions.length,
         offset: 0, nextOffset: null, shortSession: { maxEvents: 3, minDurationMs: 120_000 },
       });
     }
@@ -120,6 +125,93 @@ beforeEach(() => { mockFetch.mockReset(); });
 afterEach(() => { cleanup(); });
 
 describe('SessionsPage — the MCP action log (ab8f78e9)', () => {
+  test('board-only activity leaves legacy zero token columns unavailable', async () => {
+    wire(() => ({ session: MCP_SESSION, events: [EVENT], truncated: false }));
+    renderPage();
+    const marker = await screen.findByText(/board calls only/i);
+    const row = within(marker.closest('tr')!);
+    expect(row.getAllByText('Not reported')).toHaveLength(2);
+    expect(row.queryByRole('cell', { name: '0' })).not.toBeInTheDocument();
+  });
+
+  test('native measured zero stays visible alongside unavailable MCP and partial channel usage', async () => {
+    const measured = {
+      inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: null,
+      reasoningTokens: 0, toolTokens: null, totalTokens: 0, allTokens: 0, allTokensUnknownConvention: 0,
+      modelCallDurationMs: 7, tokenEvents: 1, observedEvents: 6, models: ['fixture-model'],
+      requestedModels: ['fixture-requested'],
+    };
+    const unavailable = {
+      ...measured, tokenEvents: 0, inputTokens: null, outputTokens: null, cachedReadTokens: null,
+      reasoningTokens: null, totalTokens: null, allTokens: null, allTokensUnknownConvention: null,
+      modelCallDurationMs: null, models: [], requestedModels: [],
+    };
+    const mcp = { ...MCP_SESSION, reportedUsage: unavailable };
+    const native = { ...CC_SESSION, reportedUsage: measured };
+    wire((ref) => ({
+      session: ref === CC_REF ? native : mcp, events: [{ ...EVENT, modelRequested: 'fixture-requested-event', inputTokens: 0 }],
+      truncated: false,
+    }), [mcp, native], [
+      { ...SOURCE, reportedUsage: unavailable },
+      { ...SOURCE, sourceProduct: 'claude-code', reportedUsage: measured },
+    ]);
+    renderPage();
+    const model = await screen.findByText('fixture-model');
+    const row = within(model.closest('tr')!);
+    expect(row.getAllByRole('cell', { name: /^0 Reported subtotal(?: 1 of 6 events reported tokens)?$/ })).toHaveLength(2);
+    expect(row.getByText('1 of 6 events reported tokens')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: /workstation claude/i }));
+    const source = screen.getByRole('region', { name: /claude code reported usage/i });
+    expect(within(source).getByText('fixture-model', { exact: false })).toBeInTheDocument();
+    expect(within(source).getByText('Cache read tokens')).toBeInTheDocument();
+    expect(within(source).getByText('Cache read tokens').nextElementSibling).toHaveTextContent('0');
+    expect(within(source).getByText('7 ms')).toBeInTheDocument();
+    const mcpSource = screen.getByRole('region', { name: /mcp calls reported usage/i });
+    expect(within(mcpSource).getByText(/check the native runtime reporter/i)).toBeInTheDocument();
+    expect(within(mcpSource).queryByText('Cache read tokens')).not.toBeInTheDocument();
+
+    await open(CC_REF);
+    const point = await screen.findByRole('region', { name: 'Session reported usage' });
+    expect(within(point).getByText('fixture-requested', { exact: false })).toBeInTheDocument();
+    const timeline = screen.getByRole('region', { name: 'Session event timeline' });
+    expect(within(timeline).getByText('fixture-requested-event (requested)')).toBeInTheDocument();
+    expect(within(timeline).getByRole('columnheader', { name: 'Event duration' })).toBeInTheDocument();
+  });
+
+  test('unknown cache convention with zero fallback is withheld at event, session and channel', async () => {
+    const usage = {
+      inputTokens: 0, outputTokens: 0, cachedReadTokens: 15, cachedWriteTokens: null,
+      reasoningTokens: null, toolTokens: null, totalTokens: 0, allTokens: 0,
+      allTokensUnknownConvention: 0, allTokensUnknownConventionEvents: 1,
+      modelCallDurationMs: null, tokenEvents: 7, completeBaseTokenEvents: 7, observedEvents: 7,
+      models: ['fixture-model-unknown'], requestedModels: [], modelsTruncated: true,
+    };
+    const session = { ...CC_SESSION, allTokens: 0, reportedUsage: usage };
+    wire(() => ({
+      session, events: [{ ...EVENT, inputTokens: 0, outputTokens: 0, cachedReadTokens: 15,
+        totalTokens: 0, allTokens: 0, allTokensUnknownConvention: 0, allTokensConventionUnknown: true }],
+      truncated: false,
+    }), [session], [{ ...SOURCE, sourceProduct: 'claude-code', reportedUsage: usage }]);
+    renderPage();
+    const model = await screen.findByText('fixture-model-unknown');
+    const row = within(model.closest('tr')!);
+    expect(row.getByText('Counting convention unknown')).toBeInTheDocument();
+    expect(row.getByText(/Activity lists 6 events/)).toBeInTheDocument();
+    expect(row.getByText('Additional model labels omitted')).toBeInTheDocument();
+    const tile = screen.getByRole('button', { name: /workstation claude/i });
+    expect(tile).toHaveTextContent('All tokens unavailable');
+    await userEvent.click(tile);
+    const source = within(screen.getByRole('region', { name: /claude code reported usage/i }));
+    expect(source.getByText('Cache read tokens').nextElementSibling).toHaveTextContent('15');
+    expect(source.getByText('All tokens').nextElementSibling).toHaveTextContent('Counting convention unknown');
+    expect(source.getByText('Additional model labels omitted.')).toBeInTheDocument();
+    await open(CC_REF);
+    const timeline = within(await screen.findByRole('region', { name: 'Session event timeline' }));
+    expect(timeline.getByText('15')).toBeInTheDocument();
+    expect(timeline.getByText('Counting convention unknown')).toBeInTheDocument();
+  });
+
   test('an mcp session lists its tool calls: tool, target, outcome in words, duration and time', async () => {
     wire((ref) => ({ session: ref === MCP_REF ? MCP_SESSION : CC_SESSION, events: [EVENT], truncated: false,
       actions: ref === MCP_REF ? ACTIONS : [], actionsTruncated: false }));
@@ -172,7 +264,7 @@ describe('SessionsPage — the MCP action log (ab8f78e9)', () => {
     expect(screen.getByText(/Showing the most recent tool calls only/)).toBeInTheDocument();
     const urls = mockFetch.mock.calls.map((args) => String(args[0]));
     expect(urls.filter((url) => url.includes(`/telemetry/sessions/${MCP_REF}`)).length).toBeGreaterThan(0);
-    expect(urls.every((url) => /\/telemetry\/(presence|sessions)/.test(url))).toBe(true);
+    expect(urls.every((url) => /\/telemetry\/(presence|sessions)|\/connectors\/device-inventory/.test(url))).toBe(true);
   });
 
   test('every closed error code has words, and an unknown code is shown as itself', () => {
@@ -192,5 +284,250 @@ describe('SessionsPage — the MCP action log (ab8f78e9)', () => {
     await open(MCP_REF);
     await screen.findByRole('region', { name: /MCP tool calls in session/ });
     expect(await axeViolations(container)).toEqual([]);
+  });
+
+  test('traces native subsets, model/effort, dual timings, unavailable marks, and MCP-only control across inline, expanded table dialog, and session detail', async () => {
+    const CODEX_REF = 'rhp_tracecodex000000000000000';
+    const codexUsage = {
+      inputTokens: 1000, outputTokens: 300, cachedReadTokens: 400, cachedWriteTokens: null,
+      reasoningTokens: 120, toolTokens: null, totalTokens: 1300, allTokens: 1300,
+      allTokensUnknownConvention: 0, allTokensUnknownConventionEvents: 0,
+      modelCallDurationMs: 1450, tokenEvents: 1, completeBaseTokenEvents: 1, observedEvents: 2,
+      models: ['gpt-5-codex'], requestedModels: [],
+    };
+    const mcpUnavailable = {
+      inputTokens: null, outputTokens: null, cachedReadTokens: null, cachedWriteTokens: null,
+      reasoningTokens: null, toolTokens: null, totalTokens: null, allTokens: null,
+      allTokensUnknownConvention: null, allTokensUnknownConventionEvents: 0,
+      modelCallDurationMs: null, tokenEvents: 0, completeBaseTokenEvents: 0, observedEvents: 2,
+      models: [], requestedModels: [],
+    };
+    const codexSession: TelemetrySessionRow = {
+      ...BASE_SESSION,
+      sessionRef: CODEX_REF,
+      sourceProduct: 'codex',
+      startedAt: '2026-09-05T09:00:00.000Z',
+      lastSeenAt: '2026-09-05T09:14:00.000Z',
+      eventCount: 2,
+      models: ['gpt-5-codex'],
+      efforts: ['high'],
+      inputTokens: 1000,
+      outputTokens: 300,
+      totalTokens: 1300,
+      allTokens: 1300,
+      allTokensUnknownConvention: 0,
+      reportedUsage: codexUsage,
+    };
+    const mcpControl: TelemetrySessionRow = {
+      ...MCP_SESSION,
+      startedAt: '2026-09-05T09:05:00.000Z',
+      lastSeenAt: '2026-09-05T09:09:00.000Z',
+      eventCount: 2,
+      efforts: [],
+      reportedUsage: mcpUnavailable,
+    };
+    const codexEvents = [
+      {
+        ...EVENT,
+        eventId: 'e-end',
+        observedAt: '2026-09-05T09:14:00.000Z',
+        kind: 'session',
+        phase: 'completed',
+        modelProvider: 'openai',
+        modelResolved: 'gpt-5-codex',
+        reasoningEffort: null,
+        durationMs: null,
+        inputTokens: null,
+        outputTokens: null,
+        cachedReadTokens: null,
+        cachedWriteTokens: null,
+        reasoningTokens: null,
+        toolTokens: null,
+        totalTokens: null,
+        allTokens: null,
+      },
+      {
+        ...EVENT,
+        eventId: 'e-call',
+        observedAt: '2026-09-05T09:00:00.000Z',
+        kind: 'model_call',
+        phase: 'running',
+        modelProvider: 'openai',
+        modelResolved: 'gpt-5-codex',
+        reasoningEffort: 'high',
+        outcomeStatus: 'ok',
+        durationMs: 1450,
+        inputTokens: 1000,
+        outputTokens: 300,
+        cachedReadTokens: 400,
+        cachedWriteTokens: null,
+        reasoningTokens: 120,
+        toolTokens: null,
+        totalTokens: 1300,
+        allTokens: 1300,
+      },
+    ];
+
+    mockFetch.mockImplementation(async (url: string) => {
+      const path = String(url);
+      if (path.includes('/telemetry/presence')) {
+        return jsonResponse({
+          success: true,
+          sources: [
+            { ...SOURCE, sourceProduct: 'codex', eventCount: 2, sessionCount: 1, reportedUsage: codexUsage },
+            { ...SOURCE, sourceProduct: 'mcp', eventCount: 2, sessionCount: 1, reportedUsage: mcpUnavailable },
+          ],
+        });
+      }
+      if (path.includes('/connectors/device-inventory')) return jsonResponse({ success: true, items: [] });
+      if (path.includes(`/telemetry/sessions/${CODEX_REF}`)) {
+        return jsonResponse({ success: true, session: codexSession, events: codexEvents, truncated: false, actions: [], actionsTruncated: false });
+      }
+      if (path.includes(`/telemetry/sessions/${MCP_REF}`)) {
+        return jsonResponse({ success: true, session: mcpControl, events: [{ ...EVENT, phase: 'completed' }], truncated: false, actions: ACTIONS, actionsTruncated: false });
+      }
+      if (path.includes('/telemetry/sessions')) {
+        return jsonResponse({
+          success: true,
+          sessions: [codexSession, mcpControl],
+          hiddenCount: 0,
+          shortCount: 0,
+          total: 2,
+          offset: 0,
+          nextOffset: null,
+          shortSession: { maxEvents: 3, minDurationMs: 120_000 },
+        });
+      }
+      throw new Error(`unexpected fetch: ${path}`);
+    });
+
+    const user = userEvent.setup();
+    renderPage();
+
+    // 1. Inline ScrollTable mode
+    const inlineRegion = await screen.findByRole('region', { name: 'Reported agent sessions (table)' });
+    const codexCellModel = await within(inlineRegion).findByText('gpt-5-codex');
+    const codexRow = within(codexCellModel.closest('tr')!);
+    expect(codexRow.getByText('14 min')).toBeInTheDocument();
+    expect(codexRow.getByText('high')).toBeInTheDocument();
+    expect(codexRow.getAllByRole('cell', { name: /1,300 Reported subtotal/ })).toHaveLength(2);
+    expect(codexRow.getByText('1 of 2 events reported tokens')).toBeInTheDocument();
+
+    const mcpMarker = within(inlineRegion).getByText(/board calls only/i);
+    const mcpRow = within(mcpMarker.closest('tr')!);
+    expect(mcpRow.getByText('4 min')).toBeInTheDocument();
+    expect(mcpRow.getAllByText('Not reported')).toHaveLength(2);
+
+    // 2. Expanded session detail (codex native + MCP control)
+    const codexBtn = codexRow.getByRole('button', { expanded: false });
+    await user.click(codexBtn);
+    const usagePanel = await screen.findByRole('region', { name: 'Session reported usage' });
+    expect(within(usagePanel).getByText('Input tokens').nextElementSibling).toHaveTextContent('1,000');
+    expect(within(usagePanel).getByText('Output tokens').nextElementSibling).toHaveTextContent('300');
+    expect(within(usagePanel).getByText('Cache read tokens').nextElementSibling).toHaveTextContent('400');
+    expect(within(usagePanel).getByText('Cache write tokens').nextElementSibling).toHaveTextContent('Not reported');
+    expect(within(usagePanel).getByText('Reasoning tokens').nextElementSibling).toHaveTextContent('120');
+    expect(within(usagePanel).getByText('Tool tokens').nextElementSibling).toHaveTextContent('Not reported');
+    expect(within(usagePanel).getByText('Input + output').nextElementSibling).toHaveTextContent('1,300');
+    expect(within(usagePanel).getByText('All tokens').nextElementSibling).toHaveTextContent('1,300');
+    expect(within(usagePanel).getByText('Reported model-call time').nextElementSibling).toHaveTextContent('1,450 ms');
+
+    const timeline = within(screen.getByRole('region', { name: 'Session event timeline' }));
+    const timelineRows = timeline.getAllByRole('row').slice(1);
+    expect(timelineRows).toHaveLength(2);
+    expect(within(timelineRows[0]).getByText('session')).toBeInTheDocument();
+    expect(within(timelineRows[0]).getAllByText('Not reported')).toHaveLength(8);
+    expect(within(timelineRows[1]).getByText('model_call')).toBeInTheDocument();
+    expect(within(timelineRows[1]).getByText('1,450 ms')).toBeInTheDocument();
+    expect(within(timelineRows[1]).getByText('400')).toBeInTheDocument();
+    expect(within(timelineRows[1]).getByText('120')).toBeInTheDocument();
+    expect(within(timelineRows[1]).getByText('high')).toBeInTheDocument();
+
+    const mcpBtn = mcpRow.getByRole('button', { expanded: false });
+    await user.click(mcpBtn);
+    await screen.findByRole('region', { name: /MCP tool calls in session/ });
+
+    // 3. Expanded full-screen ScrollTable dialog mode preserves live rows and expanded details
+    await user.click(screen.getByRole('button', { name: 'Expand table' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Reported agent sessions' });
+    expect(within(dialog).getAllByText('gpt-5-codex').length).toBeGreaterThanOrEqual(2);
+    expect(within(dialog).getAllByText('1,450 ms')).toHaveLength(2);
+    expect(within(dialog).getByText(/board calls only/i)).toBeInTheDocument();
+    expect(within(dialog).getByRole('region', { name: /MCP tool calls in session/ })).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  test('Track 12D: formats long model-call durations with ms tooltip and renders Reported models as scannable pills', async () => {
+    const LONG_REF = 'rhp_longdur00000000000000000';
+    const longUsage = {
+      inputTokens: 120_000, outputTokens: 15_000, cachedReadTokens: 45_000, cachedWriteTokens: null,
+      reasoningTokens: 3_200, toolTokens: null, totalTokens: 135_000, allTokens: 135_000,
+      allTokensUnknownConvention: 0, allTokensUnknownConventionEvents: 0,
+      modelCallDurationMs: 14_476_658, tokenEvents: 3, completeBaseTokenEvents: 3, observedEvents: 3,
+      models: ['claude-sonnet-4-6', 'claude-opus-4-6'], requestedModels: ['claude-sonnet-4'],
+    };
+    const longSession: TelemetrySessionRow = {
+      ...BASE_SESSION,
+      sessionRef: LONG_REF,
+      sourceProduct: 'claude-code',
+      eventCount: 3,
+      models: ['claude-sonnet-4-6', 'claude-opus-4-6'],
+      efforts: ['high'],
+      inputTokens: 120_000,
+      outputTokens: 15_000,
+      totalTokens: 135_000,
+      allTokens: 135_000,
+      allTokensUnknownConvention: 0,
+      reportedUsage: longUsage,
+    };
+
+    mockFetch.mockImplementation(async (url: string) => {
+      const path = String(url);
+      if (path.includes('/telemetry/presence')) {
+        return jsonResponse({ success: true, sources: [{ ...SOURCE, sourceProduct: 'claude-code', eventCount: 3, sessionCount: 1, reportedUsage: longUsage }] });
+      }
+      if (path.includes('/connectors/device-inventory')) return jsonResponse({ success: true, items: [] });
+      if (path.includes(`/telemetry/sessions/${LONG_REF}`)) {
+        return jsonResponse({ success: true, session: longSession, events: [{ ...EVENT, durationMs: 14_476_658 }], truncated: false, actions: [], actionsTruncated: false });
+      }
+      if (path.includes('/telemetry/sessions')) {
+        return jsonResponse({ success: true, sessions: [longSession], hiddenCount: 0, shortCount: 0, total: 1, offset: 0, nextOffset: null });
+      }
+      throw new Error(`unexpected fetch: ${path}`);
+    });
+
+    const user = userEvent.setup();
+    renderPage();
+    const inlineRegion = await screen.findByRole('region', { name: 'Reported agent sessions (table)' });
+    const rowCell = await within(inlineRegion).findByText('claude-sonnet-4-6');
+    const rowBtn = within(rowCell.closest('tr')!).getByRole('button', { name: /rhp_longdur/i });
+    await user.click(rowBtn);
+
+    const usagePanel = await screen.findByRole('region', { name: 'Session reported usage' });
+    const timeValue = within(usagePanel).getByText('Reported model-call time').nextElementSibling!;
+    expect(timeValue).toHaveTextContent('4h 1m 17s');
+    expect(timeValue).toHaveAttribute('title', '14,476,658 ms');
+
+    const reportedModelsList = within(usagePanel).getByRole('list', { name: 'Reported models' });
+    expect(within(reportedModelsList).getAllByRole('listitem').map((el) => el.textContent)).toEqual([
+      'claude-sonnet-4-6',
+      'claude-opus-4-6',
+    ]);
+    const requestedModelsList = within(usagePanel).getByRole('list', { name: 'Requested models' });
+    expect(within(requestedModelsList).getAllByRole('listitem').map((el) => el.textContent)).toEqual(['claude-sonnet-4']);
+
+    // Also verify the selected ReportingSourceDetails panel renders structured usage & duration cleanly.
+    const sourceBtn = await screen.findByRole('button', { name: /Workstation Claude/i });
+    await user.click(sourceBtn);
+    const sourceDetails = await screen.findByRole('region', { name: /Details for Workstation Claude/i });
+    const sourceTime = within(sourceDetails).getByText('Reported model-call time').nextElementSibling!;
+    expect(sourceTime).toHaveTextContent('4h 1m 17s');
+    expect(sourceTime).toHaveAttribute('title', '14,476,658 ms');
+    expect(within(within(sourceDetails).getByRole('list', { name: 'Reported models' })).getAllByRole('listitem').map((el) => el.textContent)).toEqual([
+      'claude-sonnet-4-6',
+      'claude-opus-4-6',
+    ]);
   });
 });

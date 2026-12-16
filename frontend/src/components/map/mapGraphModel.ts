@@ -35,6 +35,8 @@ export interface MapTaskNode {
   progress?: MapTaskProgress | null;
   /** Optional node role for Blueprint maps (`'task'` by default). */
   nodeKind?: 'task' | 'gate';
+  /** Disposition for archived tasks (`'completed'` | `'abandoned'` | null). */
+  archiveDisposition?: 'completed' | 'abandoned' | null;
 }
 
 /**
@@ -96,11 +98,18 @@ export interface MapPhase {
   position: number;
 }
 
+export interface MapArchivedFinishedBucket {
+  project: string | null;
+  phaseId: string | null;
+  count: number;
+}
+
 export interface MapGraph {
   nodes: MapTaskNode[];
   edges: MapEdge[];
   phases: MapPhase[];
   reports?: MapReport[];
+  archivedFinished?: MapArchivedFinishedBucket[];
 }
 
 export interface Box { x: number; y: number; w: number; h: number }
@@ -186,9 +195,12 @@ export interface PlacedLaneHeader extends Box {
    *  completion ratio the lane's progress ring renders. */
   completed: number;
   archived?: number;
+  abandoned?: number;
   agentsLive: number;
   stuck: number;
   upNext: number;
+  inProgress?: number;
+  inReview?: number;
   progress: number;
 }
 
@@ -475,14 +487,7 @@ export function layoutHorizontal(graph: MapGraph, sizes: SizeMap): LayoutResult 
     const bands = lanes.get(laneKey)!;
     const laneLabel = laneKey === UNASSIGNED_LANE ? 'No project' : laneKey;
     const laneNodes = [...bands.values()].flat();
-    const laneTaskCount = laneNodes.length;
-    // §1: what is DONE, what is STUCK, which AGENTS work now, what is NEXT.
-    // All four are derivable from the nodes already in scope.
-    const laneCompleted = laneNodes.filter(node => node.status === 'completed').length;
-    const laneArchived = laneNodes.filter(node => node.status === 'archived').length;
-    const laneAgentsLive = laneNodes.filter(node => Boolean(node.agent)).length;
-    const laneStuck = laneNodes.filter(node => node.status === 'stuck').length;
-    const laneUpNext = laneNodes.filter(node => node.status === 'todo' || node.status === 'ideas').length;
+    const laneFacts = aggregateFactsOf(laneNodes, archivedFinishedCountFor(graph, laneKey));
     const headerSize = sizeOf(`lane:${laneKey}`, sizes, FALLBACK_LANE_HEADER);
     // §2: topology is computed WITHIN THE PROJECT, not within the phase. A
     // dependency that crosses a phase boundary is an ordinary dependency and
@@ -658,13 +663,7 @@ export function layoutHorizontal(graph: MapGraph, sizes: SizeMap): LayoutResult 
       kind: 'lane',
       id: `lane:${laneKey}`,
       label: laneLabel,
-      taskCount: laneTaskCount,
-      completed: laneCompleted,
-      archived: laneArchived,
-      agentsLive: laneAgentsLive,
-      stuck: laneStuck,
-      upNext: laneUpNext,
-      progress: laneTaskCount > 0 ? Number(((laneCompleted + laneArchived) / laneTaskCount).toFixed(4)) : 0,
+      ...laneFacts,
       x: metrics.originX,
       y: laneTop + Math.max(0, (laneHeight - headerSize.h) / 2),
       w: headerSize.w,
@@ -752,12 +751,7 @@ export function layoutVertical(graph: MapGraph, sizes: SizeMap): LayoutResult {
     const bands = lanes.get(laneKey)!;
     const laneLabel = laneKey === UNASSIGNED_LANE ? 'No project' : laneKey;
     const laneNodes = [...bands.values()].flat();
-    const laneTaskCount = laneNodes.length;
-    const laneCompleted = laneNodes.filter(node => node.status === 'completed').length;
-    const laneArchived = laneNodes.filter(node => node.status === 'archived').length;
-    const laneAgentsLive = laneNodes.filter(node => Boolean(node.agent)).length;
-    const laneStuck = laneNodes.filter(node => node.status === 'stuck').length;
-    const laneUpNext = laneNodes.filter(node => node.status === 'todo' || node.status === 'ideas').length;
+    const laneFacts = aggregateFactsOf(laneNodes, archivedFinishedCountFor(graph, laneKey));
     const headerSize = sizeOf(`lane:${laneKey}`, sizes, FALLBACK_LANE_HEADER);
     // Depth within the PROJECT, exactly as layoutHorizontal computes it
     // (review ab5f3ca2): a dependency crossing a phase boundary drives the
@@ -934,13 +928,7 @@ export function layoutVertical(graph: MapGraph, sizes: SizeMap): LayoutResult {
       kind: 'lane',
       id: `lane:${laneKey}`,
       label: laneLabel,
-      taskCount: laneTaskCount,
-      completed: laneCompleted,
-      archived: laneArchived,
-      agentsLive: laneAgentsLive,
-      stuck: laneStuck,
-      upNext: laneUpNext,
-      progress: laneTaskCount > 0 ? Number(((laneCompleted + laneArchived) / laneTaskCount).toFixed(4)) : 0,
+      ...laneFacts,
       x: laneLeft + Math.max(0, (laneWidth - headerSize.w) / 2),
       y: metrics.originY,
       w: headerSize.w,
@@ -1341,18 +1329,10 @@ export function layoutRadial(graph: MapGraph, sizes: SizeMap): LayoutResult {
     }
     const box = boxAt(headerR);
     solid.push(box);
-    const laneTaskCount = laneNodes.length;
-    const laneCompleted = laneNodes.filter(node => node.status === 'completed').length;
-    const laneArchived = laneNodes.filter(node => node.status === 'archived').length;
+    const laneFacts = aggregateFactsOf(laneNodes, archivedFinishedCountFor(graph, laneKey));
     headers.push({
       kind: 'lane', id: `lane:${laneKey}`, label: laneLabel,
-      taskCount: laneTaskCount,
-      completed: laneCompleted,
-      archived: laneArchived,
-      agentsLive: laneNodes.filter(node => Boolean(node.agent)).length,
-      stuck: laneNodes.filter(node => node.status === 'stuck').length,
-      upNext: laneNodes.filter(node => node.status === 'todo' || node.status === 'ideas').length,
-      progress: laneTaskCount > 0 ? Number(((laneCompleted + laneArchived) / laneTaskCount).toFixed(4)) : 0,
+      ...laneFacts,
       x: box.x, y: box.y, w: box.w, h: box.h,
     });
   }
@@ -2127,19 +2107,11 @@ export function layoutOrganic(graph: MapGraph, sizes: SizeMap): LayoutResult {
     const box = spiralPlace(
       headerSize, cx, top - m.headerGap - headerSize.h / 2);
     addSolid(box);
-    const laneTaskCount = laneNodes.length;
-    const laneCompleted = laneNodes.filter(node => node.status === 'completed').length;
-    const laneArchived = laneNodes.filter(node => node.status === 'archived').length;
+    const laneFacts = aggregateFactsOf(laneNodes, archivedFinishedCountFor(graph, laneKey));
     headers.push({
       kind: 'lane', id: `lane:${laneKey}`,
       label: laneKey === UNASSIGNED_LANE ? 'No project' : laneKey,
-      taskCount: laneTaskCount,
-      completed: laneCompleted,
-      archived: laneArchived,
-      agentsLive: laneNodes.filter(node => Boolean(node.agent)).length,
-      stuck: laneNodes.filter(node => node.status === 'stuck').length,
-      upNext: laneNodes.filter(node => node.status === 'todo' || node.status === 'ideas').length,
-      progress: laneTaskCount > 0 ? Number(((laneCompleted + laneArchived) / laneTaskCount).toFixed(4)) : 0,
+      ...laneFacts,
       x: box.x, y: box.y, w: box.w, h: box.h,
     });
   }
@@ -2377,12 +2349,14 @@ export interface AggregateFacts {
   taskCount: number;
   completed: number;
   /**
-   * Archived work inside. Clause 2 (R3) requires "archived reads faded" at
-   * every altitude, and a container cannot render a state it cannot count —
-   * round-1 finding 3. `progress` has always divided by the ACTIVE total, so
-   * this quantity was already being computed; it was merely not surfaced.
+   * Archived finished work inside (`archiveDisposition !== 'abandoned'`), plus
+   * server-reported hidden archived finished counts when `includeArchived` is
+   * false. Clause 2 (R3) requires "archived reads faded" at every altitude.
    */
   archived: number;
+  /** Archived abandoned tasks visible in scope (`archiveDisposition === 'abandoned'`);
+   *  kept out of `done` and progress numerator/denominator. */
+  abandoned?: number;
   /** Optional lawful actor-name badges from the graph. Current Task reads
    *  supply none; Task status alone cannot manufacture agent liveness. */
   agentsLive: number;
@@ -2392,6 +2366,10 @@ export interface AggregateFacts {
    *  here rather than inferred by subtraction so the edge-state rule reads the
    *  same quantity the tile rule does. */
   inFlight: number;
+  /** Active (`in-progress` only) and `review` split out for aggregate card
+   *  display while `inFlight` preserves §4's edge-state contract. */
+  inProgress?: number;
+  inReview?: number;
   progress: number;
 }
 
@@ -2422,29 +2400,67 @@ export interface PlacedAggregate extends Box {
 }
 
 /**
+ * Archived finished count (`archive_disposition IS DISTINCT FROM 'abandoned'`)
+ * carried on the Map graph summary for a project lane (or specific phase band
+ * within it) when archived tiles are hidden (`includeArchived=false`).
+ */
+export function archivedFinishedCountFor(
+  graph: Pick<MapGraph, 'archivedFinished'>,
+  laneKey: string,
+  bandKey?: string,
+): number {
+  let total = 0;
+  for (const bucket of graph.archivedFinished ?? []) {
+    const bucketLane = bucket.project ?? UNASSIGNED_LANE;
+    if (bucketLane !== laneKey) continue;
+    if (bandKey !== undefined) {
+      const bucketBand = bucket.phaseId ?? UNPHASED_BAND;
+      if (bucketBand !== bandKey) continue;
+    }
+    total += bucket.count;
+  }
+  return total;
+}
+
+/**
  * Facts for a set of Tasks. Derived EXACTLY as `layoutHorizontal` derives the
  * lane header's counters, so a Project node and its lane header can never
  * disagree about the same project — the two are the same estate at two
  * altitudes, and a reader moving between them must not see the numbers change.
  */
-export function aggregateFactsOf(nodes: readonly MapTaskNode[]): AggregateFacts {
-  const taskCount = nodes.length;
+export function aggregateFactsOf(
+  nodes: readonly MapTaskNode[],
+  extraArchivedFinished = 0,
+): AggregateFacts {
+  const extra = Math.max(0, Math.floor(extraArchivedFinished));
+  const taskCount = nodes.length + extra;
   const completed = nodes.filter(node => node.status === 'completed').length;
+  const archivedInNodes = nodes.filter(
+    node => node.status === 'archived' && node.archiveDisposition !== 'abandoned',
+  ).length;
+  const abandonedInNodes = nodes.filter(
+    node => node.status === 'archived' && node.archiveDisposition === 'abandoned',
+  ).length;
+  const archived = archivedInNodes + extra;
   const agentsLive = nodes.filter(node => Boolean(node.agent)).length;
   const stuck = nodes.filter(node => node.status === 'stuck').length;
   const upNext = nodes.filter(node => node.status === 'todo' || node.status === 'ideas').length;
-  const inFlight = nodes.filter(
-    node => node.status === 'in-progress' || node.status === 'review').length;
-  const archived = nodes.filter(node => node.status === 'archived').length;
+  const inProgress = nodes.filter(node => node.status === 'in-progress').length;
+  const inReview = nodes.filter(node => node.status === 'review').length;
+  const inFlight = inProgress + inReview;
+  const progressDenom = taskCount - abandonedInNodes;
   return {
     taskCount,
     completed,
     archived,
+    ...(abandonedInNodes > 0 ? { abandoned: abandonedInNodes } : {}),
     agentsLive,
     stuck,
     upNext,
     inFlight,
-    progress: taskCount > 0 ? Number(((completed + archived) / taskCount).toFixed(4)) : 0,
+    inProgress,
+    inReview,
+    progress: progressDenom > 0 ? Number(((completed + archived) / progressDenom).toFixed(4)) : 0,
   };
 }
 
@@ -2481,7 +2497,7 @@ export function buildAggregates(graph: MapGraph, altitude: MapAltitude): Aggrega
       built.push({
         id: key, kind: 'project', label: laneLabel, laneKey: lane, laneLabel, position: 0,
         taskIds: nodes.map(node => node.id),
-        ...aggregateFactsOf(nodes),
+        ...aggregateFactsOf(nodes, archivedFinishedCountFor(graph, lane)),
       });
       continue;
     }
@@ -2496,7 +2512,7 @@ export function buildAggregates(graph: MapGraph, altitude: MapAltitude): Aggrega
       // The unphased band sinks last, exactly as it does inside a lane in §2.
       position: phase ? phase.position : Number.MAX_SAFE_INTEGER,
       taskIds: nodes.map(node => node.id),
-      ...aggregateFactsOf(nodes),
+      ...aggregateFactsOf(nodes, archivedFinishedCountFor(graph, lane, bandKey)),
     });
   }
 

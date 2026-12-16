@@ -226,8 +226,24 @@ async function depends(taskId: string, on: string): Promise<void> {
 }
 
 const BLUEPRINT_DOCUMENT = (name: string) => ({
-  schemaVersion: '1', blueprint: { name, summary: 'detail field probe', tags: [] }, parameters: [], references: [],
-  target: { mode: 'new-project' }, phases: [], tasks: [], humanGates: [], reports: [], dependencies: [],
+  schemaVersion: 'rh.blueprint/1.0',
+  blueprint: {
+    key: name,
+    name,
+    version: 1,
+    summary: 'detail field probe',
+    description: '',
+    tags: [],
+    provenance: 'human-authored',
+  },
+  parameters: [],
+  target: { mode: 'new-project', project: { name } },
+  phases: [{ key: 'prepare', name: 'Prepare', position: 0 }],
+  tasks: [{ key: 'first', title: 'First', phase: 'prepare' }],
+  dependencies: [],
+  references: [],
+  humanGates: [],
+  reports: [],
 });
 
 /** A Blueprint owned by Account A, one version, published or draft. Returns [blueprint, version]. */

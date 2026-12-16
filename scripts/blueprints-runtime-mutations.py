@@ -8,12 +8,10 @@ compiler/import/process failure is not a production negative-control receipt.
 import argparse, hashlib, json, os, shutil, subprocess, tempfile
 from pathlib import Path
 from urllib.parse import urlparse, unquote
-parser=argparse.ArgumentParser();parser.add_argument('--output-dir',required=True,type=Path);parser.add_argument('--control',action='append');args=parser.parse_args()
-root=Path(__file__).resolve().parents[1];out=args.output_dir.resolve()
-assert root != out and root not in out.parents, 'Evidence must stay outside source'
-u=urlparse(os.environ.get('RELAYHALL_TEST_DB_URL',''));database=unquote(u.path.lstrip('/'))
-assert u.hostname in ['127.0.0.1','localhost','::1','postgres'] and database not in ['relayhall','relayhall_dev','relayhall_tst','relayhall_prod','clawboard','clawboard_dev','clawboard_prod'] and (any(x in database.lower() for x in ['test','contract','fixture']) or (u.hostname=='postgres' and database=='relayhall_ci')), 'Explicit disposable DB URL required'
-out.mkdir(parents=True,exist_ok=False);digest=lambda data:hashlib.sha256(data).hexdigest()
+parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path);parser.add_argument('--control',action='append');parser.add_argument('--describe',action='store_true');args=parser.parse_args()
+root=Path(__file__).resolve().parents[1]
+if not args.describe and not args.output_dir:parser.error('--output-dir is required unless --describe is set')
+digest=lambda data:hashlib.sha256(data).hexdigest()
 inst='backend/src/services/BlueprintInstantiationService.ts';plan='backend/src/services/BlueprintPlanService.ts'
 controls=[
  # 00c12c6b (SD-C2) put the selectability pass between the whole-plan check and the writes, and ac3dc7ca named
@@ -59,6 +57,19 @@ creator_controls=[
 ]
 controls+=creator_controls;suite_of={row[0]:CREATOR_SUITE for row in creator_controls if not row[0].startswith(('e679-d10','e679-d1-','e679-d17'))}
 assert not args.control or set(args.control)<={x[0] for x in controls}, 'Unknown control'
+for name,relative,old,_new,_selector in controls:
+ if args.control and name not in args.control:continue
+ text=(root/relative).read_text()
+ for before in (old if isinstance(old,tuple) else (old,)):
+  assert text.count(before)==1,(name,'Anchor not unique',text.count(before))
+if args.describe:
+ print(json.dumps([{'control':name,'file':relative,'selector':selector} for name,relative,_,_,selector in controls if not args.control or name in args.control],indent=2))
+ raise SystemExit(0)
+out=args.output_dir.resolve()
+assert root != out and root not in out.parents, 'Evidence must stay outside source'
+u=urlparse(os.environ.get('RELAYHALL_TEST_DB_URL',''));database=unquote(u.path.lstrip('/'))
+assert u.hostname in ['127.0.0.1','localhost','::1','postgres'] and database not in ['relayhall','relayhall_dev','relayhall_tst','relayhall_prod','clawboard','clawboard_dev','clawboard_prod'] and (any(x in database.lower() for x in ['test','contract','fixture']) or (u.hostname=='postgres' and database=='relayhall_ci')), 'Explicit disposable DB URL required'
+out.mkdir(parents=True,exist_ok=False)
 env=os.environ.copy()
 for key in list(env):
  if key.startswith(('DB_','PG')) or key=='DATABASE_URL':env.pop(key,None)

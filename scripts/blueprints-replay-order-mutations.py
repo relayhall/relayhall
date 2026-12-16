@@ -106,13 +106,20 @@ def mutations(original):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--profile', required=True, choices=['local', 'ci'])
-    parser.add_argument('--output-dir', required=True, type=Path)
-    parser.add_argument('--expected-tests', required=True, type=int)
+    parser.add_argument('--profile', choices=['local', 'ci'])
+    parser.add_argument('--output-dir', type=Path)
+    parser.add_argument('--expected-tests', type=int)
+    parser.add_argument('--describe', action='store_true')
     args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    if args.describe:
+        candidates = mutations((root / INSTANTIATOR).read_text())
+        print(json.dumps([{'control': name, 'file': INSTANTIATOR, 'selector': selector} for name, _, selector, _ in candidates], indent=2))
+        return
+    if not args.profile or not args.output_dir or not args.expected_tests:
+        parser.error('--profile, --output-dir, and --expected-tests are required unless --describe is set')
     if args.expected_tests <= 0:
         raise ValueError('Exact positive live suite count required')
-    root = Path(__file__).resolve().parents[1]
     out = args.output_dir.resolve()
     if out == root or root in out.parents:
         raise ValueError('Evidence must remain outside the source tree')

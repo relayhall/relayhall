@@ -29,6 +29,7 @@ describe('server-owned Task role assignment', () => {
       }
       // E1190 S3 (W3): no stored Verifier role profile, so the change matches.
       if (sql.includes("FROM task_role_profiles WHERE task_id = $1 AND role = 'verifier'")) return { rows: [] };
+      if (sql.includes('FROM tasks t') && sql.includes('LEFT JOIN task_role_profiles trp_impl')) return { rows: [] };
       if (sql.includes('FROM services') || sql.includes('task_role_namings') || sql.includes('FROM approvals') || sql.includes('FROM task_role_profiles')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     });
@@ -67,6 +68,7 @@ describe('server-owned Task role assignment', () => {
       }
       // E1190 S3 (W3): no stored Verifier role profile, so the change matches.
       if (sql.includes("FROM task_role_profiles WHERE task_id = $1 AND role = 'verifier'")) return { rows: [] };
+      if (sql.includes('FROM tasks t') && sql.includes('LEFT JOIN task_role_profiles trp_impl')) return { rows: [] };
       if (sql.includes('FROM services') || sql.includes('task_role_namings') || sql.includes('FROM approvals') || sql.includes('FROM task_role_profiles')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     });
@@ -119,6 +121,7 @@ describe('server-owned Task role assignment', () => {
       if (/SELECT id, kind, bound_task_id, legacy_identity FROM principals/.test(sql)) {
         return { rows: [{ id: principalId, kind: 'human', bound_task_id: null, legacy_identity: false }] };
       }
+      if (sql.includes('FROM tasks t') && sql.includes('LEFT JOIN task_role_profiles trp_impl')) return { rows: [] };
       if (sql.includes('FROM services') || sql.includes('task_role_namings') || sql.includes('FROM approvals') || sql.includes('FROM task_role_profiles')) return { rows: [] };
       throw new Error(`unexpected query: ${sql}`);
     });

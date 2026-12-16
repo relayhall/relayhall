@@ -205,7 +205,7 @@ describe('dormant session cookie (RELAYHALL_SESSIONS)', () => {
   function scriptSession(row: Record<string, unknown> | null, principalStatus = 'active') {
     queryMock.mockImplementation((sql: string) => {
       const text = String(sql);
-      if (text.includes('FROM auth_sessions')) return Promise.resolve({ rows: row ? [row] : [] });
+      if (text.includes('FROM auth_sessions') && !text.includes('FROM principals')) return Promise.resolve({ rows: row ? [row] : [] });
       if (text.includes('FROM principals WHERE id')) {
         return Promise.resolve({ rows: [{
           id: PRINCIPAL_ID, kind: 'human', handle: 'dashboard_user', display_name: null,
@@ -237,7 +237,7 @@ describe('dormant session cookie (RELAYHALL_SESSIONS)', () => {
     process.env.RELAYHALL_SESSIONS = 'on';
     scriptSession({ session_id: 'sess-1', role_snapshot: null, principal_id: PRINCIPAL_ID });
     await invoke({ cookie: `relayhall_session=${SESSION_TOKEN}` }, '/', '/tasks');
-    const sessionCall = queryMock.mock.calls.find((call) => String(call[0]).includes('FROM auth_sessions'));
+    const sessionCall = queryMock.mock.calls.find((call) => String(call[0]).includes('FROM auth_sessions') && !String(call[0]).includes('FROM principals'));
     const expectedHash = crypto.createHash('sha256').update(SESSION_TOKEN).digest('hex');
     // Parameter 1 is the digest; parameter 2 is SS-W1's idle-window cutoff.
     expect(sessionCall?.[1]?.[0]).toEqual(expectedHash);

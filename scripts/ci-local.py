@@ -8,8 +8,9 @@
     python3 scripts/ci-local.py check
     python3 scripts/ci-local.py self-test
 
-`run` reads `.gitea/workflows/ci-full.yml` (and `ci.yml`; `--workflow fast|full`
-picks one when a job id is in both), then runs the job's `run:` steps in order with
+`run` reads `.gitea/workflows/ci-full.yml` (and `ci.yml`, `ci-drills.yml`;
+`--workflow drills|fast|full` picks one when a job id is in more than one),
+then runs the job's `run:` steps in order with
 the workflow, job and step `env:` applied. `uses:` steps are recorded as skipped:
 the caller's checkout and toolchain stand in for them.
 
@@ -60,7 +61,11 @@ import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOWS = {"full": ".gitea/workflows/ci-full.yml", "fast": ".gitea/workflows/ci.yml"}
+WORKFLOWS = {
+    "full": ".gitea/workflows/ci-full.yml",
+    "fast": ".gitea/workflows/ci.yml",
+    "drills": ".gitea/workflows/ci-drills.yml",
+}
 MAP_FILE = "scripts/ci-local-map.txt"
 PLAN_SCHEMA = "ci-local-plan/1"
 SCRUB_PREFIXES = ("DB_", "PG")
@@ -388,7 +393,7 @@ def find_job(root, job, which=None):
         known = sorted({j for w in wfs.values() for j in w.jobs})
         raise CiLocalError("no job %r (known: %s)" % (job, ", ".join(known)))
     if len(hits) > 1:
-        raise CiLocalError("job %r is in both workflows; pass --workflow fast|full" % job)
+        raise CiLocalError("job %r is in more than one workflow; pass --workflow %s" % (job, "|".join(sorted(wfs))))
     return hits[0]
 
 
@@ -1469,7 +1474,7 @@ def check_tree(root, out=print):
             if ours != theirs:
                 failures.append("the YAML subset reader disagrees with PyYAML on %s: %s"
                                 % (WORKFLOWS[key], _first_diff(ours, theirs)))
-        out("check: YAML subset reader agrees with PyYAML on both workflow files")
+        out("check: YAML subset reader agrees with PyYAML on all %d workflow files" % len(WORKFLOWS))
     out("check: %d workflow steps, %d map entries, %d steps need a renamed or CI-only database" % (
         total_steps, len(gmap.requires) + len(gmap.cionly), sum(1 for _ in compute_map(root, gmap))))
     return failures
@@ -1617,6 +1622,8 @@ def _stub_repo(base):
     (root / WORKFLOWS["full"]).write_text(STUB_WORKFLOW, encoding="utf-8")
     (root / WORKFLOWS["fast"]).write_text("name: Stub fast\non:\n  push:\njobs:\n  quick:\n    steps:\n"
                                           "      - run: echo quick\n", encoding="utf-8")
+    (root / WORKFLOWS["drills"]).write_text("name: Stub drills\non:\n  schedule:\n    - cron: '0 2 * * *'\njobs:\n"
+                                            "  drills:\n    steps:\n      - run: echo drills\n", encoding="utf-8")
     (root / MAP_FILE).write_text(STUB_MAP, encoding="utf-8")
     (root / "stub-marker").write_text("x\n", encoding="utf-8")
     (root / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
@@ -1869,7 +1876,7 @@ def main(argv=None):
     p.add_argument("--planned", type=int, action="append")
     p.set_defaults(func=cmd_summary)
 
-    sub.add_parser("list", help="list the jobs of both workflows").set_defaults(func=cmd_list)
+    sub.add_parser("list", help="list the jobs of all workflows").set_defaults(func=cmd_list)
     p = sub.add_parser("map", help="print the steps whose suites need a special local database")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_map)

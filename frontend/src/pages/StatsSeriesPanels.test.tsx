@@ -717,4 +717,43 @@ describe('StatsPage interactive series (E1202 S3)', () => {
     expect(sessionsFigure.querySelector('g[data-series-key="claude-code"]')).not.toBeNull();
     expect(sessionsFigure.querySelector('g[data-series-key="other"]')).not.toBeNull();
   });
+
+  test('b4748ca1: ?chart=area omits SVG stroke/area slivers for zero-only series while preserving Legend and ChartTable', async () => {
+    wireSeriesFetch((range, by) => {
+      const base = makeSeries({ range, by });
+      return jsonResponse({
+        ...base,
+        series: [
+          ...base.series,
+          {
+            key: 'zero-proj',
+            label: 'OZ — zero project',
+            unstated: false,
+            folded: false,
+            points: base.buckets.map((bucket, idx) => ({
+              bucket,
+              partial: idx === base.buckets.length - 1,
+              events: 0,
+              errors: 0,
+              inputTokens: 0,
+              outputTokens: 0,
+              allTokens: 0,
+              allTokensUnknownConvention: 0,
+            })),
+          },
+        ],
+      });
+    });
+
+    renderStats('/stats?chart=area');
+    await screen.findByRole('heading', { name: 'Usage over time' });
+
+    const usageFigure = screen.getByRole('heading', { name: 'Usage over time' }).closest('figure')!;
+    expect(usageFigure.querySelector('[data-series-area="zero-proj"]')).toBeNull();
+    expect(usageFigure.querySelector('[data-series-stroke="zero-proj"]')).toBeNull();
+    expect(usageFigure.querySelector('g[data-series-key="zero-proj"] .chart-live-indicator')).toBeNull();
+    expect(usageFigure.querySelector('[data-series-stroke="claude-code"]')).not.toBeNull();
+    expect(usageFigure.querySelector('.chart-legend')?.textContent).toContain('OZ — zero project');
+    expect(usageFigure.querySelector('table')?.textContent).toContain('OZ — zero project');
+  });
 });

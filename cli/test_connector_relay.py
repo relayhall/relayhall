@@ -1324,3 +1324,124 @@ def test_vscode_projected_body_uses_the_same_request_limit(tmp_path, board, monk
         assert relay.counts["received"] == 1
     finally:
         relay.stop()
+
+
+def test_vscode_fallback_no_distribution_consumes_pairing_hints_and_preserves_opt_out(tmp_path, board):
+    """141ef6f4 B1: with distribution unavailable, consuming pairing telemetrySetup + /connectors/setup configures safe loopback telemetry on consent and preserves opt-out."""
+    import urllib.request
+
+    board.setup = vscode_setup()
+    telemetry_hint = {
+        "transport": "loopback",
+        "signal": "metrics",
+        "temporality": "delta",
+        "requiresConsent": True,
+        "command": "relayhall connector telemetry on",
+    }
+
+    prev = board.routes
+
+    def fallback_routes(method, path, headers, body):
+        if method == "GET" and path.startswith("/api/connectors/client/status"):
+            return (200, {"configured": False, "trustMode": "none", "platforms": []})
+        if method == "GET" and path == "/api/connectors/client/served-set":
+            return (404, {"error": "Not Found", "message": "Client distribution unavailable"})
+        if method == "POST" and path == "/api/connectors/pairing/exchange":
+            return (200, {
+                "success": True,
+                "status": "issued",
+                "connectorPrincipalId": "11111111-1111-4111-8111-111111111111",
+                "token": TOKEN,
+                "scopes": ["tasks:read", "tasks:write", "telemetry:write"],
+                "transport": "any",
+                "telemetrySetup": telemetry_hint,
+            })
+        return prev(method, path, headers, body) if prev else None
+
+    board.routes = fallback_routes
+
+    # 1. Distribution is explicitly unavailable on the board
+    req_dist = urllib.request.Request(board.origin + "/api/connectors/client/status", method="GET")
+    with urllib.request.urlopen(req_dist, timeout=10) as resp:
+        assert json.loads(resp.read())["platforms"] == []
+
+    # 2. Direct fallback exchange yields credential + telemetrySetup hints
+    req_ex = urllib.request.Request(
+        board.origin + "/api/connectors/pairing/exchange",
+        data=json.dumps({"code": "RH-AB12-CD34-EF56", "deviceOs": "linux"}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req_ex, timeout=10) as resp:
+        issued = json.loads(resp.read())
+    assert issued["telemetrySetup"] == telemetry_hint
+
+    # 3. Opt-out / consent declined: installs MCP connector with reporting off; VS Code settings stay absent
+    (tmp_path / "opt-out").mkdir()
+    rt_opt_out = make_runtime(tmp_path / "opt-out", board)
+    assert run_verb(
+        rt_opt_out,
+        ["install", "--harness", "vscode", "--board", board.origin, "--name", HANDLE, "--reporting", "off"],
+    ) == 0, output(rt_opt_out)
+    assert not vscode_settings(rt_opt_out).exists()
+    assert not manifest(rt_opt_out).get("telemetry")
+
+    # 4. Reporting disallowed by policy even with consent: refused, nothing written
+    board.setup["reporting"]["allowed"] = False
+    (tmp_path / "policy-denied").mkdir()
+    rt_denied = make_runtime(tmp_path / "policy-denied", board)
+    assert run_verb(
+        rt_denied,
+        ["install", "--harness", "vscode", "--board", board.origin, "--name", HANDLE, "--reporting", "on"],
+    ) == 0, output(rt_denied)
+    assert not vscode_settings(rt_denied).exists()
+    assert not manifest(rt_denied).get("relay", {}).get("enabled")
+
+    # 5. Distribution unavailable + reporting.allowed=True + explicit consent: safe loopback config + working delta export
+    board.setup = vscode_setup()
+    (tmp_path / "consented").mkdir()
+    rt = make_runtime(tmp_path / "consented", board)
+    assert run_verb(
+        rt,
+        ["install", "--harness", "vscode", "--board", board.origin, "--name", HANDLE, "--reporting", "off"],
+    ) == 0, output(rt)
+    assert not vscode_settings(rt).exists()
+
+    # Fallback setup step consumes telemetrySetup hints after explicit consent
+    assert issued["telemetrySetup"]["requiresConsent"] is True
+    assert issued["telemetrySetup"]["transport"] == "loopback"
+    assert issued["telemetrySetup"]["signal"] == "metrics"
+    assert issued["telemetrySetup"]["temporality"] == "delta"
+    assert run_verb(rt, ["telemetry", "on", "--name", HANDLE]) == 0, output(rt)
+
+    cfg_text = vscode_settings(rt).read_text(encoding="utf-8")
+    assert TOKEN not in cfg_text
+    assert "OTEL_EXPORTER_OTLP_HEADERS" not in cfg_text
+    assert "Authorization" not in cfg_text
+    cfg = json.loads(cfg_text)
+    assert cfg["github.copilot.chat.otel.enabled"] is True
+    assert cfg["github.copilot.chat.otel.exporterType"] == "otlp-http"
+    assert cfg["github.copilot.chat.otel.captureContent"] is False
+    assert cfg["github.copilot.chat.otel.captureIdentity"] is False
+    assert set(cfg["settingsSync.ignoredSettings"]) >= set(relay_module.VSCODE_FIXED) | {relay_module.VSCODE_ENDPOINT}
+    endpoint = cfg[relay_module.VSCODE_ENDPOINT]
+    assert re.fullmatch(r"http://127\.0\.0\.1:\d+/[a-zA-Z0-9_-]{43}", endpoint)
+
+    port, secret = endpoint.split("127.0.0.1:")[1].split("/")
+    relay = rt.relay(HANDLE, manifest(rt), relay_module.relay_settings(manifest(rt)))
+    relay.interval = 3600
+    relay.start()
+    try:
+        delta_payload = json.dumps({
+            "resourceMetrics": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "github-copilot"}}]},
+                "scopeMetrics": [{"metrics": [{"name": "gen_ai.client.token.usage", "sum": {"aggregationTemporality": 1, "dataPoints": [{"asInt": "15"}]}}]}],
+            }],
+        }).encode("utf-8")
+        assert post(int(port), f"/{secret}/v1/metrics", delta_payload, content_type="application/json")[0] == 200
+        assert relay.forward_once()
+        assert len(board.otlp) == 1
+        assert board.otlp[0]["path"] == "/api/telemetry/otlp/v1/metrics"
+        assert board.otlp[0]["headers"]["Authorization"] == f"Bearer {TOKEN}"
+    finally:
+        relay.stop()

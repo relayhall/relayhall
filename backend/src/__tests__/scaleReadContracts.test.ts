@@ -103,10 +103,12 @@ const edgesWithin = (edges: Array<{ from: string; to: string }>, ids: string[]) 
 const depEdgesSpy: jest.Mock = jest.fn(async (ids: string[]) => edgesWithin(DEP_EDGES, ids));
 const knowEdgesSpy: jest.Mock = jest.fn(async (ids: string[]) => edgesWithin(KNOW_EDGES, ids));
 const boardSpy: jest.Mock = jest.fn(async () => ({ columns: {} }));
+const archivedFinishedSpy: jest.Mock = jest.fn(async () => []);
 jest.mock('../services/TaskManagerDB', () => ({
   ...(jest.requireActual('../services/TaskManagerDB') as Record<string, unknown>),
   taskManagerDB: {
     queryScopeRows: (...args: unknown[]) => scopeRowsSpy(...args),
+    queryArchivedFinishedScopeRows: (...args: unknown[]) => archivedFinishedSpy(...args),
     queryDependencyEdges: (...args: unknown[]) => depEdgesSpy(...args),
     queryKnowledgeEdges: (...args: unknown[]) => knowEdgesSpy(...args),
     queryPhaseSummaries: (...args: unknown[]) => phaseSummariesSpy(...args),
@@ -250,6 +252,91 @@ describe('GET /tasks/graph', () => {
     expect(json.edges).toEqual([]);
     expect(depEdgesSpy).not.toHaveBeenCalled();
     expect((await request('/tasks/graph?lod=galaxy')).status).toBe(400);
+  });
+
+  test('6c3afaf2: task and project LOD fold authorized hidden archivedFinished counts and rotate ETag without leaking unauthorized rows', async () => {
+    const first = await request('/tasks/graph');
+    expect(first.status).toBe(200);
+    expect(first.json.archivedFinished).toBeUndefined();
+
+    archivedFinishedSpy.mockResolvedValue([
+      { id: IN_A, project: 'RelayHall', phaseId: PHASE_OPEN, updated: '2026-08-15T10:30:00.000Z' },
+      { id: IN_B, project: 'RelayHall', phaseId: null, updated: '2026-08-15T10:31:00.000Z' },
+      // OUT_C fails authorizationRepository.authorizedIds -> must NOT be counted or leak project name
+      { id: OUT_C, project: 'SecretProject', phaseId: PHASE_OPEN, updated: '2026-08-15T10:32:00.000Z' },
+    ]);
+    try {
+      const withArchivedSummary = await request('/tasks/graph', { 'If-None-Match': first.etag! });
+      expect(withArchivedSummary.status).toBe(200);
+      expect(withArchivedSummary.etag).not.toBe(first.etag);
+      expect(withArchivedSummary.json.nodes.map((n: any) => n.id).sort()).toEqual([IN_A, IN_B]);
+      expect(withArchivedSummary.json.archivedFinished).toEqual([
+        { project: 'RelayHall', phaseId: null, count: 1 },
+        { project: 'RelayHall', phaseId: PHASE_OPEN, count: 1 },
+      ]);
+      expect(JSON.stringify(withArchivedSummary.json)).not.toContain('SecretProject');
+
+      const projLod = await request('/tasks/graph?lod=project');
+      expect(projLod.status).toBe(200);
+      expect(projLod.json.nodes).toEqual([
+        expect.objectContaining({
+          kind: 'project',
+          project: 'RelayHall',
+          total: 4,
+          progress: 0.75, // 1 active completed + 2 authorized archived finished out of 4
+        }),
+      ]);
+
+      // Explicit non-completed status filter must NOT request or include archived finished counts
+      archivedFinishedSpy.mockClear();
+      const todoOnly = await request('/tasks/graph?statuses=todo');
+      expect(todoOnly.status).toBe(200);
+      expect(archivedFinishedSpy).not.toHaveBeenCalled();
+    } finally {
+      archivedFinishedSpy.mockReset();
+      archivedFinishedSpy.mockImplementation(async () => []);
+    }
+  });
+
+  test('Wave 6 Track 5: includeArchived=true without explicit statuses includes archived in queryScopeRows for task & project LOD', async () => {
+    const ARCH_DONE = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
+    const ARCH_DROP = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd2';
+    scopeRowsSpy.mockResolvedValue([
+      row(IN_A, 'completed', 'RelayHall', '2026-08-15T10:00:00.000Z', 'alpha', PHASE_OPEN),
+      row(IN_B, 'in-progress', 'RelayHall', '2026-08-15T12:00:00.000Z', 'beta', PHASE_OPEN),
+      { ...row(ARCH_DONE, 'archived', 'RelayHall', '2026-08-15T11:00:00.000Z', 'done-arch', PHASE_OPEN), archiveDisposition: 'completed' },
+      { ...row(ARCH_DROP, 'archived', 'RelayHall', '2026-08-15T11:30:00.000Z', 'abandoned-arch', PHASE_OPEN), archiveDisposition: 'abandoned' },
+    ]);
+    try {
+      const taskRes = await request('/tasks/graph?includeArchived=true');
+      expect(taskRes.status).toBe(200);
+      expect(scopeRowsSpy).toHaveBeenCalledWith(
+        ['ideas', 'todo', 'in-progress', 'review', 'stuck', 'completed', 'archived'],
+        expect.objectContaining({ includeArchived: true }),
+      );
+      expect(archivedFinishedSpy).not.toHaveBeenCalled();
+      expect(taskRes.json.archivedFinished).toBeUndefined();
+      expect(taskRes.json.nodes.map((n: any) => n.id).sort()).toEqual([ARCH_DONE, ARCH_DROP, IN_A, IN_B].sort());
+
+      const projRes = await request('/tasks/graph?lod=project&includeArchived=true');
+      expect(projRes.status).toBe(200);
+      expect(projRes.json.nodes).toEqual([
+        expect.objectContaining({
+          kind: 'project',
+          project: 'RelayHall',
+          total: 4,
+          byStatus: { completed: 1, 'in-progress': 1, archived: 2 },
+          progress: 0.6667, // 2 finished (1 completed + 1 completed-archived) / 3 non-abandoned
+        }),
+      ]);
+    } finally {
+      scopeRowsSpy.mockReset();
+      scopeRowsSpy.mockImplementation(async () => [
+        row(IN_A, 'completed', 'RelayHall', '2026-08-15T10:00:00.000Z', 'alpha', PHASE_OPEN, 'Scout'),
+        row(IN_B, 'in-progress', 'RelayHall', '2026-08-15T12:00:00.000Z', 'beta', PHASE_RESTRICTED),
+        row(OUT_C, 'completed', 'Hidden', '2026-08-15T13:00:00.000Z', 'gamma', PHASE_OPEN),
+      ]);
+    }
   });
 });
 

@@ -124,11 +124,11 @@ export interface KnowledgeCoverage {
   consulted: string[];
   answered: string[];
   timedOut: string[];
-  unavailable: { id: string; reason?: string; retryAfterSeconds?: number }[];
+  unavailable: { id: string; reason?: string; retryAfterSeconds?: number; httpStatus?: number; refusalCode?: string }[];
   refusedBySource: string[];
   refusedByPolicy: string[];
   skipped: { id: string; reason: string }[];
-  partialSources?: { id: string; reasons: string[] }[];
+  partialSources?: { id: string; reasons: string[]; deadlineFired?: 'caller_deadline' | 'source_deadline' }[];
   truncatedResults: string[];
   invalidResults: string[];
   searchedCategories?: { id: string; categories: string[] | 'all' }[];
@@ -309,6 +309,20 @@ const KF_BM25_STOPWORDS = new Set([
 const KF_BM25_FOLD_EXTRA: Record<string, string> = {
   'ł': 'l', 'đ': 'd', 'ø': 'o', 'ħ': 'h', 'ı': 'i', 'ŧ': 't', 'æ': 'ae', 'œ': 'oe', 'þ': 'th', 'ð': 'd',
 };
+
+/** Distinct words from the submitted query, kept in their original spelling for literal Board search. */
+export function boardRecoveryWords(query: string): string[] {
+  const seen = new Set<string>();
+  const words: string[] = [];
+  for (const [word] of query.matchAll(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu)) {
+    const lower = word.toLowerCase();
+    if (seen.has(lower) || Array.from(word).length < 3 || lower === query.trim().toLowerCase()
+      || KF_BM25_STOPWORDS.has(lower) || /^(?:who|what|when|where|why|how|which|whom|whose)$/.test(lower)) continue;
+    seen.add(lower);
+    words.push(word);
+  }
+  return words.sort((a, b) => b.length - a.length).slice(0, 8);
+}
 
 function kfBm25Normalise(text: string): string {
   return text.normalize('NFKC').replace(/[ßẞ]/g, 'ss').toLowerCase();
@@ -564,6 +578,13 @@ function unavailableText(entry: KnowledgeCoverage['unavailable'][number]): strin
   const retry = typeof entry.retryAfterSeconds === 'number' ? `, try again in ${entry.retryAfterSeconds} s` : '';
   if (entry.reason === 'transport') return `unavailable (transport: the core could not reach this source)${retry}; this answer is incomplete.`;
   if (entry.reason === 'rate-limited') return `unavailable (rate-limited: the source is refusing more requests for now)${retry}; this answer is incomplete.`;
+  if (entry.reason === 'request-refused') {
+    const details = [
+      typeof entry.httpStatus === 'number' ? `HTTP ${entry.httpStatus}` : '',
+      entry.refusalCode ?? '',
+    ].filter(Boolean);
+    return `unavailable (request refused by source${details.length ? `: ${details.join(' · ')}` : ''}: check declared categories or selector filter)${retry}; this answer is incomplete.`;
+  }
   return `unavailable${entry.reason ? ` (${entry.reason})` : ''}${retry}; this answer is incomplete.`;
 }
 
@@ -587,8 +608,96 @@ export function sourceStates(coverage: KnowledgeCoverage, label: (id: string) =>
   for (const entry of coverage.unavailable) states.push({ id: entry.id, kind: 'unavailable', text: `${label(entry.id)}: ${unavailableText(entry)}` });
   for (const id of coverage.refusedBySource) states.push({ id, kind: 'refusedBySource', text: `${label(id)}: refused by the source; this answer is incomplete.` });
   for (const id of coverage.refusedByPolicy) states.push({ id, kind: 'refusedByPolicy', text: `${label(id)}: refused by policy; this answer is incomplete.` });
-  for (const entry of coverage.partialSources ?? []) states.push({ id: entry.id, kind: 'partial', text: `${label(entry.id)}: partial (${entry.reasons.join(', ')})` });
+  for (const entry of coverage.partialSources ?? []) {
+    const detail = entry.deadlineFired === 'caller_deadline'
+      ? `${entry.reasons.join(', ')}; caller budget reached`
+      : entry.deadlineFired === 'source_deadline'
+        ? `${entry.reasons.join(', ')}; source cold/internal budget reached`
+        : entry.reasons.join(', ');
+    states.push({ id: entry.id, kind: 'partial', text: `${label(entry.id)}: partial (${detail})` });
+  }
   return states;
+}
+
+/** Source ids eligible for a bounded retry when incomplete (excludes rate-limited answers). */
+export function retryableIncompleteSourceIds(coverage: KnowledgeCoverage): string[] {
+  if (coverage.unavailable.some((entry) => entry.reason === 'rate-limited')) return [];
+  return [...new Set([
+    ...coverage.timedOut,
+    ...coverage.unavailable.filter((entry) => entry.reason === 'transport').map((entry) => entry.id),
+    ...(coverage.partialSources ?? [])
+      .filter((entry) => entry.reasons.some((reason) => reason === 'deadline' || reason === 'store-unavailable'))
+      .map((entry) => entry.id),
+  ])];
+}
+
+/** Merge a scoped retry response into the current answer without discarding fast-source results. */
+export function mergeScopedRetryAnswer(
+  current: KnowledgeAnswer,
+  retry: KnowledgeAnswer,
+  retriedIds: readonly string[],
+): KnowledgeAnswer {
+  const scope = new Set(retriedIds);
+  const keepNonRetried = (id: string) => !scope.has(id);
+  const retryConsulted = new Set(retry.coverage.consulted);
+  const nextConsulted = [
+    ...current.coverage.consulted.filter(keepNonRetried),
+    ...retry.coverage.consulted.filter((id) => scope.has(id)),
+  ];
+  const consultedSet = new Set(nextConsulted);
+  const retryGroupsById = new Map(retry.groups.filter((g) => scope.has(g.sourceId)).map((g) => [g.sourceId, g]));
+  const nextGroups: KnowledgeGroup[] = [];
+  const placed = new Set<string>();
+  for (const group of current.groups) {
+    if (!scope.has(group.sourceId)) {
+      nextGroups.push(group);
+      continue;
+    }
+    if (!consultedSet.has(group.sourceId)) continue;
+    const updated = retryGroupsById.get(group.sourceId);
+    if (updated) {
+      nextGroups.push(updated);
+      placed.add(group.sourceId);
+    }
+  }
+  for (const group of retry.groups) {
+    if (scope.has(group.sourceId) && consultedSet.has(group.sourceId) && !placed.has(group.sourceId)) {
+      nextGroups.push(group);
+      placed.add(group.sourceId);
+    }
+  }
+  const declaredBy = [...new Set([
+    ...(current.coverage.archive?.declaredBy ?? []).filter((id) => keepNonRetried(id) && consultedSet.has(id)),
+    ...(retry.coverage.archive?.declaredBy ?? []).filter((id) => scope.has(id) && consultedSet.has(id)),
+  ])];
+  const searchedCategories = [
+    ...(current.coverage.searchedCategories ?? []).filter((entry) => keepNonRetried(entry.id) && consultedSet.has(entry.id)),
+    ...(retry.coverage.searchedCategories ?? []).filter((entry) => scope.has(entry.id) && consultedSet.has(entry.id)),
+  ];
+  return {
+    auditRef: retry.auditRef,
+    groups: nextGroups,
+    coverage: {
+      consulted: nextConsulted,
+      answered: [...current.coverage.answered.filter(keepNonRetried), ...retry.coverage.answered.filter((id) => scope.has(id))],
+      timedOut: [...current.coverage.timedOut.filter(keepNonRetried), ...retry.coverage.timedOut.filter((id) => scope.has(id))],
+      unavailable: [...current.coverage.unavailable.filter((e) => keepNonRetried(e.id)), ...retry.coverage.unavailable.filter((e) => scope.has(e.id))],
+      refusedBySource: [...current.coverage.refusedBySource.filter(keepNonRetried), ...retry.coverage.refusedBySource.filter((id) => scope.has(id))],
+      refusedByPolicy: [...current.coverage.refusedByPolicy.filter(keepNonRetried), ...retry.coverage.refusedByPolicy.filter((id) => scope.has(id))],
+      skipped: [
+        ...current.coverage.skipped.filter((e) => keepNonRetried(e.id) || retryConsulted.has(e.id)),
+        ...retry.coverage.skipped.filter((e) => scope.has(e.id)),
+      ],
+      partialSources: [
+        ...(current.coverage.partialSources ?? []).filter((e) => keepNonRetried(e.id)),
+        ...(retry.coverage.partialSources ?? []).filter((e) => scope.has(e.id)),
+      ],
+      truncatedResults: [...current.coverage.truncatedResults.filter(keepNonRetried), ...retry.coverage.truncatedResults.filter((id) => scope.has(id))],
+      invalidResults: [...current.coverage.invalidResults.filter(keepNonRetried), ...retry.coverage.invalidResults.filter((id) => scope.has(id))],
+      ...(current.coverage.searchedCategories || retry.coverage.searchedCategories ? { searchedCategories } : {}),
+      ...(current.coverage.archive ? { archive: { included: current.coverage.archive.included, declaredBy } } : {}),
+    },
+  };
 }
 
 export type AnswerOutcome = 'complete' | 'partial' | 'none-answered' | 'nothing-searched';

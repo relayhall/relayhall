@@ -57,6 +57,7 @@ export interface IdentityPickerProps<P extends IdentityTreePrincipal = IdentityT
   placeholder?: string;
   searchPlaceholder?: string;
   emptyMessage?: string;
+  showActiveAgents?: boolean;
   onSearchChange?: (query: string) => void;
   size?: 'standard' | 'compact';
   className?: string;
@@ -134,6 +135,7 @@ function IdentityPickerInner<P extends IdentityTreePrincipal>(
     placeholder = 'Choose an identity…',
     searchPlaceholder = 'Search people, connectors and agents…',
     emptyMessage = 'No matching identities',
+    showActiveAgents = false,
     onSearchChange,
     size = 'compact',
     className = '',
@@ -191,8 +193,8 @@ function IdentityPickerInner<P extends IdentityTreePrincipal>(
     [selectedCandidate],
   );
   const tree = useMemo(
-    () => buildIdentityTree<P>({ candidates, context, showHidden, query: needle, keepVisible, labelOf: textOf }),
-    [candidates, context, showHidden, needle, keepVisible, textOf],
+    () => buildIdentityTree<P>({ candidates, context, showHidden, showActiveAgents, query: needle, keepVisible, labelOf: textOf }),
+    [candidates, context, showHidden, showActiveAgents, needle, keepVisible, textOf],
   );
 
   const isExpanded = useCallback(

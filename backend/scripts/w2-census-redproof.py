@@ -32,6 +32,9 @@ digest = hashlib.sha256(original).hexdigest()
 text = original.decode()
 if text.count(ANCHOR) != 1:
     sys.exit(f"anchor occurs {text.count(ANCHOR)} times, expected 1")
+if '--describe' in sys.argv:
+    print("w2-census-redproof: anchor verified")
+    sys.exit(0)
 
 code, out = run_census()
 if code != 0:

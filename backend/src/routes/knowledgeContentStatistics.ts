@@ -179,7 +179,13 @@ knowledgeContentStatisticsRouter.get('/:id', async (req: AuthRequest, res: Respo
     }
 
     const id = String(req.params.id ?? '');
-    const audienceKind = decided.audience.kind === 'estate' ? 'estate' : 'own';
+    // Non-admins stay strictly locked to `own`. Admins/root default to `estate`,
+    // and may request `?audience=own` (evaluated with full §5.2 arms) so the UI
+    // can pair reader-scoped counts alongside estate totals without widening access.
+    const requestedOwn = req.query?.audience === 'own';
+    const audienceKind = decided.audience.kind === 'estate' && !(requestedOwn && mayListOwnSources(req))
+      ? 'estate'
+      : 'own';
     const addressable = UUID.test(id)
       ? await addressableSourcesForAudience(req, audienceKind)
       : [];

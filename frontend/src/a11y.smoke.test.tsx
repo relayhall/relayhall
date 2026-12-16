@@ -53,6 +53,7 @@ import { TaskDependenciesField, TaskDependentsList } from './components/tasks/Ta
 import { TaskReportLinksField } from './components/tasks/TaskReportLinksField';
 import { TaskRoleProfilesSection } from './components/tasks/TaskRoleProfilesSection';
 import { DefaultRolesSection } from './components/projects/DefaultRolesSection';
+import { clearConnectorOptionCaches } from './hooks/useConnectorOptions';
 import { ProjectPicker, TaskSearchPicker } from './components/pickers/ObjectPickers';
 import { MyConnectionsPage } from './pages/MyConnectionsPage';
 import { BootstrapPane } from './components/connections/BootstrapPane';
@@ -107,9 +108,12 @@ vi.mock('./utils/auth', () => ({
     if (dependencyPickerArmed && url.includes('/tasks/board?q=')) return new Response(JSON.stringify({ success: true, columns: { todo: { items: [{ id: '33333333-3333-4333-8333-333333333333', title: 'Open the door', status: 'todo' }], total: 1 } } }), { status: 200 });
     if (dependencyPickerArmed && url.endsWith('/dependencies') && init?.method === 'POST') return new Response(JSON.stringify({ success: false, code: 'CIRCULAR_DEPENDENCY', error: 'Circular dependency detected' }), { status: 400 });
     // Card d7d19694 (E1190 S1): the per-role execution panels' writes are refused, armed by their own case only.
+    if (roleProfilesArmed && url.includes('/services/svc-1/descriptor')) return new Response(JSON.stringify({ success: true, descriptorVersion: { version: 1, retiredAt: null, descriptor: { options: [{ key: 'model', type: 'string', label: 'Model' }, { key: 'effort', type: 'string', label: 'Effort' }] } } }), { status: 200 });
+    if (roleProfilesArmed && url.includes('/services')) return new Response(JSON.stringify({ success: true, services: [{ id: 'svc-1', slug: 'svc-1', name: 'Connector 1', principalId: 'agent-1', currentDescriptorVersion: 1, selectability: 'shared' }] }), { status: 200 });
+    if (roleProfilesArmed && url.endsWith('/candidates')) return new Response(JSON.stringify({ success: true, candidates: [{ principalId: 'agent-1', kind: 'service', handle: 'svc-1', name: 'Connector 1', displayName: 'Connector 1', serviceId: 'svc-1' }] }), { status: 200 });
     if (roleProfilesArmed && url.endsWith(`/tasks/${task.id}`) && init?.method === 'PATCH') return new Response(JSON.stringify({ success: false, code: 'PROFILE_INVOKE_REQUIRED', error: 'setting a profile that targets a service requires services:invoke' }), { status: 403 });
     if (roleProfilesArmed && url.includes('/default-role-profiles/') && init?.method === 'PUT') return new Response(JSON.stringify({ success: false, code: 'DEFAULT_ROLE_PROFILE_REQUIRES_OWNER', error: 'Setting a default role profile requires root, an administrator session, or the Project owner' }), { status: 403 });
-    if (roleProfilesArmed && url.endsWith('/default-role-profiles')) return new Response(JSON.stringify({ success: true, profiles: { verifier: { role: 'verifier', serviceId: null, model: 'review-model', effort: 'high', personalityId: null } } }), { status: 200 });
+    if (roleProfilesArmed && url.endsWith('/default-role-profiles')) return new Response(JSON.stringify({ success: true, profiles: { verifier: { role: 'verifier', serviceId: 'svc-1', descriptorVersion: 1, options: { model: 'review-model', effort: 'high' }, model: 'review-model', effort: 'high', personalityId: null } } }), { status: 200 });
     if (url.endsWith(`/tasks/${task.id}`)) return new Response(JSON.stringify({ success: true, task }), { status: 200 });
     if (url.endsWith(`/tasks/activity?ids=${task.id}`)) return new Response(JSON.stringify({ success: true, observedAt: new Date().toISOString(), staleAfterMs: 540000, activity: [{ taskId: task.id, state: 'active', kind: 'heartbeat', receivedAt: new Date(Date.now() - 1000).toISOString() }] }), { status: 200 });
     if (url.includes('/timeline')) return new Response(JSON.stringify({
@@ -592,6 +596,7 @@ const grantsHolder = {
 };
 
 beforeEach(() => {
+  clearConnectorOptionCaches();
   approvalsFixture = null;
   dependencyPickerArmed = false;
   reportLinksArmed = false;
@@ -1211,7 +1216,7 @@ describe('accessibility smoke set', () => {
     expect(setup.getAttribute('aria-expanded')).toBe('true');
     expect(await screen.findByRole('tablist', { name: 'Setup options' })).toBeTruthy();
     expect(await auditOf(container)).toHaveLength(0);
-    await user.click(screen.getByRole('tab', { name: /3\. Technical details/ }));
+    await user.click(screen.getByRole('tab', { name: /3\. Manual advanced configuration/ }));
     expect(await screen.findByRole('radiogroup', { name: 'Client to configure' })).toBeTruthy();
     expect(await auditOf(container)).toHaveLength(0);
 
@@ -1510,11 +1515,28 @@ describe('accessibility smoke set', () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const withProfiles: Task = {
       ...task,
+      shepherdPrincipalId: 'agent-1',
       model: 'build-model',
       thinking: 'medium',
       roleProfiles: {
-        shepherd: { role: 'shepherd', serviceId: null, model: 'watch-model', effort: 'low', personalityId: null },
-        verifier: { role: 'verifier', serviceId: null, model: 'review-model', effort: 'xhigh', personalityId: null },
+        shepherd: {
+          role: 'shepherd',
+          serviceId: 'svc-1',
+          descriptorVersion: 1,
+          options: { model: 'watch-model', effort: 'low' },
+          model: 'watch-model',
+          effort: 'low',
+          personalityId: null,
+        },
+        verifier: {
+          role: 'verifier',
+          serviceId: 'svc-1',
+          descriptorVersion: 1,
+          options: { model: 'review-model', effort: 'xhigh' },
+          model: 'review-model',
+          effort: 'xhigh',
+          personalityId: null,
+        },
       },
     };
     const { container } = render(
@@ -1531,7 +1553,7 @@ describe('accessibility smoke set', () => {
               projectId="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
               revision="rev-1"
               shepherdPrincipalId={null}
-              verifierPrincipalId={null}
+              verifierPrincipalId="agent-1"
               canEdit
               onShepherdSaved={vi.fn()}
               onVerifierSaved={vi.fn()}

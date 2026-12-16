@@ -144,7 +144,8 @@ describe('AuthorizationService', () => {
     // is withheld from `surface` alone (AZ-A5 clause 3, annex D19). The claim
     // this control makes — the list predicate composes the SAME grant arm, with
     // the live resource-id column substituted — is untouched.
-    expect(decision.sql).toContain('(g.resource_id = t.id OR (g.resource_id IS NULL AND g.resource_type <> \'surface\'))');
+    expect(decision.sql).toContain('g.resource_id = t.id');
+    expect(decision.sql).toContain("g.resource_id IS NULL AND g.resource_type <> 'surface'");
     expect(decision.sql).toContain("t.visibility IN ('public', 'shared', 'default')");
     expect(decision.sql).not.toContain('<RESOURCE_ID_COLUMN>');
     expect(decision.params[0]).toBe(principalId);

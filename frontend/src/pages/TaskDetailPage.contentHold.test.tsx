@@ -599,4 +599,22 @@ describe('TaskDetailPage CC-5 content hold, diff/confirm/discard, warnings & ver
     expect(within(diffPanel).getAllByText('Previously approved').length).toBeGreaterThan(0);
     expect(within(diffPanel).getAllByText('Current task content').length).toBeGreaterThan(0);
   });
+
+  it('requires at least 12 characters of feedback when returning a Task for changes', async () => {
+    currentTask = { ...makeBaseTask(), status: 'review' };
+    renderTaskDetail();
+
+    fireEvent.click(await screen.findByTestId('task-verifier-return-btn'));
+    const form = await screen.findByTestId('task-verifier-return-form');
+    const textarea = within(form).getByPlaceholderText(/Explain what needs fixing/);
+    const submit = within(form).getByRole('button', { name: 'Return Task' });
+
+    fireEvent.change(textarea, { target: { value: 'Too short' } });
+    expect(submit).toBeDisabled();
+    expect(form).toHaveTextContent('at least 12 characters (9 so far)');
+
+    fireEvent.change(textarea, { target: { value: 'Needs unit tests for 409' } });
+    expect(submit).toBeEnabled();
+    expect(form).toHaveTextContent('Feedback is ready to send.');
+  });
 });

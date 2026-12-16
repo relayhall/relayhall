@@ -1591,7 +1591,7 @@ export const UnifiedApprovalReviewCard: React.FC<UnifiedApprovalReviewCardProps>
                   ? 'Only root or an administrator decides a grant request.'
                   : approval.view === 'requester'
                     ? 'You filed this change: another person decides it.'
-                    : approval.decidable === undefined
+                    : changeRequest && approval.decidable === undefined
                       ? 'A change request is decided on the approvals hub, which says whether you may decide it.'
                       : 'Another person decides this request.'}
           </p>

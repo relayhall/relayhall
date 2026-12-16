@@ -128,11 +128,16 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from xml.sax.saxutils import escape as xml_escape
 
+import relayhall_connector_adapters as adapters_module
+import relayhall_connector_antigravity as antigravity_module
 import relayhall_connector_collector as collector_module
 import relayhall_connector_custody as custody_module
+import relayhall_connector_hermes as hermes_module
+import relayhall_connector_identity as identity_module
+import relayhall_connector_notify as notify_module
 import relayhall_connector_trust as trust
+import relayhall_connector_webhook as webhook_module
 from relayhall_connector_mcp import TRANSPORT_ERRORS, board_opener, scrub
 from relayhall_connector_proc import ChildError, OwnedChild, run_bounded
 from relayhall_connector_ws import WebSocket, WebSocketError, socket_url
@@ -158,9 +163,11 @@ DEFAULT_KINDS = {"implement": "run", "verify": "run", "stuck": "notify",
                  "armable": "notify", "orchestrate": "notify", "possibly_stalled": "notify", "review_waiting": "notify"}
 SHEPHERD_SCOPES = ["tasks:read", "tasks:shepherd", "reports:read", "telemetry:write"]
 SHEPHERD_MAX_AGE_HOURS = 1
-RUNNABLE_HARNESSES = ("claude-code", "codex")
+RUNNABLE_HARNESSES = ("claude-code", "codex", "hermes", "antigravity")
 MAX_RUNS_CAP = 4
 RECONCILE_SECONDS = 300
+SPAWN_STAGGER_SECONDS = 0.5
+CONTACT_SECONDS = 120
 STABLE_SOCKET_SECONDS = 60
 REPLAY_PAGE = 200
 REPLAY_PAGES_PER_PASS = 20
@@ -202,7 +209,7 @@ EXPORT_PREFIX = "OTEL_"
 CLAUDE_EXPORT_OFF = {"env": {EXPORT_SWITCH: "0"}}
 REASONING_EFFORTS =("none", "minimal", "low", "medium", "high", "xhigh", "max")
 TELEMETRY_ADAPTER = "relayhall-connector-ring"
-TELEMETRY_PROVIDER = {"claude-code": "anthropic", "codex": "openai"}
+TELEMETRY_PROVIDER = {"claude-code": "anthropic", "codex": "openai", "hermes": "hermes", "antigravity": "antigravity"}
 TELEMETRY_TRIES = 3                 # network failure or 5xx; a 429 waits its Retry-After once; anything else: none
 TELEMETRY_BACKOFF = (1.0, 3.0)
 TELEMETRY_RETRY_AFTER_MAX = 30
@@ -214,6 +221,12 @@ USAGE_NAMES = {
                     "cachedRead": ("cache_read_input_tokens",), "cachedWrite": ("cache_creation_input_tokens",)},
     "codex": {"input": ("input_tokens",), "output": ("output_tokens",), "cachedRead": ("cached_input_tokens",),
               "reasoning": ("reasoning_output_tokens", "reasoning_tokens")},
+    "hermes": {"input": ("input_tokens", "prompt_tokens"), "output": ("output_tokens", "completion_tokens"),
+               "cachedRead": ("cached_read_tokens", "cache_read_input_tokens", "cached_input_tokens"),
+               "reasoning": ("reasoning_tokens", "reasoning_output_tokens")},
+    "antigravity": {"input": ("input_tokens",), "output": ("output_tokens",),
+                    "cachedRead": ("cache_read_tokens", "cached_read_tokens", "cache_read_input_tokens"),
+                    "reasoning": ("thinking_tokens", "reasoning_tokens")},
 }
 USAGE_KEYS = ("input", "output", "cachedRead", "cachedWrite", "reasoning")
 
@@ -270,10 +283,21 @@ NOTIFY_PERSON = frozenset({"WORKDIR_NOT_CONFIGURED", "HARNESS_CONFIG_NOT_ISOLATE
                            "AGENT_MINT_REFUSED", "AGENT_CLAIM_REFUSED", "USAGE_HOLD", "HARNESS_NOT_RUNNABLE",
                            "OWN_SERVICE_UNKNOWN", "RING_SERVICE_MISMATCH", "NO_WARRANT",
                            "VERIFY_ALREADY_ATTEMPTED", "RUN_UNISOLATED", "RUN_MCP_UNVERIFIED",
-                           "PROFILE_CONNECTOR_MISMATCH", "SHEPHERD_RUN_FAILED"})
+                           "PROFILE_CONNECTOR_MISMATCH", "SHEPHERD_RUN_FAILED",
+                           "ADAPTER_MANUAL_ONLY", "ADAPTER_UNSUPPORTED", "AUTH_EXPIRED", "PROFILE_STALE",
+                           "DEVICE_OFFLINE", "DEVICE_MISMATCH", "DEVICE_UNCONFIRMED", "DEVICE_LOST",
+                           "DEVICE_REVOKED", "DEVICE_STALE", "DEVICE_CONFLICTING",
+                           "INTERACTIVE_SESSION_INJECTION_FORBIDDEN"})
 # A run whose MCP isolation failed or cannot be shown: its output is not evidence and is never passed on.
 WITHHELD = frozenset({"RUN_UNISOLATED", "RUN_MCP_UNVERIFIED"})
-TRANSIENT = frozenset({"AT_CAPACITY", "USAGE_HOLD", "AGENT_MINT_PENDING_APPROVAL", "BOARD_UNAVAILABLE"})
+TRANSIENT = frozenset({
+    "AT_CAPACITY",
+    "USAGE_HOLD",
+    "AGENT_MINT_PENDING_APPROVAL",
+    "BOARD_UNAVAILABLE",
+    "TRUST_CHECK_TIMEOUT",
+    "RUN_MCP_UNREACHABLE",
+})
 
 
 class RingError(Exception):
@@ -299,8 +323,12 @@ def iso_now(wall=time.time):
 # ── the local policy (design 6.5 step 2) ───────────────────────────────────────
 
 POLICY_KEYS = {"schemaVersion", "enabled", "kinds", "maxConcurrentRuns", "runTimeoutMinutes", "workdirs", "hold",
-               "notify", "serviceId", "claude", "codex", "maxShepherdRuns", "shepherdRunsPerHour",
-               "shepherdCooldownMinutes", "shepherdRunTimeoutMinutes"}
+               "notify", "serviceId", "claude", "codex", "hermes", "antigravity", "maxShepherdRuns", "shepherdRunsPerHour",
+               "shepherdCooldownMinutes", "shepherdRunTimeoutMinutes",
+               "deviceId", "deviceKeySha256", "approvedWorkdirRoots", "customAdapters",
+               "disabledAt", "disabledReason", "webhook"}
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+DEVICE_IDENTITY_FILE = "device-identity.json"
 
 
 def _policy_need(condition, where):
@@ -369,11 +397,122 @@ def validate_policy(raw):
     _policy_need(isinstance(codex, dict) and set(codex) <= {"sandbox"}, "codex")
     sandbox = codex.get("sandbox", "workspace-write")
     _policy_need(sandbox in ("read-only", "workspace-write"), "codex.sandbox")
+    hermes = raw.get("hermes", {})
+    _policy_need(
+        isinstance(hermes, dict)
+        and set(hermes) <= {"binary", "dockerImage", "model", "provider", "authFile", "envFile", "dockerBinary"},
+        "hermes",
+    )
+    hermes_binary = hermes.get("binary")
+    _policy_need(hermes_binary is None or (isinstance(hermes_binary, str) and os.path.isabs(hermes_binary)),
+                 "hermes.binary")
+    hermes_docker_image = hermes.get("dockerImage")
+    _policy_need(
+        hermes_docker_image is None
+        or (isinstance(hermes_docker_image, str)
+            and hermes_module.DOCKER_IMAGE_SHAPE.fullmatch(hermes_docker_image) is not None),
+        "hermes.dockerImage",
+    )
+    hermes_model = hermes.get("model")
+    _policy_need(
+        hermes_model is None
+        or (isinstance(hermes_model, str) and MODEL_SHAPE.fullmatch(hermes_model) is not None),
+        "hermes.model",
+    )
+    hermes_provider = hermes.get("provider")
+    _policy_need(
+        hermes_provider is None
+        or (isinstance(hermes_provider, str) and hermes_module.PROVIDER_SHAPE.fullmatch(hermes_provider) is not None),
+        "hermes.provider",
+    )
+    hermes_auth_file = hermes.get("authFile")
+    _policy_need(
+        hermes_auth_file is None or (isinstance(hermes_auth_file, str) and os.path.isabs(hermes_auth_file)),
+        "hermes.authFile",
+    )
+    hermes_env_file = hermes.get("envFile")
+    _policy_need(
+        hermes_env_file is None or (isinstance(hermes_env_file, str) and os.path.isabs(hermes_env_file)),
+        "hermes.envFile",
+    )
+    hermes_docker_binary = hermes.get("dockerBinary")
+    _policy_need(
+        hermes_docker_binary is None or (isinstance(hermes_docker_binary, str) and os.path.isabs(hermes_docker_binary)),
+        "hermes.dockerBinary",
+    )
+    antigravity = raw.get("antigravity", {})
+    _policy_need(
+        isinstance(antigravity, dict)
+        and set(antigravity) <= {"binary", "mode", "model", "modelProvider", "skipPermissions", "authFile"},
+        "antigravity",
+    )
+    agy_binary = antigravity.get("binary")
+    _policy_need(agy_binary is None or (isinstance(agy_binary, str) and os.path.isabs(agy_binary)), "antigravity.binary")
+    agy_mode = antigravity.get("mode", "accept-edits")
+    _policy_need(agy_mode in antigravity_module.AGY_MODES, "antigravity.mode")
+    agy_model = antigravity.get("model")
+    _policy_need(
+        agy_model is None or (isinstance(agy_model, str) and MODEL_SHAPE.fullmatch(agy_model) is not None),
+        "antigravity.model",
+    )
+    agy_provider = antigravity.get("modelProvider", "")
+    _policy_need(agy_provider in ("", "gemini"), "antigravity.modelProvider")
+    agy_skip_perms = antigravity.get("skipPermissions", True)
+    _policy_need(isinstance(agy_skip_perms, bool), "antigravity.skipPermissions")
+    agy_auth_file = antigravity.get("authFile")
+    _policy_need(
+        agy_auth_file is None or (isinstance(agy_auth_file, str) and os.path.isabs(agy_auth_file)),
+        "antigravity.authFile",
+    )
+
+    device_id = raw.get("deviceId")
+    _policy_need(device_id is None or (isinstance(device_id, str) and UUID_SHAPE.fullmatch(device_id.lower())), "deviceId")
+    device_key_sha256 = raw.get("deviceKeySha256")
+    _policy_need(device_key_sha256 is None or (isinstance(device_key_sha256, str) and SHA256_HEX.fullmatch(device_key_sha256.lower())),
+                 "deviceKeySha256")
+    approved_roots = raw.get("approvedWorkdirRoots")
+    _policy_need(
+        approved_roots is None
+        or (isinstance(approved_roots, list) and len(approved_roots) <= 16
+            and all(isinstance(p, str) and os.path.isabs(p) for p in approved_roots)),
+        "approvedWorkdirRoots",
+    )
+    custom_adapters = raw.get("customAdapters")
+    _policy_need(custom_adapters is None or isinstance(custom_adapters, dict), "customAdapters")
+    webhook_cfg = raw.get("webhook")
+    _policy_need(webhook_cfg is None or isinstance(webhook_cfg, dict), "webhook")
+
     return {"schemaVersion": RING_SCHEMA, "enabled": raw["enabled"], "kinds": kinds, "maxConcurrentRuns": runs,
             "runTimeoutMinutes": minutes, "workdirs": workdirs, "hold": raw.get("hold", False),
             "notify": raw.get("notify", True), "serviceId": service_id,
             "claude": {"permissionMode": mode, "allowedTools": list(tools), "binary": binary},
-            "codex": {"sandbox": sandbox}, "shepherdOptIn": shepherd_opt_in, **shepherd}
+            "codex": {"sandbox": sandbox},
+            "hermes": {
+                "binary": hermes_binary,
+                "dockerImage": hermes_docker_image,
+                "model": hermes_model,
+                "provider": hermes_provider,
+                "authFile": hermes_auth_file,
+                "envFile": hermes_env_file,
+                "dockerBinary": hermes_docker_binary,
+            },
+            "antigravity": {
+                "binary": agy_binary,
+                "mode": agy_mode,
+                "model": agy_model,
+                "modelProvider": agy_provider,
+                "skipPermissions": agy_skip_perms,
+                "authFile": agy_auth_file,
+            },
+            "shepherdOptIn": shepherd_opt_in,
+            "deviceId": device_id.lower() if isinstance(device_id, str) else None,
+            "deviceKeySha256": device_key_sha256.lower() if isinstance(device_key_sha256, str) else None,
+            "approvedWorkdirRoots": list(approved_roots) if isinstance(approved_roots, list) else None,
+            "customAdapters": dict(custom_adapters) if isinstance(custom_adapters, dict) else None,
+            "disabledAt": raw.get("disabledAt") if isinstance(raw.get("disabledAt"), str) else None,
+            "disabledReason": raw.get("disabledReason") if isinstance(raw.get("disabledReason"), str) else None,
+            "webhook": dict(webhook_cfg) if isinstance(webhook_cfg, dict) else None,
+            **shepherd}
 
 
 def wake_protocol(policy):
@@ -395,15 +534,42 @@ def load_policy(folder):
     return validate_policy(raw)
 
 
+def _has_symlink_ancestor(path):
+    cur = Path(path)
+    for part in (cur, *cur.parents):
+        try:
+            if part.is_symlink():
+                return True
+            st = part.lstat()
+            if getattr(st, "st_file_attributes", 0) & 1024:
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def workdir_for(policy, project):
     """The working directory for a Task in Project `project` (an id, or None when the Task has none): the first
-    rule naming that Project, else the first rule naming none. A missing or linked folder is no folder."""
+    rule naming that Project, else the first rule naming none. A missing, linked, or unapproved-root folder is None."""
+    approved_roots = policy.get("approvedWorkdirRoots")
+    real_roots = []
+    if isinstance(approved_roots, list):
+        for root in approved_roots:
+            rp = Path(root)
+            if rp.is_dir() and not _has_symlink_ancestor(rp):
+                real_roots.append(os.path.realpath(rp))
     for rule in policy["workdirs"]:
         if rule["projects"] is None or (project and project in rule["projects"]):
             path = Path(rule["path"])
-            if path.is_dir() and not path.is_symlink():
-                return path
-            return None
+            if not path.is_dir() or _has_symlink_ancestor(path):
+                return None
+            real_path = os.path.realpath(path)
+            if approved_roots is not None:
+                if not real_roots or not any(
+                    os.path.commonpath([real_path, root_dir]) == root_dir for root_dir in real_roots
+                ):
+                    return None
+            return path
     return None
 
 
@@ -481,6 +647,21 @@ class RingState:
         self.shepherd_last = {k: v for k, v in (value.get("shepherdLast") or {}).items()
                               if UUID_SHAPE.fullmatch(k) and isinstance(v, (int, float))}
         self.shepherd_starts = [t for t in (value.get("shepherdStarts") or []) if isinstance(t, (int, float))]
+        self.seen_wakes = {k: v for k, v in (value.get("seenWakes") or {}).items()
+                           if isinstance(k, str) and isinstance(v, str)}
+        self.seen_deliveries = {k: v for k, v in (value.get("seenDeliveries") or {}).items()
+                                if isinstance(k, str) and isinstance(v, str)}
+        self.completed_occurrences = {k: v for k, v in (value.get("completedOccurrences") or {}).items()
+                                      if isinstance(k, str) and isinstance(v, str)}
+        self.device_id = str(value["deviceId"]).lower() if UUID_SHAPE.fullmatch(str(value.get("deviceId") or "").lower()) else None
+        self.device_key_sha256 = (
+            str(value["deviceKeySha256"]).lower()
+            if SHA256_HEX.fullmatch(str(value.get("deviceKeySha256") or "").lower())
+            else None
+        )
+        self.disabled_at = value.get("disabledAt") if isinstance(value.get("disabledAt"), str) else None
+        self.disabled_reason = value.get("disabledReason") if isinstance(value.get("disabledReason"), str) else None
+        self.lifecycle_receipts = [r for r in (value.get("lifecycleReceipts") or []) if isinstance(r, dict)][-200:]
 
     def advance(self, cursor):
         """Move the cursor forward only: an old frame never moves the checkpoint back."""
@@ -513,7 +694,15 @@ class RingState:
                                 "attempted": dict(list(self.attempted.items())[-500:]),
                                 "shepherdOccurrences": dict(list(self.shepherd_occurrences.items())[-500:]),
                                 "shepherdLast": dict(list(self.shepherd_last.items())[-500:]),
-                                "shepherdStarts": self.shepherd_starts[-200:]})
+                                "shepherdStarts": self.shepherd_starts[-200:],
+                                "seenWakes": dict(list(self.seen_wakes.items())[-500:]),
+                                "seenDeliveries": dict(list(self.seen_deliveries.items())[-500:]),
+                                "completedOccurrences": dict(list(self.completed_occurrences.items())[-500:]),
+                                "deviceId": self.device_id,
+                                "deviceKeySha256": self.device_key_sha256,
+                                "disabledAt": self.disabled_at,
+                                "disabledReason": self.disabled_reason,
+                                "lifecycleReceipts": self.lifecycle_receipts[-200:]})
 
 
 # ── the board, under one bearer, on a closed set of routes ─────────────────────
@@ -536,6 +725,7 @@ ROUTES = [(m, re.compile(p)) for m, p in (
     ("POST", rf"/credentials/{_ID}/revoke"),
     ("POST", r"/telemetry/events"),
     ("GET", r"/telemetry/discovery"),
+    ("POST", r"/connectors/device-bindings/contact"),
 )]
 BOARD_CODE = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
 
@@ -690,17 +880,22 @@ def check_run_folder(folder, platform=None):
 
 
 def remove_run_folder(folder):
-    """Overwrite the credential file, then remove the whole run folder. True when nothing is left."""
+    """Overwrite the credential and ephemeral auth files, then remove the whole run folder. True when nothing is left."""
     folder = Path(folder)
-    target = folder / RUN_CREDENTIAL
-    try:
-        size = target.stat().st_size
-        with open(target, "r+b") as handle:
-            handle.write(b"\0" * size)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except OSError:
-        pass
+    targets = (
+        folder / RUN_CREDENTIAL,
+        folder / hermes_module.RUN_HERMES_HOME_DIR / hermes_module.AUTH_FILENAME,
+        folder / antigravity_module.RUN_AGY_HOME_DIR / ".gemini" / antigravity_module.AGY_AUTH_FILENAME,
+    )
+    for target in targets:
+        try:
+            size = target.stat().st_size
+            with open(target, "r+b") as handle:
+                handle.write(b"\0" * size)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError:
+            pass
     shutil.rmtree(folder, ignore_errors=True)
     return not folder.exists()
 
@@ -725,6 +920,8 @@ def harness_env(base_env, harness):
         # Codex's JSON events never name its MCP servers; its session-start log line does (summarise_stderr).
         env["RUST_LOG"] = CODEX_LOG_FILTER
         env["NO_COLOR"] = "1"
+    if harness in ("hermes", "antigravity"):
+        env["NO_COLOR"] = "1"
     return env
 
 
@@ -732,7 +929,10 @@ def toml_string(value):
     return json.dumps(str(value), ensure_ascii=True)
 
 
-def harness_invocation(harness, binary, folder, workdir, policy, task_id, kind, proxy_command, *, model=None, effort=None):
+def harness_invocation(
+    harness, binary, folder, workdir, policy, task_id, kind, proxy_command,
+    *, model=None, effort=None, disable_apps=False,
+):
     """(argv, files to write in the run folder) for one run. Nothing in either is a credential."""
     prompt = PROMPTS[prompt_key(kind)].format(task_id=task_id, kind=kind)
     resolved_model = model_id(model)
@@ -757,28 +957,102 @@ def harness_invocation(harness, binary, folder, workdir, policy, task_id, kind, 
         return argv, {mcp_file: json.dumps(config, indent=1), settings_file: json.dumps(CLAUDE_EXPORT_OFF)}
     if harness == "codex":
         entry = ("mcp_servers." + RUN_ENTRY + "={command=" + toml_string(proxy_command[0]) + ",args=["
-                 + ",".join(toml_string(a) for a in proxy_command[1:]) + "]}")
-        argv = [binary, "exec", "--json", "--ignore-user-config", "--skip-git-repo-check",
-                "-C", str(workdir), "-s", policy["codex"]["sandbox"], "-c", entry]
+                 + ",".join(toml_string(a) for a in proxy_command[1:])
+                 + '],startup_timeout_sec=45,tool_timeout_sec=120,default_tools_approval_mode="approve"}')
+        argv = [binary, "exec", "--json", "--ignore-user-config"]
+        if disable_apps:
+            argv += ["--disable", "apps"]
+        argv += ["--skip-git-repo-check", "-C", str(workdir), "-s", policy["codex"]["sandbox"], "-c", entry]
+        if policy["codex"]["sandbox"] == "read-only" or kind in ("verify", *SHEPHERD_RUN_KINDS, *SHEPHERD_NOTIFY_KINDS):
+            argv += ["-c", 'approval_policy="never"']
         if resolved_model:
             argv += ["--model", resolved_model]
         if resolved_effort:
             argv += ["-c", f"model_reasoning_effort={toml_string(resolved_effort)}"]
         argv.append(prompt)
         return argv, {}
+    if harness == "hermes":
+        hermes_policy = policy.get("hermes") or {}
+        effective_model = resolved_model or hermes_policy.get("model")
+        effective_provider = hermes_policy.get("provider")
+        if hermes_policy.get("dockerImage"):
+            uid_gid = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") and os.name != "nt" else None
+            try:
+                return hermes_module.build_docker_run_invocation(
+                    binary,
+                    hermes_policy["dockerImage"],
+                    folder,
+                    workdir,
+                    task_id,
+                    kind,
+                    prompt,
+                    proxy_command[0],
+                    proxy_command[1],
+                    model=effective_model,
+                    provider=effective_provider,
+                    auth_file=hermes_policy.get("authFile"),
+                    env_file=hermes_policy.get("envFile"),
+                    uid_gid=uid_gid,
+                )
+            except hermes_module.HermesTrustError as error:
+                raise RingError(error.code) from None
+        hermes_cfg = Path(folder) / hermes_module.RUN_HERMES_HOME_DIR / hermes_module.CONFIG_FILENAME
+        argv = [binary, "chat", "-q", prompt, "--source", f"{hermes_module.TOOL_TASK_PREFIX}{task_id}"]
+        if effective_model:
+            argv += ["--model", effective_model]
+        if effective_provider:
+            argv += ["--provider", effective_provider]
+        cfg_text = hermes_module.render_run_hermes_config(
+            proxy_command,
+            model=hermes_policy.get("model"),
+            provider=effective_provider,
+        )
+        return argv, {hermes_cfg: cfg_text}
+    if harness == "antigravity":
+        agy_policy = policy.get("antigravity") or {}
+        effective_model = resolved_model or agy_policy.get("model")
+        try:
+            return antigravity_module.build_agy_run_invocation(
+                binary,
+                folder,
+                workdir,
+                task_id,
+                kind,
+                prompt,
+                proxy_command,
+                model=effective_model,
+                effort=resolved_effort,
+                agy_policy=agy_policy,
+            )
+        except antigravity_module.AntigravityTrustError as error:
+            raise RingError(error.code) from None
     raise RingError("HARNESS_NOT_RUNNABLE")
 
 
-def codex_isolates(binary, env, runner=run_bounded):
+_CODEX_DISABLE_RE = re.compile(rb"(?:^|[\s,])--disable(?=[\s,=]|$)")
+
+
+def codex_isolation_caps(binary, env, runner=None):
+    """Return Codex `--help` isolation capabilities: `ignoreUserConfig` and `--disable`."""
+    active_runner = run_bounded if runner is None else runner
+    try:
+        code, data = active_runner([binary, "exec", "--help"], env, 30, "CODEX_HELP")
+    except ChildError:
+        return {"ignoreUserConfig": False, "disable": False}
+    if code != 0:
+        return {"ignoreUserConfig": False, "disable": False}
+    return {
+        "ignoreUserConfig": b"--ignore-user-config" in data,
+        "disable": _CODEX_DISABLE_RE.search(data) is not None,
+    }
+
+
+def codex_isolates(binary, env, runner=None):
     """Does this Codex build document `--ignore-user-config` (do not load $CODEX_HOME/config.toml; auth stays)?
 
     Without it, `-c mcp_servers...` MERGES with the user's own entries (proved on codex-cli 0.164.0: the user's
     entry still started), so the run could reach the connector's interactive entry: HARNESS_CONFIG_NOT_ISOLATED."""
-    try:
-        code, data = runner([binary, "exec", "--help"], env, 30, "CODEX_HELP")
-    except ChildError:
-        return False
-    return code == 0 and b"--ignore-user-config" in data
+    return codex_isolation_caps(binary, env, runner=runner)["ignoreUserConfig"]
 
 
 class RunResult:
@@ -834,6 +1108,12 @@ def _usage_of(harness, usage):
 def summarise_stream(harness, line, summary):
     """Fold one stdout line of the harness's JSON stream into a summary of codes and counts (and the run's model and
     usage numbers, for its usage envelope: never text)."""
+    if harness == "hermes":
+        hermes_module.summarise_hermes_stream(line, summary)
+        return
+    if harness == "antigravity":
+        antigravity_module.summarise_agy_stream(line, summary)
+        return
     try:
         event = json.loads(line)
     except ValueError:
@@ -910,6 +1190,9 @@ def summarise_stderr(harness, line, summary):
       ... INFO codex_otel.log_only: event.name="codex.conversation_starts" ... mcp_servers="relayhall" ...
     naming every MCP server that session started (comma-separated), and the session's `model=`. Every such line
     counts for the servers; the first one names the run's model. Nothing else is read and no line is kept."""
+    if harness == "hermes":
+        hermes_module.summarise_hermes_stderr(_ANSI.sub(b"", line), summary)
+        return
     if harness != "codex":
         return
     line = _ANSI.sub(b"", line)
@@ -983,7 +1266,7 @@ def supervise(argv, env, cwd, timeout_seconds, harness, spawn=OwnedChild, clock=
     def stderr_sink(line):
         with stderr_lock:
             summarise_stderr(harness, line, stderr_summary)
-    extra = {"stderr_sink": stderr_sink} if harness == "codex" else {}
+    extra = {"stderr_sink": stderr_sink} if harness in ("codex", "hermes") else {}
     try:
         child = spawn(argv, env, cwd=cwd, max_output=1 << 34, max_line=4 << 20, code_prefix="RUN", **extra)
     except ChildError as error:
@@ -1029,7 +1312,7 @@ def supervise(argv, env, cwd, timeout_seconds, harness, spawn=OwnedChild, clock=
 # ── the run's usage envelopes (telemetry design S-A) ───────────────────────────
 
 def _telemetry_source(harness):
-    return {"product": collector_module.SOURCES[harness]["sourceProduct"], "adapter": TELEMETRY_ADAPTER,
+    return {"product": collector_module.source_product(harness), "adapter": TELEMETRY_ADAPTER,
             "adapter_version": collector_module.COLLECTOR_VERSION, "mechanism": "push"}
 
 
@@ -1102,54 +1385,118 @@ def usage_envelope(harness, run_id, result, wall=time.time, task_id=None):
 
 # ── notifications (design 6.6, N10) ────────────────────────────────────────────
 
-TOAST_SCRIPT = (
-    "$ErrorActionPreference='Stop';"
-    "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]>$null;"
-    "[Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime]>$null;"
-    "$x=New-Object Windows.Data.Xml.Dom.XmlDocument;$x.LoadXml($env:RH_TOAST_XML);"
-    "$t=[Windows.UI.Notifications.ToastNotification]::new($x);"
-    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
-    "'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($t)")
-KIND_TEXT = {"implement": "work is ready", "verify": "verification is waiting", "stuck": "a Task is stuck"}
-
-
-def toast_xml(board, task_id, kind, reason=None):
-    """The toast: the Task's short id, the kind and the board link. Never Task free text (its title included)."""
-    link = f"{board.rstrip('/')}/tasks/{task_id}"
-    line2 = f"Task {task_id[:8]}" + (f" ({reason})" if reason else "")
-    return ("<toast activationType=\"protocol\" launch=\"" + xml_escape(link, {'"': "&quot;"}) + "\">"
-            "<visual><binding template=\"ToastGeneric\"><text>RelayHall: " + xml_escape(KIND_TEXT[kind]) + "</text>"
-            "<text>" + xml_escape(line2) + "</text><text>" + xml_escape(link) + "</text></binding></visual></toast>")
+TOAST_SCRIPT = notify_module.TOAST_SCRIPT
+KIND_TEXT = notify_module.KIND_TEXT
+MACOS_NOTIFY_SCRIPT = notify_module.MACOS_NOTIFY_SCRIPT
+_notification_parts = notify_module.notification_parts
+notification_content = notify_module.notification_content
+toast_xml = notify_module.toast_xml
 
 
 class Notifier:
-    """OS notifications. Windows: a toast through PowerShell (it lands in the Windows Action Center)."""
+    """OS notifications. Windows: PowerShell toast; macOS: osascript; Linux: notify-send."""
 
-    def __init__(self, board, platform=None, runner=None, environ=None):
+    def __init__(
+        self,
+        board,
+        platform=None,
+        runner=None,
+        environ=None,
+        which_fn=None,
+        icon_resolver=None,
+        app_id_registrar=None,
+    ):
         self.board = board
-        self.platform = sys.platform if platform is None else platform
-        self.runner = runner or self._powershell
+        self.platform = (sys.platform if platform is None else platform).lower()
+        self.runner = runner
         self.environ = dict(os.environ if environ is None else environ)
+        self.which_fn = which_fn or shutil.which
+        self.icon_resolver = icon_resolver
+        self.app_id_registrar = app_id_registrar
         self.sent = []
 
-    def _powershell(self, xml):
-        env = {key: self.environ[key] for key in ("SystemRoot", "SYSTEMROOT", "WINDIR", "USERPROFILE", "TEMP", "TMP")
+    def _icon_path(self, *, prefer_ico=False):
+        resolver = self.icon_resolver or notify_module.resolve_icon_path
+        try:
+            return resolver(environ=self.environ, platform=self.platform, prefer_ico=prefer_ico)
+        except OSError:
+            return None
+
+    def _powershell(self, xml, icon_path=None):
+        env = {key: self.environ[key] for key in ("SystemRoot", "SYSTEMROOT", "WINDIR", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP")
                if key in self.environ}
         env["RH_TOAST_XML"] = xml
+        registrar = self.app_id_registrar or notify_module.ensure_windows_app_id
+        if registrar(icon_path, platform=self.platform):
+            env["RH_TOAST_APP_ID"] = notify_module.WINDOWS_APP_USER_MODEL_ID
         return run_bounded([trust.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", TOAST_SCRIPT], env, 30,
                            "NOTIFY")
 
+    def _run_posix(self, argv):
+        env = {key: self.environ[key] for key in ("PATH", "HOME", "DISPLAY", "WAYLAND_DISPLAY",
+                                                 "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME")
+               if key in self.environ}
+        return run_bounded(argv, env, 15, "NOTIFY", platform=self.platform)
+
+    def _darwin_argv(self, title, body, *, subtitle=None):
+        osa = self.which_fn("osascript")
+        if not osa and Path("/usr/bin/osascript").is_file():
+            osa = "/usr/bin/osascript"
+        if not osa:
+            return None
+        return notify_module.darwin_argv(osa, title, body, subtitle=subtitle)
+
+    def _linux_argv(self, title, body, *, icon_path=None):
+        ns = self.which_fn("notify-send")
+        if not ns:
+            return None
+        return notify_module.linux_argv(ns, title, body, icon_path=icon_path)
+
     def notify(self, task_id, kind, reason=None):
-        """True when shown. A platform without a notifier, or a failure, is False (never raised)."""
-        if self.platform != "win32":
+        """True when shown. A platform without a notifier, missing binary, or failure returns False (never raised)."""
+        if self.platform == "win32":
+            icon_path = self._icon_path(prefer_ico=False)
+            xml = toast_xml(self.board, task_id, kind, reason, icon_path=icon_path)
+            if self.runner is not None:
+                if self.app_id_registrar is not None:
+                    self.app_id_registrar(icon_path, platform=self.platform)
+                run = self.runner
+                call_arg = xml
+            else:
+                run = lambda x: self._powershell(x, icon_path=icon_path)
+                call_arg = xml
+            try:
+                code, _ = run(call_arg)
+            except (ChildError, OSError):
+                return False
+        elif self.platform == "darwin":
+            title, body = notification_content(self.board, task_id, kind, reason)
+            _, label, _, _ = notify_module.notification_parts(self.board, task_id, kind, reason)
+            argv = self._darwin_argv(title, body, subtitle=label)
+            if argv is None:
+                return False
+            run = self.runner or self._run_posix
+            try:
+                code, _ = run(argv)
+            except (ChildError, OSError):
+                return False
+        elif self.platform.startswith("linux"):
+            icon_path = self._icon_path(prefer_ico=False)
+            title, body = notification_content(self.board, task_id, kind, reason)
+            argv = self._linux_argv(title, body, icon_path=icon_path)
+            if argv is None:
+                return False
+            run = self.runner or self._run_posix
+            try:
+                code, _ = run(argv)
+            except (ChildError, OSError):
+                return False
+        else:
             return False
-        xml = toast_xml(self.board, task_id, kind, reason)
-        try:
-            code, _ = self.runner(xml)
-        except ChildError:
+        if code != 0:
             return False
         self.sent.append({"taskId": task_id, "kind": kind, "reason": reason})
-        return code == 0
+        return True
 
 
 # ── the daemon ─────────────────────────────────────────────────────────────────
@@ -1157,22 +1504,86 @@ class Notifier:
 class Candidate:
     """One thing to decide: a kind and a Task, and the wake (and its socket) when the board rang."""
 
-    def __init__(self, kind, task_id, wake_id=None, socket=None, source="wake", since=None, cursor=None):
+    def __init__(self, kind, task_id, wake_id=None, socket=None, source="wake", since=None, cursor=None,
+                 *, channel=None, delivery_id=None, expires_at=None, target_service_id=None,
+                 target_device_id=None, target_device_key_sha256=None, occurrence_key=None):
         self.kind, self.task_id, self.wake_id, self.socket = kind, task_id, wake_id, socket
         self.source, self.since = source, since
         self.cursor = cursor      # the wake's feed cursor (a Shepherd `orchestrate` occurrence is keyed by it)
+        self.channel = channel or ("wake_ws" if source == "wake" else ("webhook" if source == "webhook" else "catch_up"))
+        self.delivery_id = delivery_id
+        self.expires_at = expires_at
+        self.target_service_id = target_service_id
+        self.target_device_id = target_device_id
+        self.target_device_key_sha256 = target_device_key_sha256
+        self.occurrence_key = occurrence_key
         self.answered = False     # an outcome was reported (or deliberately not repeated) for it
 
 
 def validate_wake(frame):
-    """A wake=2 (or wake=3) frame, exactly: {type, wakeId, taskId, kind, cursor, attempt}. Anything else is not a
-    wake. A kind the ring does not act on (`decision`, or one it does not know) is not a wake either."""
-    keys = {"type", "wakeId", "taskId", "kind", "cursor", "attempt"}
-    return (isinstance(frame, dict) and set(frame) == keys and frame["type"] == "wake"
+    """A wake=2 (or wake=3) frame: {type, wakeId, taskId, kind, cursor, attempt} plus optional
+    routing/staleness metadata. Anything else is not a wake."""
+    req_keys = {"type", "wakeId", "taskId", "kind", "cursor", "attempt"}
+    opt_keys = {"expiresAt", "serviceId", "deviceId", "deviceKeySha256", "occurrenceKey"}
+    return (isinstance(frame, dict) and req_keys <= set(frame) <= (req_keys | opt_keys)
+            and frame["type"] == "wake"
             and isinstance(frame["wakeId"], str) and UUID_SHAPE.fullmatch(frame["wakeId"]) is not None
             and isinstance(frame["taskId"], str) and UUID_SHAPE.fullmatch(frame["taskId"]) is not None
             and frame["kind"] in KINDS and isinstance(frame["cursor"], str) and frame["cursor"].isdigit()
             and isinstance(frame["attempt"], int) and not isinstance(frame["attempt"], bool))
+
+
+def derive_adapter_qualification(harness, policy):
+    """Derive backend-aligned `adapterQualification` from the harness contract and local `ring.json`."""
+    cfg = policy if isinstance(policy, dict) else {}
+    contract = adapters_module.resolve_provider_contract(harness, custom_adapters=cfg.get("customAdapters"))
+    if contract.get("unattendedStart") != "qualified":
+        if contract.get("manualOpen"):
+            return "manual_only"
+        if contract.get("notificationOnly"):
+            return "notification_only"
+        return "unsupported"
+    kinds = cfg.get("kinds") if isinstance(cfg.get("kinds"), dict) else {}
+    has_run_kind = any(kinds.get(k) == "run" for k in ("implement", "verify", *SHEPHERD_RUN_KINDS))
+    runnable = bool(cfg.get("enabled")) and not cfg.get("hold") and bool(cfg.get("workdirs")) and has_run_kind
+    if runnable:
+        return "qualified"
+    has_notify = any(kinds.get(k) in ("notify", "run") for k in POLICY_KINDS) and cfg.get("notify", True)
+    if has_notify:
+        return "notification_only"
+    if contract.get("manualOpen"):
+        return "manual_only"
+    return "notification_only" if contract.get("notificationOnly") else "unsupported"
+
+
+def derive_enabled_capabilities(harness, policy, scopes=None):
+    """Derive accurate `enabledCapabilities` from local `ring.json`, adapter contract, and scopes."""
+    cfg = policy if isinstance(policy, dict) else {}
+    contract = adapters_module.resolve_provider_contract(harness, custom_adapters=cfg.get("customAdapters"))
+    kinds = cfg.get("kinds") if isinstance(cfg.get("kinds"), dict) else {}
+    roles = set(contract.get("supportedRoles") or ())
+    runnable = (
+        bool(cfg.get("enabled"))
+        and not cfg.get("hold")
+        and bool(cfg.get("workdirs"))
+        and contract.get("unattendedStart") == "qualified"
+    )
+    caps = []
+    if runnable:
+        if kinds.get("implement") == "run" and "implement" in roles:
+            caps.append("implement")
+        if kinds.get("verify") == "run" and "verify" in roles:
+            caps.append("verify")
+        if (kinds.get("armable") == "run" or kinds.get("orchestrate") == "run") and "shepherd" in roles:
+            caps.append("shepherd")
+    has_notify = any(kinds.get(k) in ("notify", "run") for k in POLICY_KINDS) and cfg.get("notify", True)
+    if has_notify and contract.get("notificationOnly", True):
+        caps.append("notify")
+    if contract.get("telemetryMode") not in (None, "unsupported") or (
+        isinstance(scopes, (list, tuple, set)) and "telemetry:write" in scopes
+    ):
+        caps.append("metrics")
+    return caps
 
 
 class Ring:
@@ -1185,11 +1596,13 @@ class Ring:
     def __init__(self, name, manifest, folder, policy, token_loader, *, environ, python, script, opener=None,
                  ws_connect=None, notifier=None, trust_gate=None, spawn=OwnedChild, run_root=None,
                  clock=time.monotonic, wall=time.time, sleep=None, isolation_probe=codex_isolates,
-                 collector_cycle=None, reconcile_seconds=RECONCILE_SECONDS, rate_per_minute=RATE_PER_MINUTE,
-                 rate_burst=RATE_BURST, telemetry_backoff=TELEMETRY_BACKOFF, telemetry_sleep=None):
+                 collector_cycle=None, reconcile_seconds=RECONCILE_SECONDS, contact_seconds=CONTACT_SECONDS,
+                 rate_per_minute=RATE_PER_MINUTE, rate_burst=RATE_BURST, telemetry_backoff=TELEMETRY_BACKOFF,
+                 telemetry_sleep=None, mcp_ready_check=None, spawn_stagger_seconds=SPAWN_STAGGER_SECONDS):
         self.name, self.manifest, self.folder, self.policy = name, manifest, Path(folder), policy
         self.telemetry_backoff = tuple(telemetry_backoff)
         self.telemetry_sleep = telemetry_sleep
+        self.mcp_ready_check = mcp_ready_check
         self.telemetry_minor = 0  # the board's advertised 1.x minor, read at start; 0 = a 1.0 board
         self.board_origin = manifest["board"]
         self.harness = manifest.get("harness")
@@ -1207,6 +1620,8 @@ class Ring:
         self.isolation_probe = isolation_probe
         self.collector_cycle = collector_cycle
         self.reconcile_seconds = reconcile_seconds
+        self.contact_seconds = contact_seconds
+        self.spawn_stagger_seconds = float(spawn_stagger_seconds)
         self.state = RingState(self.folder)
         self.runs_gate = threading.Semaphore(policy["maxConcurrentRuns"])
         self.lock = threading.Lock()
@@ -1215,12 +1630,18 @@ class Ring:
         self.running = set()      # (kind, taskId) with a run in progress
         self.run_threads = []
         self.wakeup = threading.Condition(self.lock)
+        self._pending_wake = threading.Event()
+        self._last_spawn_at = None
         self.triage_thread = None
         self.collector_thread = None
         self.reconcile_thread = None
+        self.contact_thread = None
         self.socket = None
         self.wake_enabled = None
         self.connector_scopes = []
+        self._board_scopes = None
+        self.auth_expires_at = None
+        self.device_binding = None
         self.foreign_services = set()  # services a waiting Task's point read showed are not this connector's
         self.waiting_offset = 0   # where the next pass's waiting-work read starts (it wraps to 0 at the end)
         self.events = []          # what the ring did: codes and ids only (status, tests)
@@ -1241,14 +1662,129 @@ class Ring:
             if len(self.events) > 500:
                 del self.events[:100]
 
-    def start(self):
-        """Read who the connector is, clean up after a crash, start the triage thread."""
-        me = self._board().ok("GET", "/principals/me")
+    def _ensure_local_device_key(self):
+        if self.policy.get("deviceKeySha256"):
+            return self.policy["deviceKeySha256"]
+        if self.state.device_key_sha256:
+            return self.state.device_key_sha256
+        manifest_fp = str((self.manifest.get("deviceKeySha256") or "")).lower()
+        if SHA256_HEX.fullmatch(manifest_fp):
+            self.state.update(lambda s: setattr(s, "device_key_sha256", manifest_fp))
+            return manifest_fp
+        id_path = self.folder / STATE_DIR / DEVICE_IDENTITY_FILE
+        saved = collector_module._read_json(id_path) or {}
+        saved_fp = str(saved.get("deviceKeySha256") or "").lower()
+        if SHA256_HEX.fullmatch(saved_fp):
+            self.state.update(lambda s: setattr(s, "device_key_sha256", saved_fp))
+            return saved_fp
+        fp = hashlib.sha256(os.urandom(32)).hexdigest()
+        write_state(id_path, {"schemaVersion": 1, "deviceKeySha256": fp, "createdAt": iso_now(self.wall)})
+        self.state.update(lambda s: setattr(s, "device_key_sha256", fp))
+        return fp
+
+    def _local_device_id(self):
+        return self.policy.get("deviceId") or self.state.device_id or (
+            str(self.manifest["deviceId"]).lower()
+            if UUID_SHAPE.fullmatch(str(self.manifest.get("deviceId") or "").lower())
+            else None
+        )
+
+    def _apply_principal_info(self, me):
         principal = me.get("principal") if isinstance(me.get("principal"), dict) else {}
         need(principal.get("id") == self.principal_id, "CONNECTOR_NOT_INSTALLED_PRINCIPAL")
-        self.connector_scopes = me.get("scopes") if isinstance(me.get("scopes"), list) else []
+        me_scopes = list(me.get("scopes")) if isinstance(me.get("scopes"), list) else []
+        if self._board_scopes is None or me_scopes != self._board_scopes or self.connector_scopes == self._board_scopes:
+            self.connector_scopes = list(me_scopes)
+        self._board_scopes = me_scopes
+        exp = me.get("expiresAt") or principal.get("expiresAt") or (me.get("credential") or {}).get("expiresAt")
+        self.auth_expires_at = exp if isinstance(exp, str) else None
+        if isinstance(me.get("device"), dict):
+            self.device_binding = dict(me["device"])
+
+    def _local_device_identity(self):
+        dev_key = self._ensure_local_device_key()
+        saved = collector_module._read_json(self.folder / STATE_DIR / DEVICE_IDENTITY_FILE) or {}
+        pub_sha = str(saved.get("devicePublicKeySha256") or "").lower()
+        if not SHA256_HEX.fullmatch(pub_sha):
+            pub_sha = dev_key
+        fp_sha = str(
+            saved.get("deviceFingerprintSha256")
+            or self.manifest.get("deviceFingerprintSha256")
+            or (self.device_binding or {}).get("deviceFingerprintSha256")
+            or ""
+        ).lower()
+        if not SHA256_HEX.fullmatch(fp_sha):
+            fp_sha = pub_sha
+        epoch = saved.get("installEpoch")
+        return {
+            "deviceFingerprintSha256": fp_sha,
+            "devicePublicKeySha256": pub_sha,
+            "installEpoch": epoch if isinstance(epoch, int) and not isinstance(epoch, bool) and epoch >= 1 else None,
+        }
+
+    def device_contact_payload(self, availability="online"):
+        """Build `POST /api/connectors/device-bindings/contact` payload from local device state."""
+        ident = identity_module.client_identity(self.script)
+        plat = ident.get("platform") or "unknown"
+        arch = ident.get("architecture") or "unknown"
+        host_platform = sys.platform if plat == "unknown" else f"{plat}-{arch}"
+        version = ident.get("version")
+        if not isinstance(version, str) or version in ("", "unknown"):
+            version = self.manifest.get("clientVersion")
+        dev = self._local_device_identity()
+        payload = {
+            "deviceFingerprintSha256": dev["deviceFingerprintSha256"],
+            "devicePublicKeySha256": dev["devicePublicKeySha256"],
+            "platform": str(host_platform)[:64],
+            "availability": "offline" if availability == "offline" else "online",
+            "signalKind": "heartbeat",
+            "enabledCapabilities": derive_enabled_capabilities(self.harness, self.policy, self.connector_scopes),
+            "adapterQualification": derive_adapter_qualification(self.harness, self.policy),
+        }
+        if UUID_SHAPE.fullmatch(str(self.principal_id or "").lower()):
+            payload["connectorPrincipalId"] = str(self.principal_id).lower()
+        if dev["installEpoch"] is not None:
+            payload["installEpoch"] = dev["installEpoch"]
+        if isinstance(version, str) and version.strip():
+            payload["clientVersion"] = version.strip()[:64]
+        return payload
+
+    def report_device_contact(self, availability="online"):
+        """Send an authenticated device contact heartbeat; fail-safe on network/board errors."""
+        try:
+            payload = self.device_contact_payload(availability=availability)
+            status, answer = self._board().call("POST", "/connectors/device-bindings/contact", payload)
+        except RingError as error:
+            self._record(what="device.contact.failed", code=error.code, status=error.http_status)
+            return False
+        except custody_module.CustodyError:
+            self._record(what="device.contact.failed", code="CREDENTIAL_UNAVAILABLE")
+            return False
+        except Exception:  # noqa: BLE001 - a contact hiccup must never crash the ring daemon
+            self._record(what="device.contact.failed", code="CONTACT_ERROR")
+            return False
+        if status not in (200, 201, 204):
+            code = answer.get("code") if isinstance(answer, dict) else None
+            self._record(what="device.contact.refused", status=status,
+                         code=code if isinstance(code, str) and CODE_SHAPE.fullmatch(code) else None)
+            return False
+        self._record(what="device.contact", availability=payload["availability"])
+        return True
+
+    def _contact_beside(self):
+        """serve(): send periodic contact heartbeat off the receiver thread."""
+        if self.contact_thread is None or not self.contact_thread.is_alive():
+            self.contact_thread = threading.Thread(target=self.report_device_contact, daemon=True)
+            self.contact_thread.start()
+
+    def start(self):
+        """Read who the connector is, clean up after a crash, start the triage thread."""
+        self._ensure_local_device_key()
+        me = self._board().ok("GET", "/principals/me")
+        self._apply_principal_info(me)
         self.telemetry_minor = self._accepted_minor()
         self._recover_leftovers()
+        self.report_device_contact("online")
         self.triage_thread = threading.Thread(target=self._triage_loop, daemon=True)
         self.triage_thread.start()
 
@@ -1269,6 +1805,7 @@ class Ring:
         backoff = 1.0
         opened_at = None
         next_reconcile = self.clock()
+        next_contact = self.clock() + self.contact_seconds
         while not self.stopping.is_set() and (stop_at is None or self.clock() < stop_at):
             if not self.state.saved and not self._learn_head():
                 # A first start opens the socket at the feed head, never at 0 (the socket would stream history).
@@ -1287,12 +1824,20 @@ class Ring:
                 opened_at = self.clock() if self.socket is not None else None
                 if self.socket is not None:
                     next_reconcile = self.clock()  # catch up on every (re)connect
+            if self.clock() >= next_contact:
+                self._contact_beside()
+                next_contact = self.clock() + self.contact_seconds
+            if self._pending_wake.is_set() and (self.reconcile_thread is None or not self.reconcile_thread.is_alive()):
+                self._pending_wake.clear()
+                next_reconcile = self.clock()
             if self.clock() >= next_reconcile:
                 self._reconcile_beside()
                 next_reconcile = self.clock() + self.reconcile_seconds
             if self.socket is not None and not self.socket.closed:
                 try:
-                    text = self.socket.recv(max(0.05, min(1.0, next_reconcile - self.clock())))
+                    next_due = min(next_reconcile, next_contact)
+                    max_slice = 0.25 if (self.running or self.state.pending) else 1.0
+                    text = self.socket.recv(max(0.05, min(max_slice, next_due - self.clock())))
                 except WebSocketError:
                     self._record(what="socket.closed", code=self.socket.close_code)
                     continue
@@ -1308,16 +1853,29 @@ class Ring:
         pause = min(backoff, 60.0) * (0.5 + random.random() / 2)
         if stop_at is not None:
             pause = max(0.0, min(pause, stop_at - self.clock()))
+        if pause <= 0:
+            return
+        if self.sleep == self.stopping.wait and (self.running or self.state.pending):
+            deadline = self.clock() + pause
+            while not self.stopping.is_set() and not self._pending_wake.is_set():
+                remaining = deadline - self.clock()
+                if remaining <= 0:
+                    break
+                self.sleep(min(remaining, 0.25))
+            return
         self.sleep(pause)
 
     def stop(self, join_seconds=5.0):
         self.stopping.set()
+        self._pending_wake.set()
         with self.wakeup:
             self.wakeup.notify_all()
         if self.triage_thread is not None:
             self.triage_thread.join(timeout=join_seconds)
         if self.reconcile_thread is not None:
             self.reconcile_thread.join(timeout=join_seconds)
+        if self.contact_thread is not None:
+            self.contact_thread.join(timeout=join_seconds)
         for worker in list(self.run_threads):
             worker.join(timeout=join_seconds)
         if self.socket is not None:
@@ -1366,15 +1924,86 @@ class Ring:
             if not (self.wake_enabled and validate_wake(frame)):
                 self._record(what="wake.ignored")
                 return
-            try:
-                sock.send_text(json.dumps({"type": "wake.ack", "wakeId": frame["wakeId"]}))  # C8: the daemon has it
-            except WebSocketError:
-                self._record(what="wake.ack.unsent", wakeId=frame["wakeId"])
+            wake_id = frame["wakeId"]
+            if wake_id in self.state.seen_wakes:
+                self._record(what="wake.duplicate", wakeId=wake_id, kind=frame["kind"], taskId=frame["taskId"])
+                try:
+                    sock.send_text(json.dumps({"type": "wake.ack", "wakeId": wake_id}))
+                except WebSocketError:
+                    pass
                 return
-            self._record(what="wake.ack", wakeId=frame["wakeId"], kind=frame["kind"], taskId=frame["taskId"])
-            self.submit(Candidate(frame["kind"], frame["taskId"], frame["wakeId"], sock, cursor=frame["cursor"]))
+            self.state.update(lambda s: s.seen_wakes.__setitem__(wake_id, iso_now(self.wall)))
+            try:
+                sock.send_text(json.dumps({"type": "wake.ack", "wakeId": wake_id}))  # C8: the daemon has it
+            except WebSocketError:
+                self._record(what="wake.ack.unsent", wakeId=wake_id)
+                return
+            self._record(what="wake.ack", wakeId=wake_id, kind=frame["kind"], taskId=frame["taskId"])
+            self._record_lifecycle("acknowledged", Candidate(
+                frame["kind"], frame["taskId"], wake_id, sock, cursor=frame["cursor"], channel="wake_ws",
+                expires_at=frame.get("expiresAt"), target_service_id=frame.get("serviceId"),
+                target_device_id=frame.get("deviceId"),
+                target_device_key_sha256=frame.get("deviceKeySha256"),
+                occurrence_key=frame.get("occurrenceKey"),
+            ))
+            self.submit(Candidate(
+                frame["kind"], frame["taskId"], wake_id, sock, cursor=frame["cursor"], channel="wake_ws",
+                expires_at=frame.get("expiresAt"), target_service_id=frame.get("serviceId"),
+                target_device_id=frame.get("deviceId"),
+                target_device_key_sha256=frame.get("deviceKeySha256"),
+                occurrence_key=frame.get("occurrenceKey"),
+            ))
         else:
             self._record(what="frame.other")
+
+    def submit_webhook(self, raw_body, headers, *, hmac_key):
+        """Authenticate an inbound device webhook delivery and enqueue ID-only hints."""
+        local_dev_id = self._local_device_id()
+        local_dev_fp = self._ensure_local_device_key()
+        known_service = self.policy.get("serviceId") or self.state.service_id
+
+        def _is_dup(delivery_id, _cursor):
+            return delivery_id in self.state.seen_deliveries
+
+        def _mark_seen(delivery_id, _cursor):
+            self.state.update(lambda s: s.seen_deliveries.__setitem__(delivery_id, iso_now(self.wall)))
+
+        verified = webhook_module.verify_webhook_delivery(
+            raw_body,
+            headers,
+            hmac_key=hmac_key,
+            expected_service_id=known_service,
+            expected_principal_id=self.principal_id,
+            expected_device_id=local_dev_id,
+            expected_device_key_sha256=local_dev_fp,
+            is_duplicate_fn=_is_dup,
+            mark_seen_fn=_mark_seen,
+            now_wall=self.wall,
+        )
+        for hint in verified["hints"]:
+            cand = Candidate(
+                hint["kind"],
+                hint["taskId"],
+                source="webhook",
+                since=hint.get("occurredAt"),
+                cursor=hint.get("cursor") or verified.get("cursor"),
+                channel="webhook",
+                delivery_id=verified["deliveryId"],
+                target_service_id=known_service,
+                target_device_id=local_dev_id,
+                target_device_key_sha256=local_dev_fp,
+            )
+            self._record_lifecycle("acknowledged", cand)
+            self.submit(cand)
+        return verified
+
+    def channel_comparison(self):
+        return webhook_module.compare_event_channels(
+            webhook_configured=bool((self.policy.get("webhook") or {}).get("enabled")),
+            wake_connected=bool(self.socket is not None and not self.socket.closed and self.wake_enabled),
+            catch_up_enabled=True,
+            device_bound=bool(self._local_device_id() or self._ensure_local_device_key()),
+        )
 
     def _ready_from(self, events, source):
         for event in events:
@@ -1470,12 +2099,31 @@ class Ring:
                 except RingError as error:  # the replay waits for a head; the other reads still run
                     self._record(what="feed.head.failed", code=error.code, status=error.http_status)
             actions = board.ok("GET", "/notifications/actions")
+            fresh_actions = []
+            attempted_verify_actions = []
             for item in actions.get("items") or []:
                 if not isinstance(item, dict) or item.get("kind") not in ("verify", "stuck"):
                     continue
                 target = item.get("object") if isinstance(item.get("object"), dict) else {}
                 if target.get("type") == "task" and UUID_SHAPE.fullmatch(str(target.get("id") or "")):
-                    pull(item["kind"], target["id"], "actions", str(item.get("since") or "")[:40])
+                    tid = target["id"]
+                    since_str = str(item.get("since") or "")[:40]
+                    if item["kind"] == "verify":
+                        attempted = self.state.attempted.get(tid)
+                        if attempted and since_str and attempted >= since_str:
+                            key = f"verify:{tid}"
+                            dedup_key = f"{key}:VERIFY_ALREADY_ATTEMPTED:attempted:{attempted}"
+                            already_notified = (not self.policy["notify"]) or (dedup_key in self.state.notified)
+                            already_reported = self.state.reported.get(key) == "refused:VERIFY_ALREADY_ATTEMPTED"
+                            if already_notified and already_reported:
+                                continue
+                            attempted_verify_actions.append((item["kind"], tid, since_str))
+                            continue
+                    fresh_actions.append((item["kind"], tid, since_str))
+            for akind, tid, since_str in fresh_actions:
+                pull(akind, tid, "actions", since_str)
+            for akind, tid, since_str in attempted_verify_actions:
+                pull(akind, tid, "actions", since_str)
             self._waiting_here(board, pull)
             self._shepherding_here(board, pull)
             self._replay(board, pull)
@@ -1695,15 +2343,114 @@ class Ring:
             return True
         return owner is not None and (owner in self.state.agents)
 
+    def _is_expired_iso(self, raw):
+        dt = webhook_module.parse_iso_utc(raw)
+        if dt is None:
+            return False
+        now_dt = datetime.datetime.fromtimestamp(self.wall(), datetime.timezone.utc)
+        return now_dt >= dt
+
+    def _auth_refusal(self):
+        if self.policy.get("enabled") is False:
+            return "CONNECTOR_DISABLED"
+        if self.auth_expires_at and self._is_expired_iso(self.auth_expires_at):
+            return "AUTH_EXPIRED"
+        try:
+            status, me = self._board().call("GET", "/principals/me")
+        except RingError as error:
+            return "AUTH_EXPIRED" if error.http_status in (401, 403) else None
+        except custody_module.CustodyError:
+            return "CREDENTIAL_UNAVAILABLE"
+        if status in (401, 403):
+            return "AUTH_EXPIRED"
+        if status == 200 and isinstance(me, dict):
+            self._apply_principal_info(me)
+            if self.auth_expires_at and self._is_expired_iso(self.auth_expires_at):
+                return "AUTH_EXPIRED"
+        return None
+
+    def _device_refusal(self, candidate, task):
+        local_dev_id = self._local_device_id()
+        local_dev_fp = self._ensure_local_device_key()
+        if candidate.target_service_id:
+            own_svc = self.policy.get("serviceId") or self.state.service_id
+            if own_svc and candidate.target_service_id != own_svc:
+                return "RING_SERVICE_MISMATCH"
+        if candidate.target_device_id and local_dev_id and candidate.target_device_id.lower() != local_dev_id.lower():
+            return "DEVICE_MISMATCH"
+        if candidate.target_device_key_sha256 and candidate.target_device_key_sha256.lower() != local_dev_fp.lower():
+            return "DEVICE_MISMATCH"
+
+        binding = task.get("deviceBinding") if isinstance(task.get("deviceBinding"), dict) else None
+        dev_info = binding or self.device_binding
+        if isinstance(dev_info, dict):
+            state_val = str(dev_info.get("bindingState") or dev_info.get("state") or "").lower()
+            avail_val = str(dev_info.get("availability") or "").lower()
+            if state_val in ("lost",):
+                return "DEVICE_LOST"
+            if state_val in ("revoked", "retired"):
+                return "DEVICE_REVOKED"
+            if state_val in ("stale",):
+                return "DEVICE_STALE"
+            if state_val in ("conflicting",):
+                return "DEVICE_CONFLICTING"
+            if state_val in ("pending_confirmation", "unconfirmed", "unknown"):
+                return "DEVICE_UNCONFIRMED"
+            if avail_val == "offline" or dev_info.get("offline") is True or state_val == "offline":
+                return "DEVICE_OFFLINE"
+            bound_id = dev_info.get("deviceId")
+            if bound_id and local_dev_id and str(bound_id).lower() != local_dev_id.lower():
+                return "DEVICE_MISMATCH"
+            bound_fp = dev_info.get("deviceKeySha256")
+            if bound_fp and str(bound_fp).lower() != local_dev_fp.lower():
+                return "DEVICE_MISMATCH"
+
+        task_dev_id = task.get("executionDeviceId") or task.get("deviceId")
+        if task_dev_id and local_dev_id and str(task_dev_id).lower() != local_dev_id.lower():
+            return "DEVICE_MISMATCH"
+        task_dev_fp = task.get("executionDeviceKeySha256") or task.get("deviceKeySha256")
+        if task_dev_fp and str(task_dev_fp).lower() != local_dev_fp.lower():
+            return "DEVICE_MISMATCH"
+        return None
+
+    def _occurrence_key(self, candidate, task):
+        if candidate.occurrence_key:
+            return str(candidate.occurrence_key)
+        if candidate.cursor:
+            return f"{candidate.kind}:{candidate.task_id}:c:{candidate.cursor}"
+        return None
+
+    def _profile_refusal(self, kind, task):
+        role_key = "shepherd" if kind in SHEPHERD_RUN_KINDS else ("verifier" if kind == "verify" else "implementer")
+        rp = (task.get("roleProfiles") or {}).get(role_key) if isinstance(task.get("roleProfiles"), dict) else None
+        if isinstance(rp, dict):
+            if rp.get("stale") is True or str(rp.get("driftStatus") or "").lower() == "drifted":
+                return "PROFILE_STALE"
+        warrant_exp = task.get("warrantExpiresAt") or task.get("authorizationExpiresAt")
+        if isinstance(warrant_exp, str) and self._is_expired_iso(warrant_exp):
+            return "AUTH_EXPIRED"
+        return None
+
     def decide_and_act(self, candidate):
         kind, task_id = candidate.kind, candidate.task_id
+        if candidate.expires_at and self._is_expired_iso(candidate.expires_at):
+            self._finish_decision(candidate, "EVENT_EXPIRED")
+            return
+        auth_ref = self._auth_refusal()
+        if auth_ref:
+            self._finish_decision(candidate, auth_ref)
+            return
         status, answer = self._board().call("GET", f"/tasks/{task_id}")
         if status != 200 or not isinstance(answer, dict) or not isinstance(answer.get("task"), dict):
             self._drop_pending(task_id)
-            if candidate.wake_id or candidate.source == "actions":
-                self._outcome(candidate, "refused", "TASK_NOT_READABLE")
+            if candidate.wake_id or candidate.source in ("actions", "webhook"):
+                self._finish_decision(candidate, "AUTH_EXPIRED" if status in (401, 403) else "TASK_NOT_READABLE")
             return
         task = answer["task"]
+        if task.get("archived") is True or str(task.get("projectStatus") or "").lower() == "archived":
+            self._drop_pending(task_id)
+            self._finish_decision(candidate, "TASK_ARCHIVED")
+            return
         try:
             mine = self._is_mine(kind, task, candidate)
         except RingError as error:
@@ -1711,6 +2458,28 @@ class Ring:
             return
         if not mine:
             return
+        dev_ref = self._device_refusal(candidate, task)
+        if dev_ref:
+            self._finish_decision(candidate, dev_ref)
+            return
+        occ = self._occurrence_key(candidate, task)
+        if kind not in SHEPHERD_RUN_KINDS and occ and occ in self.state.completed_occurrences:
+            self._record(what="occurrence.duplicate", occurrence=occ, taskId=task_id, kind=kind)
+            self._outcome(candidate, "refused", "OCCURRENCE_ALREADY_HANDLED")
+            return
+        if candidate.channel == "webhook" and kind in ("verify", "stuck"):
+            act_status, act_answer = self._board().call("GET", "/notifications/actions")
+            if act_status == 200 and isinstance(act_answer, dict) and isinstance(act_answer.get("items"), list):
+                has_open = any(
+                    isinstance(it, dict)
+                    and it.get("kind") == kind
+                    and isinstance(it.get("object"), dict)
+                    and str(it["object"].get("id") or "").lower() == task_id.lower()
+                    for it in act_answer["items"]
+                )
+                if not has_open:
+                    self._finish_decision(candidate, "PENDING_ACTION_ABSENT")
+                    return
         if kind == "guidance":
             # Delta v2 section 2: guidance never runs; the implementer reads it from the Task stream. Recorded, told.
             self._drop_pending(task_id)
@@ -1743,13 +2512,17 @@ class Ring:
         except RingError as error:
             refusal = error.code
         if refusal:
+            if refusal == "ADAPTER_MANUAL_ONLY":
+                self._notify_once(candidate, refusal)
             self._finish_decision(candidate, refusal)
             return
         attempted = self.state.attempted.get(task_id)
         if kind == "verify" and not candidate.wake_id and attempted and candidate.since and attempted >= candidate.since:
-            # This occurrence was already verified by a run that did not close it: tell the person, never loop.
-            self._finish_decision(candidate, "VERIFY_ALREADY_ATTEMPTED")
-            return
+            task_updated_at = task.get("updatedAt") if isinstance(task, dict) else None
+            if not (isinstance(task_updated_at, str) and task_updated_at > attempted):
+                # This occurrence was already verified by a run that did not close it: tell the person, never loop.
+                self._finish_decision(candidate, "VERIFY_ALREADY_ATTEMPTED")
+                return
         shepherd_run = kind in SHEPHERD_RUN_KINDS
         if shepherd_run:
             guard = self._shepherd_guard(candidate)
@@ -1774,6 +2547,15 @@ class Ring:
             return
         if shepherd_run:
             self._mark_shepherd_run(candidate)
+        if self.policy["maxConcurrentRuns"] > 1 and self.spawn_stagger_seconds > 0:
+            with self.lock:
+                last_at = self._last_spawn_at
+                now_m = self.clock()
+                gap = 0.0 if last_at is None else max(0.0, self.spawn_stagger_seconds - (now_m - last_at))
+            if gap > 0:
+                self.sleep(gap)
+            with self.lock:
+                self._last_spawn_at = self.clock()
         worker = threading.Thread(target=self._run_thread, args=(candidate, task), daemon=True)
         with self.lock:
             self.run_threads = [t for t in self.run_threads if t.is_alive()] + [worker]
@@ -1862,8 +2644,22 @@ class Ring:
                 return "NOT_SERVICE_VERIFICATION"
             if self._own_subtree(task):
                 return "OWN_SUBTREE_IMPLEMENTED"
+        prof_ref = self._profile_refusal(kind, task)
+        if prof_ref:
+            return prof_ref
         if self.harness not in RUNNABLE_HARNESSES:
-            return "HARNESS_NOT_RUNNABLE"
+            role_name = "shepherd" if kind in SHEPHERD_RUN_KINDS else kind
+            readiness = adapters_module.evaluate_provider_readiness(
+                self.harness,
+                role=role_name,
+                custom_adapters=self.policy.get("customAdapters"),
+            )
+            if not readiness["canLaunchUnattended"]:
+                if "ADAPTER_MANUAL_ONLY" in readiness["reasons"]:
+                    return "ADAPTER_MANUAL_ONLY"
+                if "ADAPTER_UNSUPPORTED" in readiness["reasons"]:
+                    return "ADAPTER_UNSUPPORTED" if self.harness != "vscode" else "HARNESS_NOT_RUNNABLE"
+                return readiness["reasons"][0] if readiness["reasons"] else "HARNESS_NOT_RUNNABLE"
         if self.policy["hold"]:
             return "USAGE_HOLD"
         if workdir_for(self.policy, self._project_of(task)) is None:
@@ -1896,19 +2692,49 @@ class Ring:
             self.state.update(lambda s: s.pending.pop(task_id, None))
 
     def _notify_once(self, candidate, reason):
-        """One OS notification per item occurrence (kind, Task, reason, `since`)."""
+        """One OS notification per item occurrence (kind, Task, reason, occurrence token)."""
         if not self.policy["notify"]:
             return
         key = f"{candidate.kind}:{candidate.task_id}:{reason or ''}"
         if key in self.state.notified and self.state.notified[key] == (candidate.since or "-"):
             return
+        attempted_token = self.state.attempted.get(candidate.task_id)
+        if reason == "VERIFY_ALREADY_ATTEMPTED" and attempted_token:
+            dedup_key = f"{key}:attempted:{attempted_token}"
+            if dedup_key in self.state.notified and (candidate.since or "-") != self.state.notified.get(key):
+                return
+            self.state.update(lambda s: s.notified.__setitem__(dedup_key, attempted_token))
         shown = self.notifier.notify(candidate.task_id, candidate.kind, reason)
         self.state.update(lambda s: s.notified.__setitem__(key, candidate.since or "-"))
         self._record(what="notified", taskId=candidate.task_id, kind=candidate.kind, reason=reason, shown=shown)
 
-    def _outcome(self, candidate, outcome, reason=None):
+    def _record_lifecycle(self, phase, candidate, *, outcome=None, reason=None, run_id=None, session_id=None):
+        receipt = {
+            "at": iso_now(self.wall),
+            "phase": phase,
+            "outcome": outcome,
+            "reason": reason,
+            "channel": candidate.channel,
+            "provider": self.harness,
+            "taskId": candidate.task_id,
+            "kind": candidate.kind,
+            "deviceId": self._local_device_id(),
+            "deviceKeySha256": self.state.device_key_sha256,
+            "runId": run_id,
+            "sessionId": session_id or run_id,
+        }
+        self.state.update(lambda s: s.lifecycle_receipts.append(receipt))
+
+    def _outcome(self, candidate, outcome, reason=None, *, run_id=None):
         """On the socket that acknowledged the wake; otherwise a telemetry event `connector.trigger` (6.7)."""
         candidate.answered = True
+        self._record_lifecycle(
+            "outcome" if outcome in ("finished", "refused", "notified") else outcome,
+            candidate,
+            outcome=outcome,
+            reason=reason,
+            run_id=run_id,
+        )
         if not candidate.wake_id:
             # Work the ring re-reads every pass (still pending, still open, still waiting) is reported when its
             # outcome changes, not every five minutes.
@@ -1917,7 +2743,7 @@ class Ring:
                 return
             self.state.update(lambda s: s.reported.__setitem__(key, mark))
         self._record(what="outcome", taskId=candidate.task_id, kind=candidate.kind, outcome=outcome, reason=reason,
-                     wakeId=candidate.wake_id)
+                     wakeId=candidate.wake_id, channel=candidate.channel)
         if candidate.wake_id and candidate.socket is not None and not candidate.socket.closed:
             try:
                 candidate.socket.send_text(json.dumps({"type": "wake.outcome", "wakeId": candidate.wake_id,
@@ -1960,24 +2786,63 @@ class Ring:
             with self.lock:
                 self.running.discard((candidate.kind, candidate.task_id))
             self.runs_gate.release()
+            if (self.state.pending or self.waiting_offset > 0) and not self.stopping.is_set():
+                self._pending_wake.set()
 
     def _run(self, candidate, task):
         kind, task_id = candidate.kind, candidate.task_id
-        product = trust.HARNESS_PRODUCT[self.harness]
+        product = trust.HARNESS_PRODUCT.get(self.harness, self.harness)
         try:
             verified = self.trust_gate(product)
         except trust.TrustRefusal as refusal:
+            if refusal.code == "PACKAGE_METADATA_TIMEOUT":
+                self._record(what="trust.refused", code=refusal.code)
+                self._finish_decision(candidate, "TRUST_CHECK_TIMEOUT")
+                return
             self._record(what="trust.refused", code=refusal.code)
             self._finish_decision(candidate, "UNTRUSTED_BINARY")
             return
         binary = verified["runBinary"]
         env = harness_env(self.environ, self.harness)
-        if self.harness == "codex" and not self.isolation_probe(binary, env):
-            self._finish_decision(candidate, "HARNESS_CONFIG_NOT_ISOLATED")
-            return
+        disable_codex_apps = False
+        if self.harness == "codex":
+            if self.isolation_probe is codex_isolates:
+                caps = codex_isolation_caps(binary, env)
+                if not caps["ignoreUserConfig"]:
+                    self._finish_decision(candidate, "HARNESS_CONFIG_NOT_ISOLATED")
+                    return
+                disable_codex_apps = caps["disable"]
+            elif not self.isolation_probe(binary, env):
+                self._finish_decision(candidate, "HARNESS_CONFIG_NOT_ISOLATED")
+                return
+        if self.harness == "hermes":
+            hermes_cfg = self.policy.get("hermes") or {}
+            if self.isolation_probe is codex_isolates:
+                if hermes_cfg.get("dockerImage"):
+                    isolated = hermes_module.hermes_docker_isolates(
+                        binary, hermes_cfg["dockerImage"], env, run_bounded
+                    )
+                else:
+                    isolated = hermes_module.hermes_isolates(binary, env, run_bounded)
+            else:
+                isolated = self.isolation_probe(binary, env)
+            if not isolated:
+                self._finish_decision(candidate, "HARNESS_CONFIG_NOT_ISOLATED")
+                return
+        if self.harness == "antigravity":
+            if self.isolation_probe is codex_isolates:
+                isolated = antigravity_module.agy_isolates(binary, env, run_bounded)
+            else:
+                isolated = self.isolation_probe(binary, env)
+            if not isolated:
+                self._finish_decision(candidate, "HARNESS_CONFIG_NOT_ISOLATED")
+                return
         workdir = workdir_for(self.policy, self._project_of(task))
         if workdir is None:
             self._finish_decision(candidate, "WORKDIR_NOT_CONFIGURED")
+            return
+        if self.harness == "antigravity" and not antigravity_module.workspace_mcp_isolated(workdir):
+            self._finish_decision(candidate, "HARNESS_CONFIG_NOT_ISOLATED")
             return
         board = self._board()
         try:
@@ -1989,7 +2854,10 @@ class Ring:
         if pack is None:
             return
         self._drop_pending(task_id)
-        self._work(candidate, board, pack, verified, binary, env, workdir, task=task)
+        self._work(
+            candidate, board, pack, verified, binary, env, workdir,
+            task=task, disable_codex_apps=disable_codex_apps,
+        )
 
     def _mint(self, candidate, board, scopes):
         """The Agent's pack, or None after reporting why not.
@@ -2058,7 +2926,7 @@ class Ring:
         self.state.update(lambda s: s.agents.append(principal))
         return {"principalId": principal, "credentialId": credential_id, "agent_secret": agent_secret}
 
-    def _work(self, candidate, board, pack, verified, binary, env, workdir, task=None):
+    def _work(self, candidate, board, pack, verified, binary, env, workdir, task=None, disable_codex_apps=False):
         kind, task_id = candidate.kind, candidate.task_id
         run_id = str(uuid.uuid4())
         agent_board = Board(self.board_origin, pack["agent_secret"], self.opener)
@@ -2113,38 +2981,141 @@ class Ring:
             else:
                 chosen_effort = (rp or {}).get("effort") or (task.get("thinking") if isinstance(task, dict) else None)
             proxy = [self.python, str(self.script), "connector", "mcp", "--run", str(folder)]
-            argv, files = harness_invocation(self.harness, binary, folder, workdir, self.policy, task_id, kind, proxy, model=chosen_model, effort=chosen_effort)
+            role_for_contract = "shepherd" if shepherd_run else kind
+            try:
+                adapters_module.assert_fresh_bounded_run(
+                    self.harness,
+                    role=role_for_contract,
+                    spawn_context={
+                        "freshProcess": True,
+                        "stdinClosed": True,
+                        "isolatedMcpConfig": True,
+                        "injectIntoOpenConversation": False,
+                    },
+                    custom_adapters=self.policy.get("customAdapters"),
+                )
+            except adapters_module.AdapterRefusal as refusal:
+                self._finish_decision(candidate, refusal.code)
+                reported = True
+                return
+            argv, files = harness_invocation(
+                self.harness, binary, folder, workdir, self.policy, task_id, kind, proxy,
+                model=chosen_model, effort=chosen_effort, disable_apps=disable_codex_apps,
+            )
             for path, text in files.items():
+                Path(path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
                     handle.write(text)
-            product = trust.HARNESS_PRODUCT[self.harness]
+            hermes_cfg = (self.policy.get("hermes") or {}) if self.harness == "hermes" else {}
+            if self.harness == "hermes" and hermes_cfg.get("dockerImage") and hermes_cfg.get("authFile"):
+                try:
+                    hermes_module.stage_hermes_auth_copy(folder, hermes_cfg["authFile"])
+                except hermes_module.HermesTrustError as error:
+                    raise RingError(error.code) from None
+            agy_cfg = (self.policy.get("antigravity") or {}) if self.harness == "antigravity" else {}
+            if self.harness == "antigravity" and agy_cfg.get("authFile"):
+                try:
+                    antigravity_module.stage_agy_auth_copy(folder, agy_cfg["authFile"])
+                except antigravity_module.AntigravityTrustError as error:
+                    raise RingError(error.code) from None
+            product = trust.HARNESS_PRODUCT.get(self.harness, self.harness)
             try:
                 self.trust_gate.recheck(product, verified)  # the very build verified, right before the spawn
-            except trust.TrustRefusal:
-                self._finish_decision(candidate, "UNTRUSTED_BINARY")
+            except trust.TrustRefusal as refusal:
+                decision = "TRUST_CHECK_TIMEOUT" if refusal.code == "PACKAGE_METADATA_TIMEOUT" else "UNTRUSTED_BINARY"
+                self._finish_decision(candidate, decision)
                 reported = True
                 return
-            if kind == "verify":
-                self.state.update(lambda s: s.attempted.__setitem__(task_id, iso_now(self.wall)))
-            self._outcome(candidate, "started", None)
+            self._outcome(candidate, "started", None, run_id=run_id)
             started = True
             # The run's first usage envelope, under the run's Agent (never the connector's token): a Sessions row's
             # run time is its last envelope's receiver time minus its first, so the run needs both.
             self._post_usage(agent_board, start_envelope(self.harness, run_id, self.wall), run_id, task_id=task_id)
             minutes = self.policy["shepherdRunTimeoutMinutes"] if shepherd_run else self.policy["runTimeoutMinutes"]
-            result = supervise(argv, env, workdir, minutes * 60, self.harness,
+            if self.harness == "hermes":
+                run_env = hermes_module.hermes_run_env(
+                    env, folder, docker_mode=bool((self.policy.get("hermes") or {}).get("dockerImage"))
+                )
+            elif self.harness == "antigravity":
+                run_env = antigravity_module.agy_run_env(env, folder)
+            else:
+                run_env = env
+            result = supervise(argv, run_env, workdir, minutes * 60, self.harness,
                                spawn=self.spawn, clock=self.clock, wall=self.wall)
+            self._record_lifecycle("progress", candidate, outcome="process_exited", reason=result.code, run_id=run_id)
             if result.code is None:
                 try:
                     self.trust_gate.recheck(product, verified)  # ... and after the run, the same build
-                except trust.TrustRefusal:
+                except trust.TrustRefusal as refusal:
                     result.code = "RUN_BINARY_CHANGED"
+                    if refusal.code == "PACKAGE_METADATA_TIMEOUT":
+                        result.code = "TRUST_CHECK_TIMEOUT"
+            if self.harness == "hermes":
+                hermes_module.collect_hermes_run_logs(folder, result.summary)
+            ready_path = folder / "mcp-ready.json"
+            if self.mcp_ready_check is not None:
+                probe = self.mcp_ready_check(folder)
+                ready_info = collector_module._read_json(ready_path) if ready_path.is_file() else None
+                if isinstance(probe, dict):
+                    mcp_ready = bool(probe.get("ready"))
+                    tool_calls = probe.get("toolCalls") if isinstance(probe.get("toolCalls"), int) else None
+                else:
+                    mcp_ready = bool(probe)
+                    tool_calls = (
+                        ready_info.get("toolCalls")
+                        if isinstance(ready_info, dict) and isinstance(ready_info.get("toolCalls"), int)
+                        else None
+                    )
+            elif self.spawn is OwnedChild and self.harness in ("codex", "claude-code", "antigravity"):
+                mcp_ready = (folder / "mcp-ready.json").is_file()
+                ready_info = collector_module._read_json(ready_path) if mcp_ready else None
+                if mcp_ready and isinstance(ready_info, dict):
+                    mcp_ready = ready_info.get("ready") is True
+                    tool_calls = ready_info.get("toolCalls") if isinstance(ready_info.get("toolCalls"), int) else 0
+                else:
+                    mcp_ready = False
+                    tool_calls = 0
+            else:
+                ready_info = collector_module._read_json(ready_path) if ready_path.is_file() else None
+                mcp_ready = True
+                tool_calls = (
+                    ready_info.get("toolCalls")
+                    if isinstance(ready_info, dict) and isinstance(ready_info.get("toolCalls"), int)
+                    else None
+                )
+            short_or_clean = result.code is None or (result.code == "RUN_EXIT_NONZERO" and result.lines <= 8)
+            zero_verify_tool_calls = (
+                kind == "verify"
+                and short_or_clean
+                and tool_calls is not None
+                and tool_calls == 0
+            )
+            if (not mcp_ready and short_or_clean) or zero_verify_tool_calls:
+                result.code = "RUN_MCP_UNREACHABLE"
+                mcp_diag = "empty_or_missing_tools_list" if not mcp_ready else "zero_tool_calls"
+                self._record(
+                    what="run.mcp_unreachable",
+                    runId=run_id,
+                    taskId=task_id,
+                    kind=kind,
+                    harness=self.harness,
+                    reason=mcp_diag,
+                    mcpReady=mcp_ready,
+                    toolCalls=tool_calls,
+                    durationMs=result.duration_ms,
+                    lines=result.lines,
+                    startupTimeoutRisk=bool(self.harness == "codex" and (result.duration_ms or 0) >= 40000),
+                )
+            else:
+                mcp_diag = None
             # The verdict names a clean run's outcome (and an unisolated one's, whatever else failed); a run that
             # also failed keeps its failure's code. Its output is withheld on the verdict alone (_run_report).
             verdict = isolation_verdict(result.summary)
             if verdict == "RUN_UNISOLATED" or (verdict is not None and result.code is None):
                 result.code = verdict
+            if result.code in TRANSIENT:
+                self.state.update(lambda s: s.pending.__setitem__(task_id, kind))
             # The run's usage, still under its Agent: before the Report (which says when it was not delivered) and
             # before the Agent is revoked (finally, below). A telemetry failure never fails the run.
             usage_posted = True
@@ -2162,21 +3133,32 @@ class Ring:
                     evidence = None
                     self._record(what="run.report.failed", runId=run_id)
                     result.code = result.code or "RUN_REPORT_FAILED"
-            self._outcome(candidate, "finished", result.code)
+            if kind == "verify" and result.code not in TRANSIENT:
+                # Record verify attempted after _run_report so the run's own stream note cannot trigger re-verification,
+                # and only when supervise + MCP reachability & trust checks are non-transient.
+                self.state.update(lambda s: s.attempted.__setitem__(task_id, iso_now(self.wall)))
+            self._outcome(candidate, "finished", result.code, run_id=run_id)
             reported = True
+            occ_done = self._occurrence_key(candidate, task)
+            if occ_done and kind not in SHEPHERD_RUN_KINDS and result.code is None:
+                self.state.update(lambda s: s.completed_occurrences.__setitem__(occ_done, iso_now(self.wall)))
             # The person is told when the outcome says so, and on either withheld verdict whatever the outcome
             # code: a failed run that gave no MCP-server record keeps its failure's code and still withholds.
+            if result.code in TRANSIENT:
+                verdict = None  # transient outcomes retry silently without WITHHELD or SHEPHERD_RUN_FAILED alerts
             if result.code in NOTIFY_PERSON:
                 self._notify_once(candidate, result.code)
             elif verdict in WITHHELD:
                 self._notify_once(candidate, verdict)
-            elif shepherd_run and result.code:
+            elif shepherd_run and result.code and result.code not in TRANSIENT:
                 # Delta v2 section 4.5: a failed Shepherd run is never retried; the person is told once.
                 self._notify_once(candidate, "SHEPHERD_RUN_FAILED")
             summary = {"runId": run_id, "taskId": task_id, "kind": kind, "code": result.code,
                        "exitCode": result.exit_code, "lines": result.lines, "durationMs": result.duration_ms,
                        "startedAt": result.started_at, "evidence": evidence,
-                       "mcpServers": result.summary.get("mcpServers")}
+                       "mcpServers": result.summary.get("mcpServers"), "mcpToolCalls": tool_calls}
+            if mcp_diag is not None:
+                summary["mcpDiag"] = mcp_diag
             self.state.update(lambda s: s.runs.append(summary))
             self._record(what="run.finished", **summary)
         except Exception as error:  # noqa: BLE001 - never a traceback; the code alone, and the revoke below
@@ -2329,6 +3311,53 @@ class Ring:
 
 def default_trust_gate(rt, name, manifest, policy):
     """Publisher trust for the run binary: the S3 collector's policy (release ceiling, narrow-only override)."""
+    if manifest.get("harness") == "hermes":
+        hermes_policy = policy.get("hermes") or {}
+
+        class HermesGate:
+            def __call__(self, product):
+                try:
+                    if hermes_policy.get("dockerImage"):
+                        bin_path = hermes_module.resolve_docker_binary(
+                            hermes_policy.get("dockerBinary"), rt.child_env()
+                        )
+                    else:
+                        bin_path = hermes_module.resolve_hermes_binary(
+                            hermes_policy.get("binary"), rt.child_env()
+                        )
+                    return hermes_module.verify_hermes_binary(bin_path)
+                except hermes_module.HermesTrustError as error:
+                    raise trust.TrustRefusal(error.code) from None
+
+            def recheck(self, product, verified):
+                try:
+                    return hermes_module.recheck_hermes_binary(verified)
+                except hermes_module.HermesTrustError as error:
+                    raise trust.TrustRefusal(error.code) from None
+
+        return HermesGate()
+
+    if manifest.get("harness") == "antigravity":
+        agy_policy = policy.get("antigravity") or {}
+
+        class AntigravityGate:
+            def __call__(self, product):
+                try:
+                    bin_path = antigravity_module.resolve_agy_binary(
+                        agy_policy.get("binary"), rt.child_env()
+                    )
+                    return antigravity_module.verify_agy_binary(bin_path)
+                except antigravity_module.AntigravityTrustError as error:
+                    raise trust.TrustRefusal(error.code) from None
+
+            def recheck(self, product, verified):
+                try:
+                    return antigravity_module.recheck_agy_binary(verified)
+                except antigravity_module.AntigravityTrustError as error:
+                    raise trust.TrustRefusal(error.code) from None
+
+        return AntigravityGate()
+
     collector = rt.collector(name, manifest)
 
     class Gate:

@@ -15,12 +15,12 @@ never renew leases or mutate task lifecycle.
 
 Attribution is decided by the receiver in the same database statement as the
 cadence gate. A task-bearing frame is stamped with the server's assignment
-epoch only when its writer is the Task's current Assignee, the Task is
+epoch only when its writer is the Task's current Worker, the Task is
 in-progress, and - when the Task names an assigned connector Service - the
 writer is that Service's principal. Every other frame is stored unstamped.
 The receiver always removes the caller's own payload._taskAssignmentEpoch, so
 a caller cannot choose the stamp. Activity reads count only frames whose writer
-is still the current Assignee (and assigned Service principal, if any) of the
+is still the current Worker (and assigned Service principal, if any) of the
 in-progress Task under the same epoch. Historical unstamped frames never prove
 task activity. Reassigning away and back to the same principal cannot revive
 old data. The stamp is private storage metadata, not a native session or
@@ -82,7 +82,7 @@ read and no badge or activity style is shown; hiding presents nothing, which is
 not inferring liveness. Task details still reads its one Task.
 
 A surface keys its read on the viewer, the visible id set and each Task's
-assignment: the Assignee, the assigned Service, the descriptor version and the
+assignment: the Worker, the assigned Service, the descriptor version and the
 execution profile, the fields that move the server's assignment epoch. A board
 update to a card's other fields (status, title, updated time) neither restarts
 the read nor clears a row. A row stays shown, with its own local deadline,

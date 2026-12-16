@@ -162,15 +162,16 @@ describe('LC-L4 Path A pairing flow & §3.1/§3.3/§3.4/E1317 contracts', () => 
     await userEvent.type(screen.getByLabelText('Name'), 'My Laptop');
     await userEvent.click(screen.getByRole('button', { name: 'Create connection' }));
 
-    // Option 1 (Download installer) is the default tab on Step 3 (E1459).
-    await waitFor(() => expect(screen.getByTestId('wizard-option-download')).toBeInTheDocument());
-    expect(screen.getByTestId('wizard-download-btn').getAttribute('href')).toContain(`/connectors/client/windows-x64/${ARCHIVE_FILENAME}`);
-    expect(screen.getByTestId('wizard-onboarding-code')).toHaveTextContent('RH-AB12-CD34-EF56');
-
-    const guideEl = screen.getByTestId('pairing-browser-guide') as HTMLDetailsElement;
-    expect(guideEl.open).toBe(false);
-    expect(guideEl.textContent).toContain(NO_WARNING_DOES_NOT_MEAN_SAFE);
-    expect(guideEl.textContent).toContain('Get-FileHash -Algorithm SHA256');
+    // Option 1 (Bootstrap prompt) is the default tab on Step 3.
+    await waitFor(() => expect(screen.getByTestId('wizard-option-bootstrap')).toBeInTheDocument());
+    const promptText = screen.getByTestId('pairing-bootstrap-prompt').textContent ?? '';
+    expect(promptText).toContain(`/connectors/client/windows-x64/${ARCHIVE_FILENAME}`);
+    expect(promptText).toContain(`Get-FileHash -Algorithm SHA256 equals ${TEST_SHA}`);
+    expect(promptText).toContain('--pair-stdin');
+    expect(promptText).toContain(`--instance-key ${TEST_FP}`);
+    expect(promptText).toContain('RH-AB12-CD34-EF56');
+    expect(promptText).toContain('relayhall_brief_compile with {"session": true}');
+    expect(CREDENTIAL_TOKEN_PATTERN.test(promptText)).toBe(false);
 
     // Zero issueCredential on /services; reservation minted via POST /connectors/:id/pairing
     const serviceCall = postedBodies.find((c) => c.url.endsWith('/services'))!;
@@ -181,22 +182,25 @@ describe('LC-L4 Path A pairing flow & §3.1/§3.3/§3.4/E1317 contracts', () => 
     expect(pairCall.body.transport).toBe('any');
     expect(pairCall.body.scopes).toEqual(HARNESS_SCOPES);
 
-    // Option 3 (Technical details) starts with disclosure closed and no raw token
+    // Option 2 (Download installer) carries the signed download package and onboarding code
+    await userEvent.click(screen.getByTestId('wizard-tab-download'));
+    await waitFor(() => expect(screen.getByTestId('wizard-option-download')).toBeInTheDocument());
+    expect(screen.getByTestId('wizard-download-btn').getAttribute('href')).toContain(`/connectors/client/windows-x64/${ARCHIVE_FILENAME}`);
+    expect(screen.getByTestId('wizard-onboarding-code')).toHaveTextContent('RH-AB12-CD34-EF56');
+
+    const guideEl = screen.getByTestId('pairing-browser-guide') as HTMLDetailsElement;
+    expect(guideEl.open).toBe(false);
+    expect(guideEl.textContent).toContain(NO_WARNING_DOES_NOT_MEAN_SAFE);
+    expect(guideEl.textContent).toContain('Get-FileHash -Algorithm SHA256');
+
+    // Option 3 (Manual advanced configuration) starts with disclosure closed and no raw token
     await userEvent.click(screen.getByTestId('wizard-tab-technical'));
     const detailsEl = screen.getByTestId('pairing-technical-details') as HTMLDetailsElement;
     expect(detailsEl.open).toBe(false);
     expect(CREDENTIAL_TOKEN_PATTERN.test(detailsEl.textContent ?? '')).toBe(false);
 
-    // Option 2 (Agent Bootstrap) holds the single copyable prompt with short-lived code
+    // Return to Option 1 (Bootstrap prompt) where device confirmation is shown
     await userEvent.click(screen.getByTestId('wizard-tab-bootstrap'));
-    const promptText = screen.getByTestId('pairing-bootstrap-prompt').textContent ?? '';
-    expect(promptText).toContain(`/connectors/client/windows-x64/${ARCHIVE_FILENAME}`);
-    expect(promptText).toContain(`Get-FileHash -Algorithm SHA256 equals ${TEST_SHA}`);
-    expect(promptText).toContain('--pair-stdin');
-    expect(promptText).toContain(`--instance-key ${TEST_FP}`);
-    expect(promptText).toContain('RH-AB12-CD34-EF56');
-    expect(promptText).toContain('relayhall_brief_compile with {"session": true}');
-    expect(CREDENTIAL_TOKEN_PATTERN.test(promptText)).toBe(false);
 
     // Closing before paired shows §3.2 non-blocking reminder
     await userEvent.click(screen.getByRole('button', { name: 'Done' }));
@@ -333,9 +337,9 @@ describe('LC-L4 Path A pairing flow & §3.1/§3.3/§3.4/E1317 contracts', () => 
     await userEvent.type(screen.getByLabelText('Name'), 'Nightly CI');
     await userEvent.click(screen.getByRole('button', { name: 'Create connection' }));
 
+    await waitFor(() => expect(screen.getByTestId('pairing-bootstrap-prompt')).toHaveTextContent('PAIR-1234'));
+    await userEvent.click(screen.getByTestId('wizard-tab-download'));
     await waitFor(() => expect(screen.getByTestId('wizard-onboarding-code')).toHaveTextContent('PAIR-1234'));
-    await userEvent.click(screen.getByTestId('wizard-tab-bootstrap'));
-    expect(screen.getByTestId('pairing-bootstrap-prompt')).toHaveTextContent('PAIR-1234');
     expect(postedBodies[0].body).toMatchObject({ automationMarked: true, creationFlow: 'pairing' });
     expect(postedBodies[1].body).toMatchObject({ automationMarked: true });
   });
@@ -421,7 +425,7 @@ describe('V-218 R3: the wizard pane shows a device and words only for its own re
     await userEvent.click(screen.getByRole('button', { name: /Next/ }));
     await userEvent.type(screen.getByLabelText('Name'), 'My Laptop');
     await userEvent.click(screen.getByRole('button', { name: 'Create connection' }));
-    await waitFor(() => expect(screen.getByTestId('wizard-option-download')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId('wizard-option-bootstrap')).toBeInTheDocument());
 
     // The pane has polled and its answer has been rendered.
     await waitFor(() => expect(calls.filter((c) => c.method === 'GET' && /\/connectors\/conn-principal-1\/pairing(?:\/res-1)?$/.test(c.url)).length).toBeGreaterThan(0));
@@ -462,5 +466,89 @@ describe('V-218 N1: the agent-first path is offered on Windows only', () => {
     // An unserved system still says no client is served for it (the shipped note).
     expect(pairingUnavailableReason({ ...base, os: 'macos', platformServable: false })).toBe('no-bundle');
     expect(manualSetupHeader('no-custody', 'linux')).toContain('Linux');
+  });
+});
+
+describe('1f50a257 wizard origin & abandoned pairing draft cleanup', () => {
+  it('uses active browser board origin dynamically in pairing prompts and install commands', async () => {
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: new URL('https://relaypoint.example.org/settings/connections'),
+    });
+    try {
+      armWizard({ reservations: [] });
+      render(<ConnectAgentWizard />);
+      await userEvent.click(screen.getByRole('radio', { name: /Claude Code/ }));
+      await userEvent.click(screen.getByRole('button', { name: /Next/ }));
+      await userEvent.type(screen.getByLabelText('Name'), 'Remote Host');
+      await userEvent.click(screen.getByRole('button', { name: 'Create connection' }));
+
+      await waitFor(() => expect(screen.getByTestId('wizard-option-bootstrap')).toBeInTheDocument());
+      const promptText = screen.getByTestId('pairing-bootstrap-prompt').textContent ?? '';
+      expect(promptText).toContain('https://relaypoint.example.org');
+      expect(promptText).not.toContain('default-board.example.test');
+
+      await userEvent.click(screen.getByTestId('wizard-tab-download'));
+      await waitFor(() => expect(screen.getByTestId('wizard-download-run')).toBeInTheDocument());
+      expect(screen.getByTestId('wizard-download-run').textContent).toContain('--board https://relaypoint.example.org');
+      expect(screen.getByTestId('wizard-download-run').textContent).not.toContain('default-board.example.test');
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: originalLocation });
+    }
+  });
+
+  it('cancels pairing and retires the unpaired draft when Discard draft & close is clicked', async () => {
+    const retiredCalls: string[] = [];
+    const cancelledCalls: string[] = [];
+    const onClose = vi.fn();
+    const onCreated = vi.fn();
+
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const target = String(url);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && target.endsWith('/principals/me')) {
+        return ok({ success: true, principal: { id: 'me', handle: 'ada', kind: 'human', role: 'user' }, scopes: HARNESS_SCOPES, delegableScopes: HARNESS_SCOPES });
+      }
+      if (method === 'GET' && target.endsWith('/connectors/client/status')) {
+        return ok(CLIENT_STATUS_WINDOWS_READY);
+      }
+      if (method === 'GET' && target.endsWith('/connectors/pairing/policy')) {
+        return ok({ success: true, policy: { confirmNewDevice: true, codeTtlMinutes: 10 } });
+      }
+      if (method === 'POST' && target.endsWith('/services')) {
+        return { ok: true, status: 201, json: async () => ({ success: true, service: { id: 'svc-draft-1' }, connectorPrincipalId: 'conn-draft-1' }) };
+      }
+      if (method === 'POST' && target.endsWith('/connectors/conn-draft-1/pairing')) {
+        return { ok: true, status: 201, json: async () => ({ success: true, reservation: { id: 'res-draft-1', pairingCode: 'PAIR-AB12', expiresAt: '2099-01-01T00:10:00Z', confirmNewDevice: true } }) };
+      }
+      if (method === 'GET' && target.includes('/connectors/conn-draft-1/pairing')) {
+        return ok({ success: true, reservations: [] });
+      }
+      if (method === 'DELETE' && target.endsWith('/connectors/conn-draft-1/pairing')) {
+        cancelledCalls.push(target);
+        return ok({ success: true, cancelled: 1 });
+      }
+      if (method === 'POST' && target.endsWith('/principals/me/connectors/conn-draft-1/retire')) {
+        retiredCalls.push(target);
+        return ok({ success: true, service: { id: 'svc-draft-1', status: 'retired' } });
+      }
+      throw new Error(`unexpected fetch: ${method} ${target}`);
+    });
+
+    render(<ConnectAgentWizard onCreated={onCreated} onClose={onClose} />);
+    await userEvent.click(screen.getByRole('radio', { name: /Claude Code/ }));
+    await userEvent.click(screen.getByRole('button', { name: /Next/ }));
+    await userEvent.type(screen.getByLabelText('Name'), 'Abandoned Draft');
+    await userEvent.click(screen.getByRole('button', { name: 'Create connection' }));
+    await waitFor(() => expect(screen.getByTestId('wizard-option-bootstrap')).toBeInTheDocument());
+
+    await userEvent.click(screen.getByRole('button', { name: 'Done' }));
+    await userEvent.click(await screen.findByRole('button', { name: /Discard draft & close/i }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(cancelledCalls).toHaveLength(1);
+    expect(retiredCalls).toHaveLength(1);
+    expect(onCreated).toHaveBeenCalledTimes(2);
   });
 });

@@ -142,10 +142,12 @@ describe('C3 — the AZ-S7 vehicle swap has exactly one implementation', () => {
     expect(recover).not.toContain('this.attachExecutionVehicle(');
   });
 
-  test('both re-assigning paths go through the helper', () => {
+  test('all re-assigning paths go through the helper', () => {
     const callers = taskManagerSource.split('this.swapExecutionVehicle(').length - 1;
-    expect(callers).toBe(2);
+    expect(callers).toBe(6);
     expect(methodBody(taskManagerSource, '  async recoverTask(', '  /** Dedicated server-owned Task-role'))
+      .toContain('this.swapExecutionVehicle(');
+    expect(methodBody(taskManagerSource, '  async assignTaskRoles(', '  async setTaskVerificationNoneWithin('))
       .toContain('this.swapExecutionVehicle(');
     expect(methodBody(taskManagerSource, '  async updateTask(', '  async deleteTask('))
       .toContain('this.swapExecutionVehicle(');

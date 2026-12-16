@@ -1,0 +1,105 @@
+{
+  "schemaVersion": "rh.blueprint/1.2",
+  "blueprint": {
+    "key": "semaphore-deploy-workflow",
+    "name": "Semaphore service deployment",
+    "version": 1,
+    "summary": "Delegates a deployment Task to a registered Semaphore Runner Connector unit and awaits independent verification.",
+    "description": "Portable Blueprint delegating execution to a Tier-C workflow runner Connector without embedding secrets or environment URLs.",
+    "tags": [
+      "deployment",
+      "workflow-runner"
+    ],
+    "provenance": "human-authored"
+  },
+  "parameters": [
+    {
+      "key": "project_name",
+      "label": "Project name",
+      "promptText": "Which Project tracks this deployment?",
+      "type": "string",
+      "required": true,
+      "order": 0
+    },
+    {
+      "key": "git_ref",
+      "label": "Git ref",
+      "promptText": "Which tag or commit should Semaphore deploy?",
+      "type": "string",
+      "required": true,
+      "order": 1
+    },
+    {
+      "key": "release_verifier",
+      "label": "Verifier",
+      "promptText": "Who verifies the completed deployment?",
+      "type": "principal-ref",
+      "required": true,
+      "order": 2
+    }
+  ],
+  "references": [
+    {
+      "kind": "service",
+      "name": "semaphore-runner",
+      "requirement": "required",
+      "minVersion": 1
+    }
+  ],
+  "target": {
+    "mode": "new-project",
+    "project": {
+      "name": "{{project_name}}"
+    }
+  },
+  "phases": [
+    {
+      "key": "phase-release",
+      "name": "Release",
+      "position": 0
+    }
+  ],
+  "tasks": [
+    {
+      "key": "deploy-unit",
+      "title": "Deploy {{git_ref}} to staging",
+      "phase": "phase-release",
+      "description": "Runs Semaphore template #42 via the semaphore-runner Connector.",
+      "defaults": {
+        "executionProfile": {
+          "service": "semaphore-runner",
+          "unitRef": "deploy-service",
+          "unitInputs": {
+            "templateId": 42,
+            "environment": "staging",
+            "gitRef": "{{git_ref}}",
+            "deploySecret": "semaphore-api-token"
+          },
+          "options": {
+            "dryRun": false
+          }
+        }
+      },
+      "roles": {
+        "verifier": "{{release_verifier}}"
+      }
+    },
+    {
+      "key": "smoke-check",
+      "title": "Confirm post-deploy smoke probe",
+      "phase": "phase-release",
+      "description": "Verify application health endpoints after Semaphore completes deploy-unit.",
+      "roles": {
+        "verifier": "{{release_verifier}}"
+      }
+    }
+  ],
+  "humanGates": [],
+  "reports": [],
+  "dependencies": [
+    {
+      "task": "smoke-check",
+      "dependsOn": "deploy-unit"
+    }
+  ]
+}

@@ -90,6 +90,9 @@ interface WarrantItem {
   mintedTotal: number;
   liveMinted: number;
   suspendedReason: string | null;
+  autoManaged?: boolean;
+  autoTaskId?: string | null;
+  autoRole?: 'implementer' | 'shepherd' | 'verifier' | null;
   anchors: Array<{ anchorType: string; anchorId: string }>;
 }
 
@@ -886,6 +889,15 @@ const WarrantRegistry: React.FC<{
   const [carried, setCarried] = useState<Record<string, DependentCount>>({});
   /** Which expansion a response belongs to, so a stale one cannot land. */
   const expansionRef = useRef(0);
+  const [originFilter, setOriginFilter] = useState<'all' | 'auto' | 'manual'>('all');
+  const visibleWarrants = useMemo(
+    () => warrants.filter((w) => (
+      originFilter === 'all' ? true
+        : originFilter === 'auto' ? Boolean(w.autoManaged)
+        : !w.autoManaged
+    )),
+    [warrants, originFilter],
+  );
 
   const holders = useMemo(
     () => principals.filter((p) => p.kind === 'service' && p.status === 'active'),
@@ -1413,13 +1425,27 @@ const WarrantRegistry: React.FC<{
           </div>
         </form>
       )}
+      <label className="axm-filter axm-filter--wide">
+        Origin
+        <Select
+          aria-label="Filter warrants by origin"
+          value={originFilter}
+          onChange={(event) => setOriginFilter(event.target.value as 'all' | 'auto' | 'manual')}
+        >
+          <option value="all">All</option>
+          <option value="auto">Auto</option>
+          <option value="manual">Manual</option>
+        </Select>
+      </label>
       {loading ? (
         <div className="axm-state"><Loader2 className="axm-spin" aria-hidden="true" /> Loading warrants…</div>
       ) : warrants.length === 0 ? (
         <div className="axm-empty">No warrants. Every agent mint then needs a per-spawn approval.</div>
+      ) : visibleWarrants.length === 0 ? (
+        <div className="axm-empty">No {originFilter} warrants.</div>
       ) : (
         <ul className="axm-list">
-          {warrants.map((warrant) => {
+          {visibleWarrants.map((warrant) => {
             const expanded = expandedId === warrant.id;
             // An entry this panel has not asked for yet is COUNTING, never zero.
             const carriedCount = carried[warrant.id] ?? COUNTING;
@@ -1427,6 +1453,7 @@ const WarrantRegistry: React.FC<{
               <li key={warrant.id} className="axm-item">
                 <div className="axm-item-row">
                   <span className={`axm-status axm-status--${warrant.status}`}>{warrant.status}</span>
+                  {warrant.autoManaged && <span className="axm-scope">auto</span>}
                   <span className="axm-item-title">
                     <strong>{warrant.name}</strong>
                     <small>
@@ -1443,7 +1470,7 @@ const WarrantRegistry: React.FC<{
                     </span>
                   )}
                   <span className="axm-item-meta">{warrant.expiresAt ? `expires ${new Date(warrant.expiresAt).toLocaleString()}` : 'task-terminal expiry'}</span>
-                  {(warrant.status === 'active' || warrant.status === 'suspended') && <Button variant="secondary" size="compact" disabled={busyId !== null} onClick={() => {
+                  {(warrant.status === 'active' || warrant.status === 'suspended') && !warrant.autoManaged && <Button variant="secondary" size="compact" disabled={busyId !== null} onClick={() => {
                     setEditWarrant(warrant); if (expandedId !== warrant.id) void expand(warrant.id); setCreating(true); setRuleRows([]); setRulesAttempted(false); setRefusal(null); setNarrowAgents(false); setEditLifetime('until-task'); setEditTask(warrant.anchors.length === 1 && warrant.anchors[0].anchorType === 'task' ? warrant.anchors[0].anchorId : ''); setEditRevert('');
                     setDraft({ ...EMPTY_WARRANT_DRAFT, name: warrant.name, holderPrincipalId: warrant.holderPrincipalId, anchorType: warrant.anchors[0]?.anchorType || 'task', anchorId: warrant.anchors[0]?.anchorId || '', ceilingProfileId: '', ceilingScopes: warrant.ceilingScopes?.join(', ') || '', transportPin: warrant.transportPin, maxConcurrent: warrant.maxConcurrent === null ? '' : String(warrant.maxConcurrent), maxTotal: warrant.maxTotal === null ? '' : String(warrant.maxTotal), ...quotaDraftOf(warrant), expiresAt: formatInstantForDateTimeLocal(warrant.expiresAt ?? '').slice(0, 16) });
                   }}>Edit</Button>}
@@ -1454,6 +1481,14 @@ const WarrantRegistry: React.FC<{
                 {expanded && (
                   <div className="axm-item-detail">
                     <h3>Anchors</h3>
+                    {warrant.autoManaged && (
+                      <p className="axm-muted">
+                        Auto-managed narrow task warrant
+                        {warrant.autoRole ? ` (${warrant.autoRole}` : ''}
+                        {warrant.autoTaskId ? ` on task ${warrant.autoTaskId.slice(0, 8)}` : ''}
+                        {warrant.autoRole ? ')' : ''}. Revoked automatically when the task ends or the holder changes.
+                      </p>
+                    )}
                     <div className="axm-chipset">
                       {warrant.anchors.map((anchor) => (
                         <span key={`${anchor.anchorType}-${anchor.anchorId}`} className="axm-scope">{anchor.anchorType} {anchor.anchorId.slice(0, 8)}</span>

@@ -26,6 +26,7 @@ import { equalHex, pairingPhraseFor } from './CliHandoffService';
 import { sessionIdleMs } from './LoginSessionService';
 import { delegableScopes, scopesForRole } from '../utils/identityScopes';
 import { stepUpService } from './StepUpService';
+import { readTelemetrySetupForConnector, type ConnectorSetupResponse } from './ConnectorClientStateService';
 
 export const PAIRING_CODE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 export const PAIRING_CODE_LENGTH = 12;
@@ -154,6 +155,7 @@ export type PairingExchangeResult =
       token: string;
       scopes: string[];
       transport: 'any' | 'mcp' | 'api';
+      telemetrySetup?: ConnectorSetupResponse['telemetrySetup'];
     };
 
 export class ConnectorPairingService {
@@ -979,6 +981,8 @@ export class ConnectorPairingService {
         client,
       );
 
+      const telemetrySetup = await readTelemetrySetupForConnector(client, String(connector.id));
+
       await client.query('COMMIT');
       return {
         status: 'issued',
@@ -989,6 +993,7 @@ export class ConnectorPairingService {
         token: issued.fullKey,
         scopes: effectiveScopes,
         transport,
+        ...(telemetrySetup ? { telemetrySetup } : {}),
       };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => undefined);

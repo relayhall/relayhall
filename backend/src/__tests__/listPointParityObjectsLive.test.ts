@@ -325,12 +325,31 @@ beforeAll(async () => {
        ($3, 'op-${RUN}-draft-root', $4, $4)`,
     [ids.bpPublished, ids.bpDraftPlain, ids.bpDraftRoot, ids.rootAdmin, ids.plainUser],
   );
+  const canonicalBpDoc = (key: string, name: string) => JSON.stringify({
+    schemaVersion: 'rh.blueprint/1.0',
+    blueprint: { key, name, version: 1, summary: 's', description: '', tags: [], provenance: 'human-authored' },
+    parameters: [],
+    target: { mode: 'new-project', project: { name } },
+    phases: [{ key: 'prepare', name: 'Prepare', position: 0 }],
+    tasks: [{ key: 'first', title: 'First', phase: 'prepare' }],
+    dependencies: [],
+    references: [],
+    humanGates: [],
+    reports: [],
+  });
   await pool.query(
     `INSERT INTO blueprint_versions (id, blueprint_id, version, status, document, content_sha256, identity_sha256, author_principal_id) VALUES
-       ($1, $4, 1, 'published', '{"blueprint":{"name":"Pub","summary":"s","tags":[]},"parameters":[],"references":[],"target":{"mode":"new"},"phases":[],"tasks":[],"humanGates":[],"reports":[]}'::jsonb, $7, $7, $8),
-       ($2, $5, 1, 'draft', '{"blueprint":{"name":"DP","summary":"s","tags":[]},"parameters":[],"references":[],"target":{"mode":"new"},"phases":[],"tasks":[],"humanGates":[],"reports":[]}'::jsonb, $7, $7, $9),
-       ($3, $6, 1, 'draft', '{"blueprint":{"name":"DR","summary":"s","tags":[]},"parameters":[],"references":[],"target":{"mode":"new"},"phases":[],"tasks":[],"humanGates":[],"reports":[]}'::jsonb, $7, $7, $8)`,
-    [ids.bpPublishedVer, ids.bpDraftPlainVer, ids.bpDraftRootVer, ids.bpPublished, ids.bpDraftPlain, ids.bpDraftRoot, sha256Hex('bp'), ids.rootAdmin, ids.plainUser],
+       ($1, $4, 1, 'published', $10::jsonb, $7, $7, $8),
+       ($2, $5, 1, 'draft', $11::jsonb, $7, $7, $9),
+       ($3, $6, 1, 'draft', $12::jsonb, $7, $7, $8)`,
+    [
+      ids.bpPublishedVer, ids.bpDraftPlainVer, ids.bpDraftRootVer,
+      ids.bpPublished, ids.bpDraftPlain, ids.bpDraftRoot,
+      sha256Hex('bp'), ids.rootAdmin, ids.plainUser,
+      canonicalBpDoc(`op-${RUN}-pub`, 'Pub'),
+      canonicalBpDoc(`op-${RUN}-draft-plain`, 'DP'),
+      canonicalBpDoc(`op-${RUN}-draft-root`, 'DR'),
+    ],
   );
   await pool.query(`UPDATE blueprints SET published_version_id = $1 WHERE id = $2`, [ids.bpPublishedVer, ids.bpPublished]);
   await pool.query(

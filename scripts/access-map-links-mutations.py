@@ -14,6 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from drill_copy import disposable_checkout
 ROOT = Path(__file__).resolve().parent.parent
 
 CONTROLS = [
@@ -66,11 +67,11 @@ CONTROLS = [
 ]
 
 
-def run_suite() -> tuple[int, str]:
+def run_suite(work_root: Path) -> tuple[int, str]:
     env = dict(os.environ)
     proc = subprocess.run(
         ['npx', 'jest', '--runInBand', '--testPathIgnorePatterns=/^$/', '--runTestsByPath', 'src/__tests__/accessMapV2LinksLive.test.ts'],
-        cwd=ROOT / 'backend',
+        cwd=work_root / 'backend',
         env=env,
         capture_output=True,
         text=True,
@@ -101,35 +102,36 @@ def main() -> int:
         print('ERROR: RELAYHALL_TEST_DB_URL is required', file=sys.stderr)
         return 2
 
-    rc, out = run_suite()
-    if rc != 0:
-        print(out)
-        print('ERROR: baseline suite failed before mutations', file=sys.stderr)
-        return 1
+    with disposable_checkout(ROOT) as work:
+        rc, out = run_suite(work)
+        if rc != 0:
+            print(out)
+            print('ERROR: baseline suite failed before mutations', file=sys.stderr)
+            return 1
 
-    for ctrl in CONTROLS:
-        path = ROOT / ctrl['file']
-        original = path.read_text()
-        try:
-            path.write_text(original.replace(ctrl['anchor'], ctrl['mutant'], 1))
-            rc, out = run_suite()
-            if rc == 0:
-                print(f"SURVIVED: {ctrl['name']} did not fail suite!", file=sys.stderr)
-                return 1
-            if ctrl['expect_failure'] not in out:
-                print(f"WRONG FAILURE for {ctrl['name']}: expected {ctrl['expect_failure']}\\n{out[-1500:]}", file=sys.stderr)
-                return 1
-            print(f"KILLED {ctrl['name']}")
-        finally:
-            path.write_text(original)
+        for ctrl in CONTROLS:
+            path = work / ctrl['file']
+            original = path.read_text()
+            try:
+                path.write_text(original.replace(ctrl['anchor'], ctrl['mutant'], 1))
+                rc, out = run_suite(work)
+                if rc == 0:
+                    print(f"SURVIVED: {ctrl['name']} did not fail suite!", file=sys.stderr)
+                    return 1
+                if ctrl['expect_failure'] not in out:
+                    print(f"WRONG FAILURE for {ctrl['name']}: expected {ctrl['expect_failure']}\\n{out[-1500:]}", file=sys.stderr)
+                    return 1
+                print(f"KILLED {ctrl['name']}")
+            finally:
+                path.write_text(original)
 
-    rc, out = run_suite()
-    if rc != 0:
-        print(out)
-        print('ERROR: post-restore verification failed', file=sys.stderr)
-        return 1
-    print(f"PASS: {len(CONTROLS)}/{len(CONTROLS)} controls killed cleanly and baseline restored")
-    return 0
+        rc, out = run_suite(work)
+        if rc != 0:
+            print(out)
+            print('ERROR: post-restore verification failed', file=sys.stderr)
+            return 1
+        print(f"PASS: {len(CONTROLS)}/{len(CONTROLS)} controls killed cleanly and baseline restored")
+        return 0
 
 
 if __name__ == '__main__':

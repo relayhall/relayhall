@@ -29,11 +29,14 @@ jest.mock('../db/connection', () => ({
 }));
 
 import { pool } from '../db/connection';
+import { sharedAuthorizationMiddleware } from '../middleware/sharedAuthorization';
 import principalsRouter from '../routes/principals';
 import { credentialState, summarizeObjectCap } from '../services/OwnConnectorsService';
 import { auditService } from '../services/AuditService';
 import { serviceRegistry, ServiceRegistryError } from '../services/ServiceRegistry';
+import { toolRegistryService } from '../services/ToolRegistryService';
 import { composeBootstrapPrompt, composeConfigurationGuidance } from '../utils/onboardingPack';
+import { scopesForRole } from '../utils/identityScopes';
 import { requiredScopeFor } from '../utils/scopeMap';
 
 const ALICE = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -528,5 +531,217 @@ describe('POST /principals/me/connectors/:id/retire — self-retire own connecto
     });
     expect(response.status).toBe(409);
     expect(((await response.json()) as any).code).toBe('REVISION_MISMATCH');
+  });
+});
+
+describe('RELAYHAL-44: PATCH /principals/me/connectors/:id/device behind sharedAuthorizationMiddleware', () => {
+  let authedServer: http.Server;
+  let authedBaseUrl: string;
+  let authActor: {
+    principalId: string;
+    role: string;
+    authMethod: string;
+    scopes: string[];
+    sessionId: string | null;
+    kind: 'human' | 'service' | 'agent';
+    parentPrincipalId: string | null;
+  };
+  let deviceRow: Record<string, unknown> | null;
+  let areaSpy: jest.SpyInstance;
+  let auditSpy: jest.SpyInstance;
+  let clientRelease: jest.Mock;
+
+  beforeAll(async () => {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as any).principal = {
+        id: authActor.principalId,
+        handle: 'someone',
+        kind: authActor.kind,
+        role: authActor.role,
+        parentPrincipalId: authActor.parentPrincipalId,
+      };
+      (req as any).userId = 'someone';
+      (req as any).scopes = authActor.scopes;
+      (req as any).authMethod = authActor.authMethod;
+      (req as any).sessionId = authActor.sessionId;
+      next();
+    });
+    app.use('/principals', sharedAuthorizationMiddleware, principalsRouter);
+    authedServer = http.createServer(app);
+    await new Promise<void>((resolve) => authedServer.listen(0, resolve));
+    authedBaseUrl = `http://127.0.0.1:${(authedServer.address() as any).port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => authedServer.close(() => resolve()));
+  });
+
+  beforeEach(() => {
+    authActor = {
+      principalId: ALICE,
+      role: 'user',
+      authMethod: 'session',
+      scopes: scopesForRole('user'),
+      sessionId: 'sess-alice',
+      kind: 'human',
+      parentPrincipalId: null,
+    };
+    deviceRow = {
+      id: CONNECTOR,
+      kind: 'service',
+      parent_principal_id: ALICE,
+      status: 'active',
+      legacy_identity: false,
+      bound_task_id: null,
+      device_name: null,
+      share_os_hostname: true,
+    };
+    areaSpy = jest.spyOn(toolRegistryService, 'isAreaAllowedForActor').mockResolvedValue(true);
+    auditSpy = jest.spyOn(auditService, 'record').mockResolvedValue({} as any);
+    clientRelease = jest.fn();
+    (pool.connect as jest.Mock).mockResolvedValue({
+      release: clientRelease,
+      query: jest.fn(async (text: string, params?: unknown[]) => {
+        const sql = String(text).replace(/\s+/g, ' ').trim();
+        if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+        if (sql.includes('FROM principals') && sql.includes('FOR UPDATE')) {
+          return { rows: deviceRow ? [deviceRow] : [] };
+        }
+        if (sql.startsWith('UPDATE principals SET device_name =')) {
+          return { rows: [{ device_name: params?.[1] ?? null, share_os_hostname: params?.[2] ?? true }] };
+        }
+        throw new Error(`unexpected client sql: ${sql}`);
+      }),
+    });
+  });
+
+  afterEach(() => {
+    areaSpy.mockRestore();
+    auditSpy.mockRestore();
+  });
+
+  it('maps PATCH /principals/me/connectors/:id/device to authenticated above the /principals admin fallback', () => {
+    expect(requiredScopeFor('PATCH', `/principals/me/connectors/${CONNECTOR}/device`)).toBe('authenticated');
+    expect(requiredScopeFor('PATCH', `/principals/me/connectors/${CONNECTOR}/DEVICE/`)).toBe('authenticated');
+  });
+
+  it('allows a non-admin connector owner login session to save device settings', async () => {
+    expect(authActor.scopes).not.toContain('principals:admin');
+    expect(authActor.scopes).not.toContain('root');
+
+    const res = await fetch(`${authedBaseUrl}/principals/me/connectors/${CONNECTOR}/device`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Work Laptop', shareOsHostname: false }),
+    });
+    const body = (await res.json()) as any;
+    expect(res.status).toBe(200);
+    expect(body).toEqual({
+      success: true,
+      connectorId: CONNECTOR,
+      deviceName: 'Work Laptop',
+      shareOsHostname: false,
+    });
+    expect(auditSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'connector.device.edit', resourceId: CONNECTOR }),
+      expect.anything(),
+    );
+  });
+
+  it('refuses another non-admin owner with 404 CONNECTOR_NOT_FOUND and exact refusal text', async () => {
+    authActor = { ...authActor, principalId: BOB, sessionId: 'sess-bob' };
+    const res = await fetch(`${authedBaseUrl}/principals/me/connectors/${CONNECTOR}/device`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Stolen Device' }),
+    });
+    const body = (await res.json()) as any;
+    expect(res.status).toBe(404);
+    expect(body.code).toBe('CONNECTOR_NOT_FOUND');
+    expect(body.error).toBe('Connector was not found under this Account');
+  });
+
+  it('refuses an administrator without ownership (admin status alone confers no edit rights) while allowing their own connector', async () => {
+    authActor = {
+      ...authActor,
+      principalId: BOB,
+      role: 'admin',
+      scopes: [...scopesForRole('admin'), 'root'],
+      sessionId: 'sess-admin',
+    };
+    const foreignRes = await fetch(`${authedBaseUrl}/principals/me/connectors/${CONNECTOR}/device`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Admin Override' }),
+    });
+    const foreignBody = (await foreignRes.json()) as any;
+    expect(foreignRes.status).toBe(404);
+    expect(foreignBody.code).toBe('CONNECTOR_NOT_FOUND');
+    expect(foreignBody.error).toBe('Connector was not found under this Account');
+
+    deviceRow = { ...deviceRow!, parent_principal_id: BOB };
+    const ownRes = await fetch(`${authedBaseUrl}/principals/me/connectors/${CONNECTOR}/device`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Admin Own Laptop' }),
+    });
+    expect(ownRes.status).toBe(200);
+    expect(((await ownRes.json()) as any).deviceName).toBe('Admin Own Laptop');
+  });
+
+  it('refuses revoked ownership (404 CONNECTOR_NOT_FOUND), retired/inactive connectors (409), and bearer tokens (403) with exact refusal messages', async () => {
+    // Owner starts eligible (200), then ownership is revoked/reassigned away -> refused with exact text
+    const initialOk = await fetch(`${authedBaseUrl}/principals/me/connectors/${CONNECTOR}/device`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Before Revoke' }),
+    });
+    expect(initialOk.status).toBe(200);
+
+    deviceRow = { ...deviceRow!, parent_principal_id: BOB };
+    const revokedToOtherRes = await fetch(`${authedBaseUrl}/principals/me/connectors/${CONNECTOR}/device`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'After Reassign' }),
+    });
+    const revokedToOtherBody = (await revokedToOtherRes.json()) as any;
+    expect(revokedToOtherRes.status).toBe(404);
+    expect(revokedToOtherBody.code).toBe('CONNECTOR_NOT_FOUND');
+    expect(revokedToOtherBody.error).toBe('Connector was not found under this Account');
+
+    deviceRow = { ...deviceRow!, parent_principal_id: null };
+    const revokedNullRes = await fetch(`${authedBaseUrl}/principals/me/connectors/${CONNECTOR}/device`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'After Unlink' }),
+    });
+    const revokedNullBody = (await revokedNullRes.json()) as any;
+    expect(revokedNullRes.status).toBe(404);
+    expect(revokedNullBody.code).toBe('CONNECTOR_NOT_FOUND');
+    expect(revokedNullBody.error).toBe('Connector was not found under this Account');
+
+    deviceRow = { ...deviceRow!, parent_principal_id: ALICE, status: 'disabled' };
+    const retiredRes = await fetch(`${authedBaseUrl}/principals/me/connectors/${CONNECTOR}/device`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Retired Box' }),
+    });
+    const retiredBody = (await retiredRes.json()) as any;
+    expect(retiredRes.status).toBe(409);
+    expect(retiredBody.code).toBe('CONNECTOR_NOT_ACTIVE');
+    expect(retiredBody.error).toBe('Device settings can only be changed on an active Connector');
+
+    authActor = { ...authActor, authMethod: 'credential', sessionId: null };
+    const bearerRes = await fetch(`${authedBaseUrl}/principals/me/connectors/${CONNECTOR}/device`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Bearer Box' }),
+    });
+    const bearerBody = (await bearerRes.json()) as any;
+    expect(bearerRes.status).toBe(403);
+    expect(bearerBody.code).toBe('OWNER_SESSION_REQUIRED');
+    expect(bearerBody.error).toBe('A current stored login session of the owning human Account is required to update Connector device settings');
   });
 });

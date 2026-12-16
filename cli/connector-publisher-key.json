@@ -2,6 +2,6 @@
   "schemaVersion": "rh.connector-publisher-key/1",
   "keyId": "relayhall-publisher-v1",
   "algorithm": "Ed25519",
-  "publicKeyBase64": null,
-  "note": "Reserved for the release PC publisher signing key (E1304). Empty slot until the first release key is provisioned."
+  "publicKeyBase64": "MCowBQYDK2VwAyEA16a6gSplmbBu7cnfhB71Nezb+Q9jhFNdbZ0v+3fmi5o=",
+  "note": "Public Ed25519 verification key for signed Path A connector client manifests."
 }

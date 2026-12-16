@@ -12,18 +12,34 @@
  */
 import { Router, Response } from 'express';
 import type { AuthRequest } from '../middleware/auth';
-import { pollReadCache } from '../middleware/pollCache';
+import { bumpPollCacheGenerations, pollReadCache } from '../middleware/pollCache';
 import { filterAuthorizedResources } from '../middleware/sharedAuthorization';
+import { isFullUuid } from '../middleware/validate';
 import { sendApiError } from '../utils/apiErrors';
 import { logCaughtFailure } from '../utils/secretSafeLog';
+import { scopesSatisfy } from '../utils/scopeMap';
+import { resolveIssuerAuthority } from '../utils/credentialAuthority';
+import { resolveActorRole } from '../utils/taskAutomationRole';
+import type { AuditActor, AuditAuthMethod } from '../services/AuditService';
 import {
   listStatsSubjects,
+  parseStatsFilters,
+  resolveStatsFilters,
   STATS_ESTATE_REQUIRED,
   statsAudienceFor,
   statsAudienceLabel,
   statsRefusal,
+  SUBJECT_NOT_FOUND,
   type StatsRefusal,
 } from '../services/StatsAudience';
+import {
+  modelPricingService,
+  ModelPricingError,
+} from '../services/ModelPricingService';
+import {
+  usageCostAnalyticsService,
+  type UsageCostGrain,
+} from '../services/UsageCostAnalyticsService';
 import {
   TelemetryInvalidSeriesParameterError,
   TelemetryRollupsNotReadyError,
@@ -58,6 +74,14 @@ function sendRefusal(res: Response, refusal: StatsRefusal): void {
 }
 
 async function handleStatsRouteError(res: Response, context: string, err: unknown): Promise<void> {
+  if (err instanceof ModelPricingError) {
+    res.status(err.statusCode).json({
+      success: false,
+      code: err.code,
+      error: err.message,
+    });
+    return;
+  }
   if (err instanceof WorkInvalidParameterError || err instanceof TelemetryInvalidSeriesParameterError) {
     res.status(400).json({ success: false, code: 'INVALID_STATS_PARAMETER', error: 'Invalid stats parameter' });
     return;
@@ -176,5 +200,307 @@ statsRouter.get('/compare', pollReadCache('stats-compare', { groups: ['board', '
     });
   } catch (e) {
     await handleStatsRouteError(res, 'compare stats', e);
+  }
+});
+
+// ───────────────────── Model Usage, Inference Time & Historical Cost ─────────────────────
+
+function isPricingAdmin(req: AuthRequest): boolean {
+  if (req.principal?.kind === 'agent') return false;
+  if (!scopesSatisfy(req.scopes, 'services:admin')) return false;
+  const authority = resolveIssuerAuthority({
+    scopes: req.scopes,
+    role: resolveActorRole({
+      handle: req.userId || '',
+      principalRole: req.principal?.role ?? null,
+      sessionRole: req.sessionRole ?? null,
+    }),
+  });
+  return authority.canManage;
+}
+
+function requirePricingAdmin(req: AuthRequest, res: Response): boolean {
+  if (!isPricingAdmin(req)) {
+    res.status(403).json({
+      success: false,
+      code: 'FORBIDDEN',
+      error: 'Administrator authority with services:admin is required to modify pricing rules or recalculate history.',
+    });
+    return false;
+  }
+  return true;
+}
+
+function pricingAuditActor(req: AuthRequest): AuditActor {
+  const rawMethod = req.authMethod ?? 'session';
+  const allowed: AuditAuthMethod[] = [
+    'local_admin', 'dashboard_jwt', 'principal_api_key',
+    'legacy_api_key', 'reports_read_key', 'session', 'system',
+    'unknown', 'cli_session', 'gateway_obo',
+  ];
+  const authMethod = allowed.includes(rawMethod as AuditAuthMethod)
+    ? (rawMethod as AuditAuthMethod)
+    : 'session';
+  return {
+    principalId: req.principal?.id ?? null,
+    handle: req.principal?.handle ?? req.userId ?? 'admin',
+    authMethod,
+    credentialId: req.credentialId ?? null,
+  };
+}
+
+statsRouter.get('/usage-cost', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    res.set('Cache-Control', 'private, no-store');
+    const scopes = await statsAudienceFor(req);
+    if (!scopes) { sendNoScope(res); return; }
+
+    const q = req.query as Record<string, unknown>;
+    const baseParsed = parseStatsFilters({
+      account: q.account,
+      group: q.group,
+      connector: q.connector,
+      model: q.model,
+      harness: q.harness,
+    });
+    if (!baseParsed.ok) { sendRefusal(res, baseParsed); return; }
+
+    const store = telemetryReadPool ?? mainPool;
+    const resolvedFilters = await resolveStatsFilters(scopes.statsScope, baseParsed.value, store);
+    if (!resolvedFilters.ok) { sendRefusal(res, resolvedFilters); return; }
+
+    const projectRaw = typeof q.project === 'string' && q.project.trim() ? q.project.trim().toLowerCase() : null;
+    if (projectRaw && !isFullUuid(projectRaw)) {
+      sendRefusal(res, statsRefusal(400, 'INVALID_STATS_PARAMETER', 'Invalid stats parameter: project must be a UUID'));
+      return;
+    }
+
+    const readableChecker = scopes.statsScope.kind === 'estate'
+      ? undefined
+      : async (ids: string[]) => new Set(await filterAuthorizedResources(req, 'read', ids, (id) => ({ type: 'project', id })));
+
+    if (projectRaw && readableChecker) {
+      const allowed = await readableChecker([projectRaw]);
+      if (!allowed.has(projectRaw)) {
+        sendRefusal(res, SUBJECT_NOT_FOUND);
+        return;
+      }
+    }
+
+    const grainRaw = typeof q.grain === 'string' ? q.grain.trim().toLowerCase() : 'day';
+    const validGrains: readonly UsageCostGrain[] = ['hour', 'day', 'week', 'month'];
+    if (!validGrains.includes(grainRaw as UsageCostGrain)) {
+      sendRefusal(res, statsRefusal(400, 'INVALID_STATS_PARAMETER', 'grain must be hour, day, week, or month'));
+      return;
+    }
+
+    const rangeRaw = typeof q.range === 'string' && q.range.trim() ? q.range.trim() : null;
+    const validRanges = ['24h', '7d', '30d', '90d', '365d', 'all'] as const;
+    if (rangeRaw && !(validRanges as readonly string[]).includes(rangeRaw)) {
+      sendRefusal(res, statsRefusal(400, 'INVALID_STATS_PARAMETER', 'Invalid range'));
+      return;
+    }
+
+    const page = q.page !== undefined ? Number(q.page) : 1;
+    const pageSize = q.pageSize !== undefined ? Number(q.pageSize) : 50;
+    if (!Number.isFinite(page) || page < 1 || !Number.isFinite(pageSize) || pageSize < 1) {
+      sendRefusal(res, statsRefusal(400, 'INVALID_STATS_PARAMETER', 'page and pageSize must be positive numbers'));
+      return;
+    }
+
+    const fxRaw = typeof q.currencyConversion === 'string' ? q.currencyConversion.trim() : null;
+    if (fxRaw && fxRaw !== 'separate' && fxRaw !== 'explicit_dated_fx') {
+      sendRefusal(res, statsRefusal(400, 'INVALID_STATS_PARAMETER', 'currencyConversion must be separate or explicit_dated_fx'));
+      return;
+    }
+
+    const analytics = await usageCostAnalyticsService.getUsageCostAnalytics(scopes.statsScope, {
+      from: typeof q.from === 'string' ? q.from : null,
+      to: typeof q.to === 'string' ? q.to : null,
+      range: (rangeRaw as '24h' | '7d' | '30d' | '90d' | '365d' | 'all' | null) ?? '30d',
+      grain: grainRaw as UsageCostGrain,
+      timezone: typeof q.timezone === 'string' ? q.timezone : null,
+      provider: typeof q.provider === 'string' && q.provider.trim() ? q.provider.trim() : null,
+      api: typeof q.api === 'string' && q.api.trim() ? q.api.trim() : null,
+      model: resolvedFilters.value.model,
+      projectId: projectRaw,
+      groupId: resolvedFilters.value.groupIds[0] ?? null,
+      accountIds: resolvedFilters.value.accountIds,
+      connectorId: resolvedFilters.value.connectorId,
+      currencyConversion: (fxRaw as 'separate' | 'explicit_dated_fx' | null) ?? null,
+      targetCurrency: typeof q.targetCurrency === 'string' ? q.targetCurrency : null,
+      page,
+      pageSize,
+      readableProjectIds: readableChecker,
+    });
+
+    res.json({
+      success: true,
+      ...analytics,
+    });
+  } catch (e) {
+    await handleStatsRouteError(res, 'usage-cost stats', e);
+  }
+});
+
+statsRouter.get('/pricing/catalogue', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    res.set('Cache-Control', 'private, no-store');
+    const scopes = await statsAudienceFor(req);
+    if (!scopes) { sendNoScope(res); return; }
+
+    let visibleGroupIds: string[] | null = null;
+    if (scopes.statsScope.kind !== 'estate') {
+      const grpRes = await (telemetryReadPool ?? mainPool).query(
+        `SELECT group_id::text AS group_id FROM group_members WHERE account_principal_id = $1::uuid`,
+        [scopes.statsScope.accountId.toLowerCase()],
+      );
+      visibleGroupIds = grpRes.rows.map((r) => String(r.group_id));
+    }
+
+    const catalogue = await modelPricingService.listCatalogue({
+      includeArchived: req.query.includeArchived === 'true',
+      visibleGroupIds,
+    });
+    res.json({
+      success: true,
+      audience: statsAudienceLabel(scopes.statsScope),
+      canManagePricing: isPricingAdmin(req),
+      ...catalogue,
+    });
+  } catch (e) {
+    await handleStatsRouteError(res, 'read pricing catalogue', e);
+  }
+});
+
+statsRouter.get('/pricing/recalculations', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    res.set('Cache-Control', 'private, no-store');
+    if (!requirePricingAdmin(req, res)) return;
+    const limit = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+    const offset = req.query.offset !== undefined ? Number(req.query.offset) : 0;
+    const runs = await modelPricingService.listRecalculationRuns(
+      Number.isFinite(limit) ? limit : 50,
+      Number.isFinite(offset) ? offset : 0,
+    );
+    res.json({ success: true, runs });
+  } catch (e) {
+    await handleStatsRouteError(res, 'list recalculation runs', e);
+  }
+});
+
+statsRouter.get('/pricing/events/:eventId/history', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    res.set('Cache-Control', 'private, no-store');
+    const scopes = await statsAudienceFor(req);
+    if (!scopes) { sendNoScope(res); return; }
+    const { eventId } = req.params;
+    if (!isFullUuid(eventId)) {
+      res.status(400).json({ success: false, code: 'INVALID_EVENT_ID', error: 'eventId must be a UUID' });
+      return;
+    }
+    const store = telemetryReadPool ?? mainPool;
+    const evRes = await store.query(
+      `SELECT account_id::text AS account_id, project_id::text AS project_id
+         FROM telemetry_usage_attributions
+        WHERE event_id = $1::uuid
+        LIMIT 1`,
+      [eventId],
+    );
+    if (evRes.rows.length === 0) {
+      res.status(404).json({ success: false, code: 'EVENT_NOT_FOUND', error: 'Usage event not found' });
+      return;
+    }
+    if (scopes.statsScope.kind !== 'estate') {
+      const evRow = evRes.rows[0];
+      if (!evRow.account_id || String(evRow.account_id).toLowerCase() !== scopes.statsScope.accountId.toLowerCase()) {
+        res.status(404).json({ success: false, code: 'EVENT_NOT_FOUND', error: 'Usage event not found' });
+        return;
+      }
+      if (evRow.project_id) {
+        const readable = await filterAuthorizedResources(req, 'read', [String(evRow.project_id)], (id) => ({ type: 'project', id }));
+        if (readable.length === 0) {
+          res.status(404).json({ success: false, code: 'EVENT_NOT_FOUND', error: 'Usage event not found' });
+          return;
+        }
+      }
+    }
+
+    const history = await modelPricingService.getEventEstimateHistory(eventId);
+    res.json({ success: true, eventId, history });
+  } catch (e) {
+    await handleStatsRouteError(res, 'read event estimate history', e);
+  }
+});
+
+statsRouter.post('/pricing/entries', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!requirePricingAdmin(req, res)) return;
+    const created = await modelPricingService.createEntryAndInitialVersion(req.body ?? {}, pricingAuditActor(req));
+    bumpPollCacheGenerations(['telemetry']);
+    res.status(201).json({ success: true, ...created });
+  } catch (e) {
+    await handleStatsRouteError(res, 'create pricing entry', e);
+  }
+});
+
+statsRouter.post('/pricing/entries/:entryId/versions', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!requirePricingAdmin(req, res)) return;
+    const version = await modelPricingService.addPriceVersion(
+      req.params.entryId,
+      req.body ?? {},
+      pricingAuditActor(req),
+    );
+    bumpPollCacheGenerations(['telemetry']);
+    res.status(201).json({ success: true, version });
+  } catch (e) {
+    await handleStatsRouteError(res, 'add price version', e);
+  }
+});
+
+statsRouter.patch('/pricing/settings', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!requirePricingAdmin(req, res)) return;
+    const settings = await modelPricingService.updateBillingSettings(req.body ?? {}, pricingAuditActor(req));
+    bumpPollCacheGenerations(['telemetry']);
+    res.json({ success: true, settings });
+  } catch (e) {
+    await handleStatsRouteError(res, 'update billing settings', e);
+  }
+});
+
+statsRouter.post('/pricing/fx', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!requirePricingAdmin(req, res)) return;
+    const fxRate = await modelPricingService.addFxRate(req.body ?? {}, pricingAuditActor(req));
+    bumpPollCacheGenerations(['telemetry']);
+    res.status(201).json({ success: true, fxRate });
+  } catch (e) {
+    await handleStatsRouteError(res, 'create FX rate', e);
+  }
+});
+
+statsRouter.post('/pricing/preview', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!requirePricingAdmin(req, res)) return;
+    const preview = await modelPricingService.previewPriceChange(req.body ?? {});
+    res.json({ success: true, preview });
+  } catch (e) {
+    await handleStatsRouteError(res, 'preview price change', e);
+  }
+});
+
+statsRouter.post('/pricing/recalculate', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!requirePricingAdmin(req, res)) return;
+    const run = await modelPricingService.recalculateHistoricalEstimates(
+      req.body ?? {},
+      pricingAuditActor(req),
+    );
+    bumpPollCacheGenerations(['telemetry']);
+    res.json({ success: true, run });
+  } catch (e) {
+    await handleStatsRouteError(res, 'recalculate historical pricing', e);
   }
 });

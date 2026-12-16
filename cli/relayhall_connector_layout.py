@@ -124,6 +124,68 @@ def _safe_rel(rel_path):
     return p
 
 
+def _atomic_copy_if_changed(src_path, dest_path, *, executable=False):
+    src = Path(src_path)
+    dest = Path(dest_path)
+    if (
+        dest.is_file()
+        and not dest.is_symlink()
+        and dest.stat().st_size == src.stat().st_size
+        and _sha256_file(dest) == _sha256_file(src)
+    ):
+        if executable and os.name != "nt":
+            os.chmod(dest, 0o755)
+        return
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    shutil.copy2(src, tmp)
+    if executable and os.name != "nt":
+        os.chmod(tmp, 0o755)
+    os.replace(tmp, dest)
+
+
+def _refresh_existing_app_dir(bundle_dir, app_dir, manifest, runtime_digest):
+    """Refresh verified manifest, signature, and changed files when sourceDigest matches an existing app dir."""
+    bdir = Path(bundle_dir)
+    adir = Path(app_dir)
+    for item in bdir.iterdir():
+        if item.name == "runtime" or not item.is_file():
+            continue
+        _atomic_copy_if_changed(item, adir / item.name, executable=(item.name == "relayhall"))
+    sig_dest = adir / "manifest.json.sig"
+    if not (bdir / "manifest.json.sig").is_file() and sig_dest.is_file():
+        sig_dest.unlink()
+    ref_payload = {
+        "runtimeDigest": runtime_digest,
+        "runtimeName": manifest["runtime"].get("name"),
+        "runtimeVersion": manifest["runtime"].get("version"),
+    }
+    if _read_json(adir / RUNTIME_REF_FILE) != ref_payload:
+        _write_json(adir / RUNTIME_REF_FILE, ref_payload)
+
+
+def is_installed_app_dir(bundle_dir, client_root, *, manifest=None):
+    """True only when `bundle_dir` resolves to `<client_root>/<board_id>/apps/<sourceDigest>` of an installed board."""
+    if not bundle_dir or not client_root:
+        return False
+    try:
+        resolved_bundle = Path(bundle_dir).resolve()
+        resolved_client = Path(client_root).resolve()
+    except OSError:
+        return False
+    if resolved_bundle.parent.name != "apps":
+        return False
+    board_dir = resolved_bundle.parent.parent
+    if board_dir.parent != resolved_client or not BOARD_ID_RE.fullmatch(board_dir.name):
+        return False
+    if not (board_dir / BOARD_METADATA).is_file():
+        return False
+    if manifest is not None:
+        expected_digest = str(manifest.get("sourceDigest") or "").lower()
+        if not expected_digest or resolved_bundle.name.lower() != expected_digest:
+            return False
+    return True
+
+
 def verify_staged_bundle(bundle_dir):
     """Verify manifest.json and every recorded file hash inside an unpacked bundle directory."""
     bdir = Path(bundle_dir)
@@ -242,7 +304,7 @@ def _write_launcher(bin_dir, launcher_name, current_dir, platform_name):
         if not py.exists():
             py = Path(current_dir) / "runtime" / "python3"
         pyz = Path(current_dir) / "relayhall-connector.pyz"
-        content = f'#!/usr/bin/env sh\nexec "{py}" -I "{pyz}" "$@"\n'
+        content = f'#!/usr/bin/env sh\nexec "{py}" -I -B "{pyz}" "$@"\n'
         path.write_text(content, encoding="utf-8")
         try:
             os.chmod(path, 0o755)
@@ -329,6 +391,13 @@ def stage_and_install_bundle(
         staging_rt.mkdir(parents=True, exist_ok=True)
         src_rt = Path(bundle_dir) / "runtime"
         shutil.copytree(src_rt, staging_rt, dirs_exist_ok=True)
+        if os.name != "nt":
+            for exe_candidate in (staging_rt / "bin").glob("python*"):
+                if exe_candidate.is_file() and not exe_candidate.is_symlink():
+                    os.chmod(exe_candidate, 0o755)
+            for lib_candidate in (staging_rt / "lib").glob("libpython*"):
+                if lib_candidate.is_file() and not lib_candidate.is_symlink():
+                    os.chmod(lib_candidate, 0o755)
         if runtime_dir.exists():
             shutil.rmtree(staging_rt, ignore_errors=True)
         else:
@@ -345,6 +414,9 @@ def stage_and_install_bundle(
                 continue
             if item.is_file():
                 shutil.copy2(item, staging_app / item.name)
+        posix_launcher = staging_app / "relayhall"
+        if os.name != "nt" and posix_launcher.is_file() and not posix_launcher.is_symlink():
+            os.chmod(posix_launcher, 0o755)
         _write_json(staging_app / RUNTIME_REF_FILE, {
             "runtimeDigest": runtime_digest,
             "runtimeName": manifest["runtime"].get("name"),
@@ -352,8 +424,11 @@ def stage_and_install_bundle(
         })
         if app_dir.exists():
             shutil.rmtree(staging_app, ignore_errors=True)
+            _refresh_existing_app_dir(bundle_dir, app_dir, manifest, runtime_digest)
         else:
             os.replace(staging_app, app_dir)
+    else:
+        _refresh_existing_app_dir(bundle_dir, app_dir, manifest, runtime_digest)
     link(runtime_dir, app_dir / "runtime")
 
     # 3. Switch this board's `current` link/junction atomically; never touch other boards.
@@ -399,6 +474,18 @@ def stage_and_install_bundle(
     stamp = now_iso or existing_board.get("installedAt") or existing.get("installedAt") or ""
     prior_seq = existing_board.get("lastServedSetSequence") or 0
     next_seq = max(int(prior_seq), int(served_set_sequence)) if served_set_sequence is not None else int(prior_seq)
+    prev_digest = existing_board.get("sourceDigest")
+    prev_version = existing_board.get("installedVersion")
+    switching_digest = bool(prev_digest and prev_digest != source_digest)
+    switching_release = switching_digest or bool(prev_version and prev_version != manifest["version"])
+    history = list(existing_board.get("installHistory") or [])
+    if switching_release:
+        history.append({
+            "version": prev_version,
+            "sourceDigest": prev_digest,
+            "runtimeDigest": existing_board.get("runtimeDigest"),
+            "replacedAt": stamp,
+        })
     board_record = {
         "schemaVersion": "rh.client-board/1",
         "boardId": board_id,
@@ -411,6 +498,9 @@ def stage_and_install_bundle(
         "installedVersion": manifest["version"],
         "sourceDigest": source_digest,
         "runtimeDigest": runtime_digest,
+        "previousSourceDigest": prev_digest if switching_release else existing_board.get("previousSourceDigest"),
+        "previousVersion": prev_version if switching_release else existing_board.get("previousVersion"),
+        "installHistory": history[-10:],
         "installedAt": existing_board.get("installedAt") or existing.get("installedAt") or stamp,
         "updatedAt": stamp,
     }
@@ -475,6 +565,85 @@ def set_default_board(client_root, selector, platform_name=None):
         info["isDefault"] = (bid == match_id)
     _save_registry(client_root, reg)
     return {"boardId": match_id, "alias": boards[match_id].get("alias"), "board": boards[match_id].get("board"), "launcherPath": str(plain_path)}
+
+
+def rollback_board_bundle(
+    client_root,
+    board_id,
+    *,
+    platform_name=None,
+    link_fn=None,
+    path_fn=None,
+    now_iso="",
+):
+    """Atomically switch `<board_id>/current` back to the prior verified app layer."""
+    plat = (platform_name or os.sys.platform).lower()
+    link = link_fn or _default_link
+    client_root = Path(client_root)
+    board_dir = client_root / board_id
+    board_record = _read_json(board_dir / BOARD_METADATA)
+    if not isinstance(board_record, dict):
+        raise LayoutError(f"ROLLBACK_UNAVAILABLE: board metadata missing for {board_id}.")
+    target_digest = board_record.get("previousSourceDigest")
+    cur_digest = board_record.get("sourceDigest")
+    if not isinstance(target_digest, str) or len(target_digest) != 64 or target_digest == cur_digest:
+        raise LayoutError("ROLLBACK_UNAVAILABLE: no previous verified bundle digest recorded for rollback.")
+
+    target_app_dir = board_dir / "apps" / target_digest
+    if not target_app_dir.is_dir():
+        raise LayoutError(f"ROLLBACK_UNAVAILABLE: previous app layer {target_digest[:12]} is missing.")
+    try:
+        manifest = verify_staged_bundle(target_app_dir)
+    except LayoutError as error:
+        raise LayoutError(f"ROLLBACK_INTEGRITY_FAILED: {error}") from None
+
+    runtime_ref = _read_json(target_app_dir / RUNTIME_REF_FILE) or {}
+    runtime_digest = runtime_ref.get("runtimeDigest")
+    if not isinstance(runtime_digest, str) or not (board_dir / "runtimes" / runtime_digest).is_dir():
+        raise LayoutError("ROLLBACK_INTEGRITY_FAILED: previous runtime layer is missing.")
+    if manifest.get("sourceDigest") != target_digest:
+        raise LayoutError("ROLLBACK_INTEGRITY_FAILED: bundle manifest sourceDigest mismatch.")
+
+    link(board_dir / "runtimes" / runtime_digest, target_app_dir / "runtime")
+    current_dir = board_dir / "current"
+    link(target_app_dir, current_dir)
+
+    reg = _load_registry(client_root)
+    info = reg["boards"].get(board_id) or {}
+    alias = board_record.get("alias") or info.get("alias") or default_alias_for(board_record.get("board"))
+    bin_dir = client_root / "bin"
+    launcher_name = f"relayhall-{alias}"
+    board_launcher = _write_launcher(bin_dir, launcher_name, current_dir, plat)
+    if reg.get("defaultBoardId") == board_id:
+        _write_launcher(bin_dir, "relayhall", current_dir, plat)
+    if path_fn is not None:
+        path_fn(bin_dir, True)
+    else:
+        update_windows_user_path(bin_dir, add=True)
+
+    cur_version = board_record.get("installedVersion")
+    updated = dict(board_record)
+    updated["installedVersion"] = manifest["version"]
+    updated["sourceDigest"] = target_digest
+    updated["runtimeDigest"] = runtime_digest
+    updated["previousSourceDigest"] = cur_digest
+    updated["previousVersion"] = cur_version
+    updated["rolledBackAt"] = now_iso
+    updated["updatedAt"] = now_iso or board_record.get("updatedAt", "")
+    _write_json(board_dir / BOARD_METADATA, updated)
+
+    return {
+        "boardId": board_id,
+        "board": board_record.get("board"),
+        "alias": alias,
+        "rolledBackFromVersion": cur_version,
+        "rolledBackFromDigest": cur_digest,
+        "installedVersion": manifest["version"],
+        "sourceDigest": target_digest,
+        "runtimeDigest": runtime_digest,
+        "currentDir": str(current_dir),
+        "launcherPath": str(board_launcher),
+    }
 
 
 def list_boards(client_root):

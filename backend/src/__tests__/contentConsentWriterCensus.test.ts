@@ -207,6 +207,12 @@ const SEALED_WRITER_SINK_REGISTER: readonly RegisteredSink[] = [
   // TaskManagerDB
   {
     file: 'services/TaskManagerDB.ts',
+    table: 'subtasks',
+    snippet: '`UPDATE subtasks',
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
+    file: 'services/TaskManagerDB.ts',
     table: 'tasks',
     snippet: '? `UPDATE tasks SET possibly_stalled_at = NULL, possibly_stalled_reason = NULL, updated_at = NOW()`',
     classification: 'NON_SEALED_COLUMNS_ONLY',
@@ -293,6 +299,24 @@ const SEALED_WRITER_SINK_REGISTER: readonly RegisteredSink[] = [
     file: 'services/TaskManagerDB.ts',
     table: 'task_links',
     snippet: '`INSERT INTO task_links (task_id, type, title, url)',
+    classification: 'CREATE_TASK',
+  },
+  {
+    file: 'services/TaskManagerDB.ts',
+    table: 'tasks',
+    snippet: "await client.query('UPDATE tasks SET execution_warrant_id = $1 WHERE id = $2', [attached.warrantId, taskId]);",
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
+    file: 'services/TaskManagerDB.ts',
+    table: 'tasks',
+    snippet: "await client.query('UPDATE tasks SET intended_assignee_principal_id = $2 WHERE id = $1', [taskId, chosenWorkerPid]);",
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
+    file: 'services/TaskManagerDB.ts',
+    table: 'tasks',
+    snippet: '`UPDATE tasks',
     classification: 'CREATE_TASK',
   },
   {
@@ -529,6 +553,30 @@ const SEALED_WRITER_SINK_REGISTER: readonly RegisteredSink[] = [
     snippet: '`UPDATE tasks SET status=$2, attempt_count=$3, needs_review=$4,',
     classification: 'NON_SEALED_COLUMNS_ONLY',
   },
+  {
+    file: 'services/TaskReviewControlService.ts',
+    table: 'tasks',
+    snippet: "`UPDATE tasks SET status = 'stuck', blocked_reason = $2, possibly_stalled_at = NULL, possibly_stalled_reason = NULL, updated_at = NOW()",
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
+    file: 'services/TaskReviewControlService.ts',
+    table: 'tasks',
+    snippet: "await client.query('UPDATE tasks SET max_retries = $2, updated_at = NOW() WHERE id = $1', [taskId, next]);",
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
+    file: 'services/TaskReviewControlService.ts',
+    table: 'subtasks',
+    snippet: "`UPDATE subtasks SET status = 'empty', blocked_reason = NULL, updated_at = NOW()",
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
+    file: 'services/TaskReviewControlService.ts',
+    table: 'tasks',
+    snippet: "`UPDATE tasks SET status = 'todo', blocked_reason = NULL, needs_review = FALSE,",
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
   // TaskRoleProfileService.ts writes personality_id directly when profile.role === 'implementer'
   {
     file: 'services/TaskRoleProfileService.ts',
@@ -537,9 +585,51 @@ const SEALED_WRITER_SINK_REGISTER: readonly RegisteredSink[] = [
     classification: 'Q5C_CANDIDATE',
   },
   {
+    file: 'services/TaskShepherdRecoveryService.ts',
+    table: 'tasks',
+    snippet: '`UPDATE tasks',
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
     file: 'services/TaskSuccessCriteriaService.ts',
     table: 'tasks',
     snippet: "await client.query('UPDATE tasks SET success_criteria=$2,updated_at=clock_timestamp() WHERE id=$1', [taskId, JSON.stringify(criteria)]);",
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
+    file: 'services/TaskVerifyDispatchService.ts',
+    table: 'subtasks',
+    snippet: "`UPDATE subtasks SET status = 'completed', blocked_reason = NULL, updated_at = NOW()",
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
+    file: 'services/TaskVerifyDispatchService.ts',
+    table: 'subtasks',
+    snippet: "`UPDATE subtasks SET status = 'empty', blocked_reason = NULL, updated_at = NOW()",
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
+    file: 'services/TaskVerifyDispatchService.ts',
+    table: 'subtasks',
+    snippet: "`UPDATE subtasks SET status = 'stuck', blocked_reason = $3, updated_at = NOW()",
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
+    file: 'services/TaskVerifyDispatchService.ts',
+    table: 'tasks',
+    snippet: "`UPDATE tasks SET status = 'completed', needs_review = FALSE, blocked_reason = NULL, updated_at = NOW()",
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
+    file: 'services/TaskVerifyDispatchService.ts',
+    table: 'tasks',
+    snippet: '`UPDATE tasks',
+    classification: 'NON_SEALED_COLUMNS_ONLY',
+  },
+  {
+    file: 'services/TaskVerifyDispatchService.ts',
+    table: 'tasks',
+    snippet: "`UPDATE tasks SET status = 'stuck', needs_review = TRUE, blocked_reason = $2, updated_at = NOW()",
     classification: 'NON_SEALED_COLUMNS_ONLY',
   },
   {

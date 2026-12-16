@@ -485,6 +485,21 @@ describe('the C2 migration holds the next free forward slot', () => {
         '240_appearance_orb_branding.sql',
         '241_drop_dead_notification_tables.sql',
         '242_task_batch_idempotency.sql',
+        '243_action_seen_expiry_stale_alerts.sql',
+        '244_action_seen_adjust_holders.sql',
+      '245_session_cross_channel_links.sql',
+      '246_board_publication_pilot.sql',
+      '247_task_review_controls.sql',
+      '248_task_shepherd_recovery.sql',
+      '249_connector_device_bindings.sql',
+      '250_model_pricing_and_usage_attribution.sql',
+      '251_task_verify_dispatch.sql',
+          '252_action_queue_reconciliation.sql',
+          '253_connector_agnostic_verify_dispatch.sql',
+          '254_auto_task_role_warrants.sql',
+          '255_default_worker_role.sql',
+          '256_connector_health_notice_dismissals.sql',
+          '257_auto_warrant_task_delete_fix.sql',
       ]);
     // A forward migration is executed, never stamped: an entry in either
     // manifest would silently skip the whole C2 schema on a fresh install.

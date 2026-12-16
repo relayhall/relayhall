@@ -6,6 +6,7 @@ import axe from 'axe-core';
 import { ConnectorTreePicker } from './ConnectorTreePicker';
 import { buildConnectorTree, type ConnectorTreePrincipal } from './connectorTree';
 import { chooseConnectorValue, connectorRowTexts, connectorValues } from './connectorTreeTestUtils';
+import { identityRowTexts } from '../principals/identityPickerTestUtils';
 import ExecutionProfileEditor from './ExecutionProfileEditor';
 import { DefaultRolesSection } from '../projects/DefaultRolesSection';
 import { TaskForm, type TaskFormValue } from './TaskForm';
@@ -151,6 +152,9 @@ describe('connectorTree & ConnectorTreePicker (27070841)', () => {
       if (path.includes('/services?kind=connector')) return { ok: true, status: 200, json: async () => ({ success: true, services: CONNECTORS }) } as Response;
       if (path.includes('/principals/me')) return { ok: true, status: 200, json: async () => ({ success: true, principal: ALICE }) } as Response;
       if (path.includes('/principals')) return { ok: true, status: 200, json: async () => ({ success: true, principals: PRINCIPALS }) } as Response;
+      if (path.includes('/default-shepherd/candidates')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, candidates: [ALICE, ALICE_SVC_P, BOB_PRIV_P, ORG_SVC_P] }) } as Response;
+      }
       return { ok: true, status: 200, json: async () => ({ success: true, candidates: [] }) } as Response;
     });
 
@@ -171,11 +175,12 @@ describe('connectorTree & ConnectorTreePicker (27070841)', () => {
       />,
     );
 
-    const editShepherd = await screen.findByRole('button', { name: 'Edit execution options for Shepherd' });
-    fireEvent.click(editShepherd);
-    const shepConnector = await screen.findByLabelText('Shepherd Connector');
-    expect(shepConnector).toHaveAttribute('aria-haspopup', 'tree');
-    await waitFor(() => expect(connectorValues(shepConnector)).toContain('c-alice-own'));
+    const shepherdCard = screen.getByRole('group', { name: 'Default Shepherd' });
+    const shepherdPicker = await within(shepherdCard).findByRole('button', { name: /Default Shepherd/ });
+    expect(shepherdPicker).toHaveAttribute('aria-haspopup', 'tree');
+    await waitFor(() => expect(identityRowTexts(shepherdPicker).some(t => t.includes('Alice Runner'))).toBe(true));
+    expect(identityRowTexts(shepherdPicker).some(t => t.includes('Bob Private Box'))).toBe(false);
+    expect(screen.queryByLabelText('Shepherd Connector')).toBeNull();
   });
 
   test('TaskForm mode="blueprint" Execution & Roles selects Connectors via Human -> Connectors tree picker', () => {
@@ -222,7 +227,7 @@ describe('connectorTree & ConnectorTreePicker (27070841)', () => {
       />,
     );
 
-    const assigneeConn = screen.getByLabelText('Assignee Connector');
+    const assigneeConn = screen.getByLabelText('Worker Connector');
     expect(assigneeConn).toHaveAttribute('aria-haspopup', 'tree');
     expect(connectorValues(assigneeConn)).toEqual(['', 'Alice Runner', 'Bob Deploy', 'Org CI Runner']);
     chooseConnectorValue(assigneeConn, 'Bob Deploy');
@@ -248,5 +253,36 @@ describe('connectorTree & ConnectorTreePicker (27070841)', () => {
     expect(trigger).toHaveTextContent('Alice Runner (Automation Connector)');
     fireEvent.click(trigger);
     expect(screen.getByText('Automation Connector')).toBeInTheDocument();
+  });
+
+  test('omits Unconfirmed and Device unbound clutter for unknown/unbound device summaries', () => {
+    const connectorsWithUnknownDevice: ConnectorSummary[] = [
+      {
+        ...CONNECTORS[0],
+        deviceBinding: {
+          bindingState: 'unknown',
+          visibleDeviceLabel: null,
+          availability: 'unknown',
+          reportingFreshness: 'never_contacted',
+          launchReadiness: 'not_ready',
+        },
+      },
+    ];
+    render(
+      <ConnectorTreePicker
+        id="unknown-device-picker"
+        aria-label="Connector"
+        value=""
+        onChange={() => {}}
+        connectors={connectorsWithUnknownDevice}
+        principals={PRINCIPALS as any}
+        viewerPrincipal={ALICE as any}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Connector/i }));
+    const tree = screen.getByRole('tree', { name: 'Connector' });
+    expect(within(tree).getByText('Alice Runner')).toBeInTheDocument();
+    expect(within(tree).queryByText(/Unconfirmed/i)).toBeNull();
+    expect(within(tree).queryByText(/Device unbound/i)).toBeNull();
   });
 });

@@ -257,10 +257,11 @@ describe('T3 / K3: the agent-first path needs device confirmation on', () => {
     await walkTo(/Claude Code/);
     expect(screen.getByRole('radio', { name: /A person works through it/ })).toBeChecked();
     await userEvent.click(screen.getByRole('button', { name: 'Create connection' }));
-    await waitFor(() => expect(screen.getByTestId('wizard-option-download')).toBeInTheDocument());
-    expect(screen.getByTestId('setup-path-line')).toHaveTextContent(AGENT_FIRST_HEADER);
-    await userEvent.click(screen.getByTestId('wizard-tab-bootstrap'));
+    await waitFor(() => expect(screen.getByTestId('wizard-option-bootstrap')).toBeInTheDocument());
     expect(screen.getByTestId('pairing-bootstrap-prompt')).toBeInTheDocument();
+    expect(screen.getByTestId('setup-path-line')).toHaveTextContent(AGENT_FIRST_HEADER);
+    await userEvent.click(screen.getByTestId('wizard-tab-download'));
+    expect(screen.getByTestId('wizard-option-download')).toBeInTheDocument();
   });
 
   it.each([
@@ -313,10 +314,11 @@ describe('T4: no token is rendered on the pairing path', () => {
     arm({ policy: true, reservationConfirm: true });
     await walkTo(/Claude Code/);
     await userEvent.click(screen.getByRole('button', { name: 'Create connection' }));
-    await waitFor(() => expect(screen.getByTestId('wizard-option-download')).toBeInTheDocument());
-    expect(CREDENTIAL_TOKEN_PATTERN.test(document.body.textContent ?? '')).toBe(false);
-    await userEvent.click(screen.getByTestId('wizard-tab-bootstrap'));
+    await waitFor(() => expect(screen.getByTestId('wizard-option-bootstrap')).toBeInTheDocument());
     expect(screen.getByTestId('pairing-bootstrap-prompt')).toBeInTheDocument();
+    expect(CREDENTIAL_TOKEN_PATTERN.test(document.body.textContent ?? '')).toBe(false);
+    await userEvent.click(screen.getByTestId('wizard-tab-download'));
+    expect(screen.getByTestId('wizard-option-download')).toBeInTheDocument();
     expect(CREDENTIAL_TOKEN_PATTERN.test(document.body.textContent ?? '')).toBe(false);
     expect(screen.queryByTestId('installer-token')).not.toBeInTheDocument();
 
@@ -428,8 +430,8 @@ describe('E1459 + E1467: Step 3 3-option tabs when no client signing key is conf
     await userEvent.click(screen.getByTestId('wizard-tab-download'));
     await waitFor(() => expect(screen.getByTestId('wizard-download-unavailable')).toBeInTheDocument());
 
-    // Return to Option 2 via the inline CTA
-    await userEvent.click(screen.getByRole('button', { name: /Use Agent Bootstrap/ }));
+    // Return to Option 1 via the inline CTA
+    await userEvent.click(screen.getByRole('button', { name: /Use Bootstrap prompt/ }));
     const prompt = await screen.findByTestId('pairing-bootstrap-prompt');
     expect(prompt).toHaveTextContent(CODE);
     expect(prompt).toHaveTextContent('/api/connectors/pairing/exchange');
@@ -446,5 +448,58 @@ describe('E1459 + E1467: Step 3 3-option tabs when no client signing key is conf
     // Token close guard is now armed
     await userEvent.click(screen.getByRole('button', { name: 'Done' }));
     expect(await screen.findByRole('button', { name: 'I saved it, close' })).toBeInTheDocument();
+  });
+
+  it('141ef6f4 B1: VS Code no-CLI fallback prompt when distribution is unavailable consumes telemetrySetup, preserves opt-out, and avoids broad credentials in exporter settings', async () => {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const target = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (target.endsWith('/principals/me')) {
+        return ok({ success: true, principal: { id: 'me', handle: 'ada', kind: 'human', role: 'user' }, scopes: HARNESS_SCOPES, delegableScopes: HARNESS_SCOPES });
+      }
+      if (target.endsWith('/connectors/client/status')) {
+        return ok({ configured: false, trustMode: 'none', instanceKeyFingerprint: null, platforms: [] });
+      }
+      if (target.endsWith('/connectors/pairing/policy')) {
+        return ok({ success: true, policy: { confirmNewDevice: true, codeTtlMinutes: 10 } });
+      }
+      if (target.endsWith('/services') && method === 'POST') {
+        return ok({ success: true, service: { id: 'svc-vsc' }, connectorPrincipalId: 'conn-vsc' }, 201);
+      }
+      if (target.endsWith('/connectors/conn-vsc/pairing') && method === 'POST') {
+        return ok({
+          success: true,
+          reservation: {
+            id: 'res-vsc', connectorPrincipalId: 'conn-vsc', pairingCode: CODE, scopes: body.scopes,
+            transport: body.transport, ttlMinutes: 10, expiresAt: '2099-01-01T00:10:00Z', confirmNewDevice: true,
+          },
+        }, 201);
+      }
+      if ((target.endsWith('/connectors/conn-vsc/pairing') || target.endsWith('/connectors/conn-vsc/pairing/res-vsc')) && method === 'GET') {
+        return ok({ success: true, reservations: [] });
+      }
+      throw new Error(`unexpected fetch: ${method} ${target}`);
+    });
+
+    render(<ConnectAgentWizard onClose={vi.fn()} />);
+    await userEvent.click(screen.getByRole('radio', { name: /VS Code/ }));
+    await userEvent.click(screen.getByRole('button', { name: /Next/ }));
+    await userEvent.type(screen.getByLabelText('Name'), 'My VS Code Fallback');
+    await userEvent.click(screen.getByRole('button', { name: 'Create connection' }));
+
+    const prompt = await screen.findByTestId('pairing-bootstrap-prompt');
+    expect(prompt).toHaveTextContent('/api/connectors/pairing/exchange');
+    expect(prompt).toHaveTextContent('telemetrySetup');
+    expect(prompt).toHaveTextContent('/api/connectors/setup');
+    expect(prompt).toHaveTextContent('reporting.allowed is true');
+    expect(prompt).toHaveTextContent('ask me explicitly for consent before enabling metrics');
+    expect(prompt).toHaveTextContent('leave telemetry export off');
+    expect(prompt).toHaveTextContent('Never put the paired connector credential or any broad bearer token in OTEL_EXPORTER_OTLP_HEADERS');
+    expect(prompt).toHaveTextContent('github.copilot.chat.otel.otlpEndpoint = "http://127.0.0.1:<port>/<secret>"');
+    expect(prompt).toHaveTextContent('github.copilot.chat.otel.captureContent = false');
+    expect(prompt).toHaveTextContent('settingsSync.ignoredSettings');
+    expect(prompt).toHaveTextContent('TEMPORALITY_PREFERENCE=delta');
+    expect(CREDENTIAL_TOKEN_PATTERN.test(document.body.textContent ?? '')).toBe(false);
   });
 });

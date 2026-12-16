@@ -25,7 +25,7 @@ CONTROLS = [
     ('initial-loading-announcement', TASK, 'className="task-detail-skeleton" role="status"', 'className="task-detail-skeleton" role="presentation"', 'announces initial loading and settles into the requested Task'),
     ('duplicate-subtask-admission', TASK, 'if (subtaskSavePending.current) return false;', '/* mutation: duplicate request admitted */', PENDING),
     ('rejected-subtask-draft', TASK, "if (saved) setSubtaskDraft('');", "if (saved || !saved) setSubtaskDraft('');", PENDING),
-    ('mobile-navigation-close', SIDEBAR, 'useEffect(() => { setMobileOpen(false); }, [location.pathname]);', 'useEffect(() => { void location.pathname; }, [location.pathname]);', 'closes the mobile menu after navigation and restores desktop navigation after resize'),
+    ('mobile-navigation-close', SIDEBAR, 'useEffect(() => { setMobileOpen(false); }, [location.pathname, location.search]);', 'useEffect(() => { void location.pathname; void location.search; }, [location.pathname, location.search]);', 'closes the mobile menu after navigation and restores desktop navigation after resize'),
     # The navigation group's spread, named by the class beside it: the sidebar
     # widget blocks now carry the same spread (re-anchored 19 Oct 2026, 9b761f09).
     ('collapsed-group-inert', SIDEBAR, "{...(collapsed ? { inert: '' } : {})}\n        className={`nav-group-content", "{...{}}\n        className={`nav-group-content", 'a collapsed navigation group excludes hidden links and names its controlled region'),
@@ -55,9 +55,18 @@ CONTROLS = [
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source', required=True, type=Path)
-    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--source', type=Path)
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--describe', action='store_true')
     args = parser.parse_args()
+    if args.describe:
+        source = (args.source or Path(__file__).resolve().parents[1]).resolve()
+        for name, relative, old, _new, _selector in CONTROLS:
+            assert (source / 'frontend' / relative).read_text().count(old) == 1, name + ': anchor missing or ambiguous'
+        print(json.dumps([{'name': name, 'file': 'frontend/' + relative, 'selector': selector} for name, relative, _, _, selector in CONTROLS], indent=2))
+        return
+    if not args.source or not args.output:
+        parser.error('--source and --output are required unless --describe is set')
     source = args.source.resolve()
     output = args.output.resolve()
     assert source.is_dir() and not output.exists()

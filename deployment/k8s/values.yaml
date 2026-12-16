@@ -1,5 +1,11 @@
 replicaCount: 2
 
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 1
+
 image:
   repository: ghcr.io/relayhall/relayhall-backend
   tag: "1.0.0-beta.241"
@@ -96,10 +102,41 @@ affinity: {}
 
 relaybrainRemote:
   enabled: false
+  manageManifests: false
+  replicas: 2
   port: 8765
+  image:
+    repository: ghcr.io/relayhall/relaybrain
+    tag: "0.1.0-k8s"
+    pullPolicy: IfNotPresent
+  serviceAccount:
+    create: true
+    name: ""
+    automountServiceAccountToken: false
   podSelectorLabels:
     app.kubernetes.io/name: relaybrain-api
   egressCidrs: []
+  s3:
+    bucket: ""
+    prefix: "relaybrain/cas"
+    endpoint: ""
+    region: "us-east-1"
+    verifyRdStrict: true
+    egressCidrs: []
+    port: 443
+  clock:
+    provider: k8s-remote-pg
+    maxRttMs: 25
+  governorState: postgres
+  leaderLeaseMode: pg-advisory-lock
+  ingestConcurrency: 4
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
 
 resources:
   requests:

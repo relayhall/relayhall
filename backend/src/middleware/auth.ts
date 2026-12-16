@@ -474,7 +474,7 @@ async function attachSessionPrincipal(req: AuthRequest, sessionToken: string): P
   const resolved = await resolveActiveLoginSession(sessionToken);
   if (!resolved) return false;
   const { session, principal } = resolved;
-  loginSessionService.touch(session.sessionId);
+  loginSessionService.touch(session.sessionId, principal.id);
   req.principal = principal;
   req.userId = principal.handle;
   req.sessionId = session.sessionId;

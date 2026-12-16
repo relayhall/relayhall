@@ -239,14 +239,14 @@ TASK_RUNS = TASK_BELOW | {TASK_NEW_BOARD}
 # run against this tree and then held: a control whose red set moves fails the drill.
 CONTROLS = [
     ('the wake is not acknowledged', RING,
-     'sock.send_text(json.dumps({"type": "wake.ack", "wakeId": frame["wakeId"]}))  # C8: the daemon has it',
+     'sock.send_text(json.dumps({"type": "wake.ack", "wakeId": wake_id}))  # C8: the daemon has it',
      'None  # mutant: no acknowledgement',
      {ACK, LOOP}),
     ('a wake is acted on before wake.status says enabled', RING,
      'if not (self.wake_enabled and validate_wake(frame)):', 'if not validate_wake(frame):',
      {RECEIVE_ONLY}),
     ('a wake frame with extra fields is a wake', RING,
-     'return (isinstance(frame, dict) and set(frame) == keys', 'return (isinstance(frame, dict) and set(frame) >= keys',
+     'return (isinstance(frame, dict) and req_keys <= set(frame) <= (req_keys | opt_keys)', 'return (isinstance(frame, dict) and req_keys <= set(frame)',
      {MALFORMED}),
     ('the cursor moves backwards', RING,
      'if isinstance(cursor, str) and cursor.isdigit() and int(cursor) > int(self.cursor):',
@@ -257,21 +257,22 @@ CONTROLS = [
      'status, answer = board.call("POST", f"/tasks/{task_id}/claim", {"expectedAssignmentEpoch": "1"})',
      {'test_connector_ring.py::test_an_outcome_after_the_socket_closed_goes_by_telemetry', ALREADY, APPROVAL, CAPACITY, CATCH_UP, CENSUS_CLAUDE, CENSUS_CODEX, CHANGED, CLAIM_REFUSED, CODEX, E2E_CLAUDE, E2E_CODEX, FINISHED_NOTE, IMPLEMENT, LOOP, NONZERO, START_FAILED, TIMEOUT,
       CLAUDE_ONE, CLAUDE_LATER, CODEX_SERVERS, CODEX_UNISOLATED, CUSTODY_REPORT, WAITING, UNVERIFIED, REPORT_FAIL,
-      STOP_REVOKE, BEHIND, CODEX_FAILED, CLAUDE_FAILED_EXIT, CLAUDE_FAILED_TIMEOUT} | USAGE_RUNS | FOLLOW_RUNS
+      STOP_REVOKE, BEHIND, CODEX_FAILED, CLAUDE_FAILED_EXIT, CLAUDE_FAILED_TIMEOUT,
+      'test_connector_ring.py::test_trust_timeout_maps_to_transient_and_keeps_notify_silent'} | USAGE_RUNS | FOLLOW_RUNS
      | EFFORT_RUNS | TASK_RUNS | {EXPORT_E2E}),
     ('Claude Code runs without --strict-mcp-config', RING,
      '"--strict-mcp-config", "--mcp-config", str(mcp_file),', '"--mcp-config", str(mcp_file),',
      {E2E_CLAUDE, IMPLEMENT}),
     ('Codex runs without --ignore-user-config', RING,
-     'argv = [binary, "exec", "--json", "--ignore-user-config", "--skip-git-repo-check",',
-     'argv = [binary, "exec", "--json", "--skip-git-repo-check",',
+     'argv = [binary, "exec", "--json", "--ignore-user-config"]',
+     'argv = [binary, "exec", "--json"]',
      # The override test asserts the Codex argv beside the Claude one (no --settings, --ignore-user-config).
      {CODEX, E2E_CODEX, EXPORT_OVERRIDE}),
     ('a Codex build that cannot isolate still runs', RING,
-     'if self.harness == "codex" and not self.isolation_probe(binary, env):', 'if False:',
+     'if self.harness == "codex":', 'if False:',
      {CODEX_REFUSED}),
     ('the Codex probe trusts any help text', RING,
-     'return code == 0 and b"--ignore-user-config" in data', 'return code == 0',
+     '"ignoreUserConfig": b"--ignore-user-config" in data,', '"ignoreUserConfig": True,',
      {PROBE}),
     ('an untrusted binary runs', RING,
      '            self._record(what="trust.refused", code=refusal.code)\n'
@@ -485,7 +486,8 @@ CONTROLS = [
       FOLLOW_MODEL_TOP + '[quoted]', FOLLOW_MODEL_TOP + '[escaped-quote]', FOLLOW_MODEL_TOP + '[plain]',
       FOLLOW_MODEL_NULL + '[over-long]', FOLLOW_MODEL_NULL + '[spaced]', FOLLOW_MODEL_NULL + '[non-ascii]'}
      # S-D1: the effort and the model come from that same session line, so none is read (the model asserted first).
-     | EFFORT_READS | {EFFORT_FIRST_LINE, EFFORT_NEW_BOARD} | EFFORT_OLD_BOARDS),
+     | EFFORT_READS | {EFFORT_FIRST_LINE, EFFORT_NEW_BOARD,
+      'test_connector_ring.py::test_unreachable_mcp_verify_skips_attempted_and_retries_cleanly'} | EFFORT_OLD_BOARDS),
     ('the stderr sink is never fed', PROC,
      '                    sink(line[:self.max_line])', '                    pass',
      {STDERR_SINK, E2E_CODEX}),

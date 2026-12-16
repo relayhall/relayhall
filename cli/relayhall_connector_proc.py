@@ -108,9 +108,11 @@ class OwnedChild:
     """One owned child with line-oriented stdout. Use as a context manager: exit always ends the tree."""
 
     def __init__(self, argv, env, cwd=None, max_output=1 << 20, max_line=1 << 20, code_prefix="PROVIDER",
-                 popen=None, platform=None, stderr_sink=None):
+                 popen=None, platform=None, stderr_sink=None, merge_stderr=False):
         """`stderr_sink`, when given, receives every stderr line (each cut to `max_line`) on its own thread; the pipe
-        is always drained, so a chatty child never blocks on it. Without a sink, stderr goes nowhere."""
+        is always drained, so a chatty child never blocks on it. When `merge_stderr=True`, stderr is merged into
+        stdout (`subprocess.STDOUT`) instead of discarding or splitting it. Otherwise, without a sink, stderr goes
+        nowhere."""
         self.code_prefix = code_prefix
         self.platform = sys.platform if platform is None else platform
         self.max_output = max_output
@@ -119,8 +121,14 @@ class OwnedChild:
         self.job = None
         self.closed = False
         self.stderr_reader = None
+        if merge_stderr:
+            stderr_target = subprocess.STDOUT
+        elif stderr_sink is not None:
+            stderr_target = subprocess.PIPE
+        else:
+            stderr_target = subprocess.DEVNULL
         kwargs = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
-                  "stderr": subprocess.DEVNULL if stderr_sink is None else subprocess.PIPE, "env": env}
+                  "stderr": stderr_target, "env": env}
         if cwd:
             kwargs["cwd"] = str(cwd)
         if self.platform == "win32":
@@ -144,7 +152,7 @@ class OwnedChild:
                 self.job = None
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
-        if stderr_sink is not None:
+        if stderr_sink is not None and not merge_stderr:
             self.stderr_reader = threading.Thread(target=self._drain_stderr, args=(stderr_sink,), daemon=True)
             self.stderr_reader.start()
 
@@ -298,13 +306,15 @@ def kill_tree(process, job=None, platform=None):
 
 
 def run_bounded(argv, env, timeout, code_prefix, max_output=262144, cwd=None, popen=None, platform=None,
-                clock=time.monotonic):
-    """Run a non-interactive child to completion within `timeout` seconds: (exit code, stdout bytes).
+                clock=time.monotonic, merge_stderr=False):
+    """Run a non-interactive child to completion within `timeout` seconds: (exit code, output bytes).
 
-    A timeout raises `<code_prefix>_TIMEOUT` after the whole tree is ended."""
+    When `merge_stderr=True`, stderr is redirected into stdout (`subprocess.STDOUT`); default `False` preserves
+    clean stdout-only capture (such as NDJSON streams). A timeout raises `<code_prefix>_TIMEOUT` after the whole tree
+    is ended."""
     deadline = clock() + timeout
     with OwnedChild(argv, env, cwd=cwd, max_output=max_output, max_line=max_output, code_prefix=code_prefix,
-                    popen=popen, platform=platform) as child:
+                    popen=popen, platform=platform, merge_stderr=merge_stderr) as child:
         try:
             child.process.stdin.close()
         except (OSError, ValueError):

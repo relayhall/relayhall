@@ -1,4 +1,5 @@
 import React, { useId, useMemo, useState } from 'react';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { useQuery } from '@tanstack/react-query';
 import { AlertTriangle } from 'lucide-react';
 import { authenticatedFetch } from '../../utils/auth';
@@ -228,38 +229,30 @@ export const StatsWorkTab: React.FC<StatsWorkTabProps> = ({
             <label htmlFor={`${baseId}-work-project`} className="stats-filter-label">
               Project
             </label>
-            <select
+            <SearchableSelect
               id={`${baseId}-work-project`}
-              className="stats-filter-select"
               value={projectFilter ?? ''}
-              onChange={(e) => onProjectFilterChange(e.target.value || null)}
-            >
-              <option value="">All projects</option>
-              {projectOptions.map(([id, name]) => (
-                <option key={id} value={id}>
-                  {name}
-                </option>
-              ))}
-            </select>
+              onChange={(next) => onProjectFilterChange(next || null)}
+              options={[
+                { value: '', label: 'All projects' },
+                ...projectOptions.map(([id, name]) => ({ value: id, label: name })),
+              ]}
+            />
           </div>
 
           <div className="stats-select-field">
             <label htmlFor={`${baseId}-work-action`} className="stats-filter-label">
               Action (W7 MCP)
             </label>
-            <select
+            <SearchableSelect
               id={`${baseId}-work-action`}
-              className="stats-filter-select"
               value={actionFilter ?? ''}
-              onChange={(e) => onActionFilterChange(e.target.value || null)}
-            >
-              <option value="">All MCP actions</option>
-              {actionOptions.map((toolName) => (
-                <option key={toolName} value={toolName}>
-                  {toolName}
-                </option>
-              ))}
-            </select>
+              onChange={(next) => onActionFilterChange(next || null)}
+              options={[
+                { value: '', label: 'All MCP actions' },
+                ...actionOptions.map((toolName) => ({ value: toolName, label: toolName })),
+              ]}
+            />
           </div>
         </div>
       </div>

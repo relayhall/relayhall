@@ -381,7 +381,7 @@ describe('Bulk v1.3 Approval Review & Filing UI', () => {
     expect(screen.getByText(/Removes verification requirement \(verificationNone\) \(2\)/)).toBeInTheDocument();
     expect(screen.getByText(/Removes existing Verifier assignment \(1\)/)).toBeInTheDocument();
     expect(screen.getByText(/Names requester as Verifier \(3\)/)).toBeInTheDocument();
-    expect(screen.getByText(/Verifier equals task claimant \/ assignee \(1\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Verifier equals task claimant \/ worker \(1\)/)).toBeInTheDocument();
     expect(screen.getByText(/Verifier is in task guard chain G\(Task\) \(4\)/)).toBeInTheDocument();
     expect(screen.getAllByText(/verifierPrincipalId: verifier-bot/).length).toBeGreaterThanOrEqual(2);
 

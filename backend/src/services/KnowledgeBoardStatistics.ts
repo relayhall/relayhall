@@ -14,6 +14,7 @@
  *   - Forged filters (`?project=<unreadable>`, `?kind=<unknown>`, `?author=<unknown>`)
  *     naturally produce zero-filled series and empty breakdowns (no 403 oracle).
  */
+import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
 import type { AuthRequest } from '../middleware/auth';
 import { actorFromRequest, authorizedListScope } from '../middleware/sharedAuthorization';
@@ -72,10 +73,23 @@ export interface BoardOverviewKpis {
   skills: { total: number };
 }
 
+export interface BoardPublicationStatus {
+  enabled: boolean;
+  state: 'off' | 'unavailable' | 'active';
+  contractTaskId: string;
+  designReportId: string;
+  lastSuccessfulSyncAt: string | null;
+  pendingChanges: number | null;
+  exclusionReasons: string[];
+  lastError: string | null;
+  nextStep: string;
+}
+
 export interface BoardOverviewStats {
   available: true;
   kpis: BoardOverviewKpis;
   searchCoverage: BoardSearchCoverage;
+  boardPublication: BoardPublicationStatus;
   growth: KnowledgeGrowthSeries;
 }
 
@@ -131,10 +145,38 @@ export function buildBucketKeys(windowDays: 30 | 90 | 365, granularity: 'day' | 
   return { windowStartIso: firstWeek.toISOString(), bucketDates };
 }
 
+async function withBoardReadClient<T>(
+  fn: (db: { query(text: string, params?: unknown[]): Promise<{ rows: any[] }> }) => Promise<T>,
+): Promise<T> {
+  const client: PoolClient | undefined = typeof pool.connect === 'function' ? await pool.connect() : undefined;
+  if (!client || typeof client.query !== 'function') {
+    return fn(pool);
+  }
+  let broken: Error | undefined;
+  try {
+    await client.query('BEGIN READ ONLY');
+    await client.query('SET LOCAL jit = off');
+    const out = await fn(client);
+    await client.query('COMMIT');
+    return out;
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollback) {
+      broken = rollback instanceof Error ? rollback : new Error('BOARD_STATS_CONNECTION_BROKEN');
+    }
+    throw error;
+  } finally {
+    client.release(broken);
+  }
+}
+
 function reportVisibilityClause(
   req: AuthRequest,
   params: unknown[],
+  preRenderedTaskScope?: { from: string; sql: string },
 ): {
+  ctes: string[];
   from: string;
   whereSql: string;
   searchableActiveSql: string;
@@ -145,9 +187,27 @@ function reportVisibilityClause(
   const reportCondition = reportScope.render(params.length + 1);
   params.push(...reportCondition.params);
 
-  const taskScope = authorizedListScope(req, 'task', 'read');
-  const taskCondition = taskScope.render(params.length + 1);
-  params.push(...taskCondition.params);
+  let taskCtes: string[] = [];
+  let taskFrom: string;
+  let taskSql: string;
+  if (preRenderedTaskScope) {
+    taskFrom = preRenderedTaskScope.from;
+    taskSql = preRenderedTaskScope.sql;
+  } else {
+    const taskScope = authorizedListScope(req, 'task', 'read');
+    if (taskScope.renderWithCtes) {
+      const rendered = taskScope.renderWithCtes(params.length + 1);
+      taskCtes = rendered.ctes;
+      taskFrom = rendered.from;
+      taskSql = rendered.sql;
+      params.push(...rendered.params);
+    } else {
+      const rendered = taskScope.render(params.length + 1);
+      taskFrom = taskScope.from;
+      taskSql = rendered.sql;
+      params.push(...rendered.params);
+    }
+  }
 
   let assignedOnlySql = 'TRUE';
   if (!holdsRoot) {
@@ -170,8 +230,8 @@ function reportVisibilityClause(
     AND (
       NOT COALESCE(r.auto_promoted, FALSE)
       OR (r.source_task_id IS NOT NULL AND EXISTS (
-            SELECT 1 FROM ${taskScope.from}
-             WHERE t.id = r.source_task_id AND ${taskCondition.sql}))
+            SELECT 1 FROM ${taskFrom}
+             WHERE t.id = r.source_task_id AND ${taskSql}))
     )
     AND ${assignedOnlySql}
   `;
@@ -184,7 +244,7 @@ function reportVisibilityClause(
     ))
   `;
 
-  return { from: reportScope.from, whereSql, searchableActiveSql };
+  return { ctes: taskCtes, from: reportScope.from, whereSql, searchableActiveSql };
 }
 
 export async function readBoardContentStatistics(
@@ -208,6 +268,7 @@ export async function readBoardContentStatistics(
   const now = input.now ?? new Date();
   const { windowStartIso, bucketDates } = buildBucketKeys(windowDays, granularity, now);
 
+  return withBoardReadClient(async (db) => {
   // 1. Report KPIs + searchable active count
   let reportsActive = 0;
   let reportsArchived = 0;
@@ -216,8 +277,9 @@ export async function readBoardContentStatistics(
   if (canReports) {
     const rParams: unknown[] = [];
     const vis = reportVisibilityClause(req, rParams);
-    const rRes = await pool.query(
-      `SELECT
+    const rWith = vis.ctes.length > 0 ? `WITH ${vis.ctes.join(',\n')}\n` : '';
+    const rRes = await db.query(
+      `${rWith}SELECT
          COUNT(*) FILTER (WHERE r.status = 'active')::int AS active_count,
          COUNT(*) FILTER (WHERE r.status = 'archived')::int AS archived_count,
          COUNT(*) FILTER (WHERE r.status = 'active' AND COALESCE(r.pinned, FALSE))::int AS pinned_count,
@@ -249,10 +311,22 @@ export async function readBoardContentStatistics(
   if (canTasks) {
     const tScope = authorizedListScope(req, 'task', 'read');
     const tParams: unknown[] = [];
-    const tCond = tScope.render(1);
-    tParams.push(...tCond.params);
-    const tRes = await pool.query(
-      `SELECT
+    let tWith = '';
+    let tFrom = tScope.from;
+    let tSql = '';
+    if (tScope.renderWithCtes) {
+      const cte = tScope.renderWithCtes(1);
+      tWith = cte.ctes.length > 0 ? `WITH ${cte.ctes.join(',\n')}\n` : '';
+      tFrom = cte.from;
+      tSql = cte.sql;
+      tParams.push(...cte.params);
+    } else {
+      const rendered = tScope.render(1);
+      tSql = rendered.sql;
+      tParams.push(...rendered.params);
+    }
+    const tRes = await db.query(
+      `${tWith}SELECT
          COUNT(*) FILTER (WHERE t.archived_at IS NULL AND t.status <> 'archived')::int AS active_count,
          COUNT(*) FILTER (WHERE t.archived_at IS NULL AND t.status IN ('todo', 'ideas'))::int AS todo_count,
          COUNT(*) FILTER (WHERE t.archived_at IS NULL AND t.status = 'in-progress')::int AS in_progress_count,
@@ -266,8 +340,8 @@ export async function readBoardContentStatistics(
                 WHERE archived_proj.id = t.project_id AND archived_proj.status = 'archived'
              ))
          )::int AS searchable_count
-         FROM ${tScope.from}
-        WHERE ${tCond.sql}`,
+         FROM ${tFrom}
+        WHERE ${tSql}`,
       tParams,
     );
     const tr = tRes.rows?.[0] ?? {};
@@ -288,7 +362,7 @@ export async function readBoardContentStatistics(
     const pParams: unknown[] = [];
     const pCond = pScope.render(1);
     pParams.push(...pCond.params);
-    const pRes = await pool.query(
+    const pRes = await db.query(
       `SELECT
          COUNT(*) FILTER (WHERE p.status = 'active')::int AS active_count,
          COUNT(*) FILTER (WHERE p.status = 'archived')::int AS archived_count
@@ -309,7 +383,7 @@ export async function readBoardContentStatistics(
     const sParams: unknown[] = [];
     const sCond = sScope.render(1);
     sParams.push(...sCond.params);
-    const sRes = await pool.query(
+    const sRes = await db.query(
       `SELECT
          COUNT(*)::int AS total_count,
          COUNT(*) FILTER (WHERE s.current_published_version_id IS NOT NULL)::int AS searchable_count
@@ -323,7 +397,7 @@ export async function readBoardContentStatistics(
   }
 
   // 5. Search-index coverage (pg_trgm + 213_knowledge_board_search_indexes, Q8 split)
-  const extRes = await pool.query(
+  const extRes = await db.query(
     `SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') AS has_trgm`,
   );
   const extensionInstalled = Boolean(extRes.rows?.[0]?.has_trgm);
@@ -331,7 +405,7 @@ export async function readBoardContentStatistics(
   let searchCoverage: BoardSearchCoverage;
   if (input.audience === 'estate') {
     const idxNames = BOARD_SEARCH_INDEX_DEFS.map((d) => d.name);
-    const idxRes = await pool.query(
+    const idxRes = await db.query(
       `SELECT c.relname AS name, i.indisvalid AS valid
          FROM pg_class c
          JOIN pg_index i ON i.indexrelid = c.oid
@@ -356,7 +430,7 @@ export async function readBoardContentStatistics(
       .filter((i) => i.table === 'skills' || i.table === 'skill_versions')
       .every((i) => i.valid);
 
-    const activeTotalsRes = await pool.query(
+    const activeTotalsRes = await db.query(
       `SELECT
          (SELECT COUNT(*)::int FROM reports r
            WHERE r.deleted_at IS NULL AND r.status <> 'deleted'
@@ -438,10 +512,26 @@ export async function readBoardContentStatistics(
   const filterAuthor = growthQuery.author;
 
   const armSqls: string[] = [];
+  const cteDefs: string[] = [];
   const gParams: unknown[] = [windowStartIso];
 
+  let sharedTaskScope: { from: string; sql: string } | undefined;
+  if (canReports || canTasks) {
+    const tScope = authorizedListScope(req, 'task', 'read');
+    if (tScope.renderWithCtes) {
+      const cte = tScope.renderWithCtes(gParams.length + 1);
+      cteDefs.push(...cte.ctes);
+      gParams.push(...cte.params);
+      sharedTaskScope = { from: cte.from, sql: cte.sql };
+    } else {
+      const rendered = tScope.render(gParams.length + 1);
+      gParams.push(...rendered.params);
+      sharedTaskScope = { from: tScope.from, sql: rendered.sql };
+    }
+  }
+
   if (canReports) {
-    const rVis = reportVisibilityClause(req, gParams);
+    const rVis = reportVisibilityClause(req, gParams, sharedTaskScope);
     armSqls.push(`
       SELECT 'report'::text AS kind_key,
              r.created_at AS created_at,
@@ -457,10 +547,7 @@ export async function readBoardContentStatistics(
     `);
   }
 
-  if (canTasks) {
-    const tScope = authorizedListScope(req, 'task', 'read');
-    const tCond = tScope.render(gParams.length + 1);
-    gParams.push(...tCond.params);
+  if (canTasks && sharedTaskScope) {
     armSqls.push(`
       SELECT 'task'::text AS kind_key,
              t.created_at AS created_at,
@@ -468,11 +555,11 @@ export async function readBoardContentStatistics(
              COALESCE(tp.name, 'Unassigned') AS project_label,
              t.creator_principal_id::text AS author_id,
              COALESCE(NULLIF(BTRIM(cp.display_name), ''), cp.handle, 'Undisclosed') AS author_label
-        FROM ${tScope.from}
+        FROM ${sharedTaskScope.from}
         LEFT JOIN projects tp ON tp.id = t.project_id
         LEFT JOIN principals cp ON cp.id = t.creator_principal_id
        WHERE t.archived_at IS NULL
-         AND ${tCond.sql}
+         AND ${sharedTaskScope.sql}
          AND t.created_at IS NOT NULL
     `);
   }
@@ -503,7 +590,6 @@ export async function readBoardContentStatistics(
 
   if (armSqls.length > 0 && filterKind !== 'other_unknown') {
     const truncUnit = granularity === 'day' ? 'day' : 'week';
-    const facetParams = [...gParams];
     const filterClauses: string[] = ['1=1'];
     if (filterKind) {
       gParams.push(filterKind);
@@ -530,110 +616,106 @@ export async function readBoardContentStatistics(
     }
 
     const filterSql = filterClauses.join(' AND ');
-    const unionCte = `WITH readable_board AS (${armSqls.join(' UNION ALL ')})`;
+    cteDefs.push(`readable_board AS MATERIALIZED (${armSqls.join(' UNION ALL ')})`);
+    const unionCte = `WITH ${cteDefs.join(',\n')}`;
 
-    const [bucketRes, projectFacetRes, kindFacetRes, authorFacetRes] = await Promise.all([
-      pool.query(
-        `${unionCte}
-         SELECT
-           COUNT(*) FILTER (WHERE u.created_at < $1::timestamptz)::int AS prior_baseline,
-           NULL::text AS bucket_date,
-           0::int AS new_count
-           FROM readable_board u
-          WHERE ${filterSql}
-         UNION ALL
-         SELECT
-           0::int AS prior_baseline,
-           TO_CHAR(DATE_TRUNC('${truncUnit}', u.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS bucket_date,
-           COUNT(*)::int AS new_count
-           FROM readable_board u
-          WHERE ${filterSql}
-            AND u.created_at >= $1::timestamptz
-          GROUP BY 2`,
-        gParams,
-      ),
-      pool.query(
-        `${unionCte}
-         SELECT
-           COALESCE(LOWER(u.project_key), '__unassigned__') AS key,
-           MAX(u.project_label) AS label,
-           COUNT(*)::int AS total_count,
-           COUNT(*) FILTER (WHERE u.created_at >= $1::timestamptz)::int AS window_count
-           FROM readable_board u
-          GROUP BY 1
-          ORDER BY total_count DESC, key ASC`,
-        facetParams,
-      ),
-      pool.query(
-        `${unionCte}
-         SELECT
-           u.kind_key AS key,
-           COUNT(*)::int AS total_count,
-           COUNT(*) FILTER (WHERE u.created_at >= $1::timestamptz)::int AS window_count
-           FROM readable_board u
-          GROUP BY 1
-          ORDER BY total_count DESC, key ASC`,
-        facetParams,
-      ),
-      pool.query(
-        `${unionCte}
-         SELECT
-           COALESCE(LOWER(u.author_id), CASE WHEN u.author_label = 'Undisclosed' THEN '__undisclosed__' ELSE u.author_label END) AS key,
-           MAX(u.author_id) AS author_id,
-           MAX(u.author_label) AS label,
-           COUNT(*)::int AS total_count,
-           COUNT(*) FILTER (WHERE u.created_at >= $1::timestamptz)::int AS window_count
-           FROM readable_board u
-          GROUP BY 1
-          ORDER BY total_count DESC, key ASC`,
-        facetParams,
-      ),
-    ]);
-
-    for (const row of bucketRes.rows ?? []) {
-      if (row.bucket_date === null || row.bucket_date === undefined) {
-        priorBaselineTotal += num(row.prior_baseline);
-      } else {
-        const key = String(row.bucket_date);
-        bucketCounts.set(key, (bucketCounts.get(key) ?? 0) + num(row.new_count));
-      }
-    }
-
-    for (const row of projectFacetRes.rows ?? []) {
-      const key = String(row.key ?? '__unassigned__');
-      const label = key === '__unassigned__' ? 'Unassigned' : safeBoardLabel(row.label, 'Project');
-      projectMap.set(key, {
-        ...(key !== '__unassigned__' && UUID_RE.test(key) ? { id: key } : {}),
-        label,
-        count: num(row.total_count),
-        windowNewCount: num(row.window_count),
-      });
-    }
+    const groupedRes = await db.query(
+      `${unionCte}
+       SELECT
+         CASE
+           WHEN GROUPING(gs.project_key) = 0 THEN 'project'
+           WHEN GROUPING(gs.kind_key) = 0 THEN 'kind'
+           WHEN GROUPING(gs.author_key) = 0 THEN 'author'
+           WHEN GROUPING(gs.bucket_date) = 0 THEN 'bucket'
+           ELSE 'baseline'
+         END AS result_kind,
+         gs.project_key,
+         CASE WHEN GROUPING(gs.project_key) = 0 THEN MAX(u.project_label) ELSE NULL END AS project_label,
+         gs.kind_key,
+         gs.author_key,
+         CASE WHEN GROUPING(gs.author_key) = 0 THEN MAX(u.author_id) ELSE NULL END AS author_id,
+         CASE WHEN GROUPING(gs.author_key) = 0 THEN MAX(u.author_label) ELSE NULL END AS author_label,
+         gs.bucket_date,
+         COUNT(*) FILTER (WHERE (${filterSql}) AND u.created_at < $1::timestamptz)::int AS prior_baseline,
+         COUNT(*) FILTER (WHERE (${filterSql}) AND u.created_at >= $1::timestamptz)::int AS new_count,
+         COUNT(*)::int AS total_count,
+         COUNT(*) FILTER (WHERE u.created_at >= $1::timestamptz)::int AS window_count
+         FROM readable_board u
+         CROSS JOIN LATERAL (
+           SELECT
+             COALESCE(LOWER(u.project_key), '__unassigned__') AS project_key,
+             u.kind_key AS kind_key,
+             COALESCE(LOWER(u.author_id), CASE WHEN u.author_label = 'Undisclosed' THEN '__undisclosed__' ELSE u.author_label END) AS author_key,
+             CASE WHEN u.created_at >= $1::timestamptz
+               THEN TO_CHAR(DATE_TRUNC('${truncUnit}', u.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD')
+               ELSE NULL
+             END AS bucket_date
+         ) gs
+        GROUP BY GROUPING SETS (
+          (gs.project_key),
+          (gs.kind_key),
+          (gs.author_key),
+          (gs.bucket_date),
+          ()
+        )`,
+      gParams,
+    );
 
     const kindLabelMap: Record<string, string> = {
       report: 'Report',
       task: 'Task',
       project: 'Project',
     };
-    for (const row of kindFacetRes.rows ?? []) {
-      const key = String(row.key ?? '');
-      if (!key) continue;
-      kindMap.set(key, {
-        label: kindLabelMap[key] ?? safeBoardLabel(key, 'Object'),
-        count: num(row.total_count),
-        windowNewCount: num(row.window_count),
-      });
+    const projectRows: Array<{ key: string; id?: string; label: string; count: number; windowNewCount: number }> = [];
+    const kindRows: Array<{ key: string; label: string; count: number; windowNewCount: number }> = [];
+    const authorRows: Array<{ key: string; id?: string; label: string; count: number; windowNewCount: number }> = [];
+
+    for (const row of groupedRes.rows ?? []) {
+      if (row.result_kind === 'baseline') {
+        priorBaselineTotal += num(row.prior_baseline);
+      } else if (row.result_kind === 'bucket' && row.bucket_date !== null && row.bucket_date !== undefined) {
+        const key = String(row.bucket_date);
+        bucketCounts.set(key, (bucketCounts.get(key) ?? 0) + num(row.new_count));
+      } else if (row.result_kind === 'project') {
+        const key = String(row.project_key ?? '__unassigned__');
+        const label = key === '__unassigned__' ? 'Unassigned' : safeBoardLabel(row.project_label, 'Project');
+        projectRows.push({
+          key,
+          ...(key !== '__unassigned__' && UUID_RE.test(key) ? { id: key } : {}),
+          label,
+          count: num(row.total_count),
+          windowNewCount: num(row.window_count),
+        });
+      } else if (row.result_kind === 'kind') {
+        const key = String(row.kind_key ?? '');
+        if (!key) continue;
+        kindRows.push({
+          key,
+          label: kindLabelMap[key] ?? safeBoardLabel(key, 'Object'),
+          count: num(row.total_count),
+          windowNewCount: num(row.window_count),
+        });
+      } else if (row.result_kind === 'author') {
+        const key = String(row.author_key ?? '__undisclosed__');
+        const label = key === '__undisclosed__' ? 'Undisclosed' : safeBoardLabel(row.author_label, 'Undisclosed');
+        authorRows.push({
+          key,
+          ...(row.author_id && UUID_RE.test(String(row.author_id)) ? { id: String(row.author_id).toLowerCase() } : {}),
+          label,
+          count: num(row.total_count),
+          windowNewCount: num(row.window_count),
+        });
+      }
     }
 
-    for (const row of authorFacetRes.rows ?? []) {
-      const key = String(row.key ?? '__undisclosed__');
-      const label = key === '__undisclosed__' ? 'Undisclosed' : safeBoardLabel(row.label, 'Undisclosed');
-      authorMap.set(key, {
-        ...(row.author_id && UUID_RE.test(String(row.author_id)) ? { id: String(row.author_id).toLowerCase() } : {}),
-        label,
-        count: num(row.total_count),
-        windowNewCount: num(row.window_count),
-      });
+    for (const r of projectRows.sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))) {
+      projectMap.set(r.key, { ...(r.id ? { id: r.id } : {}), label: r.label, count: r.count, windowNewCount: r.windowNewCount });
+    }
+    for (const r of kindRows.sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))) {
+      kindMap.set(r.key, { label: r.label, count: r.count, windowNewCount: r.windowNewCount });
+    }
+    for (const r of authorRows.sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))) {
+      authorMap.set(r.key, { ...(r.id ? { id: r.id } : {}), label: r.label, count: r.count, windowNewCount: r.windowNewCount });
     }
   }
 
@@ -701,6 +783,20 @@ export async function readBoardContentStatistics(
       },
     },
     searchCoverage,
+    boardPublication: {
+      enabled: false,
+      state: 'off',
+      contractTaskId: '778bb8e5-31af-48f7-a036-081325fed4af',
+      designReportId: '21e3ecbe-cf28-4eeb-b437-44ce3db5ce49',
+      lastSuccessfulSyncAt: null,
+      pendingChanges: null,
+      exclusionReasons: [
+        'Board-to-RelayBrain v2 publication capability is off until Task 778bb8e5 authorization and isolated boundary rehearsal (Report 21e3ecbe) complete.',
+        'Private, assignment-only, and ambiguously linked Board records remain excluded from shared project publication.',
+      ],
+      lastError: null,
+      nextStep: 'Keep Board-to-RelayBrain publication off; authorize and rehearse the isolated project-inherited pilot in Task 778bb8e5.',
+    },
     growth: {
       granularity,
       windowDays,
@@ -713,5 +809,6 @@ export async function readBoardContentStatistics(
       },
     },
   };
+  });
 }
 

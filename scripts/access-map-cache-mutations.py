@@ -2,6 +2,7 @@
 import argparse
 import os
 import pathlib
+from drill_copy import disposable_checkout
 import subprocess
 import sys
 
@@ -39,23 +40,24 @@ def main():
             print(f"{name}: {m['description']}")
         return
 
-    selected = [args.mutant] if args.mutant else list(MUTANTS.keys())
-    for name in selected:
-        m = MUTANTS[name]
-        orig = m['file'].read_text(encoding='utf-8')
-        m['file'].write_text(orig.replace(m['target'], m['replacement'], 1), encoding='utf-8')
-        try:
-            res = subprocess.run(
-                ['npx', 'jest', '--runInBand', '--testPathIgnorePatterns=/^$/', '--runTestsByPath', 'src/__tests__/accessMapV2CacheLive.test.ts'],
-                cwd=str(REPO / 'backend'),
-                env=os.environ.copy(),
-            )
-            if res.returncode == 0:
-                print(f'SURVIVED: {name}')
-                sys.exit(1)
-            print(f'KILLED: {name} (exit={res.returncode})')
-        finally:
-            m['file'].write_text(orig, encoding='utf-8')
+    with disposable_checkout(REPO) as work:
+        selected = [args.mutant] if args.mutant else list(MUTANTS.keys())
+        for name in selected:
+            m = MUTANTS[name]
+            orig = m['file'].read_text(encoding='utf-8')
+            m['file'].write_text(orig.replace(m['target'], m['replacement'], 1), encoding='utf-8')
+            try:
+                res = subprocess.run(
+                    ['npx', 'jest', '--runInBand', '--testPathIgnorePatterns=/^$/', '--runTestsByPath', 'src/__tests__/accessMapV2CacheLive.test.ts'],
+                    cwd=str(work / 'backend'),
+                    env=os.environ.copy(),
+                )
+                if res.returncode == 0:
+                    print(f'SURVIVED: {name}')
+                    sys.exit(1)
+                print(f'KILLED: {name} (exit={res.returncode})')
+            finally:
+                target.write_text(orig, encoding='utf-8')
 
 if __name__ == '__main__':
     main()

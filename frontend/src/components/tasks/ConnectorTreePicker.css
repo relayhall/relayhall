@@ -7,7 +7,16 @@
 }
 
 .connector-tree-popover {
-  min-width: 260px;
+  min-width: 340px;
+}
+
+.connector-tree-popover .identity-picker-row-line {
+  flex-wrap: wrap;
+  row-gap: var(--space-1);
+}
+
+.connector-tree-popover .identity-picker-row-label {
+  min-width: 120px;
 }
 
 .connector-tree-badge {
@@ -34,4 +43,16 @@
   border-color: var(--accent-color);
   background: var(--accent-soft);
   color: var(--text-accent);
+}
+
+.connector-tree-badge--ready {
+  border-color: var(--status-success, var(--accent-color));
+  background: var(--status-success-soft, var(--accent-soft));
+  color: var(--text-success, var(--text-primary));
+}
+
+.connector-tree-badge--muted {
+  border-color: var(--border-subtle);
+  background: var(--bg-app);
+  color: var(--text-secondary);
 }

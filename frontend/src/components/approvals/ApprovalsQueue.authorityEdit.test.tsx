@@ -21,13 +21,14 @@ vi.mock('../../hooks/usePrincipals', () => ({
 
 const calls: Array<{ url: string; options?: RequestInit }> = [];
 let approvals: unknown[] = [];
+let viewerPayload: { isRoot: boolean; isAdministrator: boolean; authorityEditDecidableIds?: string[] } = { isRoot: true, isAdministrator: true };
 vi.mock('../../utils/auth', () => ({
   authenticatedFetch: vi.fn(async (url: string, options?: RequestInit) => {
     calls.push({ url, options });
     const body = url.includes('/auth/step-up')
       ? { success: true, stepUpToken: 'rhsu_edit_token' }
-      : url.includes('/approvals?')
-        ? { success: true, approvals, viewer: { isRoot: true, isAdministrator: true } }
+      : url.includes('/approvals?') || /\/approvals$/.test(url)
+        ? { success: true, approvals, viewer: viewerPayload }
         : { success: true, approval: approvals[0], events: [] };
     return { ok: true, status: 200, json: async () => body };
   }),
@@ -60,6 +61,7 @@ const request = {
 
 beforeEach(() => {
   approvals = [request];
+  viewerPayload = { isRoot: true, isAdministrator: true };
   useMyPrincipal.mockReturnValue({ me: { id: 'root-id', role: 'orchestrator', handle: 'root' }, scopes: ['root'], loading: false });
   usePrincipals.mockReturnValue({ principals: [] });
 });
@@ -238,4 +240,46 @@ test('the reviewed authority edit diff and lifetime choice are accessible', asyn
     resultTypes: ['violations'],
   });
   expect(results.violations.map(({ id, nodes }) => `${id}: ${nodes.map(({ html }) => html).join(', ')}`)).toEqual([]);
+});
+
+test('bf5e865d: non-admin Account Owner can self-approve authority-edit within authority (hub and access-manager via viewer.authorityEditDecidableIds), while exceeding authority still says another person decides', async () => {
+  viewerPayload = { isRoot: false, isAdministrator: false, authorityEditDecidableIds: [ID] };
+  useMyPrincipal.mockReturnValue({ me: { id: 'account-id', role: 'user', kind: 'human', handle: 'owner' }, scopes: ['tasks:read', 'knowledge-contents:write'], loading: false });
+
+  const { decidable: _drop1, ...unrelatedNoHub } = UNRELATED as any;
+  const withinAuthority = {
+    ...unrelatedNoHub,
+    authorityEdit: {
+      objectType: 'credential',
+      objectKindLabel: 'Connector configuration',
+      objectId: 'credential-id',
+      diff: [{ field: 'scopes', before: ['tasks:read'], after: ['tasks:read', 'knowledge-contents:write'] }],
+      before: { scopes: ['tasks:read'], transport: 'any' },
+      requested: { scopes: ['tasks:read', 'knowledge-contents:write'], transport: 'any' },
+      lifetime: null,
+    },
+  };
+  const exceedingAuthority = {
+    ...unrelatedNoHub,
+    id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+    requesterHandle: 'connector-viewer-ask',
+  };
+  approvals = [withinAuthority, exceedingAuthority];
+
+  const { AccessManagerQueueMount } = await import('./__fixtures__/accessManagerQueueMount');
+  render(<MemoryRouter initialEntries={['/settings/access-manager']}><AccessManagerQueueMount /></MemoryRouter>);
+
+  const ownRow = (await screen.findByText('connector-editor')).closest('li') as HTMLElement;
+  await userEvent.click(within(ownRow).getByRole('button', { name: 'Review' }));
+  expect(within(ownRow).queryByText('Another person decides this request.')).toBeNull();
+  await userEvent.selectOptions(within(ownRow).getByLabelText('Lifetime for this edit'), 'keep');
+  await userEvent.click(within(ownRow).getByRole('button', { name: 'Approve' }));
+  await userEvent.type(await screen.findByLabelText('Password'), 'test-password');
+  await userEvent.click(screen.getByRole('button', { name: 'Continue' }));
+  await waitFor(() => expect(calls.some(({ url }) => url.includes(`/approvals/${ID}/approve`))).toBe(true));
+
+  const otherRow = screen.getByText('connector-viewer-ask').closest('li') as HTMLElement;
+  await userEvent.click(within(otherRow).getByRole('button', { name: 'Review' }));
+  expect(within(otherRow).getByText('Another person decides this request.')).toBeInTheDocument();
+  expect(within(otherRow).queryByRole('button', { name: 'Approve' })).toBeNull();
 });

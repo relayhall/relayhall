@@ -35,6 +35,12 @@ import {
   notificationActionsService, ACTION_KEY, ACTION_SEEN_MAX_KEYS, type ActionsSeenRequest, type ActionsViewer,
 } from '../services/NotificationActionsService';
 import {
+  actionQueueReconciliationService,
+  type RolloutActor,
+  type SnapshotKind,
+} from '../services/ActionQueueReconciliationService';
+import { RequestFaultError } from '../utils/httpErrors';
+import {
   timelineService, decodeTimelineCursor, isTimelineTimeout, TIMELINE_TYPES, TIMELINE_PAGE_DEFAULT, TIMELINE_PAGE_MAX,
   TIMELINE_SEARCH_MAX, type TimelineQuery, type TimelineType, type TimelineViewer,
 } from '../services/TimelineService';
@@ -49,7 +55,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function administratorSession(req: AuthRequest): boolean {
   return isLoginSessionKind(req.authMethod) && administratorSessionOf({
     authMethod: req.authMethod,
-    handle: req.userId,
+    handle: req.userId ?? '',
     principalRole: req.principal?.role ?? null,
     sessionRole: req.sessionRole ?? null,
   }, resolveActorRole, APPROVAL_DECIDE_ACT).ok;
@@ -102,6 +108,11 @@ export function actionsViewer(req: AuthRequest): ActionsViewer | null {
       isRoot: scopesSatisfy(scopes, 'root'),
       administratorOk: administratorSession(req),
       principalKind: req.principal?.kind ?? null,
+      actorRole: resolveActorRole({
+        handle: req.userId ?? '',
+        principalRole: req.principal?.role ?? null,
+        sessionRole: req.sessionRole ?? null,
+      }),
       scopes,
       actor: req.authorizationActor ?? actorFromRequest(req),
       authMethod: req.authMethod ?? null,
@@ -159,7 +170,10 @@ export async function owningAccountViewer(req: AuthRequest): Promise<ActionsView
  * cannot read is kind, id, wait and link only. Route ceiling `tasks:read`, as
  * the list. It marks nothing seen and decides nothing.
  */
-router.get('/actions/owner', pollReadCache('notification-actions-owner', { groups: ['board'] }), async (req: AuthRequest, res: Response): Promise<void> => {
+// Both action reads cache the adjustment computation inside the service.
+// Replaying a completed response (or a concurrent caller's answer) would
+// skip fresh visibility, background assignment changes and private marks.
+router.get('/actions/owner', async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const caller = ownerQueueCaller(req);
     if (!caller) { sendPrincipalRequired(res); return; }
@@ -176,7 +190,7 @@ router.get('/actions/owner', pollReadCache('notification-actions-owner', { group
  * Not paged; each kind is capped at 200 rows. Each item carries `seen` (E455);
  * the bell counts `counts.unseen`.
  */
-router.get('/actions', pollReadCache('notification-actions', { groups: ['board'] }), async (req: AuthRequest, res: Response): Promise<void> => {
+router.get('/actions', async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const viewer = actionsViewer(req);
     if (!viewer) { sendPrincipalRequired(res); return; }
@@ -185,6 +199,23 @@ router.get('/actions', pollReadCache('notification-actions', { groups: ['board']
   } catch (err) {
     const errorId = logCaughtFailure('[Notifications API] Error reading action items:', err);
     sendApiError(res, 500, 'NOTIFICATION_ACTIONS_READ_FAILED', 'The action items could not be read', undefined, { errorId });
+  }
+});
+
+/**
+ * GET /notifications/actions/verify-buckets — Task 89b72105:
+ * Separates agent-pending, agent-working, and genuinely human-required items
+ * without hiding unhandled work (`seen` never drops items). Route ceiling: `tasks:read`.
+ */
+router.get('/actions/verify-buckets', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const viewer = actionsViewer(req);
+    if (!viewer) { sendPrincipalRequired(res); return; }
+    const buckets = await notificationActionsService.verifyBuckets(viewer);
+    res.json({ success: true, ...buckets });
+  } catch (err) {
+    const errorId = logCaughtFailure('[Notifications API] Error reading verify triage buckets:', err);
+    sendApiError(res, 500, 'NOTIFICATION_VERIFY_BUCKETS_FAILED', 'Verify triage buckets could not be read', undefined, { errorId });
   }
 });
 
@@ -348,6 +379,266 @@ router.post('/timeline/seen', async (req: AuthRequest, res: Response): Promise<v
       return;
     }
     sendApiError(res, 500, 'TIMELINE_SEEN_FAILED', 'The last-seen cursor could not be recorded', undefined, { errorId });
+  }
+});
+
+function rolloutActor(req: AuthRequest): RolloutActor | null {
+  const principalId = req.principal?.id;
+  if (!principalId) return null;
+  const scopes = req.scopes ?? null;
+  const role = resolveActorRole({
+    handle: req.userId ?? '',
+    principalRole: req.principal?.role ?? null,
+    sessionRole: req.sessionRole ?? null,
+  });
+  return {
+    principalId,
+    handle: String(req.userId || req.principal?.handle || 'unknown'),
+    isSession: isLoginSessionKind(req.authMethod),
+    isRootOrAdmin: scopesSatisfy(scopes, 'root') || role === 'admin' || role === 'operator',
+  };
+}
+
+/**
+ * GET /notifications/actions/reconcile?projectId=
+ * Read-only backlog reconciliation across live Action Center items and Task/authority state.
+ */
+router.get('/actions/reconcile', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const viewer = actionsViewer(req);
+    if (!viewer) { sendPrincipalRequired(res); return; }
+    const rawProjectId = typeof req.query.projectId === 'string' && req.query.projectId.trim() ? req.query.projectId.trim() : null;
+    if (rawProjectId && !UUID.test(rawProjectId)) {
+      sendApiError(res, 400, 'INVALID_PROJECT_ID', 'projectId must be a UUID');
+      return;
+    }
+    const reconciliation = await actionQueueReconciliationService.reconcile(viewer, { projectId: rawProjectId });
+    res.json({ success: true, reconciliation });
+  } catch (err) {
+    if (err instanceof RequestFaultError) { sendApiError(res, err.status, err.code, err.message); return; }
+    const errorId = logCaughtFailure('[Notifications API] Action queue reconciliation failed:', err);
+    sendApiError(res, 500, 'ACTION_RECONCILIATION_FAILED', 'Action queue reconciliation failed', undefined, { errorId });
+  }
+});
+
+/**
+ * GET /notifications/actions/reconcile/snapshots?projectId=&limit=
+ * List stored immutable reconciliation/rollout snapshots.
+ */
+router.get('/actions/reconcile/snapshots', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const viewer = actionsViewer(req);
+    if (!viewer) { sendPrincipalRequired(res); return; }
+    const rawProjectId = typeof req.query.projectId === 'string' && req.query.projectId.trim() ? req.query.projectId.trim() : null;
+    if (rawProjectId && !UUID.test(rawProjectId)) {
+      sendApiError(res, 400, 'INVALID_PROJECT_ID', 'projectId must be a UUID');
+      return;
+    }
+    const limit = req.query.limit !== undefined ? Number(req.query.limit) : 20;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      sendApiError(res, 400, 'INVALID_LIMIT', 'limit must be an integer between 1 and 100');
+      return;
+    }
+    const snapshots = await actionQueueReconciliationService.listSnapshots(viewer, rawProjectId, limit);
+    res.json({ success: true, snapshots });
+  } catch (err) {
+    if (err instanceof RequestFaultError) { sendApiError(res, err.status, err.code, err.message); return; }
+    const errorId = logCaughtFailure('[Notifications API] Reconciliation snapshots could not be loaded:', err);
+    sendApiError(res, 500, 'SNAPSHOT_LIST_FAILED', 'Reconciliation snapshots could not be loaded', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /notifications/actions/reconcile/snapshots
+ * Capture an immutable baseline/reconciliation snapshot without altering items or seen marks.
+ */
+router.post('/actions/reconcile/snapshots', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const viewer = actionsViewer(req);
+    const actor = rolloutActor(req);
+    if (!viewer || !actor) { sendPrincipalRequired(res); return; }
+    if (!actor.isSession) {
+      sendApiError(res, 403, 'HUMAN_SESSION_REQUIRED', 'Capturing reconciliation snapshots requires a human login session');
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawProjectId = typeof body.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : null;
+    if (rawProjectId && !UUID.test(rawProjectId)) {
+      sendApiError(res, 400, 'INVALID_PROJECT_ID', 'projectId must be a UUID');
+      return;
+    }
+    const rawKind = body.snapshotKind !== undefined ? String(body.snapshotKind) : 'reconciliation';
+    if (!['baseline', 'reconciliation', 'pre_rollout', 'post_rollout', 'rollback'].includes(rawKind)) {
+      sendApiError(res, 400, 'INVALID_SNAPSHOT_KIND', 'snapshotKind is invalid');
+      return;
+    }
+    const snapshot = await actionQueueReconciliationService.captureSnapshot(viewer, actor, {
+      projectId: rawProjectId,
+      snapshotKind: rawKind as SnapshotKind,
+    });
+    res.status(201).json({ success: true, snapshot });
+  } catch (err) {
+    if (err instanceof RequestFaultError) { sendApiError(res, err.status, err.code, err.message); return; }
+    const errorId = logCaughtFailure('[Notifications API] Reconciliation snapshot could not be captured:', err);
+    sendApiError(res, 500, 'SNAPSHOT_CAPTURE_FAILED', 'Reconciliation snapshot could not be captured', undefined, { errorId });
+  }
+});
+
+/**
+ * GET /notifications/actions/reconcile/projects/:projectId/preview
+ * Dry-run per-project opt-in migration preview grouped by owner with missing grants separated.
+ */
+router.get('/actions/reconcile/projects/:projectId/preview', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const viewer = actionsViewer(req);
+    if (!viewer) { sendPrincipalRequired(res); return; }
+    const projectId = String(req.params.projectId || '');
+    if (!UUID.test(projectId)) {
+      sendApiError(res, 400, 'INVALID_PROJECT_ID', 'projectId must be a UUID');
+      return;
+    }
+    const preview = await actionQueueReconciliationService.previewProjectRollout(viewer, projectId);
+    res.json({ success: true, preview });
+  } catch (err) {
+    if (err instanceof RequestFaultError) { sendApiError(res, err.status, err.code, err.message); return; }
+    const errorId = logCaughtFailure('[Notifications API] Project rollout preview failed:', err);
+    sendApiError(res, 500, 'ROLLOUT_PREVIEW_FAILED', 'Project rollout preview failed', undefined, { errorId });
+  }
+});
+
+/**
+ * GET /notifications/actions/reconcile/projects/:projectId/policy
+ * Read a project's opt-in staged rollout policy (strictly disabled by default).
+ */
+router.get('/actions/reconcile/projects/:projectId/policy', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const viewer = actionsViewer(req);
+    if (!viewer) { sendPrincipalRequired(res); return; }
+    const projectId = String(req.params.projectId || '');
+    if (!UUID.test(projectId)) {
+      sendApiError(res, 400, 'INVALID_PROJECT_ID', 'projectId must be a UUID');
+      return;
+    }
+    const policy = await actionQueueReconciliationService.getProjectPolicy(viewer, projectId);
+    res.json({ success: true, policy });
+  } catch (err) {
+    if (err instanceof RequestFaultError) { sendApiError(res, err.status, err.code, err.message); return; }
+    const errorId = logCaughtFailure('[Notifications API] Project rollout policy could not be read:', err);
+    sendApiError(res, 500, 'ROLLOUT_POLICY_READ_FAILED', 'Project rollout policy could not be read', undefined, { errorId });
+  }
+});
+
+/**
+ * PUT /notifications/actions/reconcile/projects/:projectId/policy
+ * Opt a single project into preview_only or enabled staged agent rollout.
+ */
+router.put('/actions/reconcile/projects/:projectId/policy', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const viewer = actionsViewer(req);
+    const actor = rolloutActor(req);
+    if (!viewer || !actor) { sendPrincipalRequired(res); return; }
+    const projectId = String(req.params.projectId || '');
+    if (!UUID.test(projectId)) {
+      sendApiError(res, 400, 'INVALID_PROJECT_ID', 'projectId must be a UUID');
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (body.approvedTestDeviceId !== undefined && body.approvedTestDeviceId !== null && !UUID.test(String(body.approvedTestDeviceId))) {
+      sendApiError(res, 400, 'INVALID_APPROVED_TEST_DEVICE', 'approvedTestDeviceId must be a UUID');
+      return;
+    }
+    const updated = await actionQueueReconciliationService.updateProjectRolloutPolicy(viewer, actor, projectId, {
+      rolloutMode: body.rolloutMode,
+      approvedTestDeviceId: body.approvedTestDeviceId,
+      allowVerifierRole: body.allowVerifierRole,
+      allowShepherdRole: body.allowShepherdRole,
+      allowWorkerRole: body.allowWorkerRole,
+      preserveExplicitHumanRequests: body.preserveExplicitHumanRequests,
+      reason: body.reason,
+    });
+    res.json({ success: true, ...updated });
+  } catch (err) {
+    if (err instanceof RequestFaultError) { sendApiError(res, err.status, err.code, err.message); return; }
+    const errorId = logCaughtFailure('[Notifications API] Project rollout policy could not be updated:', err);
+    sendApiError(res, 500, 'ROLLOUT_POLICY_UPDATE_FAILED', 'Project rollout policy could not be updated', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /notifications/actions/reconcile/projects/:projectId/rollback
+ * Roll a single project's staged rollout policy back to disabled with audit receipt.
+ */
+router.post('/actions/reconcile/projects/:projectId/rollback', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const viewer = actionsViewer(req);
+    const actor = rolloutActor(req);
+    if (!viewer || !actor) { sendPrincipalRequired(res); return; }
+    const projectId = String(req.params.projectId || '');
+    if (!UUID.test(projectId)) {
+      sendApiError(res, 400, 'INVALID_PROJECT_ID', 'projectId must be a UUID');
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rolledBack = await actionQueueReconciliationService.rollbackProjectRollout(viewer, actor, projectId, body.reason);
+    res.json({ success: true, ...rolledBack });
+  } catch (err) {
+    if (err instanceof RequestFaultError) { sendApiError(res, err.status, err.code, err.message); return; }
+    const errorId = logCaughtFailure('[Notifications API] Project rollout rollback failed:', err);
+    sendApiError(res, 500, 'ROLLOUT_ROLLBACK_FAILED', 'Project rollout rollback failed', undefined, { errorId });
+  }
+});
+
+/**
+ * POST /notifications/actions/reconcile/projects/:projectId/verify
+ * Verify isolated 3-role separation, approved test device readiness, and unavailable-client non-drain.
+ */
+router.post('/actions/reconcile/projects/:projectId/verify', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const viewer = actionsViewer(req);
+    const actor = rolloutActor(req);
+    if (!viewer || !actor) { sendPrincipalRequired(res); return; }
+    const projectId = String(req.params.projectId || '');
+    if (!UUID.test(projectId)) {
+      sendApiError(res, 400, 'INVALID_PROJECT_ID', 'projectId must be a UUID');
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const verification = await actionQueueReconciliationService.verifyProjectIsolationAndNonDrain(viewer, projectId, {
+      recordAudit: Boolean(body.recordAudit),
+      actor,
+    });
+    res.json({ success: true, verification });
+  } catch (err) {
+    if (err instanceof RequestFaultError) { sendApiError(res, err.status, err.code, err.message); return; }
+    const errorId = logCaughtFailure('[Notifications API] Project rollout verification failed:', err);
+    sendApiError(res, 500, 'ROLLOUT_VERIFY_FAILED', 'Project rollout verification failed', undefined, { errorId });
+  }
+});
+
+/**
+ * GET /notifications/actions/reconcile/projects/:projectId/audit
+ * List immutable per-project rollout & rollback audit records.
+ */
+router.get('/actions/reconcile/projects/:projectId/audit', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const viewer = actionsViewer(req);
+    if (!viewer) { sendPrincipalRequired(res); return; }
+    const projectId = String(req.params.projectId || '');
+    if (!UUID.test(projectId)) {
+      sendApiError(res, 400, 'INVALID_PROJECT_ID', 'projectId must be a UUID');
+      return;
+    }
+    const limit = req.query.limit !== undefined ? Number(req.query.limit) : 25;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      sendApiError(res, 400, 'INVALID_LIMIT', 'limit must be an integer between 1 and 100');
+      return;
+    }
+    const audit = await actionQueueReconciliationService.listAudit(viewer, projectId, limit);
+    res.json({ success: true, audit });
+  } catch (err) {
+    if (err instanceof RequestFaultError) { sendApiError(res, err.status, err.code, err.message); return; }
+    const errorId = logCaughtFailure('[Notifications API] Project rollout audit could not be loaded:', err);
+    sendApiError(res, 500, 'ROLLOUT_AUDIT_READ_FAILED', 'Project rollout audit could not be loaded', undefined, { errorId });
   }
 });
 

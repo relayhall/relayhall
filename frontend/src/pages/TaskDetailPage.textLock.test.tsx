@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { TaskDetailPage } from './TaskDetailPage';
 import { authenticatedFetch } from '../utils/auth';
+import { clearConnectorOptionCaches } from '../hooks/useConnectorOptions';
 import type { Task } from '../types/task';
 
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
@@ -54,7 +55,11 @@ function makeTask(locked: boolean): Task {
     ownerPrincipalId: 'agent-1',
     shepherdPrincipalId: 'shepherd-1',
     verifierPrincipalId: 'verifier-1',
-    executionProfile: undefined,
+    executionProfile: {
+      serviceId: 'svc-1',
+      descriptorVersion: 1,
+      options: { model: 'sonnet', effort: 'high' },
+    },
     personalityId: 'pers-1',
     personality: { id: 'pers-1', slug: 'architect', name: 'Architect', color: 'blue', category: 'eng' } as any,
     textLock: locked ? { locked: true, reason: LOCK_REASON } : { locked: false },
@@ -82,6 +87,7 @@ afterEach(() => cleanup());
 
 beforeEach(() => {
   sessionStorage.clear();
+  clearConnectorOptionCaches();
   vi.resetAllMocks();
   Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() });
   subscribe.mockReturnValue(vi.fn());
@@ -124,8 +130,49 @@ beforeEach(() => {
     if (url.includes('/native-reviews')) {
       return new Response(JSON.stringify({ success: true, result: [] }), { status: 200 });
     }
+    if (url.includes('/services/svc-1/descriptor')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          descriptorVersion: {
+            version: 1,
+            retiredAt: null,
+            descriptor: {
+              options: [
+                { key: 'model', type: 'string', label: 'Worker model' },
+                {
+                  key: 'effort',
+                  type: 'enum',
+                  label: 'Worker effort',
+                  values: [
+                    { value: 'low', label: 'Low' },
+                    { value: 'high', label: 'High' },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    }
     if (url.includes('/services')) {
-      return new Response(JSON.stringify({ success: true, services: [] }), { status: 200 });
+      return new Response(
+        JSON.stringify({
+          success: true,
+          services: [
+            {
+              id: 'svc-1',
+              slug: 'worker-runner',
+              name: 'Worker Runner',
+              principalId: 'agent-1',
+              currentDescriptorVersion: 1,
+              selectability: 'shared',
+            },
+          ],
+        }),
+        { status: 200 },
+      );
     }
     return new Response(JSON.stringify({ success: true, result: { executions: [] } }), { status: 200 });
   });
@@ -170,10 +217,10 @@ describe('TaskDetailPage CC-4 text lock read-only mode', () => {
     expect(screen.getByRole('button', { name: 'Edit Verifier' })).toBeEnabled();
 
     // Unified Execution & Roles panel disables Assignee personality while keeping model/effort enabled.
-    fireEvent.click(screen.getByRole('button', { name: 'Edit Assignee execution' }));
-    await waitFor(() => expect(screen.getByLabelText('Assignee personality')).toBeDisabled());
-    expect(screen.getByLabelText('Assignee model')).toBeEnabled();
-    expect(screen.getByLabelText('Assignee effort')).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Worker execution' }));
+    await waitFor(() => expect(screen.getByLabelText('Worker personality')).toBeDisabled());
+    expect(screen.getByLabelText('Worker model')).toBeEnabled();
+    expect(screen.getByLabelText('Worker effort')).toBeEnabled();
   });
 
   it('keeps all editors enabled when viewer is unlocked (owner chain or claim ended)', async () => {

@@ -36,6 +36,14 @@ export interface ConnectorTreeLeaf {
   selectability?: ConnectorSelectability;
   ownedByViewer: boolean;
   requiresApproval: boolean;
+  deviceSummary?: {
+    visibleDeviceLabel: string | null;
+    bindingState: string;
+    availability: string;
+    launchReadiness: string;
+    reportingFreshness: string;
+    organizationKey?: string;
+  };
 }
 
 export interface ConnectorTreeGroup {
@@ -184,6 +192,7 @@ export function buildConnectorTree({
 
     visibleConnectors.push(connector);
 
+    const db = connector.deviceBinding;
     const leaf: ConnectorTreeLeaf = {
       connector,
       submitValue: valueFor(connector),
@@ -192,12 +201,27 @@ export function buildConnectorTree({
       selectability: connector.selectability,
       ownedByViewer,
       requiresApproval: connector.selectability === 'on_approval' && !ownedByViewer,
+      ...(db
+        ? {
+            deviceSummary: {
+              visibleDeviceLabel: db.visibleDeviceLabel ?? db.displayAlias ?? null,
+              bindingState: db.bindingState,
+              availability: db.availability,
+              launchReadiness: db.launchReadiness,
+              reportingFreshness: db.reportingFreshness,
+              organizationKey: connector.organizationKey,
+            },
+          }
+        : {}),
     };
 
     const matchesLeaf =
       !needle
       || leaf.label.toLowerCase().includes(needle)
-      || leaf.handleOrSlug.toLowerCase().includes(needle);
+      || leaf.handleOrSlug.toLowerCase().includes(needle)
+      || Boolean(leaf.deviceSummary?.visibleDeviceLabel?.toLowerCase().includes(needle))
+      || Boolean(leaf.deviceSummary?.organizationKey?.toLowerCase().includes(needle))
+      || Boolean(leaf.deviceSummary?.availability?.toLowerCase().includes(needle));
 
     if (owner && connector.selectability !== 'shared') {
       const matchesOwner =

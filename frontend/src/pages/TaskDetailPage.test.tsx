@@ -394,11 +394,11 @@ describe('TaskDetailPage routing', () => {
 
     const details = screen.getByRole('complementary', { name: 'Details' });
     const headings = Array.from(details.querySelectorAll('h2, h3')).map(node => node.textContent);
-    expect(headings).toEqual(['Details', 'Placement', 'People', 'Assignee', 'Shepherd', 'Verifier', 'Relations', 'Dates & counters', 'Advanced']);
+    expect(headings).toEqual(['Details', 'Placement', 'People', 'Worker', 'Shepherd', 'Verifier', 'Relations', 'Dates & counters', 'Advanced']);
     expect(details).toHaveTextContent('ProjectRelayHall');
     // §8: principals render display names with a truthful short-id fallback —
     // these fixture ids are unresolvable, so their first 8 chars render.
-    expect(details).toHaveTextContent('Whoassignee');
+    expect(details).toHaveTextContent('Who executesassignee');
     expect(details).toHaveTextContent('shepherd');
     await waitFor(() => expect(details).toHaveTextContent('ConnectorSafe Connector'));
     expect(details).toHaveTextContent('PersonalityBackend Architect');
@@ -455,22 +455,21 @@ describe('TaskDetailPage routing', () => {
     const user = userEvent.setup();
     renderRoute(`/tasks/${taskId}`);
     await screen.findByRole('heading', { level: 1, name: task.title });
-    await user.click(screen.getByRole('button', { name: 'Edit Assignee execution' }));
-    expect(await screen.findByLabelText('Connector')).toHaveAttribute('data-value', 'connector-1');
+    await user.click(screen.getByRole('button', { name: 'Edit Worker execution' }));
+    expect(screen.queryByLabelText('Connector')).toBeNull();
     expect(await screen.findByRole('combobox', { name: 'Mode' })).toHaveValue('safe');
-    expect(screen.getByText('Descriptor v2 — options are declared by the Connector; the board validates and never interprets them.')).toBeInTheDocument();
-    expect(screen.getByText('Save Assignee execution')).toBeInTheDocument();
+    expect(screen.getByText('Save Worker execution')).toBeInTheDocument();
   });
 
   test('guards real BrowserRouter Back while the production Execution editor is open', async () => {
     const user = userEvent.setup();
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
     renderBrowserRoute();
-    await user.click(await screen.findByRole('button', { name: 'Edit Assignee execution' }));
+    await user.click(await screen.findByRole('button', { name: 'Edit Worker execution' }));
     window.history.back();
     await waitFor(() => expect(confirm).toHaveBeenCalledWith('Discard unsaved changes?'));
     await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(`/tasks/${taskId}`));
-    expect(screen.getByLabelText('Connector')).toBeInTheDocument();
+    expect(screen.getByText('Save Worker execution')).toBeInTheDocument();
   });
 
   test('guards anchor navigation and beforeunload while a section editor is open', async () => {
@@ -897,6 +896,27 @@ describe('A6 details consistency (design 986be411 §8)', () => {
     return writes;
   };
 
+  test('Worker assignment goes over the dedicated roles surface with a Human, Group, or Connector', async () => {
+    const writes = withPrincipals();
+    taskResponse = {
+      ...task,
+      roleEditAccess: {
+        implementer: { allowed: true, reason: null },
+        shepherd: { allowed: true, reason: null },
+        verifier: { allowed: true, reason: null },
+      },
+    } as typeof task;
+    const user = userEvent.setup();
+    renderRoute('/tasks/' + taskId);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    await user.click(screen.getByRole('button', { name: 'Edit Worker' }));
+    chooseIdentityValue(await screen.findByLabelText('Worker'), '11111111-1111-4111-8111-111111111111');
+    await user.click(screen.getByRole('button', { name: 'Save Worker' }));
+    await waitFor(() => expect(writes.some(write => write.url.endsWith('/tasks/' + taskId + '/roles'))).toBe(true));
+    const roles = writes.find(write => write.url.endsWith('/roles'))!;
+    expect(roles.body).toEqual({ implementerPrincipalId: '11111111-1111-4111-8111-111111111111' });
+  });
+
   test('Shepherd assignment goes over the dedicated roles surface with the selected Principal', async () => {
     const writes = withPrincipals();
     const user = userEvent.setup();
@@ -1083,32 +1103,26 @@ describe('Execution editor source transitions (review 7e5fcea0 B1)', () => {
     const user = userEvent.setup();
     renderRoute('/tasks/' + taskId);
     await screen.findByRole('heading', { level: 1, name: task.title });
-    await user.click(screen.getByRole('button', { name: 'Edit Assignee execution' }));
+    await user.click(screen.getByRole('button', { name: 'Edit Worker execution' }));
     // The page fixture's profile already carries a serviceId; saving as-is is
     // the connector arm.
-    await user.click(screen.getByRole('button', { name: 'Save Assignee execution' }));
+    await user.click(screen.getByRole('button', { name: 'Save Worker execution' }));
     await waitFor(() => expect(patchBodies).toHaveLength(1));
     expect(patchBodies[0]).toEqual({ executionProfile: expect.objectContaining({ serviceId: 'connector-1' }) });
   });
 
-  test('model and effort set in the Role execution panel survive a later Connector-only Execution save (d7d19694, V-54 C2)', async () => {
+  test('descriptor capability edits save cleanly through PATCH executionProfile while keeping Task model/thinking untouched (V-54 C2)', async () => {
     patchBodies.length = 0;
     capturePatch();
     const user = userEvent.setup();
     renderRoute('/tasks/' + taskId);
     await screen.findByRole('heading', { level: 1, name: task.title });
-    await user.click(screen.getByRole('button', { name: 'Edit Assignee execution' }));
-    await user.clear(screen.getByLabelText('Assignee model'));
-    await user.type(screen.getByLabelText('Assignee model'), 'bigger-model');
-    await user.selectOptions(screen.getByLabelText('Assignee effort'), 'xhigh');
-    await user.click(screen.getByRole('button', { name: 'Save Assignee execution' }));
+    await user.click(screen.getByRole('button', { name: 'Edit Worker execution' }));
+    await user.selectOptions(await screen.findByRole('combobox', { name: 'Mode' }), 'safe');
+    await user.click(screen.getByRole('button', { name: 'Save Worker execution' }));
     await waitFor(() => expect(patchBodies).toHaveLength(1));
-    expect(patchBodies[0]).toMatchObject({ model: 'bigger-model', thinking: 'xhigh' });
-    await user.click(screen.getByRole('button', { name: 'Edit Assignee execution' }));
-    await user.click(screen.getByRole('button', { name: 'Save Assignee execution' }));
-    await waitFor(() => expect(patchBodies).toHaveLength(2));
-    for (const field of ['model', 'thinking', 'personalityId']) expect(patchBodies[1]).not.toHaveProperty(field);
-    expect(patchBodies[1].executionProfile).toMatchObject({ serviceId: 'connector-1' });
+    expect(patchBodies[0].executionProfile).toMatchObject({ serviceId: 'connector-1', options: { mode: 'safe' } });
+    for (const field of ['model', 'thinking', 'personalityId']) expect(patchBodies[0]).not.toHaveProperty(field);
   });
 
   test('switching a Connector to Basic sends executionProfile: null so the Connector actually releases', async () => {
@@ -1117,11 +1131,11 @@ describe('Execution editor source transitions (review 7e5fcea0 B1)', () => {
     const user = userEvent.setup();
     renderRoute('/tasks/' + taskId);
     await screen.findByRole('heading', { level: 1, name: task.title });
-    await user.click(screen.getByRole('button', { name: 'Edit Assignee execution' }));
+    await user.click(screen.getByRole('button', { name: 'Edit Worker execution' }));
     // Release the connector through the production editor control.
     const serviceSelect = await screen.findByLabelText(/Service|Connector/i).catch(() => null);
     if (serviceSelect) chooseConnectorValue(serviceSelect as HTMLElement, '');
-    await user.click(screen.getByRole('button', { name: 'Save Assignee execution' }));
+    await user.click(screen.getByRole('button', { name: 'Save Worker execution' }));
     await waitFor(() => expect(patchBodies).toHaveLength(1));
     const body = patchBodies[0];
     if (serviceSelect) {
@@ -1388,6 +1402,54 @@ describe('E388 Task detail redesign (presentation only)', () => {
     expect(sheet).toMatch(/@media \(max-width: 1279px\) \{\s*\.task-detail-page \.task-detail-timeline-resizer,\s*\.task-detail-page \.task-detail-timeline-expand \{\s*display: none;/);
     expect(rule(sheet, '.task-detail-page--view')).toContain('--task-detail-timeline-width: 24rem');
   });
+
+  test('Column 3 Timeline header shares sticky column-header contract across 3-column, stacked, and expanded views', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const sheet = readFileSync(resolve(__dirname, 'TaskDetailPage.css'), 'utf8');
+    expect(sheet).toMatch(/\.task-detail-page--view \.task-detail-left-rail,\s*\.task-detail-page--view \.task-detail-work,\s*\.task-detail-page--view \.task-detail-timeline \{\s*padding: 0 var\(--col-pad-x\) var\(--space-3\);/);
+    expect(sheet).toMatch(/@media \(min-width: 1280px\) \{\s*\.task-detail-left-rail \.task-detail-column-header,\s*\.task-detail-timeline \.task-detail-column-header \{\s*background: var\(--bg-surface\);/);
+
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes(`/tasks/${taskId}/timeline`)) {
+        return new Response(JSON.stringify({
+          success: true,
+          events: [{
+            id: 'ev-day-1',
+            at: '2026-12-13T12:00:00.000Z',
+            createdAt: '2026-12-13T12:00:00.000Z',
+            source: 'stream',
+            provenance: 'system',
+            eventType: 'task.transitioned',
+            title: 'Task transitioned',
+            description: 'Todo → In progress',
+            actor: 'agent-1',
+            sessionKey: null,
+            harness: null,
+            metadata: {},
+            redaction: null,
+          }],
+        }), { status: 200 });
+      }
+      return base(input, init);
+    });
+
+    renderRoute(`/tasks/${taskId}`);
+    const timeline = await screen.findByRole('complementary', { name: 'Timeline' });
+    const header = timeline.querySelector('.task-detail-timeline-title');
+    expect(header).not.toBeNull();
+    expect(header).toHaveClass('task-detail-column-header');
+    const expandBtn = within(timeline).getByRole('button', { name: 'Expand Timeline to full width' });
+    expect(expandBtn).toHaveClass('task-detail-timeline-expand', 'task-detail-column-expand');
+    const dayHeading = await within(timeline).findByRole('heading', { level: 3, name: 'Sun, 13 Dec 2026' });
+    await waitFor(() => {
+      const currentBadge = header?.querySelector('.task-detail-column-current');
+      expect(currentBadge).not.toBeNull();
+      expect(currentBadge).toHaveTextContent(`· ${dayHeading.textContent?.trim()}`);
+    });
+  });
 });
 
 // surface consumes the shared control kit, and the header keeps the ONE
@@ -1583,7 +1645,7 @@ describe('Claim Task announces its outcome and explains a disabled control', () 
     answerClaim(200, { success: true, task: { ...taskResponse, ownerPrincipalId: 'test-author' }, claim: { outcome: 'claimed' } });
     renderWithToasts();
     await userEvent.click(await screen.findByRole('button', { name: 'Claim Task' }));
-    expect(await screen.findByText("You are now this Task's Assignee. Set Status to In progress to start work and save progress Reports.")).toBeVisible();
+    expect(await screen.findByText("You are now this Task's Worker. Set Status to In progress to start work and save progress Reports.")).toBeVisible();
     const request = vi.mocked(authenticatedFetch).mock.calls.find(([url]) => String(url).endsWith('/claim'))!;
     expect([request[1]?.method, JSON.parse(String(request[1]?.body))]).toEqual(['POST', {}]);
   });
@@ -1593,8 +1655,8 @@ describe('Claim Task announces its outcome and explains a disabled control', () 
     answerClaim(200, { success: true, task: taskResponse, claim: { outcome: 'already_assignee' } });
     renderWithToasts();
     await userEvent.click(await screen.findByRole('button', { name: 'Claim Task' }));
-    expect(await screen.findByText("You are already this Task's Assignee.")).toBeVisible();
-    expect(screen.queryByText(/You are now this Task's Assignee/)).not.toBeInTheDocument();
+    expect(await screen.findByText("You are already this Task's Worker.")).toBeVisible();
+    expect(screen.queryByText(/You are now this Task's Worker/)).not.toBeInTheDocument();
   });
 
   test('a refused claim is a toast beside the inline alert, in the board\'s words', async () => {
@@ -1605,13 +1667,13 @@ describe('Claim Task announces its outcome and explains a disabled control', () 
     await userEvent.click(await screen.findByRole('button', { name: 'Claim Task' }));
     expect(await screen.findByText('Claim refused: Another principal is already the Assignee of this task')).toBeVisible();
     expect(screen.getByText('Another principal is already the Assignee of this task')).toHaveAttribute('role', 'alert');
-    expect(screen.queryByText(/You are now this Task's Assignee/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/You are now this Task's Worker/)).not.toBeInTheDocument();
   });
 
   test.each([
     ['TASK_NOT_ARMED', 'Arm this Task before claiming it.'],
-    ['TASK_ALREADY_ASSIGNED', "Another principal is this Task's Assignee."],
-    ['INDEPENDENT_VERIFIER', "You are this Task's Verifier, and a Verifier cannot also be its Assignee."],
+    ['TASK_ALREADY_ASSIGNED', "Another principal is this Task's Worker."],
+    ['INDEPENDENT_VERIFIER', "You are this Task's Verifier, and a Verifier cannot also be its Worker."],
     ['TASK_BLOCKED', 'This Task can be claimed when every dependency is completed.'],
     ['TASK_WRITE_REQUIRED', 'This action requires Task write access. Ask an administrator for access or hand off to an authorized executor.'],
     [null, 'Claim permissions are unavailable. Refresh to check access.'],
@@ -1641,10 +1703,10 @@ describe('Claim Task announces its outcome and explains a disabled control', () 
 describe('the progress Report path is named where the form will appear', () => {
   const claimAllowed = { ...task.lifecycleAccess!, claim: { allowed: true, reason: null } };
   test.each([
-    ['todo', { allowed: false, reason: 'TASK_REPORT_FROZEN' }, task.lifecycleAccess, "You are this Task's Assignee. Set Status to In progress to save a progress Report."],
-    ['stuck', { allowed: false, reason: 'TASK_REPORT_FROZEN' }, task.lifecycleAccess, "You are this Task's Assignee. Set Status to In progress to save a progress Report."],
-    ['todo', { allowed: false, reason: 'TASK_CLAIMANT_REQUIRED' }, claimAllowed, "Progress Reports are saved by this Task's Assignee while it is In progress: Claim Task, then set Status to In progress."],
-    ['ideas', { allowed: false, reason: 'TASK_CLAIMANT_REQUIRED' }, task.lifecycleAccess, "Progress Reports are saved by this Task's Assignee while it is In progress: Arm this Task, Claim Task, then set Status to In progress."],
+    ['todo', { allowed: false, reason: 'TASK_REPORT_FROZEN' }, task.lifecycleAccess, "You are this Task's Worker. Set Status to In progress to save a progress Report."],
+    ['stuck', { allowed: false, reason: 'TASK_REPORT_FROZEN' }, task.lifecycleAccess, "You are this Task's Worker. Set Status to In progress to save a progress Report."],
+    ['todo', { allowed: false, reason: 'TASK_CLAIMANT_REQUIRED' }, claimAllowed, "Progress Reports are saved by this Task's Worker while it is In progress: Claim Task, then set Status to In progress."],
+    ['ideas', { allowed: false, reason: 'TASK_CLAIMANT_REQUIRED' }, task.lifecycleAccess, "Progress Reports are saved by this Task's Worker while it is In progress: Arm this Task, Claim Task, then set Status to In progress."],
     ['todo', { allowed: false, reason: 'TASK_CLAIMANT_REQUIRED' }, { ...task.lifecycleAccess!, claim: { allowed: false, reason: 'TASK_ALREADY_ASSIGNED' } }, null],
     ['review', { allowed: false, reason: 'TASK_REPORT_FROZEN' }, task.lifecycleAccess, null],
     ['completed', { allowed: false, reason: 'TASK_REPORT_FROZEN' }, task.lifecycleAccess, null],
@@ -1656,7 +1718,7 @@ describe('the progress Report path is named where the form will appear', () => {
   test('a claimed To do Task tells its Assignee to set In progress, and the form opens only In progress', async () => {
     taskResponse = { ...task, reportMaintenanceAccess: { allowed: false, reason: 'TASK_REPORT_FROZEN' } };
     renderRoute(`/tasks/${taskId}`);
-    expect(await screen.findByText("You are this Task's Assignee. Set Status to In progress to save a progress Report.")).toHaveAttribute('role', 'status');
+    expect(await screen.findByText("You are this Task's Worker. Set Status to In progress to save a progress Report.")).toHaveAttribute('role', 'status');
     expect(screen.queryByRole('button', { name: 'Save Task Report' })).not.toBeInTheDocument();
   });
 });
@@ -3434,8 +3496,8 @@ describe('E1196.1 Verifier settings and E1198.2+3 column headers', () => {
     const sheet = readFileSync(resolve(__dirname, 'TaskDetailPage.css'), 'utf8');
     expect(sheet).not.toContain('task-detail-panel--fullscreen');
     expect(sheet).toContain('.task-detail-page--details-expanded');
-    expect(sheet).toContain('grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr))');
-    expect(sheet).toContain('grid-auto-flow: dense');
+    expect(sheet).toContain('column-width: 18rem');
+    expect(sheet).toContain('break-inside: avoid');
     expect(sheet).toContain('.task-detail-page--work-expanded');
     expect(sheet).toContain('max-width: none');
     expect(sheet).toContain('.task-detail-column-expand');
@@ -3618,7 +3680,7 @@ describe('E1196.1 Verifier settings and E1198.2+3 column headers', () => {
     renderRoute(`/tasks/${taskId}`);
     await screen.findByRole('heading', { level: 1, name: task.title });
     expect(screen.queryByRole('heading', { level: 3, name: 'Execution & Roles' })).toBeNull();
-    const assigneeCard = screen.getByRole('region', { name: 'Assignee role' });
+    const assigneeCard = screen.getByRole('region', { name: 'Worker role' });
     const shepherdCard = screen.getByRole('region', { name: 'Shepherd role' });
     const verifierCard = screen.getByRole('region', { name: 'Verifier role' });
     const placementTile = screen.getByRole('heading', { level: 3, name: 'Placement' }).closest('.task-detail-rail-mosaic-item')!;
@@ -3627,7 +3689,7 @@ describe('E1196.1 Verifier settings and E1198.2+3 column headers', () => {
       expect(roleTile.closest('.task-detail-rail-mosaic-item')?.parentElement).toBe(placementTile.parentElement);
     }
     expect(within(assigneeCard).getByText('Anyone who may take it')).toBeInTheDocument();
-    expect(assigneeCard.querySelector('[data-role-part="permission"]')).toBeNull();
+    expect(assigneeCard.querySelector('[data-role-part="permission"]')).toBeTruthy();
 
     await user.click(screen.getByRole('button', { name: 'Edit Shepherd' }));
     const shepherdPicker = await screen.findByLabelText('Shepherd');
@@ -3635,8 +3697,9 @@ describe('E1196.1 Verifier settings and E1198.2+3 column headers', () => {
     expect(shepherdPicker.textContent).toContain('Alice Human');
 
     const sheet = (await import('fs')).readFileSync('src/pages/TaskDetailPage.css', 'utf8');
-    expect(sheet).toMatch(/\.task-detail-page--details-expanded \.task-detail-rail-mosaic\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(19rem,\s*1fr\)\)[^}]*grid-auto-flow:\s*dense[^}]*gap:\s*var\(--space-4\)[^}]*align-items:\s*start/s);
-    expect(sheet).toMatch(/\.task-detail-page--details-expanded \.task-detail-rail-mosaic-item\[data-wide-relations="true"\]\s*\{[^}]*grid-column:\s*span 2/s);
+    expect(sheet).toMatch(/\.task-detail-page--details-expanded \.task-detail-rail-mosaic\s*\{[^}]*display:\s*block[^}]*column-width:\s*18rem[^}]*column-gap:\s*var\(--space-4\)/s);
+    expect(sheet).toMatch(/\.task-detail-page--details-expanded \.task-detail-rail-mosaic-item\s*\{[^}]*break-inside:\s*avoid[^}]*overflow:\s*visible/s);
+    expect(sheet).not.toMatch(/\.task-detail-page--details-expanded \.task-detail-rail-mosaic[^{]*\{[^}]*grid-auto-flow:\s*dense/s);
     expect(sheet).not.toMatch(/column-span:\s*all/);
   });
 
@@ -3706,6 +3769,37 @@ describe('E1196.1 Verifier settings and E1198.2+3 column headers', () => {
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Only the Task owner, Shepherd, or an administrator may change this role.');
     expect(alert.textContent).not.toContain('This identity is not authorized for the requested resource');
+  });
+
+  test('RELAYHAL-87: preserves distinct 403 connector/service invoke error messages instead of overwriting with owner warning', async () => {
+    const user = userEvent.setup();
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/tasks/${taskId}/roles`) && init?.method === 'PATCH') {
+        return new Response(JSON.stringify({
+          success: false,
+          code: 'SERVICE_INVOKE_REQUIRED',
+          message: 'This identity is not allowed to invoke Connector MujMak.',
+        }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+      }
+      return base(input, init);
+    });
+    taskResponse = { ...task, roleEditAccess: {
+      shepherd: { allowed: true, reason: null },
+      verifier: { allowed: true, reason: null },
+    } };
+    renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    const verifierBtn = await screen.findByRole('button', { name: 'Edit Verifier' });
+    await waitFor(() => {
+      expect(verifierBtn).toBeEnabled();
+    });
+    await user.click(verifierBtn);
+    await user.click(screen.getByRole('button', { name: 'Save Verifier' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('This identity is not allowed to invoke Connector MujMak.');
+    expect(alert.textContent).not.toContain('Only the Task owner, Shepherd, or an administrator may change this role.');
   });
 
   // Card b3d8b1d5 (RELAYHAL-13 R3): the creator of a Task they do not own and
@@ -3973,6 +4067,181 @@ describe('E1196.1 Verifier settings and E1198.2+3 column headers', () => {
     const thirdTile = document.querySelector('.task-detail-rail-mosaic-item[data-rail-section="relations"]') as HTMLElement;
     await waitFor(() => expect(within(thirdTile).getByText('No References')).toBeInTheDocument());
     expect(thirdTile).not.toHaveAttribute('data-wide-relations');
+  });
+});
+
+describe('Task 1f225c9f review controls integration', () => {
+  test('Review state shows authoritative review-controls counts, Stuck explanation and actions', async () => {
+    taskResponse = { ...task, status: 'stuck', attemptCount: 3, maxRetries: 3, runAttemptCount: 1, maxRunRetries: 3 } as typeof task;
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/tasks/${taskId}/review-controls`)) {
+        return new Response(JSON.stringify({
+          success: true,
+          controls: {
+            taskId, status: 'stuck',
+            review: { used: 3, limit: 3, remaining: 0, exhausted: true, noPriorReview: false, lastDecision: null, decisions: [] },
+            runRetries: { used: 1, limit: 3 },
+            criteria: { count: 1, missing: false, howToAdd: 'Edit criteria', whoCanAdd: 'Owner', viewerCanAdd: false },
+            stuck: {
+              origin: 'review_attempts_exhausted', originLabel: 'Review attempts exhausted',
+              since: '2026-12-12T10:00:00Z', latestBlocker: 'Missing edge case test',
+              owner: { principalId: 'owner-1', handle: 'owner' }, decisionNeeded: 'Extend or re-scope',
+              howToResume: 'Add review attempts, then resume', reviewConsumed: true,
+            },
+            idle: null, escalations: [], extensions: [],
+            viewer: { canRaiseStuck: false, canRespond: false, canExtend: true, canResume: false, refusals: { resume: 'Add review attempts first.' } },
+            bounds: { maxLimit: 10, maxPerExtension: 3 },
+          },
+        }), { status: 200 });
+      }
+      return base(input, init);
+    });
+    renderRoute(`/tasks/${taskId}`);
+    const block = (await screen.findByRole('heading', { level: 3, name: 'Review state' })).parentElement!;
+    expect(await within(block).findByText('3 / 3 (0 remaining)')).toBeInTheDocument();
+    expect(within(block).getByText('1 / 3')).toBeInTheDocument();
+    expect(within(block).getByRole('region', { name: 'Why this Task is Stuck' })).toHaveTextContent('Missing edge case test');
+    expect(within(block).getByRole('button', { name: 'Add review attempts…' })).toBeInTheDocument();
+  });
+
+  test('89ce8441: in-progress task with activity_stale and active reporter telemetry shows Working, suppresses activity-stale notice, and renders telemetry note', async () => {
+    const nowIso = new Date().toISOString();
+    taskResponse = {
+      ...task,
+      status: 'in-progress',
+      assigneePrincipalId: 'owner-1',
+      ownerPrincipalId: 'owner-1',
+      possiblyStalledAt: '2026-12-02T10:00:00.000Z',
+      possiblyStalledReason: 'activity_stale',
+    } as unknown as typeof task;
+
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/tasks/activity?ids=${taskId}`)) {
+        return new Response(JSON.stringify({
+          success: true,
+          observedAt: nowIso,
+          staleAfterMs: 540000,
+          activity: [{ taskId, state: 'unknown', kind: null, receivedAt: null }],
+        }), { status: 200 });
+      }
+      if (url.endsWith(`/tasks/session-activity?ids=${taskId}`)) {
+        return new Response(JSON.stringify({
+          success: true,
+          observedAt: nowIso,
+          staleAfterMs: 540000,
+          activity: [{
+            taskId,
+            state: 'active',
+            activeCount: 1,
+            idleCount: 0,
+            staleCount: 0,
+            finishedCount: 0,
+            needsAttention: false,
+            sessions: [{
+              sessionRef: 'codex-telemetry-1',
+              connectorId: null,
+              sourceProduct: 'codex',
+              state: 'active',
+              by: { kind: 'connector', label: 'Codex CLI' },
+              linkSource: 'envelope_correlation',
+              startedAt: nowIso,
+              lastSeenAt: nowIso,
+              lastWriteAt: null,
+              durationMs: 120000,
+              models: [],
+              efforts: [],
+              allTokens: null,
+              allTokensUnknownConvention: null,
+              cost: [],
+            }],
+            totals: {
+              wallClockMs: 120000,
+              sessionRunMs: 120000,
+              allTokens: null,
+              allTokensUnknownConvention: null,
+              models: [],
+              efforts: [],
+              cost: [],
+            },
+            truncated: false,
+          }],
+        }), { status: 200 });
+      }
+      if (url.includes(`/tasks/${taskId}/sessions`)) {
+        return new Response(JSON.stringify({
+          success: true,
+          taskId,
+          state: 'active',
+          observedAt: nowIso,
+          staleAfterMs: 540000,
+          total: 1,
+          activeCount: 1,
+          idleCount: 0,
+          staleCount: 0,
+          finishedCount: 0,
+          needsAttention: false,
+          sessions: [{
+            sessionRef: 'codex-telemetry-1',
+            connectorId: null,
+            sourceProduct: 'codex',
+            state: 'active',
+            by: { kind: 'connector', label: 'Codex CLI' },
+            linkSource: 'envelope_correlation',
+            startedAt: nowIso,
+            lastSeenAt: nowIso,
+            lastWriteAt: null,
+            durationMs: 120000,
+            models: [],
+            efforts: [],
+            allTokens: null,
+            allTokensUnknownConvention: null,
+            cost: [],
+          }],
+          totals: {
+            wallClockMs: 120000,
+            sessionRunMs: 120000,
+            allTokens: null,
+            allTokensUnknownConvention: null,
+            models: [],
+            efforts: [],
+            cost: [],
+          },
+          truncated: false,
+          offset: 0,
+          limit: 50,
+          nextOffset: null,
+        }), { status: 200 });
+      }
+      return base(input, init);
+    });
+
+    const user = userEvent.setup();
+    renderRoute(`/tasks/${taskId}`);
+
+    const chip = await screen.findByRole('button', { name: /^Working/ });
+    expect(chip).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Stalled/ })).toBeNull();
+
+    await user.click(chip);
+    const activityPopover = document.getElementById('task-header-activity-popover')!;
+    expect(activityPopover).toHaveTextContent('Telemetry active · Codex CLI');
+    expect(activityPopover).toHaveTextContent('No direct Task write recently');
+
+    const noticesPill = screen.queryByRole('button', { name: /notice/i });
+    if (noticesPill) {
+      await user.click(noticesPill);
+      const noticesPopover = screen.getByRole('region', { name: 'Task notices' });
+      expect(noticesPopover).not.toHaveTextContent('Possibly stalled (activity stale)');
+    }
+
+    expect(await screen.findByTestId('task-sessions-telemetry-note')).toHaveTextContent(
+      'Active session linked via reporter telemetry (no direct Task writes yet).',
+    );
+    expect(screen.queryByTestId('task-sessions-passive-note')).toBeNull();
   });
 });
 

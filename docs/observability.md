@@ -56,7 +56,7 @@ is the trimmed presence surface (RH-P3.C7 — strategy §2.6.5 as cut by C5/F11)
 frames under `telemetry:write`, each with an optional JSON `payload` capped at
 4096 bytes; an accepted frame is written to `telemetry_frames` and changes
 nothing else on the board. A frame that names a Task counts as that Task's
-activity only when it comes from the Task's current Assignee (through its
+activity only when it comes from the Task's current Worker (through its
 assigned connector, if one is named) under the current assignment; the board
 and Task details read it through `GET /tasks/activity`
 (`docs/contracts/task-activity-v1.md`).
@@ -294,12 +294,25 @@ Content-Type: application/x-ndjson
 
 ### OTLP/HTTP ingest — `POST /api/telemetry/otlp/v1/{traces,logs,metrics}`
 
-**VS Code with Copilot on Windows.** Opt in from an installed Connector for the
-default VS Code profile with `relayhall connector telemetry on --name <installed-name>`.
-This requires a current Board policy allowing reporting and a Connector
-descriptor declaring the VS Code product. Restart VS Code with
-`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta` in its launch environment.
-Use `relayhall connector telemetry status --name <installed-name>` to check delivery.
+RelayHall translates OTLP/HTTP records into `rh.ai.telemetry/1.0` envelopes.
+Both OTLP and native ingest use the same validator, Tier-0 policy, governed raw
+store, quarantine and deduplication.
+
+**VS Code with Copilot on Windows.** This applies to the Copilot extension in the
+default profile. Agent Host has separate settings. After installing the Connector, opt in to the local
+relay and check its status with the installed Connector name.
+
+```
+relayhall connector telemetry on --name <installed-name>
+relayhall connector telemetry status --name <installed-name>
+```
+
+The client writes the local endpoint to VS Code settings. Resolve conflicts with
+existing exporter headers first. Restart VS Code with
+`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta` in its launch
+environment. Check relay status after a Copilot interaction. Keep admin credentials and general-purpose
+Connector tokens out of `OTEL_EXPORTER_OTLP_HEADERS`, settings and shell profiles.
+A heartbeat shows presence only. The translator does not infer cost from token counts.
 
 The relay accepts metrics by default. To explicitly add traces and logs from a
 compatible OTLP/HTTP JSON exporter in that profile, run
@@ -311,24 +324,28 @@ reasoning and cache measurements can be translated. DELTA metrics supply
 input and output counts. The board still refuses unsupported log events.
 Run `telemetry off` to revoke the endpoint and remove managed settings.
 
-**Direct OTLP/HTTP export.** A tool that already speaks OpenTelemetry needs no outpost: point its OTLP/HTTP
-exporter at the board with a Connector credential, and every record it sends is
-translated into an `rh.ai.telemetry/1.0` envelope and stored through **the same
-pipeline as the native endpoints** — the same validator, the same Tier-0
-policy, the same governed raw store, quarantine and dedupe. There is no second
-write path.
+**Direct OTLP/HTTP export.** For tools with a secure credential provider, use
+the board endpoint and supply the Authorization bearer header at runtime with a
+dedicated Connector credential limited to `telemetry:write`. The descriptor must
+declare the canonical product, such as `vscode`, `claude-code` or `codex`.
 
 ```
 OTEL_EXPORTER_OTLP_ENDPOINT=https://<your-board>/api/telemetry/otlp
 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf          # or http/json
-OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer <the Connector's rh_ credential>
 ```
 
 For Claude Code, also set `CLAUDE_CODE_ENABLE_TELEMETRY=1` and
-`OTEL_LOGS_EXPORTER=otlp`. The credential needs `telemetry:write`, and its
-Connector's descriptor must declare the producer's `service.name` as a product
-(`claude-code` for Claude Code, `codex` for Codex): a record whose product is
-not declared is refused, and counted.
+`OTEL_LOGS_EXPORTER=otlp`.
+
+**Token histogram settings.** For either path, send `gen_ai.client.token.usage`
+as a DELTA histogram (`aggregationTemporality: 1`). With an exporter that
+supports the [OpenTelemetry temporality preference](https://opentelemetry.io/docs/specs/otel/metrics/sdk_exporters/otlp/),
+set `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta` before starting the
+producer. A cumulative sum includes earlier intervals and would count tokens
+twice. Cumulative or unspecified points are refused individually with
+`OTLP_TEMPORALITY_NOT_TRANSLATED` in the partial-success response. Other valid
+points still ingest. If the exporter can only emit cumulative histograms, omit
+that metric and use GenAI spans carrying token usage instead.
 
 **What is translated.** Four translations, chosen per record, most specific
 first; each is `experimental` on the certification ladder:
@@ -340,11 +357,18 @@ first; each is `experimental` on the certification ladder:
 | `otlp.genai` | spans with GenAI semantic-convention attributes (`gen_ai.*`), and the DELTA `gen_ai.client.token.usage` histogram | `chat` and friends → `model_call`; `execute_tool` → `tool_call`; `invoke_agent` → `agent_step`; token-usage points → `usage` |
 | `otlp.codex` | Codex's log events (product `codex`; `codex exec` sends `service.name = codex_exec`, stored as `codex`). Proven against Codex 0.167.0-alpha.3.2 (the CLI bundled with the Codex desktop app), `exec` and `exec resume` | `codex.conversation_starts` → `session` started, provider `openai`, model, reasoning effort; `codex.user_prompt` → `turn` (never the prompt); each counted `codex.sse_event` `response.completed` → `model_call` with input, output, cached, cache-write and reasoning tokens and `requests: 1` |
 
-**Codex specifics.** The alias list is closed: `codex_exec` → `codex`, and
-`claude-code-desktop` and `cowork` → `claude-code`; it is applied where the product is first read, so the
-descriptor declares `codex`, and the stored product, the dedupe key and every
-read say `codex`, the same key the connector ring's own Codex usage uses.
-`codex.api_request` is a lookup of the model list (`/models`) in every
+**Product aliases.** The receiver maps these exact service names before
+checking the descriptor. The declared product, stored product and dedupe key
+all use the canonical name. Other service names must match a declared product
+directly.
+
+| Exported `service.name` | Product to declare |
+|---|---|
+| `copilot-chat`, `github-copilot` | `vscode` |
+| `claude-code-desktop`, `cowork` | `claude-code` |
+| `codex_exec` | `codex` |
+
+**Codex specifics.** `codex.api_request` is a lookup of the model list (`/models`) in every
 recording, not a model call, and is refused by name; so are the websocket,
 start-up and time-to-first-token records, the tool events and every failure
 shape, until a recording shows them. Each `codex exec` process first sends one
@@ -361,6 +385,31 @@ export (on the recorded run, 3 of 20 records are translated). A Codex
 OpenTelemetry export reaches this translation only when a person points a
 Codex run's own exporter at the board; ring runs ignore the user's Codex
 configuration and keep reporting through the connector ring.
+
+**Interactive Codex telemetry recording on Windows (R-C2).** Non-interactive
+`codex exec` and `codex exec resume` exports (`codex-x1-exec.json`,
+`codex-x2-exec-resume.json`) are proven against loopback capture, whereas
+interactive Codex OpenTelemetry export (`S-C2`) remains gated on a clean `R-C2`
+interactive capture (separate from Claude Code `S-B2`, which is already gated
+on its recorded captures). On Windows, placing a temporary `CODEX_HOME` inside
+`%TEMP%` causes the Codex desktop-app-bundled CLI to refuse helper binary
+creation and exit with "this CLI has no complete local package", preventing any
+OTLP export from arriving. To record an interactive Codex OTLP export on Windows
+without mutating the owner's primary `~/.codex/config.toml`, use one of these
+revised methods with `[otel]` `log_user_prompt = false` and a loopback
+`exporter = { otlp-http = ... }` target:
+
+1. Point `CODEX_HOME` at an isolated directory **outside** `%TEMP%` (for
+   example `%LOCALAPPDATA%\relayhall-recordings\codex-home`), and clean up
+   after capture.
+2. Launch interactive `codex` with `--no-daemon` so helper daemon
+   materialization is skipped.
+3. Run the recording against a full standalone or packaged `codex` CLI build
+   rather than the desktop-app-bundled binary.
+
+This applies only to manual or interactive OTLP capture sessions: unattended
+Connector ring runs always use `codex exec --json --ignore-user-config` and
+strip `OTEL_*` variables.
 
 Claude Code reports each model request three times — as a log event, as an
 `llm_request` span and inside its token and cost metric points. Only the log
@@ -433,10 +482,8 @@ The same receivers over OTLP/gRPC, for exporters configured with
 exporter, most SDKs' default):
 
 ```
-OTEL_EXPORTER_OTLP_ENDPOINT=http://<your-board-host>:<published gRPC port>
+OTEL_EXPORTER_OTLP_ENDPOINT=https://<your-gRPC-TLS-proxy>
 OTEL_EXPORTER_OTLP_PROTOCOL=grpc
-OTEL_EXPORTER_OTLP_INSECURE=true                   # plaintext h2c; see TLS below
-OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer <the Connector's rh_ credential>
 ```
 
 **Turning it on.** gRPC needs HTTP/2 end to end, which the frontend's HTTP/1.1
@@ -468,12 +515,11 @@ translations, envelopes, store, dedupe identity and quarantine. The same
 export sent over either transport stores byte-identical rows, and a re-send
 over the other transport deduplicates onto the first.
 
-**Authentication** is the call metadata `authorization: Bearer rh_…` — a
-principal credential only, accepted by the same code as REST and MCP
-(revocation, expiry, delegation-chain liveness, the transport pin); legacy
-service keys, dashboard tokens and session cookies are not accepted. The shared
-authorization ceiling applies (`telemetry:write`). The ingress is stamped
-`api`, like REST: an `mcp`-pinned credential is refused.
+**Authentication.** As for direct OTLP/HTTP, use a secure credential provider
+with a dedicated `telemetry:write` principal credential. Supply the call
+metadata `authorization: Bearer rh_…` at runtime. Revocation, expiry and
+delegation-chain checks apply. Use the `api` transport. The receiver refuses
+MCP-only credentials, legacy service keys, dashboard tokens and session cookies.
 
 **The answer**, in gRPC's terms with OTLP's partial-success rules:
 
@@ -648,9 +694,25 @@ OpenAPI, read by the MCP tools `relayhall_telemetry_presence_list`,
 `relayhall_telemetry_sessions_list`, `relayhall_telemetry_session_get`,
 `relayhall_telemetry_stats_get` and `relayhall_telemetry_series_get` (introspection plane, each one in-process `GET`
 of its route), and by the CLI verbs `relayhall telemetry presence | sessions |
-session REF --connector ID --product P | stats | series`. Historical Claude Code (`1fa0fd4b`) and Codex (`4b5f4bcb`) session transcripts are imported via `relayhall telemetry backfill` -> `POST /telemetry/events/batch?mode=backfill` using each event's original `occurred_at` timestamp (`observedAt` override) with idempotent `idempotency_key` deduplication. All three ride these routes, so
+session REF --connector ID --product P | stats | series`. All three ride these routes, so
 the ceiling, the narrowing and the concealment below are the same on every
 plane: the same credential gets the same rows and the same refusals.
+
+### Importing historical usage
+
+For an intentional one-time import, preview the same product, source, and date range that you plan to submit:
+
+```sh
+relayhall telemetry backfill --product codex --since 2026-01-02 --until 2026-01-04 --dry-run
+```
+
+Bounds are inclusive. A date-only upper bound covers that entire UTC day. An RFC3339 bound can select a specific instant. Preview reads local history and prints aggregate counts. Submitting the same command without `--dry-run` requires an existing active, owned Connector credential with `telemetry:write` and permission to read its published registry entry and descriptor. The current descriptor must admit every submitted product. The CLI checks the server-derived owning Account and the published descriptor version and content hash before each batch and again before persisting its receipt. These checks are separate requests. The receiver independently uses the authenticated identity and descriptor at the time it accepts records. System-wide or ongoing collection is a separate feature.
+
+The Codex importer uses the rollout's own declared identity, retains distinct fork and resume measurements, and keeps each cumulative step's original time and identity across overlapping date selections. The legacy timestamped completed-turn path accepts one distinct measurement. It collapses an identical repeat under the same explicit turn ID and refuses conflicts or multiple completions whose per-turn usage cannot be established. A turn ID alone supplies no proof that reported usage is per-turn. It submits measured model calls. Cached reads are included in input, and reasoning is included in output. Identical cumulative snapshots and verified no-usage settings markers add no calls. Unknown effort labels are omitted. Invalid counters, ambiguous identities and unsupported nonzero cumulative cache-write fields stop the preview or import explicitly. No inferred end is recorded for an ongoing rollout. Submitted fields exclude transcript content and paths.
+
+The command reports prepared, attempted, verified-accepted and previously verified counts separately. It retains hashed receipt evidence locally for the same destination, Connector, owning Account and product. Reuse the same receipt state across runs. `--reset-watermarks` remains a rescan option and preserves verified and unresolved receipts. Legacy file markers lack destination, range and payload evidence. An upload with a nonempty legacy marker file stops and preserves it.
+
+A redirect, rate limit, interrupted connection, unknown overlap, or incomplete receipt can leave a batch unsettled. The receiver can commit individual records before the CLI gets a complete response. The CLI stops, preserves the pending marker, and sends no further batches. Keep the state file and reconcile the intended batch against the authorized target's stored event measurements and complete receipts before any separate recovery decision. The current receiver cannot prove stored payload equality in a duplicate receipt. Aggregate Stats and Sessions can confirm scope, times and totals and may lag ingestion. They cannot resolve ambiguous individual receipts by themselves. Before sending, review existing native usage over the same interval. Historical IDs deduplicate this importer's events for one Connector and product. They cannot prove that differently identified events from another collector describe the same underlying measurement. An unknown state blocks replay even when a rescan is requested.
 
 **Whose sessions: "My agents" or "All I can see" (card 89796bca, owner ruling E1432).** The
 Sessions list, its counts and the presence read take `whose=mine|all`. `mine`, the default on
@@ -1030,7 +1092,7 @@ the 90-day retention.
 
 The link is the existing C7 Task-to-telemetry linkage — `telemetry_frames.task_id`,
 read by the Task's liveness chip. **Which Tasks may be linked** is derived
-from board state on every reconcile: the Tasks the caller holds as Assignee
+from board state on every reconcile: the Tasks the caller holds as Worker
 with status In Progress. A brief for a Task the caller does not hold links
 nothing, so browsing many Tasks paints none of them. **Which one is linked**
 is, in order:
@@ -1228,6 +1290,14 @@ connections or saturating the backend:
   the full authorization context (principal, Account, scopes, credential,
   session, delegation chain); unauthenticated calls bypass caching, errors are
   never cached, and HTTP writes immediately bump generation counters.
+- **Action Center polling** uses a separate server cache for adjustment
+  computation on `GET /notifications/actions` and `GET /notifications/actions/owner`.
+  These two routes recheck permissions, holder revisions, descriptor state,
+  enforcement and seen marks on each request, including concurrent reads.
+  A background change can occur without an HTTP write, so these routes
+  neither store nor share full responses. Each database pool keeps at most
+  32 computation entries. Reuse expires after 60 seconds. Results larger than 32,768
+  roles or 200 Connectors bypass storage.
 - **Hidden-tab polling pause** (`frontend/src/utils/visibilityPolling.ts`):
   frontend polling timers pause while `document.hidden` is true and perform
   one immediate refresh when returning visible.
@@ -1244,6 +1314,39 @@ connections or saturating the backend:
   exports `relayhall_db_*` and `relayhall_poll_cache_*` families to `root`-role
   collectors so queries reaching 30 s, `statement_timeout` cancellations, and
   pool exhaustion/waiters fire critical alerts immediately (`group_wait: 0s`).
+
+## Credential-expiry and stale-connector alerts (F6)
+
+When `RELAYHALL_EXPIRY_STALE_ALERTS_ENABLED=true`, the board derives two
+Action Center (`GET /notifications/actions`) and Bell alert kinds on demand
+for logged-in human Accounts (their own subtree, or estate-wide for `root` /
+administrators):
+
+- **`credential_expiry`** (`credential_expiry:<credentialId>`): fires for
+  active, unheld, non-retired Connector and Agent credentials (excluding
+  `password` and `obo_token`) when `expires_at` is within the pre-expiry
+  warning window (`RELAYHALL_CREDENTIAL_EXPIRY_WARN_HOURS`, default `168` hours /
+  7 days) or within the post-expiry retention window
+  (`RELAYHALL_CREDENTIAL_EXPIRED_GRACE_DAYS`, default `30` days), unless
+  superseded by another unrevoked, non-graced credential on the same
+  `(principal_id, transport)` that expires later than the warning horizon.
+  Crossing `expires_at` advances `since` so the Bell re-surfaces the transition
+  once, and revoking, rotating/replacing, disabling, retiring, or terminating
+  clears the alert immediately.
+- **`connector_stale`** (`connector_stale:<connectorId>`): fires when an active,
+  unheld, non-retired Connector with telemetry enabled (`telemetry_tier <> 'none'`)
+  had successful telemetry (`session_adapter_health.last_success_at`, or a
+  `session_events` / `telemetry_frames` row within 90 days) and has been silent
+  longer than `TELEMETRY_CONNECTOR_ALERT_STALE_MS` (default `86400000` / 24 hours).
+  Dormant Connectors that have never reported never alert. Owners can mute or
+  unmute per-Connector stale alerts via `PATCH /principals/me/connectors/:id/alerts`
+  or My connections (`principals.stale_alert_muted`).
+- **Optional ID-only background webhooks**: setting
+  `RELAYHALL_EXPIRY_STALE_ALERT_WEBHOOKS_ENABLED=true` enables the 5-minute
+  background sweeper under PostgreSQL advisory lock
+  `relayhall.sweeper.credentialExpiryAlerts` to deliver ID-only alert payloads
+  (no secrets, hostnames, or file paths) to active webhook endpoints. Both
+  feature switches fail closed (`false` by default).
 
 ## Related
 

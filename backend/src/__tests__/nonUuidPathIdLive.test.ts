@@ -620,6 +620,7 @@ const FAMILIES: Record<string, Family> = {
       id: { status: 400, code: 'INVALID_TASK_ID' },
       depTaskId: { status: 400, code: 'INVALID_TASK_ID' },
       leaseId: { status: 400, code: 'INVALID_LEASE_ID' },
+      escalationId: { status: 400, code: 'INVALID_ESCALATION_ID' },
     },
     table: [
       'GET /tasks/:id/account-owner', 'PUT /tasks/:id/account-owner', 'GET /tasks/:id/assignment-access',
@@ -654,6 +655,12 @@ const FAMILIES: Record<string, Family> = {
       'GET /tasks/:id/role-warrants',
       // Card 7ad3f3f0 / 94da35d1: Runner identity S2 pull statement, guarded like its siblings.
       'POST /tasks/:id/invoker-assertion',
+      // Card 1f225c9f: review controls, direct Stuck, response, extension, resume.
+      'GET /tasks/:id/review-controls',
+      'POST /tasks/:id/stuck-escalations',
+      'POST /tasks/:id/stuck-escalations/:escalationId/response',
+      'POST /tasks/:id/review-limit/extensions',
+      'POST /tasks/:id/resume',
     ],
     // A root BEARER: the account-owner arm never reads a Task for a bearer
     // without a literal tasks:write scope, so this census measures the Task
@@ -662,7 +669,7 @@ const FAMILIES: Record<string, Family> = {
     // The point stage resolves a Task id PREFIX, so only a prefix reaches a
     // handler; any other non-UUID answers 404 there, unchanged (checked below).
     bad: (param) => (param === 'id' ? [TASK_PREFIX, TASK_ID.slice(0, 13)] : NOT_UUIDS),
-    real: () => ({ id: TASK_ID, index: '0', subtaskId: '1' }),
+    real: () => ({ id: TASK_ID, index: '0', subtaskId: '1', escalationId: TASK_ID }),
   },
   services: {
     name: 'services descriptor versions',

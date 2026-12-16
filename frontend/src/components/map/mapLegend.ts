@@ -708,9 +708,16 @@ const REGIONS: readonly MapLegendEntry[] = [
     ink: { color: token('--status-in-progress') },
   },
   {
+    id: 'region-counter-review',
+    look: 'Orange count',
+    meaning: 'On a project or phase card: tasks in review (eye icon when narrow).',
+    swatch: { form: 'inline', className: 'map-lane-counter map-lane-counter--review', text: '1' },
+    ink: { color: token('--status-review') },
+  },
+  {
     id: 'region-counter-stuck',
     look: 'Red count',
-    meaning: 'On a project or phase card: tasks blocked (alert icon when narrow).',
+    meaning: 'On a project or phase card: tasks stuck (alert icon when narrow).',
     swatch: { form: 'inline', className: 'map-lane-counter map-lane-counter--stuck', text: '1' },
     ink: { color: token('--status-danger') },
   },

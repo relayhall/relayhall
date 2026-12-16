@@ -25,6 +25,7 @@ import {
   knowledgeAssertionJwks,
   knowledgeAssertionKeysetConfigured,
 } from '../services/KnowledgeAssertionSigner';
+import { publicJwksForAuthority } from '../services/BoardPublicationSigner';
 import { sendApiError } from '../utils/apiErrors';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 
@@ -32,6 +33,8 @@ const router = Router();
 
 export const KNOWLEDGE_ASSERTION_JWKS_SUFFIX = '/knowledge-assertion-jwks';
 export const RELAYHALL_ASSERTION_JWKS_SUFFIX = '/relayhall-assertion-jwks';
+export const BOARD_PUBLICATION_JWKS_SUFFIX = '/board-publication-jwks';
+export const BOARD_BROKER_JWKS_SUFFIX = '/board-broker-jwks';
 
 function serveAssertionJwks(_req: Request, res: Response): void {
   try {
@@ -51,5 +54,21 @@ function serveAssertionJwks(_req: Request, res: Response): void {
 
 router.get(KNOWLEDGE_ASSERTION_JWKS_SUFFIX, serveAssertionJwks);
 router.get(RELAYHALL_ASSERTION_JWKS_SUFFIX, serveAssertionJwks);
+router.get(BOARD_PUBLICATION_JWKS_SUFFIX, (_req: Request, res: Response): void => {
+  try {
+    res.json(publicJwksForAuthority('publication'));
+  } catch (e) {
+    const errorId = logCaughtFailure('[Board Publication JWKS] serve failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to serve Board publication key set', undefined, { errorId });
+  }
+});
+router.get(BOARD_BROKER_JWKS_SUFFIX, (_req: Request, res: Response): void => {
+  try {
+    res.json(publicJwksForAuthority('broker'));
+  } catch (e) {
+    const errorId = logCaughtFailure('[Board Broker JWKS] serve failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to serve Board broker key set', undefined, { errorId });
+  }
+});
 
 export default router;

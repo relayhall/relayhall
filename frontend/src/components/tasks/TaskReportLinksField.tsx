@@ -453,7 +453,7 @@ export function TaskReportsUnified({ taskId, access, reports, loading, error, on
         {updated ? <> · updated <When value={updated} /></> : null}</p> : null}
       {row
         ? <p className="task-detail-report-meta">{row.serverOwned ? 'Attached by the server' : <>Linked by {row.linkedByHandle || 'an identity'}</>} on <When value={row.linkedAt} /></p>
-        : report?.origin === 'task-report' ? <p className="task-detail-report-meta">Written on this Task by its Assignee</p> : null}
+        : report?.origin === 'task-report' ? <p className="task-detail-report-meta">Written on this Task by its Worker</p> : null}
       {report ? renderDetails(report) : null}
       {row && mayUnlink(row) && unlinking?.reportId !== row.reportId
         ? <div className="task-detail-editor-actions"><Button variant="secondary" size="compact" disabled={busy} ariaLabel={`Unlink ${row.title}…`} onClick={() => { setUnlinking(row); setReason(''); setRefusal(''); setNotice(''); }}>Unlink…</Button></div>

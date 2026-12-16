@@ -199,7 +199,7 @@ const ORGANIZATION_OPTIONS: Array<SegmentedOption<MapOrganization>> = (
  */
 export const planeStateClass = (facts: AggregateFacts): string => {
   if (facts.stuck > 0) return ` ${REGION_STATE_CLASS.stuck}`;
-  const active = facts.taskCount - facts.archived;
+  const active = facts.taskCount - (facts.archived + (facts.abandoned ?? 0));
   if (facts.taskCount > 0 && active === 0) return ` ${REGION_STATE_CLASS.archived}`;
   if (active > 0 && facts.completed >= active) return ` ${REGION_STATE_CLASS.complete}`;
   return '';
@@ -1935,7 +1935,7 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
             {planeLayout?.organicRegions?.map(region => (
               <g key={`organic:${region.laneId}`} className={`map-organic-region${region.core ? ' map-organic-region--core' : ''}${planeStateClass(
                   (planeLayout.elements.find(e => e.kind === 'container' && e.laneId === region.laneId) as PlacedContainer | undefined)?.facts
-                    ?? { taskCount:0, completed:0, archived:0, agentsLive:0, stuck:0, upNext:0, inFlight:0, progress:0 })}`}>
+                    ?? { taskCount:0, completed:0, archived:0, agentsLive:0, stuck:0, upNext:0, inFlight:0, inProgress:0, inReview:0, progress:0 })}`}>
                 {region.core ? <ellipse data-testid="map-archive-core"
                   cx={region.box.x + region.box.w / 2} cy={region.box.y + region.box.h / 2}
                   rx={region.box.w / 2} ry={region.box.h / 2} /> : <>

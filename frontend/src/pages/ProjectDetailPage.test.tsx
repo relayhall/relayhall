@@ -11,7 +11,7 @@
 import '@testing-library/jest-dom/vitest';
 import fs from 'node:fs';
 import path from 'node:path';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, configure, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -20,6 +20,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 // the Projects list): bounded per-file budget like the other page suites
 // (src/testTimeBudgetCensus.test.ts); a real hang still fails.
 vi.setConfig({ testTimeout: 30_000 });
+// Cover every lazy sub-view findBy*/waitFor under loaded CI runners (E1225 / 2087269).
+configure({ asyncUtilTimeout: 5_000 });
 
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 vi.mock('../hooks/useWebSocket', () => ({

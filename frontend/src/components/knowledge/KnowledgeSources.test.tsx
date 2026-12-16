@@ -479,7 +479,10 @@ test('shows honest digestion badges ("word search only", "not transcribed (off)"
             mediaTypes: ['application/pdf'],
             digestion: {
               ocr: true,
-              captions: false,
+              ocrProvider: 'mistral-ocr',
+              captions: true,
+              visionProvider: 'openai',
+              visionModel: 'gpt-4o-mini',
               layout: 'docling',
               embeddings: 'multimodal',
               embeddingsExternal: true,
@@ -501,6 +504,8 @@ test('shows honest digestion badges ("word search only", "not transcribed (off)"
   const s2Badges = await screen.findByTestId(`digestion-badges-${S2}`);
   expect(s2Badges).toHaveTextContent('sent to gemini-embedding-2');
   expect(s2Badges).toHaveTextContent('sent to openai');
+  expect(s2Badges).toHaveTextContent('OCR (mistral-ocr)');
+  expect(s2Badges).toHaveTextContent('captions (openai: gpt-4o-mini)');
   expect(screen.getAllByRole('link', { name: 'Configure digestion settings' })[0]).toHaveAttribute(
     'href',
     `/admin/digestion?source=${S1}`,

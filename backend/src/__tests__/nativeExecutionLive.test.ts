@@ -3,6 +3,10 @@ import http from 'http';
 import crypto from 'crypto';
 const url=process.env.RELAYHALL_TEST_DB_URL;
 if(!url) throw new Error('RELAYHALL_TEST_DB_URL is required');
+const deploymentId=process.env.RELAYHALL_DEPLOYMENT_ID;
+if(!deploymentId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(deploymentId)) {
+  throw new Error('RELAYHALL_DEPLOYMENT_ID (UUID) is required for nativeExecutionLive (2087593)');
+}
 const parsed=new URL(url),database=decodeURIComponent(parsed.pathname.slice(1));
 if(!['postgres:','postgresql:'].includes(parsed.protocol) || !(['localhost','127.0.0.1'].includes(parsed.hostname) || (process.env.CI==='true' && parsed.hostname==='postgres'))
   || !(database==='relayhall_native_review_test' || (process.env.CI==='true' && database==='relayhall_ci'))) throw new Error('Disposable native execution database only');

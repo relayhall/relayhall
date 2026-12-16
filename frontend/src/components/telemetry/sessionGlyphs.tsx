@@ -6,6 +6,7 @@
  */
 import React from 'react';
 import {
+  Circle,
   CircleCheck,
   CircleDot,
   CirclePause,
@@ -135,7 +136,21 @@ export function splitsEffortSuffix(product: string, statedEffortValues: unknown)
 
 const stateText = (state: TelemetrySessionState) => `${SESSION_STATE_LABELS[state]} — ${SESSION_STATE_HINTS[state]}`;
 
-export const StateIcon: React.FC<{ state: TelemetrySessionState }> = ({ state }) => {
+export const StateIcon: React.FC<{
+  state: TelemetrySessionState;
+  focused?: boolean;
+  elsewhereTitle?: string;
+}> = ({ state, focused = true, elsewhereTitle }) => {
+  if (state === 'active' && !focused) {
+    const label = elsewhereTitle ?? 'Active elsewhere — working on another Task';
+    return (
+      <span className="session-glyph session-glyph--elsewhere" title={label}>
+        <Circle size={16} aria-hidden="true" />
+        <span className="telemetry-session-elsewhere-label" aria-hidden="true">Active elsewhere</span>
+        <span className="sr-only">{label}</span>
+      </span>
+    );
+  }
   const Icon = STATE_ICONS[state];
   return (
     <span className={`session-glyph session-glyph--${state}`} title={stateText(state)}>

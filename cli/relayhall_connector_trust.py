@@ -574,15 +574,21 @@ TRUST_ENV_ALLOW = ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PATH", "PATHEXT", "CO
                    "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "PROGRAMFILES", "PSMODULEPATH", "USERNAME", "USERDOMAIN")
 
 
-def _powershell(script, extra_env, environ, timeout=45, runner=None):
+def _powershell(script, extra_env, environ, timeout=90, runner=None):
     env = {k: v for k, v in (environ or os.environ).items() if k.upper() in TRUST_ENV_ALLOW}
     env.update(extra_env)
     argv = [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]
-    try:
-        code, raw = (runner or run_bounded)(argv, env=env, timeout=timeout, code_prefix="PACKAGE_METADATA",
-                                             max_output=262144)
-    except ChildError as error:
-        raise TrustRefusal("PACKAGE_METADATA_TIMEOUT" if error.code.endswith("_TIMEOUT") else "PACKAGE_METADATA") from None
+    active_runner = runner or run_bounded
+    code, raw = None, b""
+    for attempt in range(2):
+        try:
+            code, raw = active_runner(argv, env=env, timeout=timeout, code_prefix="PACKAGE_METADATA",
+                                      max_output=262144)
+            break
+        except ChildError as error:
+            if error.code.endswith("_TIMEOUT") and attempt == 0:
+                continue
+            raise TrustRefusal("PACKAGE_METADATA_TIMEOUT" if error.code.endswith("_TIMEOUT") else "PACKAGE_METADATA") from None
     need(code == 0 and 0 < len(raw) <= 262144, "PACKAGE_METADATA")
     try:
         value = json.loads(raw.decode("utf-8-sig"))
@@ -791,16 +797,19 @@ class TrustChecker:
         self.platform = sys.platform if platform is None else platform
         self.codex_facts = codex_facts or (lambda publisher: windows_codex_facts(publisher, self.environ))
         self.file_signature = file_signature or (lambda path: windows_file_signature(path, self.environ))
+        self._install_locations = {}
 
     def _verify(self, product, binary_path=None):
         system = os_name(self.platform)
         need(system == "windows", "PLATFORM_NOT_SUPPORTED")
         rule = rule_for(self.policy, product, system)
         facts = None
+        install_location = None
         try:
             if rule["kind"] == "msix":
                 facts = self.codex_facts(rule["publishers"][0])
                 publisher, identity = verify_codex_facts(rule, facts)
+                install_location = identity.get("installLocation")
                 measured = measure_codex(publisher, identity, self.environ)
                 run = measured["runtimeBinary"]
             else:
@@ -818,6 +827,8 @@ class TrustChecker:
         except TrustRefusal as refusal:
             refusal.observed = observed_summary(facts)
             raise
+        if install_location:
+            self._install_locations[run] = install_location
         record = {"product": product, "os": system, "version": identity["version"], "publisher": identity["publisher"],
                   "identity": {k: v for k, v in identity.items() if k not in ("installLocation", "publisher")},
                   "measured": measured, "policySha256": self.policy["_sha256"]}
@@ -827,19 +838,48 @@ class TrustChecker:
         """Verify, then record a new build in the ledger. Returns the record plus newlyRecorded/ledgerSeq."""
         record, run = self._verify(product, binary_path)
         entry, new = record_version(self.ledger_path, record)
-        return dict(record, runBinary=run, newlyRecorded=new, ledgerSeq=entry["seq"],
-                    ledgerEntrySha256=hashlib.sha256(canonical(entry)).hexdigest(), firstVerifiedAt=entry["verifiedAt"])
+        result = dict(record, runBinary=run, newlyRecorded=new, ledgerSeq=entry["seq"],
+                      ledgerEntrySha256=hashlib.sha256(canonical(entry)).hexdigest(), firstVerifiedAt=entry["verifiedAt"])
+        install_location = self._install_locations.get(run)
+        if install_location:
+            result["_installLocation"] = install_location
+        return result
 
     def recheck(self, product, expected, binary_path=None):
         """Within one run: the very same build, else BINARY_CHANGED (before a spawn and after the child exits).
 
         For an npm-native binary the signed bytes are the measured bytes, so the same sha256 and size are the
-        same verified build; an msix package is read again in full (its registration can change too)."""
+        same verified build; for an msix package already verified by check() in this run, re-verify the recorded
+        runtime binary, AppxManifest.xml, AppxBlockMap.xml, and package binary by SHA-256 directly in Python
+        without spawning PowerShell again."""
         rule = rule_for(self.policy, product, os_name(self.platform))
         if rule["kind"] == "npm-native":
             need(binary_path and str(Path(binary_path)).replace("\\", "/") == expected["runBinary"], "BINARY_CHANGED")
             need(checked_sha256(binary_path) == (expected["measured"]["binarySha256"],
                                                  expected["measured"]["binarySize"]), "BINARY_CHANGED")
+            return expected
+        measured = expected.get("measured") if isinstance(expected, dict) else None
+        run_bin = expected.get("runBinary") if isinstance(expected, dict) else None
+        install_loc = None
+        if isinstance(expected, dict):
+            install_loc = (
+                expected.get("_installLocation")
+                or (expected.get("identity") or {}).get("installLocation")
+                or self._install_locations.get(run_bin)
+            )
+        if install_loc and run_bin and isinstance(measured, dict):
+            install_dir = Path(str(install_loc).replace("\\", "/"))
+            pkg_rel = rule["publishers"][0]["binary"]["packageRelativePath"].split("/")
+            try:
+                need(checked_sha256(run_bin) == (measured["binarySha256"], measured["binarySize"]), "BINARY_CHANGED")
+                need(checked_sha256(install_dir / "AppxManifest.xml")[0] == measured["appxManifestSha256"],
+                     "BINARY_CHANGED")
+                need(checked_sha256(install_dir / "AppxBlockMap.xml")[0] == measured["appxBlockMapSha256"],
+                     "BINARY_CHANGED")
+                need(checked_sha256(install_dir.joinpath(*pkg_rel))
+                     == (measured["binarySha256"], measured["binarySize"]), "BINARY_CHANGED")
+            except (TrustRefusal, OSError, KeyError):
+                raise TrustRefusal("BINARY_CHANGED") from None
             return expected
         record, run = self._verify(product, binary_path)
         need(record["version"] == expected["version"] and record["measured"] == expected["measured"]

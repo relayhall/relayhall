@@ -229,3 +229,79 @@ test('V-190 b: two TaskAgentSessionsPanel instances on one page emit unique mode
     expect(toggles[i]).toHaveAttribute('aria-controls', ids[i]);
   }
 });
+
+test('Task 89ce8441: renders verified connected native peer usage separately from direct totals with multi-task non-attribution caveat', async () => {
+  const mcpSession = session('active', 20_000, {
+    sourceProduct: 'mcp',
+    models: [],
+    efforts: [],
+    allTokens: 0,
+    cost: [],
+    connectedPeers: [{
+      linkId: '888',
+      connectorId: '33333333-3333-4333-8333-333333333333',
+      sourceProduct: 'codex',
+      sessionRef: 'rhp_codexpeer111111111111111111',
+      bindingSource: 'mcp_bootstrap_attestation',
+      state: 'active',
+      models: ['gpt-5.3-codex'],
+      efforts: ['high'],
+      allTokens: 98_500,
+      allTokensUnknownConvention: 0,
+      cost: [{ currency: 'USD', basis: 'estimated', amount: '0.320000', events: 3 }],
+      sharedTaskCount: 3,
+    }],
+  });
+  vi.mocked(authenticatedFetch).mockResolvedValue(response(page([mcpSession], {
+    totals: {
+      wallClockMs: 3_600_000,
+      sessionRunMs: 3_600_000,
+      allTokens: 0,
+      allTokensUnknownConvention: 0,
+      models: [],
+      efforts: [],
+      cost: [],
+    },
+    connectedNativeTotals: {
+      sessionCount: 1,
+      allTokens: 98_500,
+      allTokensUnknownConvention: 0,
+      models: ['gpt-5.3-codex'],
+      efforts: ['high'],
+      cost: [{ currency: 'USD', basis: 'estimated', amount: '0.320000', events: 3 }],
+      sharedWithOtherTasks: true,
+    },
+  })));
+  panel('in-progress');
+  const summary = await screen.findByTestId('task-connected-native-summary');
+  expect(summary).toHaveTextContent('Verified connected native usage');
+  expect(summary).toHaveTextContent('98,500');
+  expect(summary).toHaveTextContent('gpt-5.3-codex');
+  expect(summary).toHaveTextContent(/touched multiple Tasks, these tokens are not assigned exclusively to this Task/);
+  // Primary direct KPI stays 0 (never inflated/double-counted with connected native usage)
+  expect(screen.getByText('All tokens', { selector: 'dt' }).nextElementSibling?.textContent).toBe('0');
+  // Row also retains inline peer provenance + shared count
+  expect(screen.getByText(/codex rhp_codexp.*Bootstrap attestation · 98,500 tokens · shared across 3 Tasks/)).toBeInTheDocument();
+});
+
+test('Wave 6 Track 5: globally active session with isFocusedTask: false renders muted Active elsewhere glyph and last task activity tooltip', async () => {
+  const elsewhere = session('active', 20_000, {
+    sourceProduct: 'antigravity',
+    linkSource: 'envelope_correlation',
+    isFocusedTask: false,
+    lastTaskActivityAt: ago(16 * 3_600_000),
+  });
+  vi.mocked(authenticatedFetch).mockResolvedValue(response(page([elsewhere])));
+  const { container } = panel('review');
+  await screen.findByRole('table');
+  expect(screen.getByTestId('task-sessions-elsewhere-note')).toHaveTextContent(
+    'currently active elsewhere (working on another Task — not focused on this Task)',
+  );
+  const glyph = container.querySelector('.session-glyph--elsewhere');
+  expect(glyph).not.toBeNull();
+  expect(glyph).toHaveTextContent(/Active elsewhere/);
+  expect(glyph?.getAttribute('title')).toContain('last activity on this Task');
+  expect(container.querySelector('tbody .session-glyph--active')).toBeNull();
+  const result = await axe.run(container, { rules: { 'color-contrast': { enabled: false } } });
+  expect(result.violations.map(v => v.id)).toEqual([]);
+});

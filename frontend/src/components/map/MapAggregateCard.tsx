@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRight, Link2, CheckCircle2, CirclePlay, CircleAlert, Clock, Radio } from 'lucide-react';
+import { ArrowRight, Link2, CheckCircle2, CirclePlay, CircleAlert, Clock, Eye, Radio } from 'lucide-react';
 
 import { MapCardTitle, MapPageLink, type MapCardOpen } from './MapCardTitle';
 import type { AggregateFacts, InternalRollup } from './mapGraphModel';
@@ -43,6 +43,8 @@ export const MapAggregateCard: React.FC<MapAggregateCardProps> = ({
 }) => {
   const archivedCount = facts.archived ?? 0;
   const doneCount = facts.completed + archivedCount;
+  const activeCount = facts.inProgress ?? facts.inFlight;
+  const reviewCount = facts.inReview ?? 0;
   return (
   <>
                 {/* A Phase node names its Project + tier; a Project node carries
@@ -84,12 +86,16 @@ export const MapAggregateCard: React.FC<MapAggregateCardProps> = ({
                   {facts.agentsLive > 0 ? <span className="map-lane-counter map-lane-counter--live"
                     title={`${facts.agentsLive} working now`}><Radio className="map-counter-symbol" size={16} aria-hidden="true" />{facts.agentsLive}<span className="map-counter-word"> working now</span></span> : null}
                   <span className="map-lane-counter map-lane-counter--live" data-count="active"
-                    title={`${facts.inFlight} active`}>
-                    <CirclePlay className="map-counter-symbol" size={16} aria-hidden="true" />{facts.inFlight}<span className="map-counter-word"> active</span>
+                    title={`${activeCount} active`}>
+                    <CirclePlay className="map-counter-symbol" size={16} aria-hidden="true" />{activeCount}<span className="map-counter-word"> active</span>
                   </span>
-                  <span className="map-lane-counter map-lane-counter--stuck" data-count="blocked"
+                  <span className="map-lane-counter map-lane-counter--review" data-count="review"
+                    title={`${reviewCount} in review`}>
+                    <Eye className="map-counter-symbol" size={16} aria-hidden="true" />{reviewCount}<span className="map-counter-word"> in review</span>
+                  </span>
+                  <span className="map-lane-counter map-lane-counter--stuck" data-count="stuck"
                     title={`${facts.stuck} stuck`}>
-                    <CircleAlert className="map-counter-symbol" size={16} aria-hidden="true" />{facts.stuck}<span className="map-counter-word"> blocked</span>
+                    <CircleAlert className="map-counter-symbol" size={16} aria-hidden="true" />{facts.stuck}<span className="map-counter-word"> stuck</span>
                   </span>
                   <span className="map-lane-counter map-lane-counter--next" data-count="next" title={`${facts.upNext} up next`}>
                     <Clock className="map-counter-symbol" size={16} aria-hidden="true" />{facts.upNext}<span className="map-counter-word"> next</span>
@@ -120,6 +126,7 @@ export const MapAggregateCard: React.FC<MapAggregateCardProps> = ({
                     : `Phase ${facts.label} of project ${facts.laneLabel}`},
                   {' '}{facts.taskCount} tasks, {doneCount} done,
                   {' '}{Math.round(facts.progress * 100)}% complete,
+                  {' '}{activeCount} active, {reviewCount} in review,
                   {' '}{facts.agentsLive} working now, {facts.stuck} stuck,
                   {' '}{facts.upNext} up next
                   {internal.dependency > 0

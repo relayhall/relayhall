@@ -207,7 +207,11 @@ export interface Task {
   /** Card a5ff4546 (E766): may this caller add or remove a Dependency? Display hint only; absent hides the controls. */
   dependencyAccess?: { add: { allowed: boolean; reason: string | null }; remove: { allowed: boolean; reason: string | null } };
   /** Card b3d8b1d5 (RELAYHAL-13): may this caller change the Shepherd (and clear the Verifier), or set the Verifier, on PATCH /tasks/{id}/roles? Display hint only; absent disables the controls. */
-  roleEditAccess?: { shepherd: { allowed: boolean; reason: string | null }; verifier: { allowed: boolean; reason: string | null } };
+  roleEditAccess?: {
+    implementer?: { allowed: boolean; reason: string | null };
+    shepherd: { allowed: boolean; reason: string | null };
+    verifier: { allowed: boolean; reason: string | null };
+  };
   /** Card f3322b25 (E767): may this caller link a Report, and unlink each live one (by Report id)? Display hint only; absent hides the controls. */
   reportLinkAccess?: { link: boolean; unlink: Record<string, boolean> };
   /** Caller-scoped, current server decision; absent/error must fail closed. */
@@ -310,7 +314,7 @@ export interface Task {
   rolePermissions?: Partial<Record<'implementer' | 'shepherd' | 'verifier', {
     mode: 'auto' | 'warrant';
     state?: string;
-    warrant?: { id: string; name?: string | null; status?: string; expiresAt?: string | null } | null;
+    warrant?: { id: string; name?: string | null; status?: string; expiresAt?: string | null; autoManaged?: boolean } | null;
     warrants?: Array<{ id: string; name?: string | null; status?: string; expiresAt?: string | null }>;
     candidateCount?: number;
   }>>;

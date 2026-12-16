@@ -634,6 +634,9 @@ describe('(2) action items', () => {
         decision: byKind('decision'), verify: byKind('verify'), stuck: byKind('stuck'), skill: byKind('skill'),
         // Card e8abb985 OL-3: the Action Center's fifth kind, counted like the others.
         adjust: byKind('adjust'),
+        // Card 125fbef7 F6 Alerts: credential_expiry and connector_stale kinds.
+        credential_expiry: byKind('credential_expiry'),
+        connector_stale: byKind('connector_stale'),
         total: answer.items.length,
         unseen: answer.items.filter((item: any) => item.seen !== true).length,
       });

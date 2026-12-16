@@ -5,6 +5,10 @@ import {
   compartmentText,
   explainHit,
   interleaveKnowledgeGroups,
+  mergeScopedRetryAnswer,
+  retryableIncompleteSourceIds,
+  sourceStates,
+  type KnowledgeAnswer,
   type KnowledgeCoverage,
   type KnowledgeGroup,
 } from './knowledgeModel';
@@ -146,5 +150,103 @@ describe('classifyKnowledgeFailure (card 1fd5de08 subtask 2085695)', () => {
     expect(coded400).toEqual({ kind: 'request', text: 'Invalid search filter payload.', retry: false });
     const coded422 = classifyKnowledgeFailure(422, { success: false, code: 'UNLISTED_FIELD_ERROR', error: 'Unprocessable knowledge input.' }, 'read');
     expect(coded422).toEqual({ kind: 'request', text: 'Unprocessable knowledge input.', retry: false });
+  });
+});
+
+describe('593eb779 deadlineFired clarity, retryable scope & scoped merge', () => {
+  test('sourceStates distinguishes caller_deadline vs source_deadline while keeping default (deadline)', () => {
+    const cov: KnowledgeCoverage = {
+      ...BASE_COVERAGE,
+      consulted: ['s1', 's2', 's3'],
+      answered: ['s1', 's2', 's3'],
+      partialSources: [
+        { id: 's1', reasons: ['deadline'] },
+        { id: 's2', reasons: ['deadline'], deadlineFired: 'caller_deadline' },
+        { id: 's3', reasons: ['deadline'], deadlineFired: 'source_deadline' },
+      ],
+    };
+    const label = (id: string) => id.toUpperCase();
+    expect(sourceStates(cov, label).map((s) => s.text)).toEqual([
+      'S1: partial (deadline)',
+      'S2: partial (deadline; caller budget reached)',
+      'S3: partial (deadline; source cold/internal budget reached)',
+    ]);
+  });
+
+  test('retryableIncompleteSourceIds omits refused and rate-limited sources and deduplicates incomplete ids', () => {
+    expect(retryableIncompleteSourceIds({
+      ...BASE_COVERAGE,
+      consulted: ['b', 's1', 's2', 's3', 's4'],
+      answered: ['b', 's3'],
+      timedOut: ['s1'],
+      unavailable: [{ id: 's2', reason: 'transport' }],
+      refusedBySource: ['s4'],
+      partialSources: [{ id: 's3', reasons: ['deadline'], deadlineFired: 'source_deadline' }],
+    })).toEqual(['s1', 's2', 's3']);
+
+    expect(retryableIncompleteSourceIds({
+      ...BASE_COVERAGE,
+      timedOut: ['s1'],
+      unavailable: [{ id: 's2', reason: 'rate-limited', retryAfterSeconds: 30 }],
+    })).toEqual([]);
+  });
+
+  test('mergeScopedRetryAnswer keeps fast results intact, merges recovered group, and drops revoked source', () => {
+    const initial: KnowledgeAnswer = {
+      auditRef: 'ka_initial',
+      coverage: {
+        ...BASE_COVERAGE,
+        consulted: ['board', 'rb', 'revoked'],
+        answered: ['board'],
+        timedOut: ['rb'],
+        unavailable: [{ id: 'revoked', reason: 'transport' }],
+        searchedCategories: [{ id: 'board', categories: 'all' }, { id: 'rb', categories: ['relaybrain:note'] }],
+        archive: { included: false, declaredBy: ['rb', 'revoked'] },
+      },
+      groups: [
+        { sourceId: 'board', sourceSlug: 'board', results: [{ handle: 'kh.b1', title: 'Board 1', snippet: 'Fast', contentKind: 'docs', compartment: 'reports', score: 0.9 }] },
+      ],
+    };
+    const retry: KnowledgeAnswer = {
+      auditRef: 'ka_retry',
+      coverage: {
+        ...BASE_COVERAGE,
+        consulted: ['rb'],
+        answered: ['rb'],
+        searchedCategories: [{ id: 'rb', categories: ['relaybrain:note'] }],
+        archive: { included: false, declaredBy: ['rb'] },
+      },
+      groups: [
+        { sourceId: 'rb', sourceSlug: 'relaybrain', results: [{ handle: 'kh.r1', title: 'RB 1', snippet: 'Warm', contentKind: 'docs', compartment: 'shared', score: 0.85 }] },
+      ],
+    };
+    const merged = mergeScopedRetryAnswer(initial, retry, ['rb', 'revoked']);
+    expect(merged.auditRef).toBe('ka_retry');
+    expect(merged.coverage.consulted).toEqual(['board', 'rb']);
+    expect(merged.coverage.answered).toEqual(['board', 'rb']);
+    expect(merged.coverage.timedOut).toEqual([]);
+    expect(merged.coverage.unavailable).toEqual([]);
+    expect(merged.coverage.archive?.declaredBy).toEqual(['rb']);
+    expect(merged.groups.map((g) => g.sourceId)).toEqual(['board', 'rb']);
+    expect(merged.groups[0].results[0].title).toBe('Board 1');
+    expect(merged.groups[1].results[0].title).toBe('RB 1');
+  });
+
+  test('Sky #3: surfaces upstream HTTP 400 request-refused detail clearly instead of transport and omits from retry', () => {
+    const cov: KnowledgeCoverage = {
+      ...BASE_COVERAGE,
+      consulted: ['rb'],
+      answered: [],
+      unavailable: [{ id: 'rb', reason: 'request-refused', httpStatus: 400, refusalCode: 'invalid_request' }],
+    };
+    const states = sourceStates(cov, (id) => (id === 'rb' ? 'RelayBrain' : id));
+    expect(states).toEqual([
+      {
+        id: 'rb',
+        kind: 'unavailable',
+        text: 'RelayBrain: unavailable (request refused by source: HTTP 400 · invalid_request: check declared categories or selector filter); this answer is incomplete.',
+      },
+    ]);
+    expect(retryableIncompleteSourceIds(cov)).toEqual([]);
   });
 });

@@ -27,9 +27,18 @@ CONTROLS = [
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source', required=True, type=Path)
-    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--source', type=Path)
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--describe', action='store_true')
     args = parser.parse_args()
+    if args.describe:
+        source = (args.source or Path(__file__).resolve().parents[1]).resolve()
+        for name, relative, old, _new, _test, _expected in CONTROLS:
+            assert (source / 'frontend' / relative).read_text().count(old) == 1, name + ': ambiguous or missing source target'
+        print(json.dumps([{'name': name, 'file': 'frontend/' + relative, 'expected': expected} for name, relative, _, _, _, expected in CONTROLS], indent=2))
+        return
+    if not args.source or not args.output:
+        parser.error('--source and --output are required unless --describe is set')
     source = args.source.resolve()
     output = args.output.resolve()
     assert source.is_dir() and not output.exists()

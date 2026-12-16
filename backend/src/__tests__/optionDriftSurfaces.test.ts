@@ -9,6 +9,7 @@ jest.mock('../services/ConnectorSelectabilityService', () => ({
     actor?.principalId === 'reader' || (actor?.principalId === 'partial' && serviceId === 'b0000000-0000-4000-8000-00000000000b')),
 }));
 
+import { Pool } from 'pg';
 import { executionDriftService } from '../services/ExecutionDriftService';
 
 const SVC_A = 'a0000000-0000-4000-8000-00000000000a';
@@ -175,7 +176,22 @@ describe('OL-2c Blueprint drafts: judgeBlueprintDocument', () => {
     const subMarks = await executionDriftService.judgeBlueprintDocument(q2 as any, concreteWithSubstitutedValue, { principalId: 'reader' } as any);
     expect(subMarks).toHaveLength(1);
     expect(subMarks[0].checkedAtSetup).toBe(false);
-    expect(subMarks[0].items?.map((i) => i.address)).toEqual(['option:tone']);
+    // This reader's v1 declares the enum value. A prior fixture using the
+    // same service id has no tone option and must not determine this answer.
+    expect(subMarks[0].classes).toEqual(['CHOICE_WITHDRAWN']);
+    expect(subMarks[0].items?.map((i) => i.address)).toEqual(['option:tone=retired']);
+    expect(subMarks[0].items?.[0]).not.toHaveProperty('heldValue');
+    expect(JSON.stringify(subMarks)).not.toContain('chosen_model');
+
+    // Same service and version numbers, different reader. Neither of this
+    // reader's descriptors declares tone, so the value stays concealed.
+    const undeclared = await executionDriftService.judgeBlueprintDocument(
+      q as any, concreteWithSubstitutedValue, { principalId: 'reader' } as any);
+    expect(undeclared).toHaveLength(1);
+    expect(undeclared[0].classes).toEqual(['NEVER_OFFERED']);
+    expect(undeclared[0].items?.map((i) => i.address)).toEqual(['option:tone']);
+    expect(undeclared[0].items?.[0]).not.toHaveProperty('heldValue');
+    expect(JSON.stringify(undeclared)).not.toMatch(/chosen_model|retired|Retired tone/);
 
     const manyTasks = Array.from({ length: 105 }, (_, i) => ({
       key: `t-${i}`,
@@ -245,5 +261,74 @@ describe('OL-2c Blueprint drafts: judgeBlueprintDocument', () => {
       spy.mockRestore();
       connectSpy.mockRestore();
     }
+  });
+});
+
+// Exercise the real versionsFor and classifier through their public list read.
+// Pool identity is real. Only SQL results are scripted.
+describe('immutable descriptor bodies during adjustment reads', () => {
+  function source(secondVersion = V2, longHistory = false) {
+    const histories = new Map([
+      [SVC_A, [V1, secondVersion]],
+      [SVC_B, longHistory ? [V1, ...Array(1023).fill(V2)] : [V1, V2]],
+    ]);
+    const bodyReads: number[] = [];
+    const state = { omitCurrent: false };
+    const query = jest.fn(async (sql: string, [ids, versions]: [string[], number[]?]) => {
+      const tasks = [taskRow(T1, SVC_A), taskRow(T2, SVC_B)].filter((row) => ids.includes(row.task_id));
+      if (sql.includes('FROM tasks t')) return { rows: tasks };
+      if (sql.includes('FROM task_role_profiles')) return {
+        rows: tasks.map((row) => workerProfile(row.task_id, row.execution_service_id!, 'old')),
+      };
+      if (!sql.includes('service_descriptor_versions')) throw new Error('unexpected descriptor query');
+      const bodies = sql.includes('version, descriptor');
+      const rows = [...new Set(ids)].flatMap((sid) => {
+        const history = histories.get(sid)!;
+        return history.map((descriptor, i) => ({
+          service_id: sid, version: i + 1, current_descriptor_version: history.length,
+          ...(bodies ? { descriptor } : {}),
+        }));
+      }).filter((row) => !bodies || !versions ||
+        ids.some((id, i) => id === row.service_id && versions[i] === row.version));
+      if (bodies) bodyReads.push(rows.length);
+      return { rows: bodies && state.omitCurrent ? rows.filter((row) => row.version !== 2) : rows };
+    });
+    const pool = Object.assign(new Pool(), { query });
+    const flagged = async (ids: string[], db: Pick<Pool, 'query'> = pool) =>
+      [...await executionDriftService.executionNeedsAdjustmentForTasks(db, ids)];
+    return { pool, bodyReads, state, flagged };
+  }
+
+  it('isolates equal service/version pairs in two pools and reuses each committed body on a warm poll', async () => {
+    const offered = source(V1);
+    const withdrawn = source(V2);
+    for (let i = 0; i < 2; i++) {
+      expect(await offered.flagged([T1])).toEqual([]);
+      expect(await withdrawn.flagged([T1])).toEqual([T1]);
+    }
+    expect(offered.bodyReads).toEqual([2]);
+    expect(withdrawn.bodyReads).toEqual([2]);
+  });
+
+  it('a missing current body stays absent for that call, without falling back to another reader or caching a miss', async () => {
+    const { state, bodyReads, flagged, pool } = source();
+    state.omitCurrent = true;
+    expect(await flagged([T1])).toEqual([]);
+    state.omitCurrent = false;
+    expect(await flagged([T1])).toEqual([T1]);
+    expect(await flagged([T1])).toEqual([T1]);
+    expect(bodyReads).toEqual([2, 1]);
+    state.omitCurrent = true;
+    expect(await flagged([T1], { query: pool.query })).toEqual([]);
+    expect(await flagged([T1])).toEqual([T1]);
+  });
+
+  it.each([false, true])('retains early current bodies across 1,026 versions, partial hit = %s', async (warm) => {
+    const { bodyReads, flagged } = source(V2, true);
+    if (warm) expect(await flagged([T1])).toEqual([T1]);
+    expect(await flagged([T1, T2])).toEqual([T1, T2]);
+    expect(await flagged([T1, T2])).toEqual([T1, T2]);
+    // A bounded 1,024-entry pool map needs two fresh bodies on the next pass.
+    expect(bodyReads).toEqual(warm ? [2, 1024, 2] : [1026, 2]);
   });
 });

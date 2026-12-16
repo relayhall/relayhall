@@ -1463,7 +1463,7 @@ describe('MapView — the continuous plane (amendment §2/§5-A3)', () => {
     expect(captions.length).toBeGreaterThan(2);
     for (const caption of captions) {
       expect(caption.querySelector('.map-aggregate-name')).not.toBeNull();
-      for (const field of ['done', 'active', 'next', 'blocked']) {
+      for (const field of ['done', 'active', 'review', 'next', 'stuck']) {
         expect(caption.querySelectorAll(`[data-count="${field}"]`)).toHaveLength(1);
       }
     }
@@ -2329,8 +2329,64 @@ describe('E938 — archived stats cards and visually distinct Project/Phase card
     expect(projectHeader.querySelector('[data-count="done"]')?.getAttribute('title'))
       .toBe('12 done (0 completed, 12 archived)');
     expect(projectHeader.querySelector('[data-count="active"]')).toHaveClass('map-lane-counter--live');
-    expect(projectHeader.querySelector('[data-count="blocked"]')).toHaveClass('map-lane-counter--stuck');
+    expect(projectHeader.querySelector('[data-count="review"]')).toHaveClass('map-lane-counter--review');
+    expect(projectHeader.querySelector('[data-count="stuck"]')).toHaveClass('map-lane-counter--stuck');
+    expect(projectHeader.querySelector('[data-count="stuck"]')?.textContent).toBe('0 stuck');
     expect(projectHeader.querySelector('[data-count="next"]')).toHaveClass('map-lane-counter--next');
+  });
+
+  test('6c3afaf2: aggregate cards split active vs in review, say stuck, and fold hidden archived finished tasks into done', async () => {
+    const nodes = [
+      { id: 'c1', title: 'Done 1', status: 'completed', priority: 'normal', project: 'cink.uk', phaseId: 'ph-0', updated: '2026-12-13T10:00:00.000Z', agent: null, progress: null },
+      { id: 'p1', title: 'Prog 1', status: 'in-progress', priority: 'normal', project: 'cink.uk', phaseId: 'ph-0', updated: '2026-12-13T10:01:00.000Z', agent: null, progress: null },
+      { id: 'p2', title: 'Prog 2', status: 'in-progress', priority: 'normal', project: 'cink.uk', phaseId: 'ph-0', updated: '2026-12-13T10:02:00.000Z', agent: null, progress: null },
+      { id: 'r1', title: 'Rev 1', status: 'review', priority: 'normal', project: 'cink.uk', phaseId: 'ph-0', updated: '2026-12-13T10:03:00.000Z', agent: null, progress: null },
+      { id: 's1', title: 'Stuck 1', status: 'stuck', priority: 'normal', project: 'cink.uk', phaseId: 'ph-0', updated: '2026-12-13T10:04:00.000Z', agent: null, progress: null },
+      { id: 't1', title: 'Todo 1', status: 'todo', priority: 'normal', project: 'cink.uk', phaseId: 'ph-0', updated: '2026-12-13T10:05:00.000Z', agent: null, progress: null },
+    ];
+    const phases = [
+      { id: 'ph-0', name: 'Phase Active', goal: null, projectId: 'proj-cink', position: 0 },
+    ];
+    vi.mocked(authenticatedFetch).mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ ETag: '"g-6c3afaf2"' }),
+      json: async () => ({
+        ...graphTaskFixture,
+        nodes,
+        phases,
+        edges: [],
+        archivedFinished: [
+          { project: 'cink.uk', phaseId: 'ph-0', count: 5 },
+          { project: 'cink.uk', phaseId: 'ph-archived-only', count: 3 },
+        ],
+      }),
+    }) as unknown as Response);
+
+    sessionStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify({
+      scale: 1, offsetX: 0, offsetY: 0, organization: 'horizontal', altitude: 'task',
+    }));
+    render(<MapView query={{ includeArchived: false }} onOpenTask={() => {}} />, { wrapper });
+    await waitFor(() => expect(document.querySelectorAll('.map-band-chip').length).toBe(1));
+
+    const chip = document.querySelector<HTMLElement>('.map-band-chip')!;
+    expect(chip.querySelector('[data-count="done"]')?.textContent).toBe('6 done');
+    expect(chip.querySelector('[data-count="done"]')?.getAttribute('title')).toBe('6 done (1 completed, 5 archived)');
+    expect(chip.querySelector('[data-count="active"]')?.textContent).toBe('2 active');
+    expect(chip.querySelector('[data-count="review"]')?.textContent).toBe('1 in review');
+    expect(chip.querySelector('[data-count="stuck"]')?.textContent).toBe('1 stuck');
+    expect(chip.querySelector('[data-count="blocked"]')).toBeNull();
+    expect(chip.querySelector('[data-count="next"]')?.textContent).toBe('1 next');
+    expect(chip.querySelector('.map-aggregate-count')?.textContent).toBe('11');
+
+    const header = document.querySelector<HTMLElement>('.map-lane-header')!;
+    expect(header.querySelector('[data-count="done"]')?.textContent).toBe('9 done');
+    expect(header.querySelector('[data-count="done"]')?.getAttribute('title')).toBe('9 done (1 completed, 8 archived)');
+    expect(header.querySelector('[data-count="active"]')?.textContent).toBe('2 active');
+    expect(header.querySelector('[data-count="review"]')?.textContent).toBe('1 in review');
+    expect(header.querySelector('[data-count="stuck"]')?.textContent).toBe('1 stuck');
+    expect(header.querySelector('.map-aggregate-count')?.textContent).toBe('14');
+    expect(header.querySelector('.sr-only')?.textContent).toContain('14 tasks, 9 done, 64% complete, 2 active, 1 in review, 0 working now, 1 stuck, 1 up next');
   });
 
   test('overview container cards carry tier modifier classes for Project vs Phase', async () => {
@@ -2368,6 +2424,7 @@ describe('E938 — archived stats cards and visually distinct Project/Phase card
         { ...baseNode, id: 'task-session-passive', title: 'Passive read shape', status: 'in-progress', agent: null },
         { ...baseNode, id: 'task-review-agent', title: 'Review legacy agent shape', status: 'review', agent: 'claude-fable-5' },
         { ...baseNode, id: 'task-review-session-live', title: 'Review active session shape', status: 'review', agent: null },
+        { ...baseNode, id: 'task-review-verifier-live', title: 'Review verifier session shape', status: 'review', agent: null },
         { ...baseNode, id: 'task-completed-agent', title: 'Completed legacy agent shape', status: 'completed', agent: 'claude-fable-5' },
         { ...baseNode, id: 'task-idle-shape', title: 'Idle shape', status: 'in-progress', agent: null },
         { ...baseNode, id: 'task-node-agent', title: 'Legacy agent shape', status: 'in-progress', agent: 'claude-fable-5', updated: nowIso },
@@ -2484,6 +2541,42 @@ describe('E938 — archived stats cards and visually distinct Project/Phase card
                 efforts: [],
                 cost: [],
               },
+            }, {
+              taskId: 'task-review-verifier-live',
+              activeCount: 1,
+              idleCount: 0,
+              staleCount: 0,
+              finishedCount: 0,
+              state: 'active',
+              needsAttention: false,
+              truncated: false,
+              sessions: [{
+                sessionRef: 's-review-verifier',
+                connectorId: 'c-1',
+                sourceProduct: 'claude-code',
+                state: 'active',
+                by: { kind: 'connector', label: 'Relay Connector' },
+                agentRole: 'verifier',
+                linkSource: 'mcp_write',
+                startedAt: nowIso,
+                lastSeenAt: nowIso,
+                lastWriteAt: nowIso,
+                durationMs: 10_000,
+                models: [],
+                efforts: [],
+                allTokens: 1200,
+                allTokensUnknownConvention: null,
+                cost: [],
+              }],
+              totals: {
+                wallClockMs: 10_000,
+                sessionRunMs: 10_000,
+                allTokens: 1200,
+                allTokensUnknownConvention: null,
+                models: [],
+                efforts: [],
+                cost: [],
+              },
             }],
           }),
         } as unknown as Response;
@@ -2543,10 +2636,14 @@ describe('E938 — archived stats cards and visually distinct Project/Phase card
     expect(reviewShape.dataset.agentGlow).toBe('none');
     expect(reviewShape.querySelector('.map-tile-shape-agent')).toBeNull();
     const reviewSessionShape = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-review-session-live"]')!;
+    const reviewVerifierShape = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-review-verifier-live"]')!;
     const completedAgentShape = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-completed-agent"]')!;
     expect(reviewSessionShape.dataset.agentActive).toBe('true');
-    expect(reviewSessionShape.dataset.agentGlow).toBe('working');
-    expect(reviewSessionShape.querySelector('.map-tile-shape-agent--working')).not.toBeNull();
+    expect(reviewSessionShape.dataset.agentGlow).toBe('api-write');
+    expect(reviewSessionShape.querySelector('.map-tile-shape-agent--api-write')).not.toBeNull();
+    expect(reviewVerifierShape.dataset.agentActive).toBe('true');
+    expect(reviewVerifierShape.dataset.agentGlow).toBe('working');
+    expect(reviewVerifierShape.querySelector('.map-tile-shape-agent--working')).not.toBeNull();
     expect(completedAgentShape.dataset.agentActive).toBe('false');
     expect(completedAgentShape.dataset.agentGlow).toBe('none');
     expect(completedAgentShape.querySelector('.map-tile-shape-agent')).toBeNull();

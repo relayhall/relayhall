@@ -59,3 +59,40 @@ test('edit mode: the label sits above a full-width textarea and Save and Cancel 
   fireEvent.click(screen.getByRole('button', { name: 'Cancel success criteria' }));
   expect(screen.queryByLabelText('Success criteria (one check per line)')).toBeNull();
 });
+
+test('shows built-in default baseline criteria when custom criteria are absent and switches to Custom after save', async () => {
+  const defaults = {
+    usingDefaultCriteria: true,
+    items: ['Compare deliverables against the Task Description.', 'Verify linked Report evidence.'],
+  };
+  const { rerender } = render(
+    <TaskSuccessCriteria
+      task={{ id: 't-default', successCriteria: [], successCriteriaAccess: { allowed: true } } as unknown as Task}
+      defaultCriteria={defaults}
+      onSaved={vi.fn()}
+    />,
+  );
+  expect(screen.getByTestId('task-success-criteria-source')).toHaveTextContent('Built-in default baseline');
+  expect(screen.getByText('Compare deliverables against the Task Description.')).toBeInTheDocument();
+
+  // Verification none keeps explicit empty message rather than default criteria
+  rerender(
+    <TaskSuccessCriteria
+      task={{ id: 't-default', verificationNone: true, successCriteria: [], successCriteriaAccess: { allowed: false } } as unknown as Task}
+      defaultCriteria={defaults}
+      onSaved={vi.fn()}
+    />,
+  );
+  expect(screen.getByText('No success criteria are stored for the Verifier.')).toBeInTheDocument();
+
+  // Custom criteria override defaults and clearly show Custom status
+  rerender(
+    <TaskSuccessCriteria
+      task={{ id: 't-default', successCriteria: ['Custom gate passes'], successCriteriaAccess: { allowed: true } } as unknown as Task}
+      defaultCriteria={defaults}
+      onSaved={vi.fn()}
+    />,
+  );
+  expect(screen.getByTestId('task-success-criteria-source')).toHaveTextContent('Custom success criteria.');
+  expect(screen.getByText('Custom gate passes')).toBeInTheDocument();
+});

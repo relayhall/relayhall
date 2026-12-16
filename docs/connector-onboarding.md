@@ -183,7 +183,7 @@ and what it changes:
 
 | Step | Runs on | In | Changes |
 | --- | --- | --- | --- |
-| 1. Paste the setup prompt into the agent (*Start here*) | The computer where the agent runs | The agent's chat | Downloads the client into a folder, adds the connector, the agent's MCP entry, a sign-in task and telemetry; the token goes to Windows protected storage |
+| 1. Paste the setup prompt into the agent (*Start here*) | The computer where the agent runs | The agent's chat | Downloads the client into a folder, adds the connector, the agent's MCP entry, a sign-in task and telemetry; the token goes to OS custody (Windows DPAPI, macOS Keychain, or Linux Secret Service / fail-closed 0600 `$XDG_DATA_HOME/relayhall/connector`) |
 | 2. Confirm this device | This computer | This page | Lets the token go to that computer |
 | 3. Connected | This computer | This page | Nothing: it shows which computer connected |
 
@@ -245,12 +245,16 @@ If you deny the device, or the code expires first, the installer stops with
 "Nothing was changed." The page says the code was cancelled or expired;
 **Pair again** makes a new code and **Revoke** cancels the open ones.
 
-The installer keeps tokens only in Windows protected storage in this version.
-On macOS and Linux `relayhall connector install` refuses before it reads the
-code, so the wizard and **Pair a computer** offer the agent-first path on
-Windows only, even when the board serves a client for the other systems: for
-macOS or Linux they take the manual path and say why, and you set the client
-up in its settings there.
+On Windows the installer keeps tokens in Windows protected storage
+(`CryptProtectData`); on macOS it uses the login Keychain (`security -i`) and
+registers a `launchd` LaunchAgent under `~/Library/LaunchAgents/`; on Linux it
+uses Secret Service (`secret-tool`) or a fail-closed `0600` file under
+`$XDG_DATA_HOME/relayhall/connector` (`~/.local/share/relayhall/connector`) and
+registers a `systemd --user` service under `~/.config/systemd/user/`. Agent-first
+pairing supports `windows-x64`, `darwin-arm64`, `darwin-x64`, `linux-x64`, and
+`linux-arm64` whenever the board serves a signed client for that system;
+unsupported operating systems still refuse cleanly before reading any token or
+pairing code.
 
 **Pair a computer.** To connect another computer to a connection you already
 have, open My connections > *connection* > **Pair a computer** (offered for an
@@ -993,6 +997,23 @@ supply it without a lookup. Other options: `--alias` (default `relayhall`),
 
 To remove the pointer, delete the `relayhall-connection` directory; nothing
 else was created.
+
+## Credential expiry & stale-telemetry alerts
+
+When enabled on the board (`RELAYHALL_EXPIRY_STALE_ALERTS_ENABLED=true`), the
+Action Center and Bell notify you when:
+
+- a Connector or Agent credential enters the 7-day pre-expiry window
+  (`RELAYHALL_CREDENTIAL_EXPIRY_WARN_HOURS`, default `168`) or has expired within
+  the past 30 days (`RELAYHALL_CREDENTIAL_EXPIRED_GRACE_DAYS`, default `30`),
+  clearing automatically once rotated, replaced on the same transport, or
+  revoked; and
+- a previously active Connector stops reporting telemetry for more than 24 hours
+  (`TELEMETRY_CONNECTOR_ALERT_STALE_MS`, default `86400000`).
+
+On **My connections**, each Connector row displays any active expiry or stale
+telemetry warning and allows muting or unmuting stale telemetry alerts under
+**Advanced > Sub-Agents, Budgets & Lifecycle** (`PATCH /principals/me/connectors/:id/alerts`).
 
 ## What onboarding does not do
 

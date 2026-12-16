@@ -7,9 +7,9 @@
   "metadata": {
     "component": {
       "type": "application",
-      "bom-ref": "pkg:generic/relayhall-connector-windows-x64@1.0.0-beta.255",
+      "bom-ref": "pkg:generic/relayhall-connector-windows-x64@1.0.0-beta.285",
       "name": "relayhall-connector-windows-x64",
-      "version": "1.0.0-beta.255",
+      "version": "1.0.0-beta.285",
       "licenses": [
         {
           "license": {
