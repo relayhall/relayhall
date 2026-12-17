@@ -31,7 +31,7 @@ function tileBody(item: KpiTileItem) {
     <>
       <div className="rh-kpi-top">
         <div className="rh-kpi-value-line">
-          <span className="rh-kpi-value">{item.value}</span>
+          <span className="rh-kpi-value" title={item.title}>{item.value}</span>
           {item.unit ? <span className="rh-kpi-unit">{' '}{item.unit}</span> : null}
         </div>
         {item.icon ? (

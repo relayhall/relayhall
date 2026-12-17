@@ -33,8 +33,6 @@ import { replayedChecks } from './support/migrationReplay';
  * replays in a rolled-back transaction.
  */
 const COMMITTED_REPLAYS: Record<string, string> = {
-  'groupPrincipalLive.test.ts 146_group_principal_kind.sql':
-    'scripts/group-principal-mutations.py edits 146 and relies on this replay to land and restore it',
   'groupStewardsLive.test.ts 152_lenses_c_group_stewards.sql':
     'scripts/lenses-stewards-mutations.py edits 152 and relies on this replay to land and restore it',
   'personalityVersionLive.test.ts 130_personality_versions.sql':
@@ -47,6 +45,7 @@ const COMMITTED_REPLAYS: Record<string, string> = {
 
 /** Replays that MUST stay inside a rolled-back transaction: they redefine the retry-contract CHECKs. */
 const ROLLED_BACK_REPLAYS = [
+  'groupPrincipalLive.test.ts 146_group_principal_kind.sql',
   'knowledgeSharedWritersLive.test.ts 157_knowledge_shared_writers.sql',
   'pluginAvailabilityLive.test.ts 166_plugin_availability_settings.sql',
   'autoTaskRoleWarrantsLive.test.ts 254_auto_task_role_warrants.sql',

@@ -345,8 +345,26 @@ router.put('/custom-css', async (req: AuthRequest, res: Response) => {
 
 router.delete('/custom-css', async (req: AuthRequest, res: Response) => {
   if (!requireRoot(req, res)) return;
+  const principalId = actorId(req);
+  if (!principalId) {
+    res.status(403).json({ error: 'Forbidden', code: 'PRINCIPAL_REQUIRED', message: 'Resolved session principal is required' });
+    return;
+  }
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const stepUpToken = body.stepUpToken ?? req.header('x-step-up-token');
   try {
-    const appearance = await appearanceService.clearAsset('custom-css', actorId(req), actorOf(req));
+    if (typeof stepUpToken !== 'string' || !stepUpToken) {
+      throw await stepUpService.consume(
+        { query: async () => ({ rows: [] }) },
+        { token: '', principalId, action: 'appearance.custom_css.clear', targetId: 'singleton', authMethod: req.authMethod },
+      ).catch((e) => { throw e; });
+    }
+    const appearance = await appearanceService.clearAsset(
+      'custom-css',
+      principalId,
+      actorOf(req),
+      { principalId, stepUpToken, authMethod: req.authMethod },
+    );
     res.json({ success: true, data: { appearance } });
   } catch (error) {
     respondFailure(res, 'clear custom css', error);

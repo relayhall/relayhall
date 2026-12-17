@@ -25,6 +25,7 @@ import { knowledgeNoteIdField, knowledgeNoteIdReader } from './KnowledgeNoteId';
 import { resolveChannelCredential, channelAuthDialOptions } from './KnowledgeChannelAuth';
 import { recordKnowledgeGet, newKnowledgeAuditRef } from './KnowledgeAuditService';
 import type { ServiceDescriptor } from '../utils/serviceDescriptor';
+import { rewriteKnowledgeActionEndpoint } from '../utils/pathNormalization';
 
 const MAX_RESPONSE_BYTES = 128 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -106,25 +107,7 @@ interface SourceRow extends KnowledgeSourceArmRow, EndpointTrustRow {
  * `/knowledge/document/status` (§9.3).
  */
 export function knowledgeDocumentStatusUrl(endpoint: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(endpoint);
-  } catch {
-    return null;
-  }
-  const kbMatch = /^(.*)\/knowledge\/(get|search)\/?$/.exec(url.pathname);
-  if (kbMatch) {
-    url.pathname = `${kbMatch[1]}/knowledge/document/status`;
-    url.search = '';
-    return url.toString();
-  }
-  const shortMatch = /^(.*)\/(get|search)\/?$/.exec(url.pathname);
-  if (shortMatch) {
-    url.pathname = `${shortMatch[1]}/document/status`;
-    url.search = '';
-    return url.toString();
-  }
-  return null;
+  return rewriteKnowledgeActionEndpoint(endpoint, 'document/status', 'document/status');
 }
 
 function validRef(value: unknown): value is string {

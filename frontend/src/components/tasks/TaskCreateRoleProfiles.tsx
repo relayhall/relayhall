@@ -53,6 +53,8 @@ export interface TaskCreateRoleTileProps {
   onWarrantChange: (warrantId: string | null) => void;
   warrantSuggestions?: readonly RoleWarrantOption[];
   warrantSuggestionsLoading?: boolean;
+  scopeProjectId?: string | null;
+  scopePhaseId?: string | null;
   disabled?: boolean;
 }
 
@@ -80,6 +82,8 @@ export function TaskCreateRoleTile({
   onWarrantChange,
   warrantSuggestions = [],
   warrantSuggestionsLoading = false,
+  scopeProjectId = null,
+  scopePhaseId = null,
   disabled = false,
 }: TaskCreateRoleTileProps) {
   const label = PROFILE_ROLE_LABEL[role];
@@ -107,6 +111,8 @@ export function TaskCreateRoleTile({
     connectorPrincipalId: matchedConnector?.principalId ?? (isConnector ? executorValue : null),
     accountPrincipalId: matchedConnector?.ownerPrincipalId ?? null,
     role,
+    projectId: scopeProjectId,
+    phaseId: scopePhaseId,
     enabled: isConnector && permissionMode === 'warrant',
   });
 
@@ -168,9 +174,12 @@ export function TaskCreateRoleTile({
 
       <RolePermissionPicker
         id={`task-create-role-${role}-warrant`}
+        role={role}
         roleLabel={label}
         radioGroupName={`task-create-perm-mode-${role}`}
         executorKind={effectiveKind}
+        scopeProjectId={scopeProjectId}
+        scopePhaseId={scopePhaseId}
         mode={permissionMode}
         onModeChange={(nextMode) => {
           if (nextMode === 'auto') {

@@ -92,7 +92,7 @@ export interface AuthRequest extends Request {
 
 export function isGatewayControlRestAllowed(method: string, mountedPath: string): boolean {
   const upper = method.toUpperCase();
-  const clean = normalizePathForScope(mountedPath).replace(/\/+$/, '') || '/';
+  const clean = normalizePathForScope(mountedPath);
   if (upper === 'POST') {
     return (
       clean === '/gateway/verify'

@@ -418,6 +418,7 @@ export function requestActor(req: Request): TaskActor {
   const authReq = req as AuthRequest;
   return {
     principalId: authReq.principal?.id ?? null,
+    principalKind: authReq.principal?.kind ?? null,
     handle: authReq.userId || 'user',
     role: getRequestAutomationRole(req),
     authMethod: authReq.authMethod,
@@ -4187,26 +4188,11 @@ router.patch('/:id/roles', async (req: AuthRequest, res: Response): Promise<void
     }
     const roleGrantExpiry = body.roleGrantExpiresAt === undefined ? undefined
       : await normalizeRoleGrantExpiresAtWrite(body.roleGrantExpiresAt, dueAtResolver);
-    const shepVerIds = [effShepPid, effVerPid].filter((value): value is string => typeof value === 'string');
     const allRoleIds = [effImplPid, effShepPid, effVerPid].filter((value): value is string => typeof value === 'string');
     const allPrincipals = await Promise.all(allRoleIds.map((id) => principalService.getPrincipalById(id)));
     const principalById = new Map(allRoleIds.map((id, i) => [id, allPrincipals[i]]));
-    const shepVerPrincipals = shepVerIds.map((id) => principalById.get(id));
 
-    // AZ-A12 clause 3(c): a Group principal never acts, so it is never a
-    // Shepherd or Verifier. Refused by name BEFORE the write; migration 146's
-    // backstop would otherwise surface as an opaque error. (Worker admits active Group.)
-    const groupRole = shepVerPrincipals.find((principal) => principal?.kind === 'group');
-    if (groupRole) {
-      await auditService.record({
-        action: 'task.role_assign', actor: auditActorFromRequest(req as AuthRequest), outcome: 'denied',
-        resourceType: 'task', resourceId: req.params.id,
-        metadata: { refusal: 'TASK_ROLE_GROUP_PRINCIPAL', groupPrincipalId: groupRole.id },
-      }).catch(() => undefined);
-      sendApiError(res, 422, 'TASK_ROLE_GROUP_PRINCIPAL',
-        'A Group principal never acts (AZ-A12 clause 3c): it cannot be a Task Shepherd or Verifier. Name a person or a Connector.');
-      return;
-    }
+    // Subtask 2087776: active Groups are valid holders across Worker, Shepherd, and Verifier.
     if (allPrincipals.some((principal) => !principal || principal.status !== 'active')) {
       sendApiError(res, 422, 'TASK_ROLE_PRINCIPAL_UNAVAILABLE', 'Every assigned Task role must resolve to an active Principal');
       return;

@@ -136,7 +136,7 @@ function isGatewayUuidSegment(seg: string | undefined): boolean {
  */
 export function isGatewayOboRestPathAllowed(method: string, mountedPath: string): boolean {
   const upper = method.toUpperCase();
-  const clean = normalizePathForScope(mountedPath).replace(/\/+$/, '') || '/';
+  const clean = normalizePathForScope(mountedPath);
   const rawParts = clean === '/' ? [] : clean.slice(1).split('/');
   const parts: string[] = [];
   for (const part of rawParts) {
@@ -989,7 +989,7 @@ export async function displayActDecision(
  * and users never lock themselves out of signing in or restoring an area.
  */
 export function toolAreaForRestRoute(method: string, mountedPath: string, _hostHeader?: string): ToolArea | null {
-  const norm = normalizePathForScope(mountedPath).replace(/\/+$/, '') || '/';
+  const norm = normalizePathForScope(mountedPath);
   const first = norm.split('/')[1] ?? '';
   if (!first) return null;
   const upper = method.toUpperCase();
@@ -1076,7 +1076,7 @@ export async function sharedAuthorizationMiddleware(
   const mountedPath = `${req.baseUrl || ''}${req.path}`;
   if (req.authMethod === 'gateway_obo') {
     installGatewayOboRefusalInterceptor(res);
-    const normControl = normalizePathForScope(mountedPath).replace(/\/+$/, '') || '/';
+    const normControl = normalizePathForScope(mountedPath);
     const isSelfAccessCheck = req.method.toUpperCase() === 'POST' && normControl === '/gateway/access-check';
     if (!isSelfAccessCheck && !isGatewayOboRestPathAllowed(req.method, mountedPath)) {
       res.status(403).json(gatewayClearanceRefusedBody());

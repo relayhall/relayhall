@@ -1,12 +1,12 @@
 {
   "appLayer": {
     "filename": "relayhall-connector.pyz",
-    "sha256": "514608970a17a5991ab3c50488547d351bdbd1d10903e76864a0ed2ef3bdb414",
-    "size": 522605
+    "sha256": "cf97b29f024f51860d43b19601f83e961138ae16b5a337d8f58f722dccc569c8",
+    "size": 541828
   },
   "architecture": "x64",
-  "builderSha256": "9cc69572508a74e6b57324f44488542737d60e357b5e3fc1fcda18d973f9a98c",
-  "commit": "843d54b965e784df039bab3ece4029f4bfde5cf1",
+  "builderSha256": "6c92cbb000e61e0815cc93295e54ffe2b05c704a4235bbe8789a7fd8643db5a2",
+  "commit": "58a8bf0844e0df0546f9f18d40a094af2543b33e",
   "files": [
     {
       "path": "NOTICE.runtime.txt",
@@ -15,8 +15,13 @@
     },
     {
       "path": "relayhall-connector.pyz",
-      "sha256": "514608970a17a5991ab3c50488547d351bdbd1d10903e76864a0ed2ef3bdb414",
-      "size": 522605
+      "sha256": "cf97b29f024f51860d43b19601f83e961138ae16b5a337d8f58f722dccc569c8",
+      "size": 541828
+    },
+    {
+      "path": "relayhall-icon.icns",
+      "sha256": "d3f53f58f24fa71c67a5b80f08c1c17244052fc37a0dc3d1b15d7c718307990d",
+      "size": 11536
     },
     {
       "path": "relayhall-icon.ico",
@@ -225,6 +230,6 @@
     "version": "3.13.12"
   },
   "schemaVersion": "rh.connector-bundle-manifest/1",
-  "sourceDigest": "78bafc6f304116cc44d3b15624f49dd2843562258227a0189f3703feeb6a4099",
-  "version": "1.0.0-beta.285"
+  "sourceDigest": "1a7a7a3457edae4542754f8f66a333379cf792a6fe47b86d2bdcdc4c471c3fdd",
+  "version": "1.0.0-beta.293"
 }

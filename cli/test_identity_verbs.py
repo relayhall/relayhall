@@ -231,9 +231,10 @@ def test_key_issue_prints_the_secret_once_with_a_warning(api):
     api.responses[("POST", "/principals/")] = {
         "keyId": "abc123", "scopes": ["tasks:read"], "secretOnce": "rh_dev_abc123.SECRETVALUE",
     }
-    out, _, _ = run(cli.cmd_key_issue,
+    out, err, _ = run(cli.cmd_key_issue,
                     Args(principal="casey", scopes="tasks:read", label="x", expires_at=None))
     assert "rh_dev_abc123.SECRETVALUE" in out
+    assert "rh_dev_abc123.SECRETVALUE" not in err
     assert "only time" in out
     # Issued against the resolved id, not the handle.
     method, path, body = api.calls[-1]
@@ -289,9 +290,10 @@ def test_key_rotate_reports_both_keys_and_the_grace_window(api):
     api.responses[("POST", "/credentials/")] = {
         "keyId": "new1", "previousKeyId": "old1", "graceHours": 24, "secretOnce": "rh_dev_new1.SECRET",
     }
-    out, _, _ = run(cli.cmd_key_rotate, Args(credential_id="cred-1", grace_hours=24))
+    out, err, _ = run(cli.cmd_key_rotate, Args(credential_id="cred-1", grace_hours=24))
     assert "old1" in out and "new1" in out and "24h" in out
     assert "rh_dev_new1.SECRET" in out
+    assert "rh_dev_new1.SECRET" not in err
     assert api.calls[-1][2] == {"graceHours": 24}
 
 

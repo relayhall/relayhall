@@ -1300,6 +1300,7 @@ def test_body_reader_bounds_fixed_and_chunked_framing(monkeypatch):
     chunked = [("Transfer-Encoding", "chunked")]
     assert read(fixed, b"abcdefgh") == b"abcdefgh"
     assert read(chunked, b"4\r\nabcd\r\n4\r\nefgh\r\n0\r\nX-Trace: test\r\n\r\n") == b"abcdefgh"
+    assert read(chunked, b"4;ext=val\r\nabcd\r\n4\r\nefgh\r\n0\r\nX-Trace: test\r\n\r\n") == b"abcdefgh"
     with pytest.raises(relay_module.RelayError, match="REQUEST_TOO_LARGE"):
         read([("Content-Length", "9")], b"")
     with pytest.raises(relay_module.RelayError, match="REQUEST_TOO_LARGE"):
@@ -1308,6 +1309,17 @@ def test_body_reader_bounds_fixed_and_chunked_framing(monkeypatch):
         read(fixed, b"partial")
     with pytest.raises(relay_module.RelayError, match="MALFORMED_REQUEST_BODY"):
         read(chunked, b"2\r\nab\r\n0\r\n")
+    # Linear non-regex framing validation rejects near-matching adversarial chunk/trailer lines in bounded time.
+    assert relay_module._is_valid_trailer_line(b"X-Trace: ok")
+    assert not relay_module._is_valid_trailer_line(b"A" * 1020)
+    assert not relay_module._is_valid_trailer_line(b": missing-name")
+    assert not relay_module._is_valid_trailer_line(b"Bad Space: value")
+    assert not relay_module._is_valid_chunk_line(b"f" * 17)
+    assert not relay_module._is_valid_chunk_line(b"4;")
+    started = time.monotonic()
+    with pytest.raises(relay_module.RelayError, match="MALFORMED_REQUEST_BODY"):
+        read(chunked, b"0\r\n" + (b"!" * 1000) + b"\r\n")
+    assert time.monotonic() - started < 0.5
 
 
 def test_vscode_projected_body_uses_the_same_request_limit(tmp_path, board, monkeypatch):
@@ -1445,3 +1457,30 @@ def test_vscode_fallback_no_distribution_consumes_pairing_hints_and_preserves_op
         assert board.otlp[0]["headers"]["Authorization"] == f"Bearer {TOKEN}"
     finally:
         relay.stop()
+
+def test_relay_response_content_type_ignores_header_suffix_and_crlf(relay):
+    sock = socket.create_connection(("127.0.0.1", relay.port), timeout=5)
+    try:
+        body = b'{"resourceLogs":[]}'
+        raw_req = (
+            f"POST {LOGS} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{relay.port}\r\n"
+            "Content-Type: application/json; charset=utf-8; evil=nope\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("latin-1") + body
+        sock.sendall(raw_req)
+        raw_resp = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            raw_resp += chunk
+    finally:
+        sock.close()
+    head, _, resp_body = raw_resp.partition(b"\r\n\r\n")
+    header_lines = head.decode("latin-1").split("\r\n")
+    assert header_lines[0].startswith("HTTP/1.0 200") or header_lines[0].startswith("HTTP/1.1 200")
+    ctype_lines = [h for h in header_lines[1:] if h.lower().startswith("content-type:")]
+    assert ctype_lines == ["Content-Type: application/json"]
+    assert resp_body == b"{}"

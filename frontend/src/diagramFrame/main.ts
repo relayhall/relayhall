@@ -15,15 +15,23 @@
  */
 import mermaid from 'mermaid';
 import {
-  FRAME_READY, FRAME_RESULT, frameRequestOf, mermaidConfig, type FrameRenderRequest,
+  DIAGRAM_MAX_SVG_CHARS, FRAME_READY, FRAME_RESULT, frameRequestOf, mermaidConfig, type FrameRenderRequest,
 } from '../components/knowledge/markdown/diagramProtocol';
 
 const dashboardOrigin = window.location.origin;
 let queue: Promise<void> = Promise.resolve();
 let sequence = 0;
 
-/** Give the SVG its own size so it draws at its natural size inside an <img>. */
-function sized(svg: string): string {
+const SVG_DTD_DECLARATION_RE = /<!\s*(?:DOCTYPE|ENTITY)\b/i;
+
+/**
+ * Reject oversized SVGs and XML DTD/entity declarations before parsing so
+ * an adversarial Mermaid output cannot trigger XML entity expansion.
+ */
+export function sizeDiagramSvg(svg: string): string {
+  if (svg.length > DIAGRAM_MAX_SVG_CHARS || SVG_DTD_DECLARATION_RE.test(svg)) {
+    throw new Error('Rejected unsafe or oversized diagram SVG payload.');
+  }
   const doc = new DOMParser().parseFromString(svg, 'image/svg+xml');
   const root = doc.documentElement;
   if (root.nodeName.toLowerCase() !== 'svg') return svg;
@@ -42,7 +50,7 @@ async function draw(request: FrameRenderRequest): Promise<void> {
     mermaid.initialize(mermaidConfig(request.theme));
     sequence += 1;
     const { svg } = await mermaid.render(`kn-diagram-${sequence}`, request.text);
-    reply({ ok: true, svg: sized(svg) });
+    reply({ ok: true, svg: sizeDiagramSvg(svg) });
   } catch {
     reply({ ok: false });
   } finally {

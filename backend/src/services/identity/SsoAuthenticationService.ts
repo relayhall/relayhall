@@ -1521,6 +1521,7 @@ export function signClientAssertion(
         'the certificate stored with the client private key belongs to a different key',
       );
     }
+    // RFC 7515 §4.1.7 specifies SHA-1 on the public X.509 certificate DER for `x5t`, paired with `x5t#S256` below (not password hashing).
     header.x5t = crypto.createHash('sha1').update(matching.raw).digest('base64url');
     header['x5t#S256'] = crypto.createHash('sha256').update(matching.raw).digest('base64url');
   }

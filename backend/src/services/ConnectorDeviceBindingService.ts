@@ -11,7 +11,12 @@ import crypto from 'crypto';
 import type { Pool, PoolClient } from 'pg';
 import { pool as defaultPool } from '../db/connection';
 import { auditService, type AuditActor } from './AuditService';
-import { DeviceNameError, sanitizeDeviceName, sanitizeReportedHostname } from '../utils/deviceName';
+import {
+  DeviceNameError,
+  resolveDistinctReportedHostnames,
+  sanitizeDeviceName,
+  sanitizeReportedHostname,
+} from '../utils/deviceName';
 
 export type BindingState =
   | 'confirmed'
@@ -226,6 +231,7 @@ export interface DeviceReadinessInput {
   lastContactAt: string | null;
   lastReportAt: string | null;
   adapterQualification: AdapterQualification;
+  wakeRingState?: 'on' | 'off' | 'not_supported' | null;
   isApiOnly?: boolean;
   nowMs?: number;
   freshnessWindowMs?: number;
@@ -267,6 +273,8 @@ export function computeDeviceReadiness(input: DeviceReadinessInput): DeviceReadi
   const nowMs = input.nowMs ?? Date.now();
   const windowMs = input.freshnessWindowMs ?? DEFAULT_REPORTING_FRESHNESS_WINDOW_MS;
   const apiOnly = Boolean(input.isApiOnly);
+  const ringNotSupported = input.wakeRingState === 'not_supported';
+  const suppressUnresolvableDevice = apiOnly || ringNotSupported;
 
   let reportingFreshness: ReportingFreshness = 'never_contacted';
   if (input.lastReportAt) {
@@ -280,10 +288,10 @@ export function computeDeviceReadiness(input: DeviceReadinessInput): DeviceReadi
   if (input.principalStatus !== 'active') blockers.push('principal_inactive');
   if (input.held) blockers.push('connector_held');
   if (!input.hasActiveCredential) blockers.push('no_active_credential');
-  if (input.bindingState !== 'confirmed' && !(apiOnly && input.bindingState === 'unknown')) {
+  if (input.bindingState !== 'confirmed' && !(suppressUnresolvableDevice && input.bindingState === 'unknown')) {
     blockers.push(`binding_${input.bindingState}`);
   }
-  if (input.availability !== 'online' && !(apiOnly && input.availability === 'unknown')) {
+  if (input.availability !== 'online' && !(suppressUnresolvableDevice && input.availability === 'unknown')) {
     blockers.push(`device_${input.availability}`);
   }
   if (!apiOnly) {
@@ -304,11 +312,11 @@ export function computeDeviceReadiness(input: DeviceReadinessInput): DeviceReadi
   } else if (blockers.length === 0) {
     launchReadiness = 'ready';
   } else if (
-    input.bindingState === 'confirmed'
+    (input.bindingState === 'confirmed' || (ringNotSupported && input.bindingState === 'unknown'))
     && input.serviceStatus === 'published'
     && !input.held
     && input.hasActiveCredential
-    && input.availability === 'online'
+    && (input.availability === 'online' || (ringNotSupported && input.availability === 'unknown'))
     && input.adapterQualification !== 'qualified'
   ) {
     launchReadiness = 'manual_only';
@@ -353,6 +361,7 @@ export interface ConnectorDeviceInventoryEntry {
   installEpoch: number | null;
   enabledCapabilities: string[];
   adapterQualification: AdapterQualification;
+  wakeRingState: 'on' | 'off' | 'not_supported' | null;
   availability: DeviceAvailability;
   reportingFreshness: ReportingFreshness;
   launchReadiness: LaunchReadiness;
@@ -525,6 +534,9 @@ export class ConnectorDeviceBindingService {
         deliveryMode: row.delivery_mode ? String(row.delivery_mode) : 'none',
       });
 
+      const wakeRingState = row.wake_ring_state
+        ? (String(row.wake_ring_state) as 'on' | 'off' | 'not_supported')
+        : null;
       const readiness = computeDeviceReadiness({
         serviceStatus,
         principalStatus,
@@ -535,6 +547,7 @@ export class ConnectorDeviceBindingService {
         lastContactAt,
         lastReportAt,
         adapterQualification,
+        wakeRingState,
         isApiOnly,
         nowMs,
       });
@@ -542,6 +555,7 @@ export class ConnectorDeviceBindingService {
       const hasLiveSignal = hasActiveCredential || Boolean(row.principal_last_seen_at) || Boolean(row.client_reported_at);
       const isUnboundLiveRegistration =
         !isApiOnly
+        && !(wakeRingState === 'not_supported' && bindingState === 'unknown')
         && serviceStatus !== 'retired'
         && principalStatus === 'active'
         && hasLiveSignal
@@ -552,13 +566,13 @@ export class ConnectorDeviceBindingService {
       const fp = row.device_fingerprint_sha256 ? String(row.device_fingerprint_sha256) : null;
       const advisory = sanitizeReportedHostname(row.principal_device_name);
       const shareOs = row.share_os_hostname === undefined || row.share_os_hostname === null ? true : Boolean(row.share_os_hostname);
-      const reportedHostnames: string[] = [];
-      if (shareOs && Array.isArray(row.reported_hostnames)) {
-        for (const h of row.reported_hostnames) {
-          const clean = sanitizeReportedHostname(h);
-          if (clean && !reportedHostnames.includes(clean)) reportedHostnames.push(clean);
-        }
-      }
+      const singleConfirmedDevice = bindingState === 'confirmed' && Boolean(fp) && !readiness.launchBlockers.includes('binding_conflicting');
+      const reportedHostnames = shareOs && Array.isArray(row.reported_hostnames)
+        ? resolveDistinctReportedHostnames(
+            row.reported_hostnames.map((h: unknown) => ({ hostname: h })),
+            { singleConfirmedDevice },
+          )
+        : [];
 
       const rawEntry = {
         serviceId: row.service_id ? String(row.service_id) : null,
@@ -589,6 +603,7 @@ export class ConnectorDeviceBindingService {
         installEpoch: row.install_epoch !== null && row.install_epoch !== undefined ? Number(row.install_epoch) : null,
         enabledCapabilities: parseCapabilities(row.enabled_capabilities),
         adapterQualification,
+        wakeRingState,
         availability,
         reportingFreshness: readiness.reportingFreshness,
         launchReadiness: readiness.launchReadiness,
@@ -752,7 +767,14 @@ export class ConnectorDeviceBindingService {
                 WHERE ccc.connector_principal_id = p.id
                 ORDER BY ccc.reported_at DESC
                 LIMIT 1
-             ) AS client_platform
+             ) AS client_platform,
+             (
+               SELECT ccc.state
+                 FROM connector_client_components ccc
+                WHERE ccc.connector_principal_id = p.id
+                  AND ccc.component = 'wakeRing'
+                LIMIT 1
+             ) AS wake_ring_state
         FROM principals p
         JOIN principals acct ON acct.id = p.parent_principal_id
         LEFT JOIN services s ON s.principal_id = p.id

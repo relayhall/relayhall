@@ -1355,4 +1355,23 @@ describe('Task e40a192e — Verified connector devices, lifecycle, privacy, and 
     expect(script.launchBlockers).toEqual([]);
     expect(script.launchReadiness).toBe('ready');
   });
+
+  it('RH-21 suppresses false binding_unknown and device_unknown when wakeRing is not_supported on a manual_only harness (VS Code)', () => {
+    const { computeDeviceReadiness } = require('../services/ConnectorDeviceBindingService');
+    const readiness = computeDeviceReadiness({
+      serviceStatus: 'published',
+      principalStatus: 'active',
+      held: false,
+      hasActiveCredential: true,
+      bindingState: 'unknown',
+      availability: 'unknown',
+      lastContactAt: null,
+      lastReportAt: new Date().toISOString(),
+      adapterQualification: 'manual_only',
+      wakeRingState: 'not_supported',
+      isApiOnly: false,
+    });
+    expect(readiness.launchReadiness).toBe('manual_only');
+    expect(readiness.launchBlockers).toEqual(['manual_start_only']);
+  });
 });

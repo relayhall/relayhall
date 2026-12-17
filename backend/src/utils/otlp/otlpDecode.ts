@@ -196,8 +196,21 @@ const WIRE_FIXED32 = 5;
 
 class Reader {
   pos: number;
-  constructor(private readonly buf: Uint8Array, start = 0, readonly end = buf.length) {
+  readonly end: number;
+  constructor(private readonly buf: Uint8Array, start = 0, end?: number) {
+    if (!(buf instanceof Uint8Array)) {
+      throw undecodable('protobuf payload must be a byte buffer');
+    }
+    const total = buf.byteLength;
+    if (!Number.isSafeInteger(start) || start < 0 || start > total) {
+      throw undecodable('protobuf reader start out of range');
+    }
+    const resolvedEnd = end === undefined ? total : end;
+    if (!Number.isSafeInteger(resolvedEnd) || resolvedEnd < start || resolvedEnd > total) {
+      throw undecodable('protobuf reader bounds out of range');
+    }
     this.pos = start;
+    this.end = resolvedEnd;
   }
 
   more(): boolean { return this.pos < this.end; }
@@ -642,6 +655,9 @@ function pbMetric(reader: Reader, resource: OtlpResource, scope: OtlpScope, stat
 
 /** Decode an OTLP/HTTP protobuf body for one signal. */
 export function decodeOtlpProtobuf(signal: OtlpSignal, body: Uint8Array): OtlpDecodedExport {
+  if (!(body instanceof Uint8Array)) {
+    throw undecodable('protobuf payload must be a byte buffer');
+  }
   const state = new DecodeState(signal);
   let items: OtlpItem[];
   if (signal === 'traces') {
@@ -664,7 +680,8 @@ export function decodeOtlpProtobuf(signal: OtlpSignal, body: Uint8Array): OtlpDe
 type Json = Record<string, unknown>;
 
 function isObject(value: unknown): value is Json {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && Object.prototype.toString.call(value) === '[object Object]';
 }
 
 function list(value: unknown, where: string): unknown[] {
@@ -735,27 +752,28 @@ function jsonAnyValue(value: unknown, state: DecodeState, depth: number): OtlpVa
   if (depth > OTLP_MAX_VALUE_DEPTH) throw undecodable('attribute value nested too deeply');
   const any = object(value, 'AnyValue');
   if (!any) return { kind: 'empty' };
-  if ('stringValue' in any) {
+  const has = (k: string): boolean => Object.prototype.hasOwnProperty.call(any, k);
+  if (has('stringValue')) {
     if (typeof any.stringValue !== 'string') throw undecodable('stringValue must be a string');
     return Buffer.byteLength(any.stringValue, 'utf8') > OTLP_MAX_STRING_BYTES
       ? { kind: 'oversize' } : { kind: 'string', value: any.stringValue };
   }
-  if ('boolValue' in any) {
+  if (has('boolValue')) {
     if (typeof any.boolValue !== 'boolean') throw undecodable('boolValue must be a boolean');
     return { kind: 'bool', value: any.boolValue };
   }
-  if ('intValue' in any) return { kind: 'int', value: jsonInt64(any.intValue, 'intValue', true) ?? null };
-  if ('doubleValue' in any) return { kind: 'double', value: jsonDouble(any.doubleValue, 'doubleValue') };
-  if ('arrayValue' in any) {
+  if (has('intValue')) return { kind: 'int', value: jsonInt64(any.intValue, 'intValue', true) ?? null };
+  if (has('doubleValue')) return { kind: 'double', value: jsonDouble(any.doubleValue, 'doubleValue') };
+  if (has('arrayValue')) {
     const array = object(any.arrayValue, 'arrayValue');
     return { kind: 'array', values: list(array?.values, 'arrayValue.values').map((v) => jsonAnyValue(v, state, depth + 1)) };
   }
-  if ('kvlistValue' in any) {
+  if (has('kvlistValue')) {
     const kvlist = object(any.kvlistValue, 'kvlistValue');
     jsonAttributes(kvlist?.values, state, depth + 1);
     return { kind: 'kvlist' };
   }
-  if ('bytesValue' in any) return { kind: 'bytes' };
+  if (has('bytesValue')) return { kind: 'bytes' };
   return { kind: 'empty' };
 }
 
@@ -907,12 +925,14 @@ export type OtlpDecodeResult =
  */
 export function tryDecodeOtlp(signal: OtlpSignal, encoding: 'protobuf' | 'json', body: unknown): OtlpDecodeResult {
   try {
-    return {
-      ok: true,
-      decoded: encoding === 'protobuf'
-        ? decodeOtlpProtobuf(signal, Buffer.isBuffer(body) ? body : Buffer.alloc(0))
-        : decodeOtlpJson(signal, body ?? {}),
-    };
+    if (encoding === 'protobuf') {
+      const raw = body === undefined ? Buffer.alloc(0) : body;
+      if (!(raw instanceof Uint8Array)) {
+        throw undecodable('protobuf payload must be a byte buffer');
+      }
+      return { ok: true, decoded: decodeOtlpProtobuf(signal, raw) };
+    }
+    return { ok: true, decoded: decodeOtlpJson(signal, body ?? {}) };
   } catch (err) {
     if (err instanceof OtlpDecodeError) return { ok: false, code: err.code };
     throw err;

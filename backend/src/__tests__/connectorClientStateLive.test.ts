@@ -306,4 +306,96 @@ describe('LC-L5 connector client state & setup (live PG16)', () => {
       clientUpdatedAfterPublish: false,
     });
   });
+
+  it('syncs discovered live models and efforts via POST /connectors/client-state without requiring services:write', async () => {
+    const svcRes = await fetch(`${baseUrl}/services/${serviceId}`, {
+      headers: { Authorization: `Bearer ${connectorToken}` },
+    });
+    expect(svcRes.status).toBe(200);
+    const svcJson = await svcRes.json() as any;
+
+    // Harness connector tokens intentionally omit services:write -> direct PUT /services/:id/descriptor is refused 403
+    const directPut = await fetch(`${baseUrl}/services/${serviceId}/descriptor`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${connectorToken}`,
+        'Content-Type': 'application/json',
+        'If-Match': String(svcJson.service.revision),
+      },
+      body: JSON.stringify({
+        descriptor: {
+          options: [{ key: 'model', type: 'enum', values: [{ value: 'claude-opus-4-6', label: 'claude-opus-4-6' }] }],
+          telemetry: { tier: 'full', products: ['claude-code'] },
+        },
+      }),
+    });
+    expect(directPut.status).toBe(403);
+
+    const reportWithCapabilities = {
+      schemaVersion: 'rh.connector-client-state/1',
+      connectorName: 'l5-laptop',
+      board: 'https://board.example',
+      boardId: 'board-1234',
+      trustRoot: 'publisher',
+      harness: 'claude-code',
+      installedVersion: '2.0.0',
+      sourceDigest: 'a'.repeat(64),
+      runtimeName: 'python-build-standalone',
+      runtimeVersion: '3.12.7',
+      runtimeDigest: 'b'.repeat(64),
+      platform: 'windows',
+      architecture: 'x64',
+      components: {
+        mcpProxy: { status: 'on', reason: null },
+        harnessMcpEntry: { status: 'on', reason: null },
+        connectionSkill: { status: 'on', reason: null, version: '3', digest: 'c'.repeat(64) },
+        sessionHook: { status: 'on', reason: null },
+        collector: { status: 'on', reason: null },
+        otlpRelay: { status: 'on', reason: null },
+        wakeRing: { status: 'on', reason: null },
+      },
+      discoveredCapabilities: {
+        harness: 'claude-code',
+        models: ['claude-opus-4-6', 'claude-sonnet-4-6'],
+        efforts: ['low', 'medium', 'high', 'max'],
+      },
+    };
+
+    const syncRes = await fetch(`${baseUrl}/connectors/client-state`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${connectorToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(reportWithCapabilities),
+    });
+    expect(syncRes.status).toBe(200);
+    const syncBody = await syncRes.json() as any;
+    expect(syncBody).toMatchObject({
+      success: true,
+      descriptorSynced: true,
+      descriptorVersion: 3,
+    });
+
+    const repeatRes = await fetch(`${baseUrl}/connectors/client-state`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${connectorToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(reportWithCapabilities),
+    });
+    expect(repeatRes.status).toBe(200);
+    expect(await repeatRes.json()).toMatchObject({
+      success: true,
+      descriptorUnchanged: true,
+      descriptorVersion: 3,
+    });
+
+    const descRes = await fetch(`${baseUrl}/services/${serviceId}/descriptor`, {
+      headers: { Authorization: `Bearer ${connectorToken}` },
+    });
+    expect(descRes.status).toBe(200);
+    const descBody = await descRes.json() as any;
+    const desc = descBody.descriptorVersion.descriptor;
+    expect(desc.telemetry).toEqual({ tier: 'full', products: ['claude-code'] });
+    const modelOpt = desc.options.find((o: any) => o.key === 'model');
+    const effortOpt = desc.options.find((o: any) => o.key === 'effort');
+    expect(modelOpt.values.map((v: any) => v.value)).toEqual(['claude-opus-4-6', 'claude-sonnet-4-6']);
+    expect(effortOpt.values.map((v: any) => v.value)).toEqual(['low', 'medium', 'high', 'max']);
+  });
 });

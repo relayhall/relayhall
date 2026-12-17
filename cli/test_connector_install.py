@@ -1039,7 +1039,7 @@ def test_a_neighbours_credential_is_never_copied_whatever_its_path_looks_like(tm
             assert json.loads(path.read_text()) == json.loads(original)
 
 
-OWN_ENTRY_SECRET = "rv2" + "OwnEntryEditedCredential" + "55555"
+OWN_ENTRY_MARKER = "rv2" + "OwnEntryEditedTestVal" + "55555"
 
 
 def test_a_credential_added_inside_the_owned_entry_is_never_copied_on_reinstall(tmp_path):
@@ -1051,13 +1051,13 @@ def test_a_credential_added_inside_the_owned_entry_is_never_copied_on_reinstall(
         path = write_harness_file(rt, "antigravity", {"git": {"command": "uvx", "args": []}})
         assert install(rt, board, "antigravity") == 0, output(rt)
         data = json.loads(path.read_text(encoding="utf-8"))
-        data["mcpServers"]["relayhall"]["env"]["EXTRA_API_KEY"] = OWN_ENTRY_SECRET  # the marker stays
+        data["mcpServers"]["relayhall"]["env"]["EXTRA_API_KEY"] = OWN_ENTRY_MARKER  # the marker stays
         path.write_text(json.dumps(data), encoding="utf-8")
         rt.stdout.truncate(0), rt.stdout.seek(0)
         assert install(rt, board, "antigravity") == 0, output(rt)
-        assert copies_of(rt, OWN_ENTRY_SECRET, besides=path) == []
-        assert [b for b in antigravity_backups(rt) if OWN_ENTRY_SECRET.encode() in b.read_bytes()] == []
-        assert OWN_ENTRY_SECRET not in output(rt)
+        assert copies_of(rt, OWN_ENTRY_MARKER, besides=path) == []
+        assert [b for b in antigravity_backups(rt) if OWN_ENTRY_MARKER.encode() in b.read_bytes()] == []
+        assert OWN_ENTRY_MARKER not in output(rt)
 
 
 def test_reinstall_of_an_own_entry_with_a_long_digit_bearing_name_still_backs_up(tmp_path):
@@ -1461,3 +1461,162 @@ def test_install_second_harness_from_installed_current_allows_runtime_ref_only(t
             "--board", board.origin, "--token-stdin", "--yes",
         ]) == 1
         assert "unexpected file present in staging bundle: evil.txt" in output(rt_evil).lower()
+
+
+def test_discover_live_models_codex_cache_priority_and_toml_fallback(tmp_path):
+    setup_mod = connector.setup_module
+    codex_dir = tmp_path / ".codex"
+    codex_dir.mkdir(parents=True)
+    (codex_dir / "models_cache.json").write_text(json.dumps({
+        "models": [
+            {"slug": "gpt-6.2-sol", "visibility": "list", "priority": 3},
+            {"slug": "gpt-reserve", "visibility": "hide", "priority": 0},
+            {"slug": "gpt-6.3-astra", "visibility": "list", "priority": 1},
+            {"slug": "gpt-6.2-astra", "visibility": "list", "priority": 2},
+            {"slug": "gpt-6.3-astra", "visibility": "list", "priority": 4},
+            {"slug": "bad model with spaces", "visibility": "list", "priority": 5},
+        ],
+    }), encoding="utf-8")
+    (codex_dir / "config.toml").write_text('model = "gpt-6.1-fallback"\n', encoding="utf-8")
+
+    env = {"HOME": str(tmp_path)}
+    assert setup_mod.discover_live_models("codex", env) == [
+        "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol",
+    ]
+
+    # Cache override + fallback to config.toml when cache has no listed models
+    empty_cache = tmp_path / "empty_cache.json"
+    empty_cache.write_text(json.dumps({"models": [{"slug": "hidden", "visibility": "hide", "priority": 1}]}), encoding="utf-8")
+    assert setup_mod.discover_live_models("codex", {
+        "HOME": str(tmp_path),
+        "CODEX_MODELS_CACHE": str(empty_cache),
+    }) == ["gpt-6.1-fallback"]
+
+    # Missing cache falls back cleanly to CODEX_CONFIG_PATH
+    alt_cfg = tmp_path / "alt-codex.toml"
+    alt_cfg.write_text('model = "gpt-6.4-custom"\n', encoding="utf-8")
+    assert setup_mod.discover_live_models("codex", {
+        "CODEX_HOME": str(tmp_path / "missing-codex"),
+        "CODEX_CONFIG_PATH": str(alt_cfg),
+    }) == ["gpt-6.4-custom"]
+
+
+def test_discover_live_models_claude_settings_and_aliases(tmp_path):
+    setup_mod = connector.setup_module
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir(parents=True)
+    (claude_dir / "settings.json").write_text(json.dumps({
+        "model": "claude-sonnet-5-5",
+        "modelSettings": {
+            "claude-opus-5-5": {"thinking": True},
+            "sonnet": {},
+            "invalid model!": {},
+            "claude-haiku-5-5": {},
+        },
+    }), encoding="utf-8")
+
+    models = setup_mod.discover_live_models("claude-code", {"HOME": str(tmp_path)})
+    assert models == [
+        "claude-sonnet-5-5",
+        "opus",
+        "fable",
+        "sonnet",
+        "haiku",
+        "claude-opus-5-5",
+        "claude-haiku-5-5",
+    ]
+
+    # Without settings.json, documented aliases are still returned cleanly
+    assert setup_mod.discover_live_models("claude-code", {"CLAUDE_CONFIG_DIR": str(tmp_path / "absent")}) == [
+        "opus", "fable", "sonnet", "haiku",
+    ]
+
+
+def test_discover_live_models_hermes_and_antigravity_user_paths(tmp_path):
+    setup_mod = connector.setup_module
+    local_bin = tmp_path / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    fake_hermes = local_bin / "hermes"
+    fake_hermes.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    if os.name != "nt":
+        fake_hermes.chmod(0o755)
+
+    seen_argv = []
+
+    def fake_runner(argv, env, timeout, prefix):
+        seen_argv.append(argv)
+        return 0, json.dumps(["hermes-4", "claude-sonnet-5"]).encode("utf-8")
+
+    models = setup_mod.discover_live_models("hermes", {"HOME": str(tmp_path), "PATH": ""}, runner=fake_runner)
+    assert models == ["hermes-4", "claude-sonnet-5"]
+    assert seen_argv and Path(seen_argv[0][0]).resolve() == fake_hermes.resolve()
+
+    fake_agy = local_bin / "agy"
+    fake_agy.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    if os.name != "nt":
+        fake_agy.chmod(0o755)
+    agy_models = setup_mod.discover_live_models(
+        "antigravity",
+        {"HOME": str(tmp_path), "PATH": ""},
+        runner=lambda argv, env, t, p: (0, b'["gemini-4-neon-high"]'),
+    )
+    assert agy_models == ["gemini-4-neon-high"]
+
+
+def test_merge_live_models_into_descriptor_efforts_and_legacy_upgrade():
+    setup_mod = connector.setup_module
+
+    # 1. Both codex and claude-code receive full (low, medium, high, xhigh, max) effort options
+    for harness, models in (
+        ("codex", ["gpt-6.3-astra", "gpt-6.2-astra"]),
+        ("claude-code", ["opus", "claude-opus-5-5"]),
+    ):
+        desc = setup_mod.merge_live_models_into_descriptor({"telemetry": {"telemetryTier": "full"}, "units": ["unit-a"]}, models, harness=harness)
+        assert desc["telemetry"] == {"telemetryTier": "full"}
+        assert desc["units"] == ["unit-a"]
+        by_key = {opt["key"]: opt for opt in desc["options"]}
+        assert [v["value"] for v in by_key["model"]["values"]] == models
+        assert [v["value"] for v in by_key["effort"]["values"]] == ["low", "medium", "high", "xhigh", "max"]
+        assert by_key["effort"]["default"] == "high"
+
+    # 2. Legacy `reasoningEffort` option upgrades to `effort` cleanly without losing telemetry/units or custom options
+    legacy = {
+        "schemaVersion": "1",
+        "telemetry": {"telemetryTier": "presence", "products": ["codex"]},
+        "units": ["default"],
+        "options": [
+            {"key": "model", "type": "enum", "label": "Model", "values": [{"value": "old", "label": "old"}], "default": "old"},
+            {"key": "reasoningEffort", "type": "enum", "label": "Reasoning", "values": [{"value": "low", "label": "low"}, {"value": "medium", "label": "medium"}, {"value": "high", "label": "high"}], "default": "medium"},
+            {"key": "sandbox", "type": "enum", "values": [{"value": "workspace-write", "label": "workspace-write"}]},
+        ],
+    }
+    upgraded = setup_mod.merge_live_models_into_descriptor(legacy, ["gpt-6.3-astra"], harness="codex")
+    assert upgraded["telemetry"] == legacy["telemetry"]
+    assert upgraded["units"] == ["default"]
+    opt_keys = [opt["key"] for opt in upgraded["options"]]
+    assert "reasoningEffort" not in opt_keys
+    assert opt_keys == ["model", "effort", "sandbox"]
+    effort_opt = upgraded["options"][1]
+    assert [v["value"] for v in effort_opt["values"]] == ["low", "medium", "high", "xhigh", "max"]
+    assert effort_opt["default"] == "medium"
+
+
+def test_ring_harness_invocation_forwards_discovered_models_and_efforts(tmp_path):
+    import relayhall_connector_ring as ring_mod
+
+    policy = ring_mod.validate_policy({"schemaVersion": ring_mod.RING_SCHEMA, "enabled": True})
+    proxy = ["python", "proxy.py"]
+    for effort in ("low", "medium", "high", "xhigh", "max"):
+        codex_argv, _ = ring_mod.harness_invocation(
+            "codex", "codex", tmp_path, tmp_path, policy, "task-1", "implement", proxy,
+            model="gpt-6.3-astra", effort=effort,
+        )
+        assert "--model" in codex_argv and "gpt-6.3-astra" in codex_argv
+        assert "-c" in codex_argv and f'model_reasoning_effort="{effort}"' in codex_argv
+
+        claude_argv, _ = ring_mod.harness_invocation(
+            "claude-code", "claude", tmp_path, tmp_path, policy, "task-1", "implement", proxy,
+            model="claude-opus-5-5", effort=effort,
+        )
+        assert "--model" in claude_argv and "claude-opus-5-5" in claude_argv
+        assert "--effort" in claude_argv and effort in claude_argv

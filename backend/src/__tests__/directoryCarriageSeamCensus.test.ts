@@ -423,6 +423,11 @@ const MEMBER_REGISTER: RegisterEntry[] = [
     classes: ['authorization'],
     why: "Wave 8 Track 8A (572888df): claimTask checks active group_members membership for an active Group intended_assignee_principal_id under FOR UPDATE lock; reads no carriage table and writes nothing.",
   },
+  {
+    file: 'services/VerificationModes.ts',
+    classes: ['authorization'],
+    why: "Wave 8 Track 8A (572888df): verifierStanding checks active human caller membership in an active Group verifier_principal_id via group_members while excluding guarded principals and current-round movers; reads no carriage table and writes nothing.",
+  },
 ];
 
 const MEMBER_PATTERN = /group_members/;

@@ -637,5 +637,24 @@ describe('People section on Task create (BP-FORM §4.1)', () => {
     await waitFor(() => expect(screen.getByRole('option', { name: /Inbox Warrant/ })).toBeInTheDocument());
     expect(serviceListCalls).toBe(1);
   });
+
+  test('allows selecting an active Group for Shepherd and Verifier in Task Create (Wave 19 Track A)', async () => {
+    fixtures.projects = [{ id: 'p1', name: 'RelayHall', defaultVerifierPrincipalId: 'g-1' }];
+    renderCreate('/tasks/new?project=RelayHall');
+    const shepherdPicker = await screen.findByLabelText('Shepherd');
+    const verifierPicker = await screen.findByLabelText('Verifier');
+
+    await waitFor(() => expect(identityRowTexts(shepherdPicker).some(t => t.includes('Ops Group'))).toBe(true));
+    await waitFor(() => expect(identityRowTexts(verifierPicker).some(t => t.includes('Ops Group'))).toBe(true));
+
+    chooseIdentityValue(shepherdPicker, 'g-1');
+    chooseIdentityValue(verifierPicker, 'g-1');
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Group Shepherd & Verifier' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Task' }));
+
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0].shepherdPrincipalId).toBe('g-1');
+    expect(created[0].verifierPrincipalId).toBe('g-1');
+  });
 });
 

@@ -378,7 +378,8 @@ class Runtime:
 # ── small helpers ─────────────────────────────────────────────────────────
 
 def say(rt, text=""):
-    print(text, file=rt.stdout)
+    safe = custody_module.TOKEN_SHAPE.sub("[redacted]", str(text))
+    print(safe, file=rt.stdout)
 
 
 def validate_board(board):
@@ -1808,6 +1809,53 @@ def remove_task(rt, record, name, notes):
     return True
 
 
+def restart_task(rt, record, name):
+    """Restart the connector's installed background service cleanly across OS service managers (RH-23)."""
+    if not isinstance(record, dict) or not record.get("name"):
+        return False, f"no background service registered for {name!r}; restart any running daemon manually"
+    ours = task_is_ours(rt, record, name)
+    if ours is None:
+        return False, f"background service {record['name']!r} is not registered; restart any running daemon manually"
+    if not ours:
+        return False, f"background service {record['name']!r} targets another command; left untouched"
+
+    kind = record.get("kind") or ("launchd" if (rt.platform or sys.platform) == "darwin"
+                                  else "systemd-user" if str(rt.platform or sys.platform).startswith("linux")
+                                  else "schtasks")
+    if kind == "launchd":
+        label = record["name"]
+        domain_target = f"gui/{rt.posix_uid()}"
+        kick = rt.run(["launchctl", "kickstart", "-k", f"{domain_target}/{label}"])
+        if kick.returncode == 0:
+            return True, f"restarted launchd agent {label!r}"
+        plist_path = Path(record.get("plistPath") or launchd_plist_path(rt, name))
+        rt.run(["launchctl", "bootout", f"{domain_target}/{label}"])
+        boot = rt.run(["launchctl", "bootstrap", domain_target, str(plist_path)])
+        if boot.returncode == 0:
+            return True, f"restarted launchd agent {label!r}"
+        fallback = rt.run(["launchctl", "load", "-w", str(plist_path)])
+        if fallback.returncode == 0:
+            return True, f"restarted launchd agent {label!r}"
+        detail = (kick.stderr or kick.stdout or boot.stderr or boot.stdout or fallback.stderr or "").strip()[:300]
+        return False, f"launchd failed to restart {label!r}: {detail}"
+
+    if kind == "systemd-user":
+        unit = record["name"]
+        res = rt.run(["systemctl", "--user", "restart", unit])
+        if res.returncode == 0:
+            return True, f"restarted systemd user unit {unit!r}"
+        detail = (res.stderr or res.stdout or "").strip()[:300]
+        return False, f"systemd --user failed to restart {unit!r}: {detail}"
+
+    tname = record["name"]
+    rt.run(["schtasks", "/End", "/TN", tname])
+    run_res = rt.run(["schtasks", "/Run", "/TN", tname])
+    if run_res.returncode == 0:
+        return True, f"restarted Task Scheduler task {tname!r}"
+    detail = (run_res.stderr or run_res.stdout or "").strip()[:300]
+    return False, f"Task Scheduler failed to restart {tname!r}: {detail}"
+
+
 # ── removal of everything a manifest records ──────────────────────────────
 
 def remove_telemetry(rt, manifest, notes):
@@ -1940,18 +1988,18 @@ def cmd_install(args, rt):
     if trust_root is not None and trust_root not in layout_module.TRUST_ROOTS:
         raise ConnectorError(f"--trust-root must be one of {', '.join(layout_module.TRUST_ROOTS)}; "
                              "Nothing was changed.")
-    instance_key = getattr(args, "instance_key", None)
+    instance_fp = getattr(args, "instance_key", None)
     instance_public_key_arg = getattr(args, "instance_public_key", None)
     parsed_inst_pub = None
     if instance_public_key_arg:
         parsed_inst_pub = signing_module.parse_ed25519_public_key(instance_public_key_arg)
         inst_fp = signing_module.key_fingerprint(parsed_inst_pub)
-        if instance_key and not inst_fp.lower().startswith(instance_key.lower()):
+        if instance_fp and not inst_fp.lower().startswith(instance_fp.lower()):
             raise ConnectorError("--instance-public-key does not match --instance-key fingerprint. Nothing was changed.")
-        if not instance_key:
-            instance_key = inst_fp
+        if not instance_fp:
+            instance_fp = inst_fp
     board_alias = getattr(args, "board_alias", None)
-    board_id = layout_module.board_id_for(board, instance_key)
+    board_id = layout_module.board_id_for(board, instance_fp)
     existing_board_rec = layout_module._read_json(rt.client_root() / board_id / layout_module.BOARD_METADATA) or {}
     existing_trust = existing_board_rec.get("trustRoot")
     if not existing_trust and args.name:
@@ -2063,7 +2111,7 @@ def cmd_install(args, rt):
                              f"{previous.get('alias', DEFAULT_ALIAS)!r}; uninstall it first to change --alias. "
                              "Nothing was changed.")
 
-    board_id = layout_module.board_id_for(board, instance_key)
+    board_id = layout_module.board_id_for(board, instance_fp)
     prev_trust = (previous.get("trustRoot") if previous else None) or existing_trust
     if trust_root is not None and prev_trust and trust_root != prev_trust:
         raise ConnectorError(
@@ -2094,12 +2142,12 @@ def cmd_install(args, rt):
             "principal": {"id": principal.get("id"), "handle": principal.get("handle")},
             "installedAt": manifest.get("installedAt") or _iso(moment), "updatedAt": _iso(moment),
         })
-        if instance_key:
-            manifest["instanceKeyFingerprint"] = instance_key
+        if instance_fp:
+            manifest["instanceKeyFingerprint"] = instance_fp
         if bundle_dir is not None:
             layout_info = layout_module.stage_and_install_bundle(
                 rt.client_root(), board, bundle_dir,
-                instance_key=instance_key,
+                instance_key=instance_fp,
                 instance_public_key=instance_public_key_arg,
                 trust_root=resolved_trust,
                 board_alias=board_alias,
@@ -2199,9 +2247,11 @@ def cmd_install(args, rt):
                     setup_notes.append(f"harness cli: {cli_probe['cli']} ready ({cli_probe['binaryPath']}, isolated={cli_probe['isolated']})")
                 elif getattr(args, "install_harness", False):
                     setup_notes.append(f"harness cli: {cli_probe.get('cli') or harness} install incomplete ({cli_probe.get('detail')})")
-                auth_probe = setup_module.check_isolated_harness_auth(harness, rt.environ, _home(rt), policy=ring_policy)
-                if auth_probe.get("authPath"):
-                    setup_notes.append(f"isolated auth: {'ok' if auth_probe['ok'] else 'missing'} ({auth_probe['detail']})")
+                isolated_probe = setup_module.check_isolated_harness_auth(harness, rt.environ, _home(rt), policy=ring_policy)
+                if isolated_probe.get("authPath"):
+                    setup_notes.append(
+                        "isolated auth: ok (ready)" if isolated_probe.get("ok") else "isolated auth: missing (not ready)"
+                    )
 
                 workdirs_arg = getattr(args, "workdir", None) or []
                 if workdirs_arg:
@@ -2212,7 +2262,7 @@ def cmd_install(args, rt):
                         unattended=True,
                         workdirs=workdirs_arg,
                         existing=ring_policy,
-                        auth_file=auth_probe["authPath"] if auth_probe.get("ok") else None,
+                        auth_file=isolated_probe["authPath"] if isolated_probe.get("ok") else None,
                         binary_path=cli_probe.get("binaryPath") if cli_probe.get("trusted") else None,
                         service_id=(board_setup or {}).get("serviceId") if isinstance(board_setup, dict) else None,
                     )
@@ -2233,6 +2283,12 @@ def cmd_install(args, rt):
                         ring_policy = ring_module.load_policy(folder)
                     except ring_module.RingError:
                         ring_policy = None
+                live_models = setup_module.discover_live_models(
+                    harness, rt.environ,
+                    binary_override=(ring_policy.get(harness) or {}).get("binary") if isinstance(ring_policy, dict) and harness in ("antigravity", "hermes") else None,
+                    runner=ring_module.run_bounded,
+                )
+                caps = setup_module.build_discovered_capabilities(live_models, harness=harness)
                 cs_res = setup_module.send_client_state_report(
                     rt, name, manifest, token,
                     folder=state_dir(rt, name),
@@ -2245,6 +2301,7 @@ def cmd_install(args, rt):
                     collector_module=collector_module,
                     ring_module=ring_module,
                     board_setup=board_setup,
+                    discovered_capabilities=caps,
                     force=True,
                 )
                 if cs_res.get("ok"):
@@ -2253,6 +2310,7 @@ def cmd_install(args, rt):
                     rt, name, manifest, token,
                     board_json_fn=board_json, board_setup=board_setup,
                     policy=ring_policy, runner=ring_module.run_bounded,
+                    client_state_res=cs_res,
                 )
                 if desc_res.get("published"):
                     setup_notes.append(f"descriptor: published v{desc_res.get('version')} ({len(desc_res['models'])} live model(s))")
@@ -2287,8 +2345,9 @@ def cmd_install(args, rt):
                 say(rt, f"  backup     {manifest['config']['fileBackup']}: the file as it was before this install "
                         "(owner-only where the platform allows; uninstall keeps it)")
             elif not plan.unchanged and plan.file_backup_refusal:
+                safe_refusal = scrub(plan.file_backup_refusal, token)
                 say(rt, f"  backup     no backup of {plan.path}: it holds a credential "
-                        f"({scrub(plan.file_backup_refusal, token)}), and a copy would put that credential on disk a "
+                        f"({safe_refusal}), and a copy would put that credential on disk a "
                         f"second time. Only the {alias!r} entry was changed; uninstall removes it again.")
             if not plan.unchanged and holds_token(plan.before, token):
                 say(rt, f"WARNING: {plan.path} still holds the token you just installed, outside the {alias!r} entry. "
@@ -2312,7 +2371,7 @@ def cmd_install(args, rt):
         if layout_info is not None:
             say(rt, f"  client     {layout_info['installedVersion']} ({layout_info['currentDir']})")
             say(rt, f"  trust root {layout_info['trustRoot']}"
-                + (f" (instance fingerprint {instance_key[:16]}; screen label only, §6.6)" if instance_key else ""))
+                + (f" (instance fingerprint {instance_fp[:16]}; screen label only, §6.6)" if instance_fp else ""))
             if layout_info["trustRoot"] == "instance":
                 say(rt, "             this board signs its own client code; the RelayHall publisher has not checked it.")
             say(rt, f"  launcher   {layout_info['launcherPath']} ({'default relayhall' if layout_info['defaultClaimed'] else 'board launcher; plain relayhall unchanged'})")
@@ -2427,9 +2486,11 @@ def cmd_check(args, rt):
             record("scopes", not missing, "the harness set" if not missing else
                    f"missing {', '.join(missing)}; widen the credential on the Credentials page")
         except ConnectorError as error:
-            record("whoami", False, scrub(error, token))
+            safe_err = scrub(error, token)
+            record("whoami", False, safe_err)
         ok, detail = mcp_round_trip(rt, name, (manifest.get("principal") or {}).get("id"))
-        record("mcp proxy", ok, scrub(detail, token))
+        safe_detail = scrub(detail, token)
+        record("mcp proxy", ok, safe_detail)
     say(rt, f"  info  mcp entry: {config_state(rt, manifest)}")
     if manifest.get("task"):
         say(rt, f"  info  task: {manifest['task']['name']!r}: {task_state(rt, manifest['task'])}")
@@ -2438,6 +2499,9 @@ def cmd_check(args, rt):
         check_ring(rt, name, manifest, record, token)
     if manifest.get("telemetry") or (manifest.get("relay") or {}).get("enabled"):
         say(rt, f"  info  telemetry: {telemetry_line(manifest, state_dir(rt, name))}")
+    skew_warning = detect_live_daemon_skew(rt, name, manifest)
+    if skew_warning:
+        say(rt, f"  WARN  version skew: {skew_warning}")
     board_setup = setup_module.fetch_board_setup(board_json, rt, board, token) if token else None
     state_payload = setup_module.build_state_payload(
         rt, name, manifest,
@@ -2786,23 +2850,42 @@ def run_ring(rt, name, manifest, policy, moment, relay=None):
         _run_state(rt, name, moment, f"custody failed: {error}")
         return EXIT_FAILED
     try:
-        setup_module.send_client_state_report(
+        harness_name = manifest.get("harness")
+        live_models = setup_module.discover_live_models(
+            harness_name, rt.environ,
+            binary_override=(policy.get(harness_name) or {}).get("binary") if isinstance(policy, dict) and harness_name in ("antigravity", "hermes") else None,
+            runner=ring_module.run_bounded,
+        )
+        caps = setup_module.build_discovered_capabilities(live_models, harness=harness_name)
+        cs_res = setup_module.send_client_state_report(
             rt, name, manifest, daemon_token,
             folder=state_dir(rt, name), home=_home(rt), board_json_fn=board_json,
             config_state_fn=config_state, settings_path_fn=relay_module.settings_path,
             load_settings_fn=relay_module._load_settings, identity_module=identity_module,
-            collector_module=collector_module, ring_module=ring_module, force=True,
+            collector_module=collector_module, ring_module=ring_module,
+            discovered_capabilities=caps, force=True,
         )
         setup_module.publish_connector_descriptor(
             rt, name, manifest, daemon_token,
             board_json_fn=board_json, policy=policy, runner=ring_module.run_bounded,
+            client_state_res=cs_res,
         )
     except Exception:
         pass
     try:
         with collector_module.exclusive(state_dir(rt, name) / ring_module.STATE_DIR / "ring.lock"):
+            started_client = daemon_client_state(rt, name)
+            runtime_file = daemon_runtime_path(rt, name)
+            ident = rt.installed_identity()
+            _write_text(runtime_file, json.dumps({
+                "pid": os.getpid(),
+                "version": started_client[0] or ident.get("version"),
+                "sourceDigest": started_client[1] or ident.get("sourceDigest"),
+                "currentTarget": started_client[2],
+                "startedAt": _iso(moment),
+            }, indent=2) + "\n")
             server, relay_note = start_relay(rt, name, manifest, relay)
-            watch = SettingsWatch(rt, name, daemon_settings_shape(policy, relay))
+            watch = SettingsWatch(rt, name, daemon_settings_shape(policy, relay), started_client=started_client)
             try:
                 if policy is None:
                     return serve_relay_only(rt, name, manifest, moment, server, relay_note, watch)
@@ -2821,6 +2904,10 @@ def run_ring(rt, name, manifest, policy, moment, relay=None):
                 watch.close()
                 if server is not None:
                     server.stop()
+                try:
+                    runtime_file.unlink()
+                except FileNotFoundError:
+                    pass
     except collector_module.Refusal as refusal:
         if refusal.code == "ALREADY_RUNNING":
             _run_state(rt, name, moment, "ring already running")
@@ -2874,15 +2961,125 @@ def daemon_shape(rt, name):
     return daemon_settings_shape(policy, relay)
 
 
+def daemon_runtime_path(rt, name):
+    return state_dir(rt, name) / ring_module.STATE_DIR / "daemon-runtime.json"
+
+
+def daemon_client_state(rt, name):
+    """On-disk client bundle version, sourceDigest, and `current` link target for skew/update checks (RH-23)."""
+    m = load_manifest(rt, name) or {}
+    layout_rec = m.get("bundleLayout") if isinstance(m.get("bundleLayout"), dict) else {}
+    version = m.get("clientVersion")
+    digest = layout_rec.get("sourceDigest")
+    board_dir = layout_rec.get("boardDir")
+    if not board_dir and m.get("board"):
+        try:
+            board_dir = str(rt.client_root() / layout_module.board_dir_name(m["board"]))
+        except Exception:
+            board_dir = None
+    current_target = None
+    if board_dir:
+        bpath = Path(str(board_dir))
+        cur_link = bpath / "current"
+        try:
+            if cur_link.exists():
+                current_target = os.path.realpath(cur_link)
+        except OSError:
+            current_target = None
+        board_meta = layout_module._read_json(bpath / layout_module.BOARD_METADATA)
+        if isinstance(board_meta, dict):
+            version = board_meta.get("installedVersion") or version
+            digest = board_meta.get("sourceDigest") or digest
+    if not version or not digest:
+        try:
+            ident = rt.installed_identity()
+            version = version or ident.get("version")
+            digest = digest or ident.get("sourceDigest")
+        except Exception:
+            pass
+    return (version, digest, current_target)
+
+
+def _pid_is_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == "nt":
+        if pid == os.getpid():
+            return True
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32")
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            kernel32.CloseHandle(handle)
+            return True
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _daemon_lock_held(lock_path, platform=None):
+    if not Path(lock_path).is_file():
+        return False
+    try:
+        with collector_module.exclusive(lock_path, platform=platform):
+            return False
+    except collector_module.Refusal as refusal:
+        return refusal.code == "ALREADY_RUNNING"
+    except OSError:
+        return False
+
+
+def detect_live_daemon_skew(rt, name, manifest):
+    """Compare live running daemon runtime record against on-disk `current` bundle state (RH-23)."""
+    runtime_path = daemon_runtime_path(rt, name)
+    if not runtime_path.is_file():
+        return None
+    try:
+        info = json.loads(runtime_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(info, dict):
+        return None
+    lock_path = state_dir(rt, name) / ring_module.STATE_DIR / "ring.lock"
+    if lock_path.is_file():
+        if not _daemon_lock_held(lock_path, rt.platform):
+            return None
+    elif not _pid_is_alive(info.get("pid")):
+        return None
+
+    live_ver = info.get("version")
+    live_dig = info.get("sourceDigest")
+    live_tgt = info.get("currentTarget")
+    disk_ver, disk_dig, disk_tgt = daemon_client_state(rt, name)
+    skewed = bool(
+        (live_ver and disk_ver and live_ver != disk_ver)
+        or (live_dig and disk_dig and live_dig != disk_dig)
+        or (live_tgt and disk_tgt and live_tgt != disk_tgt)
+    )
+    if not skewed:
+        return None
+    return (
+        f"running daemon reports v{live_ver or 'unknown'} (digest {(live_dig or '')[:12]}), "
+        f"disk has v{disk_ver or 'unknown'} (digest {(disk_dig or '')[:12]}); restart the connector service"
+    )
+
+
 class SettingsWatch:
     """Review B1: the per-user task ignores a start while a daemon holds the lock, so a running daemon must follow a
-    later `telemetry on|off`, a port or signal-mode change, or a ring enable itself. Every `settings_poll_seconds` it compares what
-    `connector run` would start now with what it started; on a difference it stops cleanly (a ring only once no run
-    is in progress), and the task's next start, within five minutes, starts it again in the new shape."""
+    later `telemetry on|off`, a port or signal-mode change, a ring enable, or a `current` bundle update itself."""
 
-    def __init__(self, rt, name, started):
+    def __init__(self, rt, name, started, started_client=None):
         self.rt, self.name, self.started = rt, name, started
-        self.done, self.changed = threading.Event(), threading.Event()
+        self.started_client = started_client if started_client is not None else daemon_client_state(rt, name)
+        self.done, self.changed, self.client_changed = threading.Event(), threading.Event(), threading.Event()
         self.thread = None
 
     def follow(self, stop, idle=lambda: True):
@@ -2902,6 +3099,14 @@ class SettingsWatch:
                 except Exception:
                     pass
                 try:
+                    client_now = daemon_client_state(self.rt, self.name)
+                except Exception:
+                    client_now = self.started_client
+                if client_now != self.started_client and any(client_now) and idle():
+                    self.client_changed.set()
+                    stop()
+                    return
+                try:
                     shape = daemon_shape(self.rt, self.name)
                 except Exception:  # noqa: BLE001 - an unreadable record is read again next tick
                     continue
@@ -2913,6 +3118,8 @@ class SettingsWatch:
         self.thread.start()
 
     def note(self):
+        if self.client_changed.is_set():
+            return "; client updated on disk, restarting in the new version"
         return "; settings changed, the task starts it again in the new shape" if self.changed.is_set() else ""
 
     def close(self):
@@ -3156,9 +3363,20 @@ def cmd_update(args, rt):
         return 0
 
     layout_info = res["layoutInfo"]
+    say(rt, f"Updated connector client on {board_url} to {res['version']} (digest {res['sourceDigest'][:12]}, trust={trust_root}).")
+    targets = []
     if manifest and conn_name:
-        manifest["clientVersion"] = layout_info["installedVersion"]
-        manifest["bundleLayout"] = {
+        targets.append((conn_name, manifest))
+    else:
+        for cand_name in installed_names(rt):
+            cand_m = load_manifest(rt, cand_name)
+            if cand_m and str(cand_m.get("board") or "").rstrip("/") == board_url.rstrip("/"):
+                targets.append((cand_name, cand_m))
+    if not targets:
+        say(rt, "  warning    no service-managed connector configured for this board; restart any running `relayhall connector run` process manually.")
+    for t_name, t_manifest in targets:
+        t_manifest["clientVersion"] = layout_info["installedVersion"]
+        t_manifest["bundleLayout"] = {
             "clientRoot": layout_info["clientRoot"],
             "boardDir": layout_info["boardDir"],
             "currentDir": layout_info["currentDir"],
@@ -3166,20 +3384,23 @@ def cmd_update(args, rt):
             "sourceDigest": layout_info["sourceDigest"],
             "alias": layout_info["alias"],
         }
-        save_manifest(rt, manifest)
-    say(rt, f"Updated connector client on {board_url} to {res['version']} (digest {res['sourceDigest'][:12]}, trust={trust_root}).")
-    if manifest and conn_name:
+        save_manifest(rt, t_manifest)
         try:
-            tok_upd = load_custody_token(rt, conn_name, manifest)
+            tok_upd = load_custody_token(rt, t_name, t_manifest)
             setup_module.send_client_state_report(
-                rt, conn_name, manifest, tok_upd,
-                folder=state_dir(rt, conn_name), home=_home(rt), board_json_fn=board_json,
+                rt, t_name, t_manifest, tok_upd,
+                folder=state_dir(rt, t_name), home=_home(rt), board_json_fn=board_json,
                 config_state_fn=config_state, settings_path_fn=relay_module.settings_path,
                 load_settings_fn=relay_module._load_settings, identity_module=identity_module,
                 collector_module=collector_module, ring_module=ring_module, force=True,
             )
         except Exception:
             pass
+        if t_manifest.get("task"):
+            restarted, restart_note = restart_task(rt, t_manifest["task"], t_name)
+            say(rt, f"  {'service   ' if restarted else 'warning   '} {t_name}: {restart_note}")
+        else:
+            say(rt, f"  warning    {t_name}: not service-managed; restart any running `relayhall connector run --name {t_name}` process manually.")
     return 0
 
 
@@ -3226,23 +3447,32 @@ def cmd_configure(args, rt):
         ring_module=ring_module,
         save_manifest_fn=lambda m: save_manifest(rt, m),
     ))
+    try:
+        ring_pol = ring_module.load_policy(state_dir(rt, name))
+    except ring_module.RingError:
+        ring_pol = None
+    harness_name = manifest.get("harness")
+    live_models = setup_module.discover_live_models(
+        harness_name, rt.environ,
+        binary_override=(ring_pol.get(harness_name) or {}).get("binary") if isinstance(ring_pol, dict) and harness_name in ("antigravity", "hermes") else None,
+        runner=ring_module.run_bounded,
+    )
+    caps = setup_module.build_discovered_capabilities(live_models, harness=harness_name)
     cs = setup_module.send_client_state_report(
         rt, name, manifest, token,
         folder=state_dir(rt, name), home=_home(rt), board_json_fn=board_json,
         config_state_fn=config_state, settings_path_fn=relay_module.settings_path,
         load_settings_fn=relay_module._load_settings, identity_module=identity_module,
-        collector_module=collector_module, ring_module=ring_module, board_setup=board_setup, force=True,
+        collector_module=collector_module, ring_module=ring_module, board_setup=board_setup,
+        discovered_capabilities=caps, force=True,
     )
     if cs.get("ok"):
         notes.append("client state: reported to board (§7.1)")
-    try:
-        ring_pol = ring_module.load_policy(state_dir(rt, name))
-    except ring_module.RingError:
-        ring_pol = None
     desc_res = setup_module.publish_connector_descriptor(
         rt, name, manifest, token,
         board_json_fn=board_json, board_setup=board_setup,
         policy=ring_pol, runner=ring_module.run_bounded,
+        client_state_res=cs,
     )
     if desc_res.get("published"):
         notes.append(f"descriptor: published v{desc_res.get('version')} ({len(desc_res['models'])} live model(s))")
@@ -3429,12 +3659,26 @@ def cmd_doctor(args, rt):
             agy_env_probe = antigravity_module.probe_agy_health(
                 rt.environ, _home(rt), binary_override=configured_agy_rep["binaryPath"], runner=ring_module.run_bounded,
             )
+    hermes_env_probe = hermes_module.probe_hermes_health(rt.environ, _home(rt), runner=ring_module.run_bounded)
+    configured_hermes_rep = next(
+        (rep.get("hermes") for rep in reports if rep.get("harness") == "hermes" and isinstance(rep.get("hermes"), dict) and rep["hermes"].get("binaryPath")),
+        None,
+    )
+    if configured_hermes_rep:
+        if not harness_envs["hermes"].get("installed"):
+            harness_envs["hermes"] = setup_module.detect_harness_cli(
+                "hermes", rt.environ, binary_override=configured_hermes_rep["binaryPath"], runner=ring_module.run_bounded,
+            )
+        if not hermes_env_probe.get("binaryPath"):
+            hermes_env_probe = hermes_module.probe_hermes_health(
+                rt.environ, _home(rt), binary_override=configured_hermes_rep["binaryPath"], runner=ring_module.run_bounded,
+            )
     payload = {
         "schemaVersion": "rh.connector-doctor/1",
         "ok": overall_ok,
         "connectors": reports,
         "harnessEnvironments": harness_envs,
-        "hermesEnvironment": hermes_module.probe_hermes_health(rt.environ, _home(rt), runner=ring_module.run_bounded),
+        "hermesEnvironment": hermes_env_probe,
         "antigravityEnvironment": agy_env_probe,
         "matrix": matrix,
     }
@@ -3695,6 +3939,14 @@ def cmd_sync_descriptor(args, rt):
     res = setup_module.publish_connector_descriptor(
         rt, name, manifest, token,
         board_json_fn=board_json, policy=policy, runner=ring_module.run_bounded,
+        fallback_sync_fn=lambda caps: setup_module.send_client_state_report(
+            rt, name, manifest, token,
+            folder=state_dir(rt, name), home=_home(rt), board_json_fn=board_json,
+            config_state_fn=config_state, settings_path_fn=relay_module.settings_path,
+            load_settings_fn=relay_module._load_settings, identity_module=identity_module,
+            collector_module=collector_module, ring_module=ring_module,
+            discovered_capabilities=caps, force=True,
+        ),
     )
     if getattr(args, "json", False):
         say(rt, json.dumps(res, indent=2))

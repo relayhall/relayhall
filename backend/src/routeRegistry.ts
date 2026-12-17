@@ -33,6 +33,7 @@ import credentialsRoutes from './routes/credentials';
 import identityProvidersRoutes from './routes/identityProviders';
 import scimRoutes from './routes/scim';
 import notificationEndpointsRoutes from './routes/notificationEndpoints';
+import forgeSecurityAlertsRoutes from './routes/forgeSecurityAlerts';
 import notificationsRoutes from './routes/notifications';
 import driftRoutes from './routes/drift';
 import eventsRoutes from './routes/events';
@@ -287,6 +288,7 @@ export const PROTECTED_ROUTE_REGISTRATIONS: ProtectedRouteRegistration[] = [
     note: 'RH-P5.SSO.W4: inbound SCIM 2.0 — directory-provisioning:write (A24), Identity provider resolved from the credential',
   },
   { path: '/notification-endpoints', router: notificationEndpointsRoutes },
+  { path: '/forge-security-alerts', router: forgeSecurityAlertsRoutes, note: 'Automatic Forge/GitHub security & dependency alert intake configuration and tracked alerts; owner-plane root sentinel.' },
   {
     path: '/assertions',
     router: assertionsRoutes,

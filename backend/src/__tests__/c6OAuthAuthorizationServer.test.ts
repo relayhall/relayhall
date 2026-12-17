@@ -60,6 +60,8 @@ import {
   oauthClientMetadataService, validateClientIdUrl, parseClientMetadataDocument,
   isAcceptableRedirectUri, sanitizeDisplayUri, ClientMetadataError,
 } from '../services/OAuthClientMetadataService';
+import { defaultDiscoveryUrl } from '../services/identity/IdentityProviderService';
+import { stripTrailingSlashes } from '../utils/pathNormalization';
 import fs from 'fs';
 import path from 'path';
 
@@ -1483,5 +1485,17 @@ describe('the access-token lifetime is bounded whatever the deployment declares'
       expect([declared, accessTokenTtlHours({ [OAUTH_ACCESS_TOKEN_TTL_ENV]: declared })])
         .toEqual([declared, OAUTH_DEFAULT_ACCESS_TOKEN_TTL_HOURS]);
     }
+  });
+});
+
+describe('trailing-slash normalization stays linear under adversarial inputs', () => {
+  it('strips trailing slashes without polynomial backtracking across OAuth resource and OIDC issuer helpers', () => {
+    const started = Date.now();
+    const manySlashes = 'https://board.example/mcp' + '/'.repeat(30000);
+    expect(stripTrailingSlashes(manySlashes)).toBe('https://board.example/mcp');
+    expect(() => oauthAuthorizationService.assertResourceServed(manySlashes, 'https://board.example/')).not.toThrow();
+    expect(defaultDiscoveryUrl('https://idp.example' + '/'.repeat(30000)))
+      .toBe('https://idp.example/.well-known/openid-configuration');
+    expect(Date.now() - started).toBeLessThan(200);
   });
 });

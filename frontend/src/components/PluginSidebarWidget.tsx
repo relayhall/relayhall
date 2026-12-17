@@ -65,22 +65,40 @@ export function PluginSidebarWidget({plugin, title, section = false, onOpen}:{
  * `<meta name="color-scheme">`. Anything unreadable or not a plain list of scheme keywords is `normal`, the
  * value a document that declares nothing has.
  */
-const SCHEME_KEYWORDS = /^(normal|(only )?(light|dark|[a-z-]+)( (light|dark|[a-z-]+))*)$/;
+function isSchemeKeywordToken(token: string): boolean {
+  if (token.length === 0) return false;
+  for (let i = 0; i < token.length; i += 1) {
+    const code = token.charCodeAt(i);
+    if ((code < 97 || code > 122) && code !== 45) return false;
+  }
+  return true;
+}
+
+function normalizeSchemeKeywords(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim().toLowerCase();
+  if (!trimmed) return 'normal';
+  const tokens = trimmed.split(/\s+/);
+  const normalized = tokens.join(' ');
+  if (normalized.length > 64 || normalized === 'normal') return 'normal';
+  const start = tokens[0] === 'only' ? 1 : 0;
+  if (start >= tokens.length) return 'normal';
+  for (let i = start; i < tokens.length; i += 1) {
+    if (!isSchemeKeywordToken(tokens[i])) return 'normal';
+  }
+  return normalized;
+}
+
 export function readFrameColorScheme(frame: HTMLIFrameElement | null): string {
   try {
     const doc = frame?.contentDocument;
     const root = doc?.documentElement;
     const view = doc?.defaultView;
     if (!doc || !root || !view) return 'normal';
-    const keywords = (raw: string | null | undefined) => {
-      const value = (raw ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
-      return value.length <= 64 && SCHEME_KEYWORDS.test(value) ? value : 'normal';
-    };
-    const declared = keywords(view.getComputedStyle(root).getPropertyValue('color-scheme'));
+    const declared = normalizeSchemeKeywords(view.getComputedStyle(root).getPropertyValue('color-scheme'));
     if (declared !== 'normal') return declared;
     // `<meta name="color-scheme">` is the other way a page declares it, and the computed style does not show it.
     const meta = Array.from(doc.getElementsByTagName('meta')).find(m => m.getAttribute('name')?.toLowerCase() === 'color-scheme');
-    return keywords(meta?.getAttribute('content'));
+    return normalizeSchemeKeywords(meta?.getAttribute('content'));
   } catch {
     return 'normal';
   }

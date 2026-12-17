@@ -167,7 +167,16 @@ export function validatePureGeometrySvgClient(rawSvg: string): { ok: true; svg: 
   for (const [pattern, msg] of FORBIDDEN_SVG_PATTERNS) {
     if (pattern.test(trimmed)) return { ok: false, error: msg };
   }
-  const cleaned = trimmed.replace(/<!--[\s\S]*?-->/g, '').trim();
+  let cleaned = trimmed;
+  let previousCleaned: string;
+  do {
+    previousCleaned = cleaned;
+    cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, '');
+  } while (cleaned !== previousCleaned);
+  cleaned = cleaned.trim();
+  if (cleaned.includes('<!--') || cleaned.includes('-->')) {
+    return { ok: false, error: 'SVG contains malformed XML comments' };
+  }
   for (const [pattern, msg] of FORBIDDEN_SVG_PATTERNS) {
     if (pattern.test(cleaned)) return { ok: false, error: msg };
   }

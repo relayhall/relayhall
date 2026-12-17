@@ -13,6 +13,7 @@ import { auditActorFromRequest } from '../utils/auditActor';
 import { sendApiError } from '../utils/apiErrors';
 import { sendVerifierProfileMismatch } from '../services/VerifierProfileConnector';
 import { RequestFaultError } from '../utils/httpErrors';
+import { readIfMatchHeader } from '../utils/ifMatchHeader';
 import { ProfileValidationError } from '../utils/executionProfile';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { scopesSatisfy } from '../utils/scopeMap';
@@ -28,6 +29,7 @@ import {
   taskRoleProfileService,
   validateRoleProfileInput,
 } from '../services/TaskRoleProfileService';
+import type { WarrantCallerContext } from '../services/RolePermissionService';
 
 export type ScopeDefaultTarget = 'project' | 'phase';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -51,8 +53,18 @@ const DEFAULT_ROLE_PROFILE_ACT: AdministratorAct = {
 };
 
 function ifMatch(req: Request): string {
-  const raw = (req.headers['if-match'] as string | undefined) ?? '';
-  return raw.replace(/^"+|"+$/g, '').trim();
+  return readIfMatchHeader(req);
+}
+
+function warrantCallerFromRequest(req: AuthRequest): WarrantCallerContext {
+  const topLink = req.authorizationActor?.delegation?.links?.[0];
+  return {
+    principalId: req.principal?.id ?? null,
+    principalKind: topLink?.kind ?? req.principal?.kind ?? null,
+    legacyIdentity: Boolean(topLink?.legacyIdentity),
+    authMethod: req.authMethod ?? null,
+    isRoot: Boolean(req.scopes?.includes('root')),
+  };
 }
 
 async function lockScopeRow(client: PoolClient, target: ScopeDefaultTarget, id: string): Promise<any> {
@@ -146,6 +158,7 @@ export async function listDefaultShepherdCandidates(req: Request, res: Response)
           AND p.bound_task_id IS NULL
           AND (
             (p.kind = 'human' AND p.parent_principal_id IS NULL)
+            OR p.kind = 'group'
             OR (p.kind = 'service' AND EXISTS (
               SELECT 1 FROM services s
                WHERE s.principal_id = p.id AND s.kind = 'connector' AND s.status = 'published'
@@ -234,9 +247,15 @@ export async function setDefaultShepherd(req: Request, res: Response, target: Sc
         [next],
       );
       const p = cand.rows[0];
-      if (!p || p.status !== 'active' || (p.kind !== 'human' && p.kind !== 'service') || p.bound_task_id || p.legacy_identity) {
+      if (
+        !p
+        || p.status !== 'active'
+        || (p.kind !== 'human' && p.kind !== 'service' && p.kind !== 'group')
+        || p.bound_task_id
+        || p.legacy_identity
+      ) {
         throw new RequestFaultError(422, 'INVALID_DEFAULT_SHEPHERD',
-          'Default Shepherd must be an active person Account or Service/Connector principal');
+          'Default Shepherd must be an active person Account, active Group, or Service/Connector principal');
       }
       const svcId = p.kind === 'service' ? await serviceIdForPrincipal(client, next) : null;
       if (svcId && !(await canReadConnectorServiceIfEnforced(client, actorFromRequest(authReq), svcId))) {
@@ -297,6 +316,15 @@ export async function setDefaultShepherd(req: Request, res: Response, target: Sc
     }
 
     const previous = row.default_shepherd_principal_id ? String(row.default_shepherd_principal_id) : null;
+    if (previous !== next) {
+      await taskRoleProfileService.clearDefaultRoleProfileWarrant(
+        client,
+        target,
+        id,
+        'shepherd',
+        authReq.principal.id,
+      );
+    }
     const updated = target === 'project'
       ? await client.query(
         `UPDATE projects SET default_shepherd_principal_id = $2, revision = gen_random_uuid(), updated_at = NOW()
@@ -359,7 +387,8 @@ export async function setDefaultShepherd(req: Request, res: Response, target: Sc
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
     if (error instanceof RequestFaultError) {
-      sendApiError(res, error.status, error.code, error.message);
+      const errField = (error as { field?: string }).field;
+      sendApiError(res, error.status, error.code, error.message, undefined, errField ? { field: errField } : undefined);
       return;
     }
     const errorId = logCaughtFailure('[Default Shepherd] write failed', error);
@@ -383,7 +412,7 @@ export async function getDefaultRoleProfiles(req: Request, res: Response, target
         `${target === 'project' ? 'Project' : 'Phase'} not found`);
       return;
     }
-    const profiles = await taskRoleProfileService.getScopeDefaultRoleProfiles(target, id, pool);
+    const profiles = await taskRoleProfileService.getScopeDefaultRoleProfiles(target, id, pool, warrantCallerFromRequest(req as AuthRequest));
     // Card e8abb985 OL-2c (design §2.3, §4.4): the defaults panel's drift
     // block, per reader (C2: descriptor detail only for a reader of the Connector).
     const needsAdjustment = await executionDriftService.readScopeDefaultsNeedsAdjustment(
@@ -442,7 +471,8 @@ export async function writeDefaultRoleProfileInTx(
     ? null
     : await validateRoleProfileInput(client, roleParam, body, actor, `defaultRoleProfiles.${roleParam}`);
   const defaultReceipt: { warnings: any[] } = { warnings: [] };
-  let namingInfo: { basis: any; approvalId?: string | null; namedByPrincipalId?: string | null; auditActor?: any; receipt?: { warnings: any[] } } | undefined;
+  let namingInfo: { basis: any; approvalId?: string | null; namedByPrincipalId?: string | null; auditActor?: any; warrantCaller?: WarrantCallerContext; receipt?: { warnings: any[] } } | undefined;
+  const warrantCaller = warrantCallerFromRequest(authReq);
   if (normalized?.serviceId) {
     const ev = await connectorSelectabilityService.evaluateNaming(client, {
       targetType: target,
@@ -466,12 +496,13 @@ export async function writeDefaultRoleProfileInTx(
         approvalId: ev.approvalId,
         namedByPrincipalId: ev.namedByPrincipalId,
         auditActor: auditActorFromRequest(authReq),
+        warrantCaller,
         receipt: defaultReceipt,
       };
     }
   }
   if (!namingInfo && normalized) {
-    namingInfo = { basis: 'owner', auditActor: auditActorFromRequest(authReq), receipt: defaultReceipt };
+    namingInfo = { basis: 'owner', auditActor: auditActorFromRequest(authReq), warrantCaller, receipt: defaultReceipt };
   }
   const saved = await taskRoleProfileService.setScopeDefaultRoleProfile(client, target, id, roleParam, normalized, authReq.principal!.id, namingInfo);
   let syncedDefaultWorkerSql = '';
@@ -605,7 +636,8 @@ export async function setDefaultRoleProfile(req: Request, res: Response, target:
       return;
     }
     if (error instanceof RequestFaultError) {
-      sendApiError(res, error.status, error.code, error.message);
+      const errField = (error as { field?: string }).field;
+      sendApiError(res, error.status, error.code, error.message, undefined, errField ? { field: errField } : undefined);
       return;
     }
     const errorId = logCaughtFailure('[Default Role Profiles] write failed', error);
@@ -876,7 +908,8 @@ export async function setDefaultWorker(req: Request, res: Response, target: Scop
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
     if (error instanceof RequestFaultError) {
-      sendApiError(res, error.status, error.code, error.message);
+      const errField = (error as { field?: string }).field;
+      sendApiError(res, error.status, error.code, error.message, undefined, errField ? { field: errField } : undefined);
       return;
     }
     const errorId = logCaughtFailure('[Default Worker] write failed', error);

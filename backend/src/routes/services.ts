@@ -14,6 +14,7 @@ import { answerDriftQueue } from './drift';
 import { answerDriftRemap } from './driftRemap';
 import { sendApiError } from '../utils/apiErrors';
 import { RequestFaultError } from '../utils/httpErrors';
+import { readIfMatchHeader } from '../utils/ifMatchHeader';
 import { isBearerCredentialKind, isLoginSessionKind } from '../utils/administratorSession';
 import { scopesSatisfy } from '../utils/scopeMap';
 import { enrichBearerRefusalBody, refuseHumanAct } from '../utils/humanActs';
@@ -60,8 +61,7 @@ const router = Router();
 // retains the int4 bound for every non-route consumer.
 
 function ifMatchRevision(req: Request): string {
-  const raw = (req.headers['if-match'] as string | undefined) ?? '';
-  return raw.replace(/^"+|"+$/g, '').trim();
+  return readIfMatchHeader(req);
 }
 
 function callerIdentity(req: AuthRequest): string {

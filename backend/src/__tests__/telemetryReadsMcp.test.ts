@@ -399,7 +399,13 @@ describe('OpenAPI lists the four reads, with the parameters the routes read', ()
         .map((entry) => (entry.name === 'relayhall_action_items_list'
           ? { ...entry, description: entry.description.replace('(Decisions, Verify, Stuck, Skill reviews and Connectors whose drifted options need adjustment)', '(Decisions, Verify, Stuck and Skill reviews)') } : entry))
         .map((entry) => (entry.name === 'relayhall_telemetry_presence_list' ? { ...entry, description: PRE_SESSIONS_WHOSE_PRESENCE_DESCRIPTION }
-          : entry.name === 'relayhall_telemetry_sessions_list' ? { ...entry, description: PRE_SESSIONS_WHOSE_SESSIONS_DESCRIPTION } : entry));
+          : entry.name === 'relayhall_telemetry_sessions_list' ? { ...entry, description: PRE_SESSIONS_WHOSE_SESSIONS_DESCRIPTION } : entry))
+        // Wave 18 auto-claim (2ff837393) added claim-first sentences to relayhall_task_create and relayhall_task_move later; every digest below predates them.
+        .map((entry) => (entry.name === 'relayhall_task_create'
+          ? { ...entry, description: entry.description.replace(' Prefer creating Tasks as todo and calling relayhall_task_claim first before starting work; if an authenticated agent or service principal creates a Task directly in in-progress without a conflicting intendedAssigneePrincipalId, the board auto-claims it for the caller while preserving role-conflict guards.', '') }
+          : entry.name === 'relayhall_task_move'
+            ? { ...entry, description: entry.description.replace(' When starting work, call relayhall_task_claim first before moving to in-progress; if an authenticated agent or service principal moves an unassigned, unleased Task to in-progress without a conflicting intendedAssigneePrincipalId, the board auto-claims it for the caller while preserving existing claims, active leases, and Shepherd/Verifier separation-of-duties.', '') }
+            : entry));
       if (!opts.includeKvS8) list = undoKvS8(list);
       if (!opts.includePakR1) list = undoPakR1(list);
       if (!opts.includeObjectRoleSharing) list = undoObjectRoleSharing(list);

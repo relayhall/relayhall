@@ -112,6 +112,7 @@ import { usableVerifierPrincipalIds, verifierUnusableSql, verifierUsabilityOf, V
 import { legacyReportLinkKey, TaskReportLinkRouteRequiredError } from '../utils/taskReportLinks';
 import { TELEMETRY_REASONING_EFFORTS, type TelemetryReasoningEffort } from '../types/TelemetryEnvelope';
 import { taskRoleProfileService, type DefaultRoleProfileUnitWarning, type TaskRoleProfileRecord, type TaskProfileRole, type RoleProfileInput, validateRoleProfileInput } from './TaskRoleProfileService';
+import { rolePermissionService } from './RolePermissionService';
 import {
   VerifierProfileConnectorMismatchError, assertVerifierProfileMatchesTask, verifierChangeMismatches, verificationNoneMismatches,
   followTaskVerifierProfile, type DefaultVerifierProfileWarning, type VerifierProfileFollowRequest,
@@ -184,7 +185,7 @@ function consentCallerFromActor(actor?: TaskActor | null): ConsentCaller | null 
     authMethod: actor.authMethod ?? auth?.authMethod ?? 'unknown',
     principalRole: auth?.role ?? null,
     sessionRole: auth?.sessionRole ?? null,
-    principalKind: auth?.kind ?? null,
+    principalKind: actor.principalKind ?? auth?.kind ?? null,
     principalStatus: auth?.status ?? null,
     parentPrincipalId: auth?.parentPrincipalId ?? null,
     legacyIdentity: auth?.legacyIdentity === true,
@@ -1858,223 +1859,89 @@ export class TaskManagerDB extends EventEmitter {
     return outcome;
   }
 
+  private isAutoClaimEligibleCaller(actor?: TaskActor, dbKind?: string | null): boolean {
+    if (!actor?.principalId) return false;
+    if (actor.principalId === 'internal-reviewer' || actor.handle === 'internal-reviewer') return false;
+    if (actor.authorization && actor.authorization.authenticated === false) return false;
+    const kind = actor.principalKind
+      ?? dbKind
+      ?? actor.authorization?.delegation?.links?.[0]?.kind
+      ?? null;
+    return kind === 'agent' || kind === 'service';
+  }
+
+  private async tryAutoClaimInProgressWithinTx(
+    client: PoolClient,
+    taskId: string,
+    actor: TaskActor | undefined,
+    options: { skipShepherdAck: boolean },
+  ): Promise<boolean> {
+    if (!actor?.principalId) return false;
+    let dbKind: string | null = null;
+    if (
+      actor.principalKind === undefined
+      && actor.authorization?.delegation?.links?.[0]?.kind === undefined
+      && (actor.role === 'agent' || isBearerCredentialKind(actor.authMethod))
+    ) {
+      const kindRes = await client.query('SELECT kind FROM principals WHERE id = $1', [actor.principalId]);
+      dbKind = kindRes.rows[0]?.kind ? String(kindRes.rows[0].kind) : null;
+    }
+    if (!this.isAutoClaimEligibleCaller(actor, dbKind)) return false;
+
+    await client.query('SAVEPOINT rh_auto_claim');
+    try {
+      const outcome = await this.executeClaimInTx(client, taskId, actor.principalId, actor, undefined, {
+        inCallerTx: true,
+        allowUnarmedAutoClaim: true,
+        skipShepherdAck: options.skipShepherdAck,
+        requireUnclaimed: true,
+      });
+      if (outcome === 'claimed') {
+        await client.query('RELEASE SAVEPOINT rh_auto_claim');
+        return true;
+      }
+      await client.query('ROLLBACK TO SAVEPOINT rh_auto_claim');
+      return false;
+    } catch (err) {
+      if (
+        err instanceof RequestFaultError
+        || err instanceof ShepherdAcknowledgeError
+        || err instanceof ConnectorSelectionInvalidError
+      ) {
+        await client.query('ROLLBACK TO SAVEPOINT rh_auto_claim');
+        return false;
+      }
+      await client.query('ROLLBACK TO SAVEPOINT rh_auto_claim');
+      throw err;
+    }
+  }
+
   private async decideClaim(taskId: string, principalId: string, actor?: TaskActor, expectedAssignmentEpoch?: string): Promise<ClaimOutcome> {
     if (!(await this.ownerPrincipalColumnExists())) return 'unavailable';
     try {
       const hasVerifier = await this.taskColumnExists('verifier_principal_id');
-      const verifierGuard = hasVerifier ? 'AND (verifier_principal_id IS NULL OR verifier_principal_id <> $2)' : '';
       // RH-P3.C1 (round 1, F2): a successful claim is a Task write every
       // consumer can observe; the claim and its feed event commit together.
       const client = await this.pool.connect();
-      let claimedRow: { project_id?: string | null } | undefined;
-      let previousOwner: string | null = null;
-      let allowUnarmedClaim = false;
+      let outcome: ClaimOutcome = 'conflict';
       try {
         await client.query('BEGIN');
-        const exists = (await client.query('SELECT id FROM tasks WHERE id=$1 FOR UPDATE', [taskId])).rows[0];
-        // Derived service/descriptor/epoch facts use a NEW statement snapshot
-        // after the lock wait, not the locking SELECT's pre-wait snapshot.
-        const locked = exists && (await client.query(`SELECT t.*, e.epoch::text AS assignment_epoch,
-          (SELECT p.status FROM projects p WHERE p.id = t.project_id) AS project_status,
-          ${assignedClaimBindingSql('t')} AS assigned_binding,
-          ${assignedClaimEligibleSql('t')} AS assigned_eligible,
-          ${assignedClaimPrincipalSql('t')} AS assigned_principal,
-          (SELECT p.kind FROM principals p WHERE p.id = $2) AS actor_kind,
-          (t.intended_assignee_principal_id IS NOT NULL AND EXISTS (
-            SELECT 1 FROM principals ia_g JOIN group_members ia_gm ON ia_gm.group_id = ia_g.id
-             WHERE ia_g.id = t.intended_assignee_principal_id AND ia_g.kind = 'group' AND ia_g.status = 'active'
-               AND ia_gm.account_principal_id = $2::uuid
-          )) AS intended_assignee_group_member,
-          (SELECT CASE WHEN p.kind = 'agent' AND NOT p.legacy_identity THEN COALESCE(p.bound_task_role, 'unassigned') ELSE NULL END
-             FROM principals p WHERE p.id = $2) AS acting_nonlegacy_agent_role,
-          (SELECT CASE WHEN p.kind = 'agent' AND NOT p.legacy_identity THEN p.bound_task_id ELSE NULL END
-             FROM principals p WHERE p.id = $2) AS acting_bound_task_id
-          FROM tasks t LEFT JOIN task_native_assignment_epochs e ON e.task_id=t.id
-          WHERE t.id=$1`, [taskId, principalId])).rows[0];
-        const refuse = async (outcome: 'not_found' | 'authority_changed' | 'epoch_mismatch' | 'project_archived') => {
-          await client.query('ROLLBACK'); return outcome;
-        };
-        if (!locked) return await refuse('not_found');
-        previousOwner = locked.owner_principal_id ?? null;
-        if (locked.acting_nonlegacy_agent_role && locked.acting_nonlegacy_agent_role !== 'implementer') {
-          return await refuse('authority_changed');
+        outcome = await this.executeClaimInTx(client, taskId, principalId, actor, expectedAssignmentEpoch, {
+          inCallerTx: false,
+          hasVerifier,
+        });
+        if (outcome === 'claimed' || outcome === 'already_assignee') {
+          await client.query('COMMIT');
+          return outcome;
         }
-        if (actor) {
-          if (actor.principalId !== principalId) return await refuse('authority_changed');
-          const snapshots = await taskAuthoritySnapshot(client, actor, taskId);
-          if (!snapshots) return await refuse('authority_changed');
-          if (expectedAssignmentEpoch !== undefined) {
-            const resource = {type: 'task' as const, id: taskId, projectId: locked.project_id};
-            if (!actor.credentialId || !locked.assigned_binding || locked.assigned_principal !== principalId
-              || snapshots.some(a => !assignedClaimCaps(a, resource))) return await refuse('authority_changed');
-            const epoch = BigInt(locked.assignment_epoch ?? '0');
-            const expected = BigInt(expectedAssignmentEpoch);
-            const retry = locked.owner_principal_id === principalId;
-            if (epoch !== expected && !(retry && epoch === expected + 1n)) return await refuse('epoch_mismatch');
-            if (!retry && !locked.assigned_eligible) return await refuse('authority_changed');
-          } else {
-            // No request epoch: the original positive-WRITE/Task-role contract
-            // remains; the assigned-Connector exception never supplies WRITE, while
-            // a named human intendedAssignee holds 'claim' (never pre-claim 'write', §2.3).
-            const checkAction = locked.intended_assignee_principal_id
-              && (String(locked.intended_assignee_principal_id) === principalId || locked.intended_assignee_group_member === true)
-              && !actor.authorization?.delegation?.links?.length
-              ? 'claim'
-              : 'write';
-            for (const snapshot of snapshots) {
-              if (!(await authorizationRepository.authorizedIds(snapshot, 'task', [taskId], checkAction, client)).has(taskId))
-                return await refuse('authority_changed');
-            }
-          }
-        } else if (expectedAssignmentEpoch !== undefined) return await refuse('authority_changed');
-        if (locked.project_status === 'archived') {
-          return await refuse('project_archived');
-        }
-        // A genuine retry changes no epoch, feed, readiness or generation —
-        // except when the prior run already ended (finish/release) and the Task returned to todo.
-        if (expectedAssignmentEpoch !== undefined && locked.owner_principal_id === principalId) {
-          const endedRunOnly = await client.query(
-            `SELECT 1
-               FROM task_run_content_fingerprints
-              WHERE task_id = $1::uuid
-                AND ended_at IS NOT NULL
-                AND NOT EXISTS (
-                  SELECT 1 FROM task_run_content_fingerprints
-                   WHERE task_id = $1::uuid AND ended_at IS NULL
-                )
-              LIMIT 1`,
-            [taskId],
-          );
-          if (endedRunOnly.rows.length === 0) {
-            await client.query('COMMIT'); return 'already_assignee';
-          }
-        }
-        const invalidClaim = await connectorSelectabilityService.invalidRolesForTask(client, taskId, ['implementer']);
-        if (invalidClaim.length > 0) {
-          const readable = actor?.authorization
-            ? await canReadConnectorService(client, actor.authorization, invalidClaim[0].serviceId)
-            : false;
+        if (
+          outcome === 'not_found'
+          || outcome === 'authority_changed'
+          || outcome === 'epoch_mismatch'
+          || outcome === 'project_archived'
+        ) {
           await client.query('ROLLBACK');
-          throw new ConnectorSelectionInvalidError('implementer', readable ? invalidClaim[0].serviceId : null);
-        }
-        // Card e8abb985 OL-2 (design §4.1): a withdrawn Connector choice holds the claim.
-        const driftedClaim = await executionDriftService.blockingRolesForTask(client, taskId, ['implementer']);
-        if (driftedClaim.length > 0) {
-          const refusal = await executionDriftService.refusalFor(client, driftedClaim[0], actor?.authorization ?? null);
-          await client.query('ROLLBACK');
-          throw refusal;
-        }
-        await taskContentConsentService.assertTaskRoleConfirmedWithin(client, taskId, 'implementer');
-        // Wave 1 Slice 1: a signed-in human or explicitly requested/dispatched worker
-        // (intended Worker, bound implementer Agent, or assigned Connector) claims directly
-        // without requiring auto_start=TRUE; unrequested Connectors remain gated on auto_start.
-        const isHumanClaimant = Boolean(
-          actor
-          && locked.actor_kind === 'human'
-          && !actor.authorization?.delegation?.links?.length
-          && actor.authorization?.role !== 'service'
-          && actor.authorization?.role !== 'agent',
-        );
-        const isIntendedWorker = Boolean(
-          actor
-          && locked.intended_assignee_principal_id
-          && (
-            String(locked.intended_assignee_principal_id) === principalId
-            || (locked.intended_assignee_group_member === true && !actor.authorization?.delegation?.links?.length)
-          ),
-        );
-        const isBoundImplementerAgent = Boolean(
-          actor
-          && locked.acting_nonlegacy_agent_role === 'implementer'
-          && locked.acting_bound_task_id
-          && String(locked.acting_bound_task_id) === taskId,
-        );
-        const isAssignedConnector = Boolean(
-          actor
-          && locked.assigned_binding
-          && locked.assigned_principal === principalId,
-        );
-        allowUnarmedClaim = isHumanClaimant || isIntendedWorker || isBoundImplementerAgent || isAssignedConnector;
-        const isNoOpClaimRetry = previousOwner === principalId && (locked.intended_assignee_principal_id ?? null) === null;
-        const claimSetClause = isNoOpClaimRetry
-          ? `UPDATE tasks SET possibly_stalled_at = NULL, possibly_stalled_reason = NULL, updated_at = NOW()`
-          : (
-            `UPDATE tasks SET owner_principal_id = $2, intended_assignee_principal_id = NULL, possibly_stalled_at = NULL, possibly_stalled_reason = NULL, updated_at = NOW()
-          `
-          );
-        const updated = await client.query(
-          `${claimSetClause}
-          WHERE id = $1 AND (owner_principal_id IS NULL OR owner_principal_id = $2)
-          ${allowUnarmedClaim ? '' : 'AND auto_start = TRUE'}
-          AND (
-            project_id IS NULL
-            OR NOT EXISTS (
-              SELECT 1 FROM projects archived_proj
-               WHERE archived_proj.id = tasks.project_id AND archived_proj.status = 'archived'
-            )
-          )
-          AND NOT EXISTS (
-            SELECT 1
-              FROM task_dependencies dependency
-              JOIN tasks prerequisite ON prerequisite.id = dependency.depends_on_task_id
-             WHERE dependency.task_id = tasks.id
-               AND NOT COALESCE((
-                 prerequisite.status = 'completed'
-                 OR (prerequisite.status = 'archived' AND prerequisite.archive_disposition = 'completed')
-               ), FALSE)
-          )
-          ${verifierGuard}
-          RETURNING id, project_id`,
-          [taskId, principalId]
-        );
-        claimedRow = updated.rows[0];
-        if (claimedRow && previousOwner !== principalId) {
-          await shepherdAcknowledgeService.enforceInTransaction(client, locked, actor, {
-            act: 'claim',
-            category: 'claim',
-            assignedConnectorPrincipalId: locked.assigned_principal ?? null,
-          });
-        }
-        if (claimedRow) {
-          // Protocol v2 intent burns BEFORE claim; this witness is written only
-          // by the supported claim transaction, never inferred from owner alone.
-          await taskContentConsentService.recordClaimFingerprintsWithin(client, { taskId, claimantPrincipalId: principalId });
-          if (process.env.RELAYHALL_DEPLOYMENT_ID) {
-            await client.query(`UPDATE task_native_generations g SET claim_epoch=e.epoch,claimed_at=clock_timestamp()
-              FROM task_native_assignment_epochs e WHERE g.task_id=$1 AND e.task_id=g.task_id
-              AND g.deployment_id=$3::uuid AND g.actor_principal_id=$2 AND g.state='reserved' AND g.claimed_at IS NULL
-              AND g.expires_at>clock_timestamp() AND e.epoch=g.reserved_epoch+CASE WHEN g.reserved_owner IS NULL THEN 1 ELSE 0 END`,
-              [taskId,principalId,process.env.RELAYHALL_DEPLOYMENT_ID]);
-          }
-          await feedEventService.emit(client, {
-            name: 'task.updated', objectType: 'task', objectId: taskId,
-            // RH-P3.C2 (pre-review F1): record WHO wrote. C2 suppresses
-            // delivering an event back to the principal that caused it, and an
-            // unattributed emission cannot be suppressed.
-            actorPrincipalId: principalId,
-            projectId: claimedRow.project_id ?? null,
-            // Card 5854f0d6: the field NAME the claim wrote, never its value.
-            ownerPrincipalId: principalId, payload: { fields: ['ownerPrincipalId'] },
-          });
-          // RH-P3.C2: a claimed task has left the ready state; retract the
-          // announcement so a later release announces it again.
-          await syncTaskReadiness(client, taskId, { principalId });
-          // Card 3fc32dd1: a claim that made an Assignee is a durable act the
-          // owner can find — one audit row, and the `task.claimed` system
-          // entry the Task timeline already labels "Task claimed" — committed
-          // with the claim or not at all. The current Assignee's accepted
-          // legacy retry still emits its task.updated and records neither.
-          if (previousOwner !== principalId) {
-            await auditService.record({
-              action: 'task.claim', actor: taskAuditActor(actor), resourceType: 'task', resourceId: taskId,
-              metadata: { assigneePrincipalId: principalId, epochBound: expectedAssignmentEpoch !== undefined },
-            }, client);
-            await client.query(
-              `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, author_principal_id, metadata, server_written)
-               VALUES ($1, 'system', 'task.claimed', 'unassigned -> claimed', $2, $3, TRUE)`,
-              [taskId, principalId, { assigneePrincipalId: principalId }],
-            );
-          }
+          return outcome;
         }
         await client.query('COMMIT');
       } catch (txnError) {
@@ -2083,7 +1950,6 @@ export class TaskManagerDB extends EventEmitter {
       } finally {
         client.release();
       }
-      if (claimedRow) return previousOwner === principalId ? 'already_assignee' : 'claimed';
       const existing = await this.pool.query(
         `SELECT owner_principal_id, auto_start${hasVerifier ? ', verifier_principal_id' : ''},
                 (SELECT p.status FROM projects p WHERE p.id = tasks.project_id) AS project_status,
@@ -2104,7 +1970,7 @@ export class TaskManagerDB extends EventEmitter {
       // A parked dependent is blocked until its prerequisite completes; only
       // then is its independent arming requirement actionable (C9 D-7(d)).
       if (existing.rows[0]?.dependency_blocked === true) return 'dependency_blocked';
-      if (!allowUnarmedClaim && existing.rows.length > 0 && existing.rows[0].auto_start !== true) return 'unarmed';
+      if (outcome === 'unarmed' && existing.rows.length > 0 && existing.rows[0].auto_start !== true) return 'unarmed';
       return existing.rows.length > 0 ? 'conflict' : 'not_found';
     } catch (err) {
       if (err instanceof ShepherdAcknowledgeError) throw err;
@@ -2112,6 +1978,252 @@ export class TaskManagerDB extends EventEmitter {
       logCaughtFailure('[TaskManagerDB] claimTask failed:', err);
       return 'unavailable';
     }
+  }
+
+  private async executeClaimInTx(
+    client: PoolClient,
+    taskId: string,
+    principalId: string,
+    actor?: TaskActor,
+    expectedAssignmentEpoch?: string,
+    options?: {
+      inCallerTx?: boolean;
+      hasVerifier?: boolean;
+      allowUnarmedAutoClaim?: boolean;
+      skipShepherdAck?: boolean;
+      requireUnclaimed?: boolean;
+    },
+  ): Promise<ClaimOutcome> {
+    const hasVerifier = options?.hasVerifier ?? (await this.taskColumnExists('verifier_principal_id'));
+    const verifierGuard = hasVerifier ? 'AND (verifier_principal_id IS NULL OR verifier_principal_id <> $2)' : '';
+    const exists = (await client.query('SELECT id FROM tasks WHERE id=$1 FOR UPDATE', [taskId])).rows[0];
+    // Derived service/descriptor/epoch facts use a NEW statement snapshot
+    // after the lock wait, not the locking SELECT's pre-wait snapshot.
+    const locked = exists && (await client.query(`SELECT t.*, e.epoch::text AS assignment_epoch,
+      (SELECT p.status FROM projects p WHERE p.id = t.project_id) AS project_status,
+      ${assignedClaimBindingSql('t')} AS assigned_binding,
+      ${assignedClaimEligibleSql('t')} AS assigned_eligible,
+      ${assignedClaimPrincipalSql('t')} AS assigned_principal,
+      (SELECT p.kind FROM principals p WHERE p.id = $2) AS actor_kind,
+      (t.intended_assignee_principal_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM principals ia_g JOIN group_members ia_gm ON ia_gm.group_id = ia_g.id
+         WHERE ia_g.id = t.intended_assignee_principal_id AND ia_g.kind = 'group' AND ia_g.status = 'active'
+           AND ia_gm.account_principal_id = $2::uuid
+      )) AS intended_assignee_group_member,
+      (SELECT CASE WHEN p.kind = 'agent' AND NOT p.legacy_identity THEN COALESCE(p.bound_task_role, 'unassigned') ELSE NULL END
+         FROM principals p WHERE p.id = $2) AS acting_nonlegacy_agent_role,
+      (SELECT CASE WHEN p.kind = 'agent' AND NOT p.legacy_identity THEN p.bound_task_id ELSE NULL END
+         FROM principals p WHERE p.id = $2) AS acting_bound_task_id
+      FROM tasks t LEFT JOIN task_native_assignment_epochs e ON e.task_id=t.id
+      WHERE t.id=$1`, [taskId, principalId])).rows[0];
+    if (!locked) return 'not_found';
+    let previousOwner: string | null = null;
+    previousOwner = locked.owner_principal_id ?? null;
+    if (options?.requireUnclaimed) {
+      if (previousOwner !== null) {
+        return previousOwner === principalId ? 'already_assignee' : 'conflict';
+      }
+      const activeLeaseRes = await client.query(
+        `SELECT 1 FROM task_execution_leases
+          WHERE task_id = $1 AND status = 'active' AND expires_at > NOW()
+          LIMIT 1`,
+        [taskId],
+      );
+      if (activeLeaseRes.rows.length > 0) {
+        return 'conflict';
+      }
+      if (locked.intended_assignee_principal_id) {
+        const matchesIntended = String(locked.intended_assignee_principal_id) === principalId
+          || (locked.intended_assignee_group_member === true && !actor?.authorization?.delegation?.links?.length);
+        if (!matchesIntended) {
+          return 'conflict';
+        }
+      }
+    }
+    if (locked.acting_nonlegacy_agent_role && locked.acting_nonlegacy_agent_role !== 'implementer') {
+      return 'authority_changed';
+    }
+    if (actor) {
+      if (actor.principalId !== principalId) return 'authority_changed';
+      const snapshots = await taskAuthoritySnapshot(client, actor, taskId);
+      if (!snapshots) return 'authority_changed';
+      if (expectedAssignmentEpoch !== undefined) {
+        const resource = {type: 'task' as const, id: taskId, projectId: locked.project_id};
+        if (!actor.credentialId || !locked.assigned_binding || locked.assigned_principal !== principalId
+          || snapshots.some(a => !assignedClaimCaps(a, resource))) return 'authority_changed';
+        const epoch = BigInt(locked.assignment_epoch ?? '0');
+        const expected = BigInt(expectedAssignmentEpoch);
+        const retry = locked.owner_principal_id === principalId;
+        if (epoch !== expected && !(retry && epoch === expected + 1n)) return 'epoch_mismatch';
+        if (!retry && !locked.assigned_eligible) return 'authority_changed';
+      } else {
+        // No request epoch: the original positive-WRITE/Task-role contract
+        // remains; the assigned-Connector exception never supplies WRITE, while
+        // a named human intendedAssignee holds 'claim' (never pre-claim 'write', §2.3).
+        const checkAction = locked.intended_assignee_principal_id
+          && (String(locked.intended_assignee_principal_id) === principalId || locked.intended_assignee_group_member === true)
+          && !actor.authorization?.delegation?.links?.length
+          ? 'claim'
+          : 'write';
+        for (const snapshot of snapshots) {
+          if (!(await authorizationRepository.authorizedIds(snapshot, 'task', [taskId], checkAction, client)).has(taskId))
+            return 'authority_changed';
+        }
+      }
+    } else if (expectedAssignmentEpoch !== undefined) return 'authority_changed';
+    if (locked.project_status === 'archived') {
+      return 'project_archived';
+    }
+    if (hasVerifier && locked.verifier_principal_id && String(locked.verifier_principal_id) === principalId) {
+      return 'self_review';
+    }
+    // A genuine retry changes no epoch, feed, readiness or generation —
+    // except when the prior run already ended (finish/release) and the Task returned to todo.
+    if (expectedAssignmentEpoch !== undefined && locked.owner_principal_id === principalId) {
+      const endedRunOnly = await client.query(
+        `SELECT 1
+           FROM task_run_content_fingerprints
+          WHERE task_id = $1::uuid
+            AND ended_at IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM task_run_content_fingerprints
+               WHERE task_id = $1::uuid AND ended_at IS NULL
+            )
+          LIMIT 1`,
+        [taskId],
+      );
+      if (endedRunOnly.rows.length === 0) {
+        return 'already_assignee';
+      }
+    }
+    const invalidClaim = await connectorSelectabilityService.invalidRolesForTask(client, taskId, ['implementer']);
+    if (invalidClaim.length > 0) {
+      const readable = actor?.authorization
+        ? await canReadConnectorService(client, actor.authorization, invalidClaim[0].serviceId)
+        : false;
+      throw new ConnectorSelectionInvalidError('implementer', readable ? invalidClaim[0].serviceId : null);
+    }
+    // Card e8abb985 OL-2 (design §4.1): a withdrawn Connector choice holds the claim.
+    const driftedClaim = await executionDriftService.blockingRolesForTask(client, taskId, ['implementer']);
+    if (driftedClaim.length > 0) {
+      throw await executionDriftService.refusalFor(client, driftedClaim[0], actor?.authorization ?? null);
+    }
+    await taskContentConsentService.assertTaskRoleConfirmedWithin(client, taskId, 'implementer');
+    // Wave 1 Slice 1: a signed-in human or explicitly requested/dispatched worker
+    // (intended Worker, bound implementer Agent, or assigned Connector) claims directly
+    // without requiring auto_start=TRUE; unrequested Connectors remain gated on auto_start.
+    const isHumanClaimant = Boolean(
+      actor
+      && locked.actor_kind === 'human'
+      && !actor.authorization?.delegation?.links?.length
+      && actor.authorization?.role !== 'service'
+      && actor.authorization?.role !== 'agent',
+    );
+    const isIntendedWorker = Boolean(
+      actor
+      && locked.intended_assignee_principal_id
+      && (
+        String(locked.intended_assignee_principal_id) === principalId
+        || (locked.intended_assignee_group_member === true && !actor.authorization?.delegation?.links?.length)
+      ),
+    );
+    const isBoundImplementerAgent = Boolean(
+      actor
+      && locked.acting_nonlegacy_agent_role === 'implementer'
+      && locked.acting_bound_task_id
+      && String(locked.acting_bound_task_id) === taskId,
+    );
+    const isAssignedConnector = Boolean(
+      actor
+      && locked.assigned_binding
+      && locked.assigned_principal === principalId,
+    );
+    const allowUnarmedClaim = isHumanClaimant || isIntendedWorker || isBoundImplementerAgent || isAssignedConnector || options?.allowUnarmedAutoClaim === true;
+    const isNoOpClaimRetry = previousOwner === principalId && (locked.intended_assignee_principal_id ?? null) === null;
+    const claimSetClause = isNoOpClaimRetry
+      ? `UPDATE tasks SET possibly_stalled_at = NULL, possibly_stalled_reason = NULL, updated_at = NOW()`
+      : (
+        `UPDATE tasks SET owner_principal_id = $2, intended_assignee_principal_id = NULL, possibly_stalled_at = NULL, possibly_stalled_reason = NULL, updated_at = NOW()
+      `
+      );
+    const updated = await client.query(
+      `${claimSetClause}
+      WHERE id = $1 AND (owner_principal_id IS NULL OR owner_principal_id = $2)
+      ${allowUnarmedClaim ? '' : 'AND auto_start = TRUE'}
+      AND (
+        project_id IS NULL
+        OR NOT EXISTS (
+          SELECT 1 FROM projects archived_proj
+           WHERE archived_proj.id = tasks.project_id AND archived_proj.status = 'archived'
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+          FROM task_dependencies dependency
+          JOIN tasks prerequisite ON prerequisite.id = dependency.depends_on_task_id
+         WHERE dependency.task_id = tasks.id
+           AND NOT COALESCE((
+             prerequisite.status = 'completed'
+             OR (prerequisite.status = 'archived' AND prerequisite.archive_disposition = 'completed')
+           ), FALSE)
+      )
+      ${verifierGuard}
+      RETURNING id, project_id`,
+      [taskId, principalId]
+    );
+    const claimedRow = updated.rows[0];
+    if (!claimedRow) {
+      return !allowUnarmedClaim ? 'unarmed' : 'conflict';
+    }
+    if (!options?.skipShepherdAck && previousOwner !== principalId) {
+      await shepherdAcknowledgeService.enforceInTransaction(client, locked, actor, {
+        act: 'claim',
+        category: 'claim',
+        assignedConnectorPrincipalId: locked.assigned_principal ?? null,
+      });
+    }
+    // Protocol v2 intent burns BEFORE claim; this witness is written only
+    // by the supported claim transaction, never inferred from owner alone.
+    await taskContentConsentService.recordClaimFingerprintsWithin(client, { taskId, claimantPrincipalId: principalId });
+    if (process.env.RELAYHALL_DEPLOYMENT_ID) {
+      await client.query(`UPDATE task_native_generations g SET claim_epoch=e.epoch,claimed_at=clock_timestamp()
+        FROM task_native_assignment_epochs e WHERE g.task_id=$1 AND e.task_id=g.task_id
+        AND g.deployment_id=$3::uuid AND g.actor_principal_id=$2 AND g.state='reserved' AND g.claimed_at IS NULL
+        AND g.expires_at>clock_timestamp() AND e.epoch=g.reserved_epoch+CASE WHEN g.reserved_owner IS NULL THEN 1 ELSE 0 END`,
+        [taskId,principalId,process.env.RELAYHALL_DEPLOYMENT_ID]);
+    }
+    await feedEventService.emit(client, {
+      name: 'task.updated', objectType: 'task', objectId: taskId,
+      // RH-P3.C2 (pre-review F1): record WHO wrote. C2 suppresses
+      // delivering an event back to the principal that caused it, and an
+      // unattributed emission cannot be suppressed.
+      actorPrincipalId: principalId,
+      projectId: claimedRow.project_id ?? null,
+      // Card 5854f0d6: the field NAME the claim wrote, never its value.
+      ownerPrincipalId: principalId, payload: { fields: ['ownerPrincipalId'] },
+    });
+    // RH-P3.C2: a claimed task has left the ready state; retract the
+    // announcement so a later release announces it again.
+    if (!options?.inCallerTx) {
+      await syncTaskReadiness(client, taskId, { principalId });
+    }
+    // Card 3fc32dd1: a claim that made an Assignee is a durable act the
+    // owner can find — one audit row, and the `task.claimed` system
+    // entry the Task timeline already labels "Task claimed" — committed
+    // with the claim or not all. The current Assignee's accepted
+    // legacy retry still emits its task.updated and records neither.
+    if (previousOwner !== principalId) {
+      await auditService.record({
+        action: 'task.claim', actor: taskAuditActor(actor), resourceType: 'task', resourceId: taskId,
+        metadata: { assigneePrincipalId: principalId, epochBound: expectedAssignmentEpoch !== undefined },
+      }, client);
+      await client.query(
+        `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, author_principal_id, metadata, server_written)
+         VALUES ($1, 'system', 'task.claimed', 'unassigned -> claimed', $2, $3, TRUE)`,
+        [taskId, principalId, { assigneePrincipalId: principalId }],
+      );
+    }
+    return previousOwner === principalId ? 'already_assignee' : 'claimed';
   }
 
   /**
@@ -4665,8 +4777,8 @@ export class TaskManagerDB extends EventEmitter {
         if (sRow?.kind === 'agent') {
           throw new RequestFaultError(422, 'AGENT_ROLE_NOT_ALLOWED', 'An Agent cannot be named in a Task role; roles name a Person or a Connector');
         }
-        if (!sRow || sRow.status !== 'active' || (sRow.kind !== 'human' && sRow.kind !== 'service') || sRow.bound_task_id || sRow.legacy_identity) {
-          throw new RequestFaultError(422, 'INVALID_TASK_ROLE', 'shepherdPrincipalId must name an active person Account or Service/Connector principal');
+        if (!sRow || sRow.status !== 'active' || (sRow.kind !== 'human' && sRow.kind !== 'service' && sRow.kind !== 'group') || sRow.bound_task_id || sRow.legacy_identity) {
+          throw new RequestFaultError(422, 'INVALID_TASK_ROLE', 'shepherdPrincipalId must name an active person Account, active Group, or Service/Connector principal');
         }
         const shepherdSvcId = sRow.kind === 'service' ? await serviceIdForPrincipal(client, candidateId) : null;
         if (shepherdSvcId && actor?.authorization && !(await canReadConnectorServiceIfEnforced(client, actor.authorization, shepherdSvcId))) {
@@ -5016,10 +5128,39 @@ export class TaskManagerDB extends EventEmitter {
                     sourceId: workerSourceId,
                     serviceId: wSvcId,
                   });
+                  const inheritTopLink = actor?.authorization?.delegation?.links?.[0];
+                  const inheritCaller: WarrantCallerContext = {
+                    principalId: actor?.authorization?.principalId ?? actor?.principalId ?? null,
+                    principalKind: inheritTopLink?.kind ?? null,
+                    legacyIdentity: Boolean(inheritTopLink?.legacyIdentity),
+                    authMethod: actor?.authMethod ?? null,
+                    isRoot: Boolean(actor?.authorization?.scopes?.includes('root')),
+                  };
+                  let inheritedImplWarrantId: string | null = null;
+                  if (useProf && defProf.warrant_id) {
+                    try {
+                      inheritedImplWarrantId = await rolePermissionService.validateRoleWarrantSelection(client, {
+                        taskId,
+                        role: 'implementer',
+                        warrantId: String(defProf.warrant_id),
+                        roleConnectorPrincipalId: chosenWorkerPid,
+                        caller: inheritCaller,
+                        fieldPrefix: 'roleProfiles.implementer.warrantId',
+                      });
+                    } catch {
+                      inheritedImplWarrantId = null;
+                      receipt?.warnings.push({
+                        code: 'DEFAULT_ROLE_PROFILE_WARRANT_UNAVAILABLE',
+                        role: 'implementer',
+                        source: workerSource,
+                        message: `The ${workerSource === 'inherited-phase' ? 'Phase' : 'Project'} default Worker Warrant could not be applied to this Task and fell back to Auto.`,
+                      } as any);
+                    }
+                  }
                   const attached = await this.attachExecutionVehicle(client, {
                     taskId,
                     serviceId: wSvcId,
-                    warrantId: null,
+                    warrantId: inheritedImplWarrantId,
                     actor,
                     roleGrantExpiry: assigningActExpiry(data),
                   });
@@ -5076,6 +5217,7 @@ export class TaskManagerDB extends EventEmitter {
           ? ['implementer', 'shepherd', 'verifier']
           : ['shepherd', 'verifier'];
       inheritedWorkerRoleProfileApplied = inheritProfileRoles.includes('implementer');
+      const inheritTopLinkForRoles = actor?.authorization?.delegation?.links?.[0];
       await taskRoleProfileService.applyInheritedTaskRoleDefaults(
         client,
         taskId,
@@ -5087,6 +5229,13 @@ export class TaskManagerDB extends EventEmitter {
           skipVerifierConnector: internal?.skipInheritedVerifierConnector === true,
           actor: actor?.authorization ?? null,
           auditActor: taskAuditActor(actor),
+          warrantCaller: {
+            principalId: actor?.authorization?.principalId ?? actor?.principalId ?? null,
+            principalKind: inheritTopLinkForRoles?.kind ?? null,
+            legacyIdentity: Boolean(inheritTopLinkForRoles?.legacyIdentity),
+            authMethod: actor?.authMethod ?? null,
+            isRoot: Boolean(actor?.authorization?.scopes?.includes('root')),
+          },
           warnings: receipt?.warnings,
           cleared: receipt ? (receipt.cleared ??= []) : undefined,
         },
@@ -5203,16 +5352,24 @@ export class TaskManagerDB extends EventEmitter {
           });
         }
       }
+      let hydratedRow = taskResult.rows[0];
+      if (String(hydratedRow.status) === 'in-progress') {
+        const autoClaimed = await this.tryAutoClaimInProgressWithinTx(client, taskId, actor, { skipShepherdAck: true });
+        if (autoClaimed) {
+          const refreshed = await client.query(`SELECT *${DUE_AT_ISO_RETURNING} FROM tasks WHERE id = $1`, [taskId]);
+          if (refreshed.rows[0]) hydratedRow = refreshed.rows[0];
+        }
+      }
       await syncTaskReadiness(client, taskId, actor ?? null);
 
       if (transaction) {
-        await taskHistoryService.recordChange(taskId, taskResult.rows[0].title, 'status', null,
-          taskResult.rows[0].status, actor?.handle || 'system', actor?.principalId ?? null, client);
+        await taskHistoryService.recordChange(taskId, hydratedRow.title, 'status', null,
+          hydratedRow.status, actor?.handle || 'system', actor?.principalId ?? null, client);
       }
       if (!transaction) await client.query('COMMIT');
 
       // Fetch the complete task
-      const task = await this.hydrateTask(taskResult.rows[0], client);
+      const task = await this.hydrateTask(hydratedRow, client);
 
       // These notifications describe committed work. A containing creation
       // transaction owns when they become externally observable.
@@ -6637,6 +6794,10 @@ export class TaskManagerDB extends EventEmitter {
           ownerPrincipalId: current.owner_principal_id ?? null,
           payload: { previousStatus: 'archived', restoredTo: updates.status },
         });
+      }
+
+      if (updates.status === 'in-progress') {
+        await this.tryAutoClaimInProgressWithinTx(client, id, actor, { skipShepherdAck: true });
       }
 
       // RH-P3.C2: arming, status moves and dependency edits all cross the

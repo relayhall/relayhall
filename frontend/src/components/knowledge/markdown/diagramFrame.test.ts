@@ -10,7 +10,7 @@
  */
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
-  DIAGRAM_MAX_CHARS, FRAME_READY, FRAME_RENDER, FRAME_RESULT, MERMAID_SECURE_KEYS,
+  DIAGRAM_MAX_CHARS, DIAGRAM_MAX_SVG_CHARS, FRAME_READY, FRAME_RENDER, FRAME_RESULT, MERMAID_SECURE_KEYS,
   frameMessageOf, frameRequestOf, mermaidConfig,
 } from './diagramProtocol';
 import {
@@ -18,11 +18,15 @@ import {
 } from './diagramFrameClient';
 
 // The frame's own entry (diagramFrame/main.ts) is loaded below with Mermaid replaced by a recorder.
-const mermaidCalls = vi.hoisted(() => ({ rendered: [] as string[] }));
+const DEFAULT_MOCK_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 2"></svg>';
+const mermaidCalls = vi.hoisted(() => ({ rendered: [] as string[], nextSvg: null as string | null }));
 vi.mock('mermaid', () => ({
   default: {
     initialize: () => undefined,
-    render: async (_id: string, text: string) => { mermaidCalls.rendered.push(text); return { svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 2"></svg>' }; },
+    render: async (_id: string, text: string) => {
+      mermaidCalls.rendered.push(text);
+      return { svg: mermaidCalls.nextSvg ?? DEFAULT_MOCK_SVG };
+    },
   },
 }));
 
@@ -148,7 +152,29 @@ describe('the frame entry (review round 1, m6)', () => {
       expect(mermaidCalls.rendered).toEqual(['graph TD\nA-->B']);
       expect(posted.slice(1).map(({ message, origin }) => [(message as { type: string }).type, (message as { id: number }).id, origin]))
         .toEqual([[FRAME_RESULT, 3, window.location.origin]]);
+
+      const { sizeDiagramSvg } = await import('../../../diagramFrame/main');
+      const parseSpy = vi.spyOn(DOMParser.prototype, 'parseFromString');
+      try {
+        expect(() => sizeDiagramSvg('<!DOCTYPE svg [<!ENTITY lol "lol">]><svg xmlns="http://www.w3.org/2000/svg"/>')).toThrow(/unsafe or oversized/i);
+        expect(() => sizeDiagramSvg('<!doctype html><svg xmlns="http://www.w3.org/2000/svg"/>')).toThrow(/unsafe or oversized/i);
+        expect(() => sizeDiagramSvg('<!ENTITY x "y"><svg xmlns="http://www.w3.org/2000/svg"/>')).toThrow(/unsafe or oversized/i);
+        expect(() => sizeDiagramSvg(`<svg xmlns="http://www.w3.org/2000/svg">${'a'.repeat(DIAGRAM_MAX_SVG_CHARS)}</svg>`)).toThrow(/unsafe or oversized/i);
+        expect(parseSpy).not.toHaveBeenCalled();
+
+        const valid = sizeDiagramSvg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"/>');
+        expect(valid).toContain('width="120"');
+        expect(valid).toContain('height="40"');
+      } finally {
+        parseSpy.mockRestore();
+      }
+
+      mermaidCalls.nextSvg = '<!DOCTYPE svg [<!ENTITY bomb "boom">]><svg xmlns="http://www.w3.org/2000/svg"><text>&bomb;</text></svg>';
+      window.dispatchEvent(new MessageEvent('message', { data: { type: FRAME_RENDER, id: 4, text: 'graph TD\nB-->C', theme: 'default' }, origin: window.location.origin, source: window.parent }));
+      await settle();
+      expect(posted.at(-1)).toEqual({ message: { type: FRAME_RESULT, id: 4, ok: false }, origin: window.location.origin });
     } finally {
+      mermaidCalls.nextSvg = null;
       window.parent.postMessage = parentPost;
     }
   });

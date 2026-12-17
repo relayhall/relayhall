@@ -379,7 +379,7 @@ const PresenceChip: React.FC<{
     <li className="telemetry-source-card">
       <button
         type="button"
-        className={`telemetry-source-tile${selected ? ' telemetry-source-tile--selected' : ''}`}
+        className={`telemetry-source-tile${selected ? ' telemetry-source-tile--selected' : ''}${tile.connectorRetired ? ' telemetry-source-tile--retired' : ''}`}
         aria-pressed={selected}
         onClick={() => onSelect(tile)}
       >
@@ -391,12 +391,19 @@ const PresenceChip: React.FC<{
               <span className="telemetry-source-type" title={tile.primaryProduct}>{typeLabel}</span>
             </div>
           </div>
-          <span
-            className={`telemetry-chip telemetry-chip--${tile.state}`}
-            aria-label={`${PRESENCE_LABELS[tile.state]} — ${SESSION_STATE_HINTS[tile.state]}`}
-          >
-            {PRESENCE_LABELS[tile.state]}
-          </span>
+          <div className="telemetry-source-badges">
+            {tile.connectorRetired && (
+              <span className="telemetry-chip telemetry-chip--retired">
+                Retired
+              </span>
+            )}
+            <span
+              className={`telemetry-chip telemetry-chip--${tile.state}`}
+              aria-label={`${PRESENCE_LABELS[tile.state]} — ${SESSION_STATE_HINTS[tile.state]}`}
+            >
+              {PRESENCE_LABELS[tile.state]}
+            </span>
+          </div>
         </div>
         <div className="telemetry-source-meta">
           <span className="telemetry-source-active-count">
@@ -554,6 +561,9 @@ const ReportingSourceDetails: React.FC<{
           <ConnectorIcon product={tile.primaryProduct} size={16} decorative />
           <span>{name}</span>
           <span className="telemetry-source-type">({channelProducts})</span>
+          {tile.connectorRetired && (
+            <span className="telemetry-chip telemetry-chip--retired">Retired</span>
+          )}
         </h3>
         <Button
           variant="secondary"
@@ -565,7 +575,7 @@ const ReportingSourceDetails: React.FC<{
         </Button>
       </div>
       <dl className="telemetry-source-details-grid">
-        <div><dt>Status</dt><dd>{PRESENCE_LABELS[tile.state]}</dd></div>
+        <div><dt>Status</dt><dd>{PRESENCE_LABELS[tile.state]}{tile.connectorRetired ? ' · Retired' : ''}</dd></div>
         <div><dt>Device</dt><dd>{deviceLabel}{tile.deviceSource === 'manual' ? ' (custom)' : ''}</dd></div>
         {tile.verifiedDevice && (
           <>
@@ -1378,6 +1388,7 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
   const [sortBy, setSortBy] = useState<SourceSortBy>('activity');
   const [groupBy, setGroupBy] = useState<SourceGroupBy>('none');
   const [includeShort, setIncludeShort] = useState(false);
+  const [showRetired, setShowRetired] = useState(false);
   const [linkageFilter, setLinkageFilter] = useState<SessionLinkageFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [keyOpen, setKeyOpen] = useState(false);
@@ -1444,6 +1455,7 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
               launchBlockers: Array.isArray(item.launchBlockers) ? item.launchBlockers.map(String) : [],
               visibleDeviceLabel: item.visibleDeviceLabel ?? null,
               organizationKey: String(item.organizationKey ?? 'default'),
+              serviceStatus: typeof item.serviceStatus === 'string' ? item.serviceStatus : null,
             },
           ]),
         );
@@ -1536,11 +1548,28 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
     seen.add(identity);
     return true;
   });
+  const allKnownTiles = collapsePresenceByConnector(sources).map((tile) => {
+    const vd = deviceInventoryQuery.data?.get(tile.connectorId) ?? null;
+    const retired = tile.connectorRetired || vd?.serviceStatus === 'retired';
+    return vd ? { ...tile, verifiedDevice: vd, connectorRetired: retired } : tile;
+  });
+  const retiredConnectorIds = new Set(
+    allKnownTiles.filter((tile) => tile.connectorRetired).map((tile) => tile.connectorId),
+  );
+  const retiredCount = retiredConnectorIds.size;
+  const activeShowRetired = showRetired && retiredCount > 0;
+  const allTiles = activeShowRetired
+    ? allKnownTiles
+    : allKnownTiles.filter((tile) => !tile.connectorRetired);
+  const visibleSources = activeShowRetired
+    ? sources
+    : sources.filter((source) => !retiredConnectorIds.has(source.connectorId));
   const trimmedSearch = searchQuery.trim().toLowerCase();
   const activeFilterCount = (connectorId !== '' ? 1 : 0)
     + (sourceProduct !== '' ? 1 : 0)
     + (linkageFilter !== 'all' ? 1 : 0)
-    + (trimmedSearch !== '' ? 1 : 0);
+    + (trimmedSearch !== '' ? 1 : 0)
+    + (activeShowRetired ? 1 : 0);
   const filtered = activeFilterCount > 0;
   const showToggle = shortCount > 0 || includeShort;
   // Card 89796bca: the board says whether this reader can widen (only root),
@@ -1554,6 +1583,7 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
     setSelectedConnectorId(null);
     setLinkageFilter('all');
     setSearchQuery('');
+    setShowRetired(false);
     setExtraStartParam(null);
   };
   const chooseWhose = (next: TelemetryWhose) => {
@@ -1571,11 +1601,7 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
   // A root reader with nothing of their own still gets the switch.
   const showSessions = total > 0 || shortCount > 0 || filtered || includeShort || canWiden;
   const hasData = sources.length > 0 || showSessions;
-  const choices = filterChoices(sources, connectorId, sourceProduct, knownNames.current);
-  const allTiles = collapsePresenceByConnector(sources).map((tile) => {
-    const vd = deviceInventoryQuery.data?.get(tile.connectorId) ?? null;
-    return vd ? { ...tile, verifiedDevice: vd } : tile;
-  });
+  const choices = filterChoices(visibleSources, connectorId, sourceProduct, knownNames.current);
   const channelCounts = new Map<string, number>();
   for (const tile of allTiles) {
     for (const ch of tile.channels) {
@@ -1604,7 +1630,7 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
     ? allTiles.find((tile) => tile.connectorId === selectedConnectorId) ?? null
     : null;
   const legendProducts = [
-    ...sources.map((src) => src.sourceProduct),
+    ...visibleSources.map((src) => src.sourceProduct),
     ...sessions.map((sess) => sess.sourceProduct),
   ];
 
@@ -1647,7 +1673,7 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
 
   const status = (answeredWhose === 'all' ? 'Every Account\'s agents: ' : 'Your agents: ')
     + `${formatCount(allTiles.length)} reporting source(s)`
-    + (sources.length !== allTiles.length ? ` (${formatCount(sources.length)} channels)` : '')
+    + (visibleSources.length !== allTiles.length ? ` (${formatCount(visibleSources.length)} channels)` : '')
     + `; showing ${formatCount(sessions.length)} of `
     + `${formatCount(total)} session(s) in the last ${days}`
     + (hiddenCount > 0 ? `; ${formatCount(hiddenCount)} short session(s) hidden.` : '.');
@@ -1788,6 +1814,25 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
                     </div>
                   </>
                 )}
+                {retiredCount > 0 && (
+                  <button
+                    type="button"
+                    className={`telemetry-retired-toggle${activeShowRetired ? ' telemetry-retired-toggle--active' : ''}`}
+                    aria-pressed={activeShowRetired}
+                    onClick={() => {
+                      const nextShow = !showRetired;
+                      setShowRetired(nextShow);
+                      if (!nextShow && connectorId && retiredConnectorIds.has(connectorId)) {
+                        setConnectorId('');
+                        setSourceProduct('');
+                        setSelectedConnectorId(null);
+                        setExtraStartParam(null);
+                      }
+                    }}
+                  >
+                    <span>Show retired ({formatCount(retiredCount)})</span>
+                  </button>
+                )}
                 {showToggle && (
                   <Button
                     variant="secondary"
@@ -1901,7 +1946,7 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
             </div>
           )}
 
-          {allTiles.length > 0 && (
+          {(allTiles.length > 0 || retiredCount > 0) && (
             <section className="telemetry-section" aria-labelledby="telemetry-presence-heading">
               <h2 id="telemetry-presence-heading">Reporting sources</h2>
               <p className="telemetry-note telemetry-source-grouping-note">
@@ -1935,7 +1980,11 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
                 </div>
               ) : (
                 <p className="telemetry-inline-status">
-                  {trimmedSearch ? 'No Connectors match the active filters.' : 'No Connectors match the selected reporting channel filter.'}
+                  {allTiles.length === 0 && retiredCount > 0
+                    ? `No active reporting sources. ${formatCount(retiredCount)} retired ${retiredCount === 1 ? 'connector' : 'connectors'} hidden.`
+                    : trimmedSearch
+                      ? 'No Connectors match the active filters.'
+                      : 'No Connectors match the selected reporting channel filter.'}
                 </p>
               )}
               {selectedTile && (

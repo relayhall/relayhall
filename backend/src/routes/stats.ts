@@ -256,22 +256,72 @@ statsRouter.get('/usage-cost', async (req: AuthRequest, res: Response): Promise<
     if (!scopes) { sendNoScope(res); return; }
 
     const q = req.query as Record<string, unknown>;
+    const parseBoolFlag = (raw: unknown, name: string): { ok: true; value: boolean } | StatsRefusal => {
+      if (raw === undefined || raw === null || raw === '') return { ok: true, value: false };
+      if (typeof raw !== 'string') return statsRefusal(400, 'INVALID_STATS_PARAMETER', `Invalid stats parameter: ${name} must be true or false`);
+      const norm = raw.trim().toLowerCase();
+      if (norm === 'true' || norm === '1') return { ok: true, value: true };
+      if (norm === 'false' || norm === '0') return { ok: true, value: false };
+      return statsRefusal(400, 'INVALID_STATS_PARAMETER', `Invalid stats parameter: ${name} must be true or false`);
+    };
+    const isUnattributedSentinel = (raw: unknown): boolean =>
+      typeof raw === 'string' && raw.trim().toLowerCase() === '__unattributed__';
+
+    const unattrAccountFlag = parseBoolFlag(q.unattributedAccount, 'unattributedAccount');
+    if (!unattrAccountFlag.ok) { sendRefusal(res, unattrAccountFlag); return; }
+    const unattrGroupFlag = parseBoolFlag(q.unattributedGroup, 'unattributedGroup');
+    if (!unattrGroupFlag.ok) { sendRefusal(res, unattrGroupFlag); return; }
+    const unattrConnectorFlag = parseBoolFlag(q.unattributedConnector, 'unattributedConnector');
+    if (!unattrConnectorFlag.ok) { sendRefusal(res, unattrConnectorFlag); return; }
+    const unattrProjectFlag = parseBoolFlag(q.unattributedProject, 'unattributedProject');
+    if (!unattrProjectFlag.ok) { sendRefusal(res, unattrProjectFlag); return; }
+
+    const accountSentinel = isUnattributedSentinel(q.account);
+    const groupSentinel = isUnattributedSentinel(q.group);
+    const connectorSentinel = isUnattributedSentinel(q.connector);
+    const projectSentinel = isUnattributedSentinel(q.project);
+
+    const unattributedAccount = unattrAccountFlag.value || accountSentinel;
+    const unattributedGroup = unattrGroupFlag.value || groupSentinel;
+    const unattributedConnector = unattrConnectorFlag.value || connectorSentinel;
+    const unattributedProject = unattrProjectFlag.value || projectSentinel;
+
     const baseParsed = parseStatsFilters({
-      account: q.account,
-      group: q.group,
-      connector: q.connector,
+      account: accountSentinel ? undefined : q.account,
+      group: groupSentinel ? undefined : q.group,
+      connector: connectorSentinel ? undefined : q.connector,
       model: q.model,
       harness: q.harness,
     });
     if (!baseParsed.ok) { sendRefusal(res, baseParsed); return; }
 
+    if (
+      (unattributedAccount && baseParsed.value.accountIds.length > 0)
+      || (unattributedGroup && baseParsed.value.groupIds.length > 0)
+      || (unattributedConnector && baseParsed.value.connectorId !== null)
+    ) {
+      sendRefusal(res, statsRefusal(400, 'INVALID_STATS_PARAMETER', 'Cannot combine an explicit entity ID with its unattributed filter'));
+      return;
+    }
+
+    if (scopes.statsScope.kind !== 'estate' && unattributedAccount) {
+      sendRefusal(res, SUBJECT_NOT_FOUND);
+      return;
+    }
+
     const store = telemetryReadPool ?? mainPool;
     const resolvedFilters = await resolveStatsFilters(scopes.statsScope, baseParsed.value, store);
     if (!resolvedFilters.ok) { sendRefusal(res, resolvedFilters); return; }
 
-    const projectRaw = typeof q.project === 'string' && q.project.trim() ? q.project.trim().toLowerCase() : null;
+    const projectRaw = !projectSentinel && typeof q.project === 'string' && q.project.trim()
+      ? q.project.trim().toLowerCase()
+      : null;
     if (projectRaw && !isFullUuid(projectRaw)) {
       sendRefusal(res, statsRefusal(400, 'INVALID_STATS_PARAMETER', 'Invalid stats parameter: project must be a UUID'));
+      return;
+    }
+    if (unattributedProject && projectRaw !== null) {
+      sendRefusal(res, statsRefusal(400, 'INVALID_STATS_PARAMETER', 'Cannot combine project UUID with unattributedProject'));
       return;
     }
 
@@ -327,6 +377,10 @@ statsRouter.get('/usage-cost', async (req: AuthRequest, res: Response): Promise<
       groupId: resolvedFilters.value.groupIds[0] ?? null,
       accountIds: resolvedFilters.value.accountIds,
       connectorId: resolvedFilters.value.connectorId,
+      unattributedProject,
+      unattributedGroup,
+      unattributedAccount,
+      unattributedConnector,
       currencyConversion: (fxRaw as 'separate' | 'explicit_dated_fx' | null) ?? null,
       targetCurrency: typeof q.targetCurrency === 'string' ? q.targetCurrency : null,
       page,

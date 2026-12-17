@@ -121,6 +121,7 @@ const REGISTER: Array<[string, ReaderClass, string]> = [
   ["services/AccessMapService.ts", "R", "JOIN task_references tr ON tr.kind = 'report' AND tr.target_id = r.id AND tr.created_by_principal_id = r.author_principal_id"],
   ["services/AccessMapService.ts", "N", "if (actor && objParsed.kind === 'report' && rawVerdicts.some((v) => v.sources.includes('project-report-read'))) {"],
   ["services/AccessMapService.ts", "N", "if (rType === 'report') {"],
+  ["services/AccessMapService.ts", "N", "&& (peerKind === 'report' || peerKind === 'task')"],
   ["migrations/221_access_map_authority_epoch.sql", "N", "AFTER UPDATE OF visibility, project_id, source_task_id, task_ids, author_principal_id, author_actor_id, account_owner_principal_id, auto_promoted"],
   ["services/AccessVehicleService.ts", "R", "SELECT 'report', r.id FROM reports r WHERE $1::uuid = ANY(r.task_ids)"],
   ["services/AccessVehicleService.ts", "R", "WHERE tr.task_id = $1::uuid AND tr.kind = 'report' AND tr.target_id IS NOT NULL"],
@@ -252,8 +253,8 @@ const REGISTER: Array<[string, ReaderClass, string]> = [
   ["routes/telemetry.ts", "C", "// authenticated actor; each record's task_ids are cut by it in the store."],
   ["services/SessionTaskLinkService.ts", "C", "*  - `linkEnvelope`: an envelope's `correlation.task_ids` AFTER the attribution"],
   ["services/SessionTaskLinkService.ts", "C", "/** Door 2 — an envelope's ADMITTED `correlation.task_ids` (the store's link writer). */"],
-  ["routes/boardPublication.ts", "N", "if (kind !== 'task' && kind !== 'report') {"],
-  ["routes/boardPublication.ts", "N", "if (kind !== 'task' && kind !== 'report') {"],
+  ["routes/boardPublication.ts", "N", "if (kind !== 'task' && kind !== 'report' && kind !== 'project') {"],
+  ["routes/boardPublication.ts", "N", "if (kind !== 'task' && kind !== 'report' && kind !== 'project') {"],
   ["services/BoardPublicationEligibility.ts", "R", "ON tr.kind = 'report'"],
   ["services/BoardPublicationEligibility.ts", "R", "} else if (kind === 'report') {"],
   ["services/BoardPublicationEligibility.ts", "R", "r.source_outpost_visibility_tier, r.task_ids,"],
@@ -261,7 +262,9 @@ const REGISTER: Array<[string, ReaderClass, string]> = [
   ["services/BoardPublicationEligibility.ts", "R", "if (Array.isArray(row.task_ids)) {"],
   ["services/BoardPublicationEligibility.ts", "R", "for (const tid of row.task_ids) {"],
   ["services/BoardPublicationEligibility.ts", "E", "WHERE kind = 'report' AND target_id = $1::uuid AND unlinked_at IS NULL`,"],
-  ["services/BoardPublicationService.ts", "N", "if (ref.kind !== 'task' && ref.kind !== 'report') {"],
+  ["services/BoardPublicationEligibility.ts", "N", "if (kind === 'report') return evaluateReportPublicationEligibility(objectId, config, q);"],
+  ["services/BoardPublicationService.ts", "N", "if (ref.kind !== 'task' && ref.kind !== 'report' && ref.kind !== 'project') {"],
+  ["services/BoardPublicationService.ts", "N", ": input.kind === 'report'"],
   ["services/BoardPublicationService.ts", "R", "source_outpost_visibility_tier, task_ids"],
   ["services/BoardPublicationService.ts", "R", "task_ids: Array.isArray(row.task_ids) ? (row.task_ids as string[]) : [],"],
   ["services/TaskAttributionAuthorityService.ts", "C", "* `rh.ai.telemetry/1.2` lets a reporter CLAIM `correlation.task_ids`. A claim is"],
@@ -298,6 +301,7 @@ const REGISTER: Array<[string, ReaderClass, string]> = [
   ["services/UsageCostAnalyticsService.ts", "N", "let taskIds = Array.isArray(record.correlation?.task_ids)"],
   ["services/UsageCostAnalyticsService.ts", "N", "? record.correlation.task_ids.filter((id) => isFullUuid(id))"],
   ["services/UsageCostAnalyticsService.ts", "N", "primary_task_id, task_ids, project_id, group_id, shared_group_ids,"],
+  ["services/UsageCostAnalyticsService.ts", "N", "(jsonb_array_length(a.task_ids) > 1) AS is_multi_task,"],
   ["services/UsageCostAnalyticsService.ts", "N", "a.task_ids,"],
   ["services/UsageCostAnalyticsService.ts", "N", "taskIds: Array.isArray(r.task_ids) ? r.task_ids.map(String) : [],"],
   // Task 89b72105: TaskVerifyDispatchService.inspectTarget & verifyPassEvidenceRefs hash/check linked Reports on the Task without widening reads.
@@ -312,6 +316,8 @@ const REGISTER: Array<[string, ReaderClass, string]> = [
   // Task 6b8cd289: AutoTaskRoleWarrantService.buildNarrowRules reads only live Task-Report links for auto-managed role ceilings.
   ["services/AutoTaskRoleWarrantService.ts", "E", "`SELECT id::text AS id FROM reports WHERE $1::uuid = ANY(task_ids)"],
   ["services/AutoTaskRoleWarrantService.ts", "E", "WHERE task_id = $1::uuid AND kind = 'report' AND target_id IS NOT NULL AND unlinked_at IS NULL`,"],
+  // Wave 19 AccessMapService: object-page resource type check in bulk path filter (never a Task-Report link).
+  ["services/AccessMapService.ts", "N", "const isBulkSpec = isPrincipalSeed && (s.type === 'task' || s.type === 'report');"],
 ];
 
 interface Occurrence { file: string; line: number; text: string; lines: string[] }

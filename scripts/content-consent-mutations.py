@@ -80,15 +80,21 @@ CONTROLS = [
         'discard-leaves-kept-value-intact',
         CONSENT_SVC,
         (
-            '            entry.value = null;\n'
-            '            entry.keptTextCleared = true;\n'
-            '            entry.keptTextClearedAt = nowIso;\n'
-            "            entry.keptTextClearedReason = 'discard';"
+            '            fieldsMap.set(key, {\n'
+            '              ...entry,\n'
+            '              value: null,\n'
+            '              keptTextCleared: true,\n'
+            '              keptTextClearedAt: nowIso,\n'
+            "              keptTextClearedReason: 'discard',\n"
+            '            });'
         ),
         (
-            '            entry.keptTextCleared = true;\n'
-            '            entry.keptTextClearedAt = nowIso;\n'
-            "            entry.keptTextClearedReason = 'discard';"
+            '            fieldsMap.set(key, {\n'
+            '              ...entry,\n'
+            '              keptTextCleared: true,\n'
+            '              keptTextClearedAt: nowIso,\n'
+            "              keptTextClearedReason: 'discard',\n"
+            '            });'
         ),
         {T_FINGERPRINT},
     ),

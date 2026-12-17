@@ -167,6 +167,13 @@ describe('(C) the fingerprint confirmation', () => {
     expect(slugFrom('Relay Brain (default store)')).toBe('relay-brain-default-store');
     expect(slugFrom('***')).toBe('knowledge-source');
     expect(slugFrom('x'.repeat(100)).length).toBe(64);
+    expect(slugFrom('café bar')).toBe('cafe-bar');
+
+    const started = Date.now();
+    expect(slugFrom('a' + '-'.repeat(20000) + 'b')).toBe('a-b');
+    expect(slugFrom('-'.repeat(20000))).toBe('knowledge-source');
+    expect(credentialReferenceKey('---a' + '-'.repeat(20000) + 'b///')).toBe('a-b');
+    expect(Date.now() - started).toBeLessThan(200);
   });
 });
 

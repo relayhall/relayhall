@@ -2,14 +2,14 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:8eeab835-be17-55dc-bdd7-ba03dc9ebb9d",
+  "serialNumber": "urn:uuid:415209a1-3979-5ce6-9eb5-d53f2d02df6d",
   "version": 1,
   "metadata": {
     "component": {
       "type": "application",
-      "bom-ref": "pkg:generic/relayhall-cli@1.0.0-beta.285",
+      "bom-ref": "pkg:generic/relayhall-cli@1.0.0-beta.293",
       "name": "relayhall-cli",
-      "version": "1.0.0-beta.285",
+      "version": "1.0.0-beta.293",
       "licenses": [
         {
           "license": {

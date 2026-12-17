@@ -165,6 +165,10 @@ export async function stepUpRequiredError(
 /** The client a step-up consumer holds (its transaction's, or the pool). */
 export type StepUpQueryable = { query: (text: string, params?: unknown[]) => Promise<{ rows: any[] }> };
 
+/**
+ * SHA-256 lookup digest for 256-bit CSPRNG `rhsu_...` step-up tokens.
+ * Never used for human passwords (login/step-up password checks use bcrypt).
+ */
 function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }

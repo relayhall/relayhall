@@ -140,6 +140,18 @@
   overflow-wrap: anywhere;
 }
 
+.task-role-permission-warning {
+  margin: var(--space-1) 0 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border-inline-start: 3px solid var(--text-warning);
+  background: var(--status-warning-soft);
+  color: var(--text-warning);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .execution-profile-default {
   margin: var(--space-0);
   font-size: var(--text-xs);

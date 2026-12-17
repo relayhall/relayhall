@@ -77,7 +77,11 @@
  * That is a bounded claim about this projection, not about the UI: the chip
  * keeps painting all seven for its own sources.
  */
-import { sanitizeReportedHostname } from '../utils/deviceName';
+import {
+  resolveDistinctReportedHostnames,
+  sanitizeReportedHostname,
+  type ReportedHostnameObservation,
+} from '../utils/deviceName';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { Pool, type PoolClient } from 'pg';
 import { pool as mainPool, telemetryReadPool } from '../db/connection';
@@ -285,6 +289,8 @@ export interface TelemetrySourceRow {
   eventCount: number;
   sessionCount: number;
   errorCount: number;
+  /** True when the Connector's Service or Principal has been retired. */
+  connectorRetired?: boolean;
 }
 
 export interface TelemetryReportedUsage {
@@ -1859,6 +1865,9 @@ export class TelemetryProjectionService {
               latest.account_id                          AS account_id,
               p.handle                                   AS connector_handle,
               p.display_name                             AS connector_display_name,
+              p.status                                   AS connector_principal_status,
+              svc.status                                 AS connector_service_status,
+              svc.retired_at                             AS connector_retired_at,
               p.device_name                              AS manual_device_name,
               p.share_os_hostname                        AS share_os_hostname,
               latest.phase                               AS last_phase,
@@ -1871,11 +1880,21 @@ export class TelemetryProjectionService {
               latest.schema_version                      AS schema_version,
               COALESCE(fr.device_name, dev.device_name)  AS reported_device_name,
               dev.reported_hostnames                     AS reported_hostnames,
+              dev.reported_hostname_events               AS reported_hostname_events,
+              dev.latest_client_upgrade_at               AS latest_client_upgrade_at,
+              dev.single_confirmed_device                AS single_confirmed_device,
               fr.kind                                    AS frame_kind,
               fr.status                                  AS frame_status,
               fr.received_at                             AS frame_received_at
          FROM grouped g
          LEFT JOIN principals p ON p.id = g.connector_id
+         LEFT JOIN LATERAL (
+           SELECT s.status, s.retired_at
+             FROM services s
+            WHERE s.principal_id = g.connector_id
+            ORDER BY s.updated_at DESC NULLS LAST
+            LIMIT 1
+         ) svc ON TRUE
          LEFT JOIN connector_head ON connector_head.connector_id = g.connector_id
          LEFT JOIN LATERAL (
            SELECT e.account_id                                 AS account_id,
@@ -1995,6 +2014,9 @@ export class TelemetryProjectionService {
               latest.account_id                          AS account_id,
               p.handle                                   AS connector_handle,
               p.display_name                             AS connector_display_name,
+              p.status                                   AS connector_principal_status,
+              svc.status                                 AS connector_service_status,
+              svc.retired_at                             AS connector_retired_at,
               p.device_name                              AS manual_device_name,
               p.share_os_hostname                        AS share_os_hostname,
               latest.phase                               AS last_phase,
@@ -2007,11 +2029,21 @@ export class TelemetryProjectionService {
               latest.schema_version                      AS schema_version,
               COALESCE(fr.device_name, dev.device_name)  AS reported_device_name,
               dev.reported_hostnames                     AS reported_hostnames,
+              dev.reported_hostname_events               AS reported_hostname_events,
+              dev.latest_client_upgrade_at               AS latest_client_upgrade_at,
+              dev.single_confirmed_device                AS single_confirmed_device,
               fr.kind                                    AS frame_kind,
               fr.status                                  AS frame_status,
               fr.received_at                             AS frame_received_at
          FROM grouped g
          LEFT JOIN principals p ON p.id = g.connector_id
+         LEFT JOIN LATERAL (
+           SELECT s.status, s.retired_at
+             FROM services s
+            WHERE s.principal_id = g.connector_id
+            ORDER BY s.updated_at DESC NULLS LAST
+            LIMIT 1
+         ) svc ON TRUE
          LEFT JOIN connector_head ON connector_head.connector_id = g.connector_id
          LEFT JOIN LATERAL (
            SELECT e.account_id                                 AS account_id,
@@ -2094,7 +2126,56 @@ export class TelemetryProjectionService {
               WHERE h.hostname IS NOT NULL
                 AND LOWER(h.hostname) NOT IN ('unknown', 'unknown device')
               LIMIT 10
-           ) AS reported_hostnames
+           ) AS reported_hostnames,
+           COALESCE((
+             SELECT jsonb_agg(jsonb_build_object('hostname', h.hostname, 'observedAt', h.observed_at) ORDER BY h.observed_at DESC)
+               FROM (
+                 SELECT COALESCE(NULLIF(BTRIM(f.payload->>'device'), ''), NULLIF(BTRIM(f.payload->>'hostname'), '')) AS hostname,
+                        f.received_at AS observed_at
+                   FROM telemetry_frames f
+                  WHERE f.principal_id = g.connector_id
+                    AND f.received_at >= NOW() - INTERVAL '30 days'
+                 UNION ALL
+                 SELECT COALESCE(NULLIF(BTRIM(r.claim_device_name), ''), NULLIF(BTRIM(r.used_by_device), '')) AS hostname,
+                        COALESCE(r.used_at, r.approved_at, r.claimed_at, r.created_at) AS observed_at
+                   FROM connector_pairing_reservations r
+                  WHERE r.connector_principal_id = g.connector_id
+                    AND r.state IN ('used', 'approved', 'awaiting_approval')
+                    AND COALESCE(r.used_at, r.approved_at, r.claimed_at, r.created_at) >= NOW() - INTERVAL '30 days'
+                 UNION ALL
+                 SELECT NULLIF(BTRIM(pc.metadata->>'pairedDevice'), '') AS hostname,
+                        pc.created_at AS observed_at
+                   FROM principal_credentials pc
+                  WHERE pc.principal_id = g.connector_id
+                    AND pc.revoked_at IS NULL
+                    AND (pc.expires_at IS NULL OR pc.expires_at > NOW())
+                    AND pc.metadata ? 'pairedDevice'
+                    AND pc.created_at >= NOW() - INTERVAL '30 days'
+               ) h
+              WHERE h.hostname IS NOT NULL
+                AND LOWER(h.hostname) NOT IN ('unknown', 'unknown device')
+           ), '[]'::jsonb) AS reported_hostname_events,
+           (
+             SELECT MIN(ccc.reported_at)
+               FROM connector_client_components ccc
+              WHERE ccc.connector_principal_id = g.connector_id
+                AND ccc.installed_version = (
+                  SELECT ccc2.installed_version
+                    FROM connector_client_components ccc2
+                   WHERE ccc2.connector_principal_id = g.connector_id
+                   ORDER BY ccc2.reported_at DESC
+                   LIMIT 1
+                )
+           ) AS latest_client_upgrade_at,
+           EXISTS (
+             SELECT 1
+               FROM connector_device_bindings cdb
+               JOIN connector_devices cd ON cd.id = cdb.device_id
+              WHERE cdb.connector_principal_id = g.connector_id
+                AND cdb.binding_state = 'confirmed'
+                AND cdb.revoked_at IS NULL
+                AND cd.device_fingerprint_sha256 IS NOT NULL
+           ) AS single_confirmed_device
          ) dev ON ${ownerSql}`;
   }
 
@@ -2110,6 +2191,9 @@ export class TelemetryProjectionService {
         connectorId: String(row.connector_id),
         connectorHandle: text(row.connector_handle),
         connectorDisplayName: text(row.connector_display_name),
+        connectorRetired: text(row.connector_service_status) === 'retired'
+          || isoOrNull(row.connector_retired_at) !== null
+          || text(row.connector_principal_status) === 'retired',
         device: (() => {
           const manual = sanitizeReportedHostname(text(row.manual_device_name));
           if (manual) return manual;
@@ -2121,10 +2205,19 @@ export class TelemetryProjectionService {
         ...(() => {
           const manual = sanitizeReportedHostname(text(row.manual_device_name));
           const share = row.share_os_hostname === undefined || row.share_os_hostname === null ? true : Boolean(row.share_os_hostname);
-          const rawList = Array.isArray(row.reported_hostnames)
-            ? row.reported_hostnames.map((v) => sanitizeReportedHostname(v)).filter((v): v is string => Boolean(v && v.toLowerCase() !== 'unknown' && v.toLowerCase() !== 'unknown device'))
-            : [];
-          const deduped = Array.from(new Set(rawList)).slice(0, 10);
+          const rawEvents: ReportedHostnameObservation[] = Array.isArray(row.reported_hostname_events) && row.reported_hostname_events.length > 0
+            ? row.reported_hostname_events.map((ev: any) => {
+                const ms = ev?.observedAt ? Date.parse(String(ev.observedAt)) : NaN;
+                return { hostname: ev?.hostname, observedAtMs: Number.isFinite(ms) ? ms : null };
+              })
+            : (Array.isArray(row.reported_hostnames)
+                ? row.reported_hostnames.map((v) => ({ hostname: v, observedAtMs: null }))
+                : []);
+          const rawUpgradeMs = row.latest_client_upgrade_at ? Date.parse(String(row.latest_client_upgrade_at)) : NaN;
+          const deduped = resolveDistinctReportedHostnames(rawEvents, {
+            latestClientUpgradeAtMs: Number.isFinite(rawUpgradeMs) ? rawUpgradeMs : null,
+            singleConfirmedDevice: Boolean(row.single_confirmed_device),
+          });
           const rep = sanitizeReportedHostname(text(row.reported_device_name));
           const hasReported = share && Boolean(rep && rep.toLowerCase() !== 'unknown' && rep.toLowerCase() !== 'unknown device');
           const deviceSource: 'manual' | 'reported' | null = manual ? 'manual' : (hasReported ? 'reported' : null);

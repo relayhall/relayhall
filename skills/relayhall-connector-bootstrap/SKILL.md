@@ -95,6 +95,8 @@ MCP and no SSH required:
 | Reports | `relayhall_report_create`, `relayhall_report_get`, `relayhall_report_search` | `relayhall report create <title>`, `relayhall report get <id>`, `relayhall report list` |
 | Connector check and update | — | `relayhall connector check [--name <name>]`, `relayhall connector update` |
 
+When starting work on a Task, call `relayhall_task_claim` (or `relayhall task-claim <id>`) first before moving it to `in-progress`; when an authenticated agent or service principal creates a Task directly in `in-progress` or moves an unassigned, unleased Task into `in-progress`, the board auto-claims it for the caller while preserving existing claims, active leases, `intendedAssigneePrincipalId`, and Shepherd/Verifier separation-of-duties.
+
 For project-scoped Reports (`relayhall_report_create`), omit `visibility` so the Report retains the default `"default"` visibility and stays eligible for shared project Knowledge compartments; pass `"visibility": "private"` only when a Report must be withheld from shared RelayBrain ingestion.
 
 ## 3. Skills, progressively

@@ -319,3 +319,44 @@ test('C4: the column-header look is scoped to the header row, so the row-header 
     }
   }
 });
+
+test('RELAYHAL-86: Linked Tasks wraps multi-item provenance pills cleanly without unclipped shrink overlap (collapsed & unfolded)', async () => {
+  const telemetryCss = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../styles/telemetry-projection.css'), 'utf-8');
+  const overflowCss = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../components/ui/OverflowList.css'), 'utf-8');
+  expect(overflowCss).toMatch(/\.overflow-list-item\s*\{[^}]*overflow:\s*hidden/s);
+  expect(telemetryCss).toMatch(/\.telemetry-session-linked\s+\.overflow-list-items\s*\{[^}]*flex-wrap:\s*wrap/s);
+  expect(telemetryCss).toMatch(/\.telemetry-session-linked\s+\.overflow-list-item\s*\{[^}]*flex:\s*0\s+0\s+auto/s);
+  expect(telemetryCss).toMatch(/\.telemetry-linked-task-chip\s*\{[^}]*max-inline-size:\s*100%/s);
+
+  const manyTaskIds = Array.from({ length: 32 }, (_, i) => `008d6ef${i.toString(16).padStart(1, '0')}-0000-4000-8000-${String(i).padStart(12, '0')}`);
+  const sources = ['mcp_write', 'mcp_read', 'envelope_correlation'] as const;
+  wire({
+    session: {
+      linkedTasks: manyTaskIds,
+      linkDetails: manyTaskIds.map((taskId, i) => ({
+        taskId,
+        linkSource: sources[i % sources.length],
+        confidence: 'medium',
+        linkedAt: '2026-12-16T10:00:00.000Z',
+      })),
+    },
+  });
+  renderPage(<SessionsPage />);
+  const table = await screen.findByRole('table', { name: /Reported agent sessions/ });
+  const linkedCell = table.querySelector('td.telemetry-session-linked') as HTMLElement;
+  expect(linkedCell).toBeTruthy();
+  expect(within(linkedCell).getAllByRole('link')).toHaveLength(3);
+  expect(within(linkedCell).getByText('MCP write')).toBeInTheDocument();
+  expect(within(linkedCell).getAllByText('MCP read').length).toBeGreaterThanOrEqual(1);
+
+  const toggle = within(linkedCell).getByRole('button', { name: '+29, show all 32 linked Tasks' });
+  expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  toggle.focus();
+  await userEvent.keyboard('{Enter}');
+  expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  expect(toggle).toHaveAccessibleName('Show fewer linked Tasks');
+  expect(within(linkedCell).getAllByRole('link')).toHaveLength(32);
+  await userEvent.keyboard('{Enter}');
+  expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  expect(within(linkedCell).getAllByRole('link')).toHaveLength(3);
+});

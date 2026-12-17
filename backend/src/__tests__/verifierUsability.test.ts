@@ -52,15 +52,17 @@ describe('the usable-Verifier predicate, arm by arm', () => {
       .toEqual({ usable: false, failedArm: 'none', principalId: null });
   });
 
-  it('arm principal: missing, non-active or Group principals fail before any chain is read', async () => {
+  it('arm principal: missing and non-active principals fail, and active Groups succeed, before any chain is read', async () => {
     const resolve = jest.spyOn(delegationService, 'resolveChain');
     expect(await principalVerifierUsability(queryable({}), ACCOUNT)).toEqual({ usable: false, failedArm: 'principal' });
     expect(await principalVerifierUsability(queryable({ [ACCOUNT]: { ...account, status: 'disabled' } }), ACCOUNT))
       .toEqual({ usable: false, failedArm: 'principal' });
     expect(await principalVerifierUsability(queryable({ [ACCOUNT]: { ...account, status: 'terminated' } }), ACCOUNT))
       .toEqual({ usable: false, failedArm: 'principal' });
-    expect(await principalVerifierUsability(queryable({ [ACCOUNT]: { ...account, kind: 'group', role: null } }), ACCOUNT))
+    expect(await principalVerifierUsability(queryable({ [ACCOUNT]: { ...account, kind: 'group', role: null, status: 'disabled' } }), ACCOUNT))
       .toEqual({ usable: false, failedArm: 'principal' });
+    expect(await principalVerifierUsability(queryable({ [ACCOUNT]: { ...account, kind: 'group', role: null } }), ACCOUNT))
+      .toEqual({ usable: true });
     expect(resolve).not.toHaveBeenCalled();
   });
 

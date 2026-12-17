@@ -17,6 +17,7 @@ import path from 'node:path';
 import {
   TELEMETRY_ALARM_SWEEP_MS,
   TELEMETRY_RETENTION_SWEEP_MS,
+  USAGE_ATTRIBUTION_BACKFILL_SWEEP_MS,
   registerTelemetrySchedules,
   telemetryAlarmLine,
   telemetrySchedules,
@@ -195,9 +196,27 @@ describe('and production hands over the real timer and the real services', () =>
     expect(registration).toContain('setInterval');
   });
 
+  it('registers the optional usage attribution backfill schedule when supplied', async () => {
+    const backfill = jest.fn(async () => 42);
+    const h = harness({ backfillUsageAttributions: backfill });
+    const schedules = registerTelemetrySchedules(h.deps, h.registrar);
+    expect(schedules.map((s) => s.label)).toEqual([
+      'telemetry retention sweep',
+      'telemetry quarantine alarm',
+      'usage attribution backfill',
+    ]);
+    expect(h.registered[2].ms).toBe(USAGE_ATTRIBUTION_BACKFILL_SWEEP_MS);
+    h.registered[2].handler();
+    await settle();
+    expect(backfill).toHaveBeenCalledTimes(1);
+    expect(h.failures).toEqual([]);
+  });
+
   it('registers only outside boot-check mode', () => {
     // The compiled boot check must not start background sweeps.
     const before = server.slice(0, server.indexOf('registerTelemetrySchedules({'));
     expect(before.lastIndexOf('if (!BOOT_CHECK_MODE) {')).toBeGreaterThan(before.lastIndexOf('\n}\n'));
+    expect(server).toContain("withPgAdvisoryLock('relayhall.sweeper.usageAttributionBackfill'");
+    expect(server).toContain('usageCostAnalyticsService.sweepBackfillBatches');
   });
 });

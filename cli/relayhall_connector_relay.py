@@ -76,9 +76,30 @@ JSON_TYPE = "application/json"
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_FRAMING_LINE_BYTES = 1024
 MAX_TRAILER_BYTES = 8192
-CHUNK_LINE = re.compile(rb"[0-9A-Fa-f]{1,16}(?:;[\t\x20-\x7e]+)?")
-TRAILER_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[\t\x20-\x7e]*")
+_HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
+_TRAILER_NAME_BYTES = frozenset(b"!#$%&'*+.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-")
+_FRAMING_VALUE_BYTES = frozenset([0x09, *range(0x20, 0x7F)])
 BODY_LENGTH = re.compile(r"[0-9]{1,20}")
+
+
+def _is_valid_chunk_line(line):
+    if not isinstance(line, bytes) or not line or len(line) > MAX_FRAMING_LINE_BYTES:
+        return False
+    size_part, sep, ext = line.partition(b";")
+    if not (1 <= len(size_part) <= 16 and all(b in _HEX_BYTES for b in size_part)):
+        return False
+    if sep:
+        return bool(ext) and all(b in _FRAMING_VALUE_BYTES for b in ext)
+    return True
+
+
+def _is_valid_trailer_line(line):
+    if not isinstance(line, bytes) or not line or len(line) > MAX_FRAMING_LINE_BYTES:
+        return False
+    name, sep, value = line.partition(b":")
+    return bool(sep and name) and all(b in _TRAILER_NAME_BYTES for b in name) and all(
+        b in _FRAMING_VALUE_BYTES for b in value
+    )
 MAX_FORWARD_BYTES = 1024 * 1024
 MAX_FORWARD_RECORDS = 1000
 QUEUE_MAX_BYTES = 8 * 1024 * 1024
@@ -617,14 +638,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 raise RelayError("REQUEST_TOO_LARGE")
             if not line:
                 return
-            if not TRAILER_LINE.fullmatch(line):
+            if not _is_valid_trailer_line(line):
                 raise RelayError("MALFORMED_REQUEST_BODY")
 
     def _read_chunked_body(self):
         body = bytearray()
         while True:
             line = self._read_framing_line()
-            if not CHUNK_LINE.fullmatch(line):
+            if not _is_valid_chunk_line(line):
                 raise RelayError("MALFORMED_REQUEST_BODY")
             size = int(line.split(b";", 1)[0], 16)
             if not size:
@@ -692,9 +713,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if not relay.accept(encoding, body, signal, consent_digest=digest):
             return self._empty(503, {"Retry-After": QUEUE_FULL_RETRY_AFTER})
         # The empty OTLP success: `{}` in JSON, the empty message in protobuf.
-        data = b"{}" if encoding == JSON_TYPE else b""
+        # Emit only the untainted module constant so request header values never reach response headers.
+        if encoding == JSON_TYPE:
+            response_content_type = JSON_TYPE
+            data = b"{}"
+        else:
+            response_content_type = PROTOBUF
+            data = b""
         self.send_response(200)
-        self.send_header("Content-Type", encoding)
+        self.send_header("Content-Type", response_content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

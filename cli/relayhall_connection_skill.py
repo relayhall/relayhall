@@ -235,6 +235,9 @@ def render_block(alias, origin, credential_ref, identity):
         "3. Follow the registry Skill. This file points at it and never replaces it.",
         "4. If the server is missing or refuses the credential, stop and report; never search for, paste or "
         "store a credential.",
+        "5. Before starting work on a Task, call `relayhall_task_claim` first before `relayhall_task_move` to "
+        "`in-progress`; agent/service creates or moves into `in-progress` also auto-claim unassigned, unleased "
+        "Tasks while preserving existing claims and Shepherd/Verifier separation-of-duties.",
         "",
         "## When MCP is unavailable or blocked (HTTPS CLI fallback)",
         "",
@@ -246,7 +249,7 @@ def render_block(alias, origin, credential_ref, identity):
         f"`relayhall skill get {REGISTRY_SKILL} --full` (or `relayhall skills`).",
         "3. Run normal workflow actions with `relayhall` (`list`, `get`, `brief`, `task-claim`, `move`, "
         "`task-append`, `finish`, `review`, `reject`, `report`) using the stored OS keystore credential or "
-        "`RELAYHALL_TOKEN`.",
+        "`RELAYHALL_TOKEN` (run `relayhall task-claim <id>` before `relayhall move <id> in-progress`).",
         END,
     ]
     return "\n".join(lines)

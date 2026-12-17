@@ -162,9 +162,7 @@ const THEME_TABLES: Readonly<Record<BuiltInTheme, TokenTable>> = {
 
 /** Closed-enum resolution: an unknown or unbound name yields the default. */
 export function resolveTheme(requested?: string | null): BuiltInTheme {
-  return (BUILT_IN_THEMES as readonly string[]).includes(requested ?? '')
-    ? (requested as BuiltInTheme)
-    : DEFAULT_THEME;
+  return BUILT_IN_THEMES.find((candidate) => candidate === requested) ?? DEFAULT_THEME;
 }
 
 const HEX_COLOUR = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;

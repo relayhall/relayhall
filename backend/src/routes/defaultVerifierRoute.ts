@@ -64,6 +64,7 @@ import { roleCeiling } from '../services/AuthorizationService';
 import { sendApiError } from '../utils/apiErrors';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { RequestFaultError } from '../utils/httpErrors';
+import { readIfMatchHeader } from '../utils/ifMatchHeader';
 import { scopesSatisfy } from '../utils/scopeMap';
 import { DEFAULT_VERIFIER_POINT_REFUSED } from '../middleware/sharedAuthorization';
 import { objectRoleService } from '../services/ObjectRoleService';
@@ -101,8 +102,7 @@ function auditAction(target: DefaultVerifierTarget): string {
 }
 
 function ifMatch(req: Request): string {
-  const raw = (req.headers['if-match'] as string | undefined) ?? '';
-  return raw.replace(/^"+|"+$/g, '').trim();
+  return readIfMatchHeader(req);
 }
 
 async function auditDenied(req: AuthRequest, target: DefaultVerifierTarget, id: string, code: string,
@@ -373,10 +373,6 @@ export async function validateValue(client: PoolClient | typeof pool, principalI
   const found = await client.query(
     'SELECT id, kind, legacy_identity FROM principals WHERE id = $1', [principalId]);
   const row = found.rows[0];
-  if (row?.kind === 'group') {
-    throw new DefaultVerifierRefusal(422, 'DEFAULT_VERIFIER_GROUP_PRINCIPAL',
-      'A Group principal never acts (AZ-A12 clause 3c): it cannot be a default Verifier. Name a person or a Connector.');
-  }
   if (row?.kind === 'agent' && !row.legacy_identity) {
     throw new DefaultVerifierRefusal(422, 'DEFAULT_VERIFIER_AGENT_PRINCIPAL',
       'An Agent is bound to one Task: it cannot be the default Verifier of future cards. Name a person or a Connector.');
@@ -406,7 +402,7 @@ export async function listDefaultVerifierCandidates(req: Request, res: Response)
   try {
     const rows = await pool.query(
       `SELECT id, kind, handle, display_name, parent_principal_id FROM principals
-        WHERE status = 'active' AND (kind = 'human' OR kind = 'service' OR (kind = 'agent' AND legacy_identity))
+        WHERE status = 'active' AND (kind = 'human' OR kind = 'service' OR kind = 'group' OR (kind = 'agent' AND legacy_identity))
         ORDER BY lower(COALESCE(display_name, handle)), id`);
     // `parentPrincipalId` (card c081e504, additive) lets the shared identity
     // picker place a Connector under its Account; it changes no admission.

@@ -13,7 +13,7 @@ import { scopesForRole } from '../utils/identityScopes';
 import { MINTABLE_SCOPES, ROOT_SCOPE } from '../utils/scopeMap';
 import { ROLE_ACT_ISSUER_ROLES } from '../utils/administratorSession';
 import {
-  ROLE_DESCRIPTIONS, roleCatalogue, type RoleDescription,
+  ROLE_DESCRIPTIONS, roleCatalogue, renderRoleCatalogueMarkdown, type RoleDescription,
 } from '../utils/roleCatalogue';
 
 const catalogue = roleCatalogue();
@@ -146,5 +146,13 @@ describe('elevated roles, kinds and who assigns', () => {
   it('only admin assigns the two roles that derive root', () => {
     expect(entry('admin').assignedBy).toEqual(['admin']);
     expect(entry('orchestrator').assignedBy).toEqual(['admin']);
+  });
+});
+
+describe('markdown cell escaping', () => {
+  it('escapes backslashes before pipes in markdown table cells', () => {
+    const sample = { ...entry('admin'), purpose: 'Path\\|Pipe\nNext' };
+    const md = renderRoleCatalogueMarkdown([sample]);
+    expect(md).toContain('Path\\\\\\|Pipe Next');
   });
 });

@@ -129,4 +129,22 @@ describe('cleanKnowledgeSnippet (E1540)', () => {
     const hostile = '---\ntitle: safe\n---\n<img src=x onerror=alert(1)><script>alert(2)</script>';
     expect(cleanKnowledgeSnippet(hostile)).toBe('<img src=x onerror=alert(1)><script>alert(2)</script>');
   });
+
+  test('cleanKnowledgeSnippet handles escaped rb:link labels and pathological ReDoS-shaped inputs in linear time (417a6881)', () => {
+    const withEscapedAndHash =
+      'See [Escaped \\] Label|Shown Title](rb:link/01234567-89ab-cdef-0123-456789abcdef#sec-2) and [Plain](rb:link/0123456789abcdef).';
+    expect(cleanKnowledgeSnippet(withEscapedAndHash)).toBe('See Shown Title and Plain.');
+
+    // Over-long (>64 char) hex id is not treated as an rb:link
+    const overLongId = '[Keep](rb:link/' + 'a'.repeat(65) + ')';
+    expect(cleanKnowledgeSnippet(overLongId)).toBe(overLongId);
+
+    // Classic exponential ReDoS patterns on unclosed brackets / backslashes resolve cleanly in linear time
+    const slashBomb = `[${'\\'.repeat(50_000)}x`;
+    const matchedEvenSlash = `[${'\\'.repeat(20_000)}](rb:link/01234567)`;
+    const unmatchedOddSlash = `[${'\\'.repeat(20_001)}](rb:link/01234567)`;
+    expect(cleanKnowledgeSnippet(slashBomb)).toContain('x');
+    expect(cleanKnowledgeSnippet(matchedEvenSlash)).not.toContain('(rb:link/01234567)');
+    expect(cleanKnowledgeSnippet(unmatchedOddSlash)).toContain('(rb:link/01234567)');
+  });
 });

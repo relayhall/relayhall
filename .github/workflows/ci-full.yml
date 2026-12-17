@@ -2097,6 +2097,8 @@ jobs:
             'npm run test:wave8-unified-roles' \
             'npm run test:connector-device-inventory' \
             'npm run test:report-link-recompute' \
+            'npm run test:board-publication-eligibility' \
+            'npm run test:board-publication-projects' \
             'npm run test:cs5-drill'
       # E1190 S5 (card 754c6f9f, Verifier V-57 C3): its own step, so a red names
       # the cross-role guard and is not hidden inside the F8 gateway step.

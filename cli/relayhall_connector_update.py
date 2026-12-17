@@ -160,6 +160,7 @@ def verify_bundle_manifest_signature(
     trust_root: str,
     publisher_public_key: bytes | None,
     instance_public_key: bytes | None,
+    statement: dict | None = None,
 ) -> tuple[dict, dict]:
     """Verify detached Ed25519 signature enforcing fixed trust root (§6.2 step 2, §6.4)."""
     if trust_root not in layout_module.TRUST_ROOTS:
@@ -201,10 +202,24 @@ def verify_bundle_manifest_signature(
                 )
         else:
             verify_key = publisher_public_key
+            if not verify_key and isinstance(statement, dict):
+                stmt_pub_b64 = statement.get("publisherPublicKeyBase64")
+                stmt_pub_fp = statement.get("publisherKeyFingerprint")
+                if isinstance(stmt_pub_b64, str) and stmt_pub_b64.strip() and isinstance(stmt_pub_fp, str) and stmt_pub_fp.strip():
+                    try:
+                        cand_key = signing_module.parse_ed25519_public_key(stmt_pub_b64)
+                    except signing_module.SigningError as error:
+                        raise UpdateVerificationError(error.code, error.detail) from None
+                    if signing_module.key_fingerprint(cand_key).lower() != stmt_pub_fp.strip().lower():
+                        raise UpdateVerificationError(
+                            "PUBLISHER_KEY_MISMATCH",
+                            "Served-set publisherPublicKeyBase64 does not match publisherKeyFingerprint.",
+                        )
+                    verify_key = cand_key
             if not verify_key:
                 raise UpdateVerificationError(
                     "PUBLISHER_KEY_UNCONFIGURED",
-                    "Publisher public key is not configured for publisher-signed bundle.",
+                    "Publisher public key is not configured for publisher-signed bundle; re-pair or re-install this connector.",
                 )
 
     expected_fp = signing_module.key_fingerprint(verify_key).lower()
@@ -425,6 +440,7 @@ def verify_update_candidate(
         trust_root=trust_root,
         publisher_public_key=publisher_public_key,
         instance_public_key=instance_public_key,
+        statement=statement,
     )
 
     # Confirm manifest matches the statement's offered version & sourceDigest.
@@ -595,7 +611,19 @@ def perform_board_update(
     quoted_plat = urllib.parse.quote(platform_key, safe="")
     quoted_arch = urllib.parse.quote(archive_name, safe="")
     manifest_bytes = _http_get_bytes(opener, f"{base}/connectors/client/{quoted_plat}/manifest", max_bytes=MAX_MANIFEST_BYTES)
-    sig_bytes = _http_get_bytes(opener, f"{base}/connectors/client/{quoted_plat}/{quoted_arch}.manifest.json.sig", max_bytes=64 * 1024)
+    sig_bytes = None
+    inst_sig_name = offered.get("instanceSigFilename") if trust_root == "instance" and publisher_public_key is None else None
+    if isinstance(inst_sig_name, str) and inst_sig_name and "/" not in inst_sig_name and "\\" not in inst_sig_name:
+        try:
+            sig_bytes = _http_get_bytes(
+                opener,
+                f"{base}/connectors/client/{quoted_plat}/{urllib.parse.quote(inst_sig_name, safe='')}",
+                max_bytes=64 * 1024,
+            )
+        except UpdateVerificationError:
+            sig_bytes = None
+    if sig_bytes is None:
+        sig_bytes = _http_get_bytes(opener, f"{base}/connectors/client/{quoted_plat}/{quoted_arch}.manifest.json.sig", max_bytes=64 * 1024)
     archive_bytes = _http_get_bytes(opener, f"{base}/connectors/client/{quoted_plat}/{quoted_arch}", max_bytes=MAX_BUNDLE_ZIP_BYTES)
 
     if expected_archive_sha and _sha256_bytes(archive_bytes).lower() != expected_archive_sha:

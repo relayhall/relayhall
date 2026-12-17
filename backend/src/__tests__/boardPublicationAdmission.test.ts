@@ -127,6 +127,7 @@ interface SyntheticDbState {
   services: Map<string, any>;
   projects: Map<string, any>;
   phases: Map<string, any>;
+  projectCharters: Map<string, any>;
   tasks: Map<string, any>;
   reports: Map<string, any>;
   taskDependencies: Array<{ task_id: string; depends_on_task_id: string }>;
@@ -144,13 +145,44 @@ function createSyntheticDb(): SyntheticDbState {
       [SOURCE_ID, { id: SOURCE_ID, status: 'published', retired_at: null }],
     ]),
     projects: new Map([
-      [PROJECT_A, { id: PROJECT_A, status: 'active', visibility: 'shared', owner_principal_id: ADMIN_ID }],
-      [PROJECT_B, { id: PROJECT_B, status: 'active', visibility: 'shared', owner_principal_id: ADMIN_ID }],
-      [PROJECT_UNAPPROVED, { id: PROJECT_UNAPPROVED, status: 'active', visibility: 'shared', owner_principal_id: ADMIN_ID }],
+      [PROJECT_A, {
+        id: PROJECT_A, name: 'Project Alpha', description: 'Alpha description', goal: 'Ship Alpha goal',
+        status: 'active', is_hidden: false, visibility: 'shared', owner_principal_id: ADMIN_ID,
+        revision: '11111111-1111-4111-8111-aaaaaaaa0001', created_at: nowIso, updated_at: nowIso,
+      }],
+      [PROJECT_B, {
+        id: PROJECT_B, name: 'Project Beta', description: 'Beta description', goal: 'Ship Beta goal',
+        status: 'active', is_hidden: false, visibility: 'shared', owner_principal_id: ADMIN_ID,
+        revision: '11111111-1111-4111-8111-bbbbbbbb0002', created_at: nowIso, updated_at: nowIso,
+      }],
+      [PROJECT_UNAPPROVED, {
+        id: PROJECT_UNAPPROVED, name: 'Unapproved Project', description: 'Unapproved', goal: null,
+        status: 'active', is_hidden: false, visibility: 'shared', owner_principal_id: ADMIN_ID,
+        revision: '11111111-1111-4111-8111-cccccccc0003', created_at: nowIso, updated_at: nowIso,
+      }],
     ]),
     phases: new Map([
-      [PHASE_OK, { id: PHASE_OK, project_id: PROJECT_A, restricted_access: false }],
-      [PHASE_RESTRICTED, { id: PHASE_RESTRICTED, project_id: PROJECT_A, restricted_access: true }],
+      [PHASE_OK, {
+        id: PHASE_OK, project_id: PROJECT_A, name: 'Phase One', goal: 'Complete milestone 1',
+        status: 'in-progress', position: 0, restricted_access: false,
+        revision: '22222222-2222-4222-8222-dddddddd0001', created_at: nowIso, updated_at: nowIso,
+      }],
+      [PHASE_RESTRICTED, {
+        id: PHASE_RESTRICTED, project_id: PROJECT_A, name: 'Secret Phase', goal: 'Classified goal',
+        status: 'todo', position: 1, restricted_access: true,
+        revision: '22222222-2222-4222-8222-dddddddd0002', created_at: nowIso, updated_at: nowIso,
+      }],
+    ]),
+    projectCharters: new Map([
+      [PROJECT_A, {
+        id: '33333333-3333-4333-8333-aaaaaaaa0001',
+        project_id: PROJECT_A,
+        content: '# Alpha Charter\n\nApproved operating rules.',
+        content_hash: 'hash-alpha-charter-v1',
+        version: 1,
+        revision: '44444444-4444-4444-8444-aaaaaaaa0001',
+        updated_at: nowIso,
+      }],
     ]),
     tasks: new Map([
       [TASK_OK, {
@@ -581,6 +613,26 @@ function wireSyntheticDb(db: SyntheticDbState) {
       if (!r || r.deleted_at !== null || r.status === 'archived') return { rows: [] };
       return { rows: [{ ...r }] };
     }
+    if (sql.includes('FROM projects WHERE id = $1::uuid AND status = \'active\' AND NOT is_hidden')) {
+      const p = db.projects.get(String(params[0]).toLowerCase());
+      if (!p || p.status !== 'active' || Boolean(p.is_hidden)) return { rows: [] };
+      return { rows: [{ id: p.id }] };
+    }
+    if (sql.includes('FROM projects WHERE id = $1::uuid')) {
+      const p = db.projects.get(String(params[0]).toLowerCase());
+      return { rows: p ? [{ ...p }] : [] };
+    }
+    if (sql.includes('FROM phases WHERE project_id = $1::uuid')) {
+      const pid = String(params[0]).toLowerCase();
+      const rows = [...db.phases.values()]
+        .filter((ph) => ph.project_id === pid)
+        .sort((a, b) => (a.position ?? 0) - (b.position ?? 0) || String(a.created_at ?? '').localeCompare(String(b.created_at ?? '')) || a.id.localeCompare(b.id));
+      return { rows };
+    }
+    if (sql.includes('FROM project_charters WHERE project_id = $1::uuid')) {
+      const ch = db.projectCharters.get(String(params[0]).toLowerCase());
+      return { rows: ch ? [{ ...ch }] : [] };
+    }
     throw new Error(`Unhandled SQL in synthetic test DB: ${sql}`);
   };
 
@@ -596,6 +648,7 @@ describe('Task 778bb8e5 — Board-to-RelayBrain v2 publication & current-read ga
   let currentAuthReq: Partial<AuthRequest>;
   let allowedReaderTaskIds: Set<string>;
   let allowedReaderReportIds: Set<string>;
+  let allowedReaderProjectIds: Set<string>;
   let server: http.Server;
   let baseUrl: string;
 
@@ -634,12 +687,14 @@ describe('Task 778bb8e5 — Board-to-RelayBrain v2 publication & current-read ga
     wireSyntheticDb(db);
     allowedReaderTaskIds = new Set([TASK_OK, TASK_MOVE_CANDIDATE]);
     allowedReaderReportIds = new Set([REPORT_OK]);
+    allowedReaderProjectIds = new Set([PROJECT_A]);
 
     mockFilterAuthorized.mockImplementation(async (_req, _action, items, resourceOf) => {
       return items.filter((item: any) => {
         const res = resourceOf(item);
         if (res.type === 'task') return allowedReaderTaskIds.has(String(res.id).toLowerCase());
         if (res.type === 'report') return allowedReaderReportIds.has(String(res.id).toLowerCase());
+        if (res.type === 'project') return allowedReaderProjectIds.has(String(res.id).toLowerCase());
         return false;
       });
     });
@@ -1353,5 +1408,155 @@ describe('Task 778bb8e5 — Board-to-RelayBrain v2 publication & current-read ga
       items: [{ id: TASK_OK, title: 'Leak' }],
     });
     expect(rejectedItemLeak).toBeNull();
+  });
+
+  it('RH-20: aggregates Task subtasks from subtasks table ordered by index without selecting non-existent t.subtasks column', async () => {
+    activatePilot('dep-pilot-1', [PROJECT_A]);
+    const config = (await new BoardPublicationService().getDeployment('dep-pilot-1'))!;
+    mockQuery.mockClear();
+
+    const outcome = await evaluateObjectPublicationEligibility('task', TASK_OK, config);
+    expect(outcome.eligible).toBe(true);
+    if (outcome.eligible && outcome.projection.kind === 'task') {
+      expect(outcome.projection.subtasks).toEqual([{ text: 'Step 1', status: 'empty' }]);
+    }
+
+    const taskSelectSql = mockQuery.mock.calls
+      .map((c) => String(c[0] ?? '').replace(/\s+/g, ' ').trim())
+      .find((sql) => sql.includes('FROM tasks t LEFT JOIN phases ph ON ph.id = t.phase_id'));
+    expect(taskSelectSql).toBeDefined();
+    expect(taskSelectSql).not.toMatch(/\bt\.subtasks\b/);
+    expect(taskSelectSql).toContain(
+      "COALESCE((SELECT jsonb_agg(jsonb_build_object('text', s.title, 'status', s.status) ORDER BY s.index) FROM subtasks s WHERE s.task_id = t.id), '[]'::jsonb) AS subtasks",
+    );
+  });
+
+  it('publishes approved project metadata with non-archived phases, charter, and broker get checks (RB-12)', async () => {
+    activatePilot('dep-pilot-1', [PROJECT_A]);
+    const dep = {
+      deploymentId: 'dep-pilot-1',
+      sourceId: SOURCE_ID,
+      connectorPrincipalId: CONNECTOR_ID,
+      brokerServiceId: BROKER_ID,
+      enabled: true,
+      policyGeneration: 1,
+      authzGeneration: 1,
+      approvedProjectIds: [PROJECT_A],
+      compartmentMap: { [PROJECT_A]: PROJECT_A },
+      capabilityTtlSeconds: 30,
+      grantTtlSeconds: 5,
+    };
+    db.phases.set('22222222-2222-4222-8222-dddddddd0009', {
+      id: '22222222-2222-4222-8222-dddddddd0009',
+      project_id: PROJECT_A,
+      name: 'Archived Phase',
+      goal: 'Old goal that must not publish',
+      status: 'archived',
+      position: 2,
+      restricted_access: false,
+      revision: '22222222-2222-4222-8222-dddddddd9999',
+      created_at: '2026-12-13T08:00:00.000Z',
+      updated_at: '2026-12-13T08:00:00.000Z',
+    });
+
+    const out = await evaluateObjectPublicationEligibility('project', PROJECT_A, dep);
+    expect(out.eligible).toBe(true);
+    if (!out.eligible || out.projection.kind !== 'project') throw new Error('expected eligible project projection');
+    expect(out.projection).toMatchObject({
+      kind: 'project',
+      id: PROJECT_A,
+      projectId: PROJECT_A,
+      compartmentId: PROJECT_A,
+      name: 'Project Alpha',
+      description: 'Alpha description',
+      goal: 'Ship Alpha goal',
+      status: 'active',
+    });
+    expect(out.projection.phases).toEqual([
+      { id: PHASE_OK, name: 'Phase One', goal: 'Complete milestone 1', status: 'in-progress', position: 0 },
+    ]);
+    expect(out.projection.charter).toMatchObject({
+      content: '# Alpha Charter\n\nApproved operating rules.',
+      contentHash: 'hash-alpha-charter-v1',
+      version: 1,
+    });
+
+    // Editing a phase or charter bumps sourceRevision even when projects.updated_at is unchanged.
+    const revBefore = out.sourceRevision;
+    db.projectCharters.set(PROJECT_A, {
+      ...db.projectCharters.get(PROJECT_A),
+      content: '# Alpha Charter v2\n\nUpdated charter.',
+      content_hash: 'hash-alpha-charter-v2',
+      version: 2,
+      revision: '44444444-4444-4444-8444-aaaaaaaa0002',
+      updated_at: '2026-12-14T12:00:00.000Z',
+    });
+    const outCharter = await evaluateObjectPublicationEligibility('project', PROJECT_A, dep);
+    expect(outCharter.eligible).toBe(true);
+    if (!outCharter.eligible) throw new Error('expected eligible after charter update');
+    expect(outCharter.sourceRevision).not.toBe(revBefore);
+
+    // Unapproved, hidden, or archived projects refuse cleanly.
+    expect(await evaluateObjectPublicationEligibility('project', PROJECT_UNAPPROVED, dep)).toMatchObject({
+      eligible: false,
+      reason: 'project_not_approved',
+    });
+    db.projects.get(PROJECT_A).is_hidden = true;
+    expect(await evaluateObjectPublicationEligibility('project', PROJECT_A, dep)).toMatchObject({
+      eligible: false,
+      reason: 'hidden_project',
+    });
+    db.projects.get(PROJECT_A).is_hidden = false;
+    db.projects.get(PROJECT_A).status = 'archived';
+    expect(await evaluateObjectPublicationEligibility('project', PROJECT_A, dep)).toMatchObject({
+      eligible: false,
+      reason: 'archived',
+    });
+    db.projects.get(PROJECT_A).status = 'active';
+
+    // Point decision -> broker get requires projects:read and current reader project access.
+    const cap = await callJson('POST', '/board-publication/contract?deploymentId=dep-pilot-1');
+    expect(cap.status).toBe(200);
+    const pt = await callJson('POST', `/board-publication/decisions/project/${PROJECT_A}`, {
+      deploymentId: 'dep-pilot-1',
+      capabilityToken: cap.json.capabilityToken,
+    });
+    expect(pt.status).toBe(200);
+    expect(pt.json.boardPublication.decision).toBe('publish');
+    expect(pt.json.projection.kind).toBe('project');
+
+    const expectedRev = pt.json.boardPublication.sourceRevision;
+    currentAuthReq = {
+      principal: { id: READER_ID, handle: 'reader', kind: 'human', status: 'active' } as any,
+      authMethod: 'session',
+      scopes: ['knowledge-contents:read', 'projects:read'],
+      authorizationActor: {
+        principalId: READER_ID,
+        handle: 'reader',
+        role: 'user',
+        scopes: ['knowledge-contents:read', 'projects:read'],
+        authenticated: true,
+        authMethod: 'session',
+      },
+    };
+    const brokerOk = await callJson('POST', '/board-publication/broker/get', {
+      deploymentId: 'dep-pilot-1',
+      kind: 'project',
+      objectId: PROJECT_A,
+      expectedRevision: expectedRev,
+    });
+    expect(brokerOk.status).toBe(200);
+    expect(brokerOk.json.ok).toBe(true);
+    expect(brokerOk.json.projection.kind).toBe('project');
+
+    allowedReaderProjectIds.delete(PROJECT_A);
+    const brokerDenied = await callJson('POST', '/board-publication/broker/get', {
+      deploymentId: 'dep-pilot-1',
+      kind: 'project',
+      objectId: PROJECT_A,
+      expectedRevision: expectedRev,
+    });
+    expect(brokerDenied.status).toBe(403);
+    expect(brokerDenied.json.refused).toBe('not_authorized');
   });
 });

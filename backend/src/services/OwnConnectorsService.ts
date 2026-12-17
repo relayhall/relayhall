@@ -26,7 +26,12 @@ import { authorizationRepository } from './AuthorizationRepository';
 import { delegationService, oauthChainFlagsSql, parseOwnExpression, type ChainLink, type DelegationChain } from './DelegationService';
 import { stepUpService } from './StepUpService';
 import { rulesCoveredWithCoordinates, sourcesFromRules, withImpliedVerbs } from '../utils/authorityContainment';
-import { DeviceNameError, sanitizeDeviceName, sanitizeReportedHostname } from '../utils/deviceName';
+import {
+  DeviceNameError,
+  resolveDistinctReportedHostnames,
+  sanitizeDeviceName,
+  type ReportedHostnameObservation,
+} from '../utils/deviceName';
 import {
   connectorDeviceBindingService,
   type ConnectorDeviceInventoryEntry,
@@ -470,7 +475,7 @@ export class OwnConnectorsService {
     );
 
     const hostnameRows = await pool.query(
-      `SELECT connector_id, hostname
+      `SELECT connector_id, hostname, observed_at
          FROM (
            SELECT f.principal_id AS connector_id,
                   COALESCE(NULLIF(BTRIM(f.payload->>'device'), ''), NULLIF(BTRIM(f.payload->>'hostname'), '')) AS hostname,
@@ -502,16 +507,16 @@ export class OwnConnectorsService {
         ORDER BY observed_at DESC`,
       [connectorIds],
     );
-    const hostnamesByConnector = new Map<string, string[]>();
+    const hostnameObsByConnector = new Map<string, ReportedHostnameObservation[]>();
     for (const hRow of hostnameRows.rows) {
       const cid = String(hRow.connector_id);
-      const cleaned = sanitizeReportedHostname(hRow.hostname);
-      if (!cleaned || cleaned.toLowerCase() === 'unknown' || cleaned.toLowerCase() === 'unknown device') continue;
-      const list = hostnamesByConnector.get(cid) ?? [];
-      if (!list.includes(cleaned) && list.length < 10) {
-        list.push(cleaned);
-        hostnamesByConnector.set(cid, list);
-      }
+      const rawMs = hRow.observed_at ? Date.parse(String(hRow.observed_at)) : NaN;
+      const list = hostnameObsByConnector.get(cid) ?? [];
+      list.push({
+        hostname: hRow.hostname,
+        observedAtMs: Number.isFinite(rawMs) ? rawMs : null,
+      });
+      hostnameObsByConnector.set(cid, list);
     }
 
     const firstRow = connectorRows.rows[0] ?? {};
@@ -639,6 +644,38 @@ export class OwnConnectorsService {
       }
     }
 
+    const upgradeAtByConnector = new Map<string, number>();
+    if (connectorIds.length > 0) {
+      try {
+        const upgradeRows = await pool.query(
+          `WITH latest_ver AS (
+             SELECT DISTINCT ON (connector_principal_id)
+                    connector_principal_id,
+                    installed_version
+               FROM connector_client_components
+              WHERE connector_principal_id = ANY($1::uuid[])
+              ORDER BY connector_principal_id, reported_at DESC
+           )
+           SELECT ccc.connector_principal_id,
+                  MIN(ccc.reported_at) AS upgrade_at
+             FROM connector_client_components ccc
+             JOIN latest_ver lv
+               ON lv.connector_principal_id = ccc.connector_principal_id
+              AND lv.installed_version = ccc.installed_version
+            GROUP BY ccc.connector_principal_id`,
+          [connectorIds],
+        );
+        for (const uRow of upgradeRows.rows) {
+          const ms = uRow.upgrade_at ? Date.parse(String(uRow.upgrade_at)) : NaN;
+          if (Number.isFinite(ms)) {
+            upgradeAtByConnector.set(String(uRow.connector_principal_id), ms);
+          }
+        }
+      } catch {
+        // Optional enrichment: keep listForAccount resilient in stripped DB mocks.
+      }
+    }
+
     return connectorRows.rows.map((row) => {
       const isRegistry = row.service_id !== null && row.service_id !== undefined;
       const serviceKind = row.service_kind ? String(row.service_kind) : (isRegistry ? 'connector' : null);
@@ -650,8 +687,20 @@ export class OwnConnectorsService {
       const sourceTag = row.source_tag === null || row.source_tag === undefined ? null : String(row.source_tag);
       const deviceName = row.device_name === null || row.device_name === undefined ? null : String(row.device_name);
       const shareOsHostname = row.share_os_hostname === undefined || row.share_os_hostname === null ? true : Boolean(row.share_os_hostname);
-      const rawHostnames = hostnamesByConnector.get(String(row.id)) ?? [];
-      const reportedHostnames = shareOsHostname ? rawHostnames : [];
+      const verifiedDevice = verifiedByPrincipal.get(String(row.id));
+      const singleConfirmedDevice = Boolean(
+        verifiedDevice
+        && verifiedDevice.bindingState === 'confirmed'
+        && verifiedDevice.deviceFingerprintShort
+        && !verifiedDevice.launchBlockers.includes('binding_conflicting'),
+      );
+      const rawHostnameObs = hostnameObsByConnector.get(String(row.id)) ?? [];
+      const reportedHostnames = shareOsHostname
+        ? resolveDistinctReportedHostnames(rawHostnameObs, {
+            latestClientUpgradeAtMs: upgradeAtByConnector.get(String(row.id)) ?? null,
+            singleConfirmedDevice,
+          })
+        : [];
       const effectiveDevice = deviceName ?? (shareOsHostname ? (reportedHostnames[0] ?? null) : null);
       const deviceSource: 'manual' | 'reported' | null = deviceName
         ? 'manual'
