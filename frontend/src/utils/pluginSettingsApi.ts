@@ -30,6 +30,53 @@ export interface PluginSettingDeclaration {
 
 export interface SettingSource { source: 'account' | 'deployment' | 'default'; locked: boolean }
 
+export interface AuthorizedConnectorSummary {
+  connectorId: string;
+  handle: string;
+  displayName: string | null;
+  serviceSlug: string | null;
+  serviceName: string | null;
+  sourceProducts: string[];
+  quotaAccountCount: number;
+  lastObservedAt: string | null;
+}
+
+export interface QuotaAccountSnapshotSummary {
+  connectorId: string;
+  sourceProduct: string;
+  provider: string;
+  providerAccountId: string;
+  label: string;
+  observedAt: string;
+  checkedAt?: string;
+  status: string;
+  errorCode?: string;
+  stale?: boolean;
+  windows?: Array<{ used?: number; limit?: number; unit?: string; resetsAt?: string }>;
+}
+
+export type SidebarSelectionMode = 'all' | 'selected' | 'none';
+
+export interface MergedAccountPoolPreference {
+  id: string;
+  label?: string;
+  primaryKey: string;
+  memberKeys: string[];
+  confirmed: boolean;
+}
+
+export interface UsagePreferences {
+  sidebarSelection: {
+    mode: SidebarSelectionMode;
+    selectedKeys: string[];
+  };
+  dedup: {
+    mergedPools: MergedAccountPoolPreference[];
+    separateKeys: string[];
+    dismissedMatchKeys: string[];
+  };
+}
+
 export interface PluginChoice {
   name: string;
   label: string;
@@ -47,6 +94,9 @@ export interface OwnPluginSettings {
   values: Record<string, unknown>;
   sources: Record<string, SettingSource>;
   stale: string[];
+  authorizedConnectors?: AuthorizedConnectorSummary[];
+  availableAccounts?: QuotaAccountSnapshotSummary[];
+  usagePreferences?: UsagePreferences;
 }
 
 export interface AdministeredPlugin {
@@ -112,8 +162,18 @@ export async function savePluginChoice(name: string, enabled: boolean, revision:
 export async function fetchOwnPluginSettings(name: string): Promise<OwnPluginSettings> {
   return answer(await authenticatedFetch(`${API_BASE}/plugin-host/${encoded(name)}/settings`));
 }
-export async function saveOwnPluginSettings(name: string, values: Record<string, unknown>, revision: number): Promise<{ revision: number }> {
-  return answer(await write(`/plugin-host/${encoded(name)}/settings/account`, 'PUT', { values }, revision));
+export async function saveOwnPluginSettings(
+  name: string,
+  values: Record<string, unknown>,
+  revision: number,
+  usagePreferences?: UsagePreferences,
+): Promise<{ revision: number; usagePreferences?: UsagePreferences }> {
+  return answer(await write(
+    `/plugin-host/${encoded(name)}/settings/account`,
+    'PUT',
+    usagePreferences ? { values, usagePreferences } : { values },
+    revision,
+  ));
 }
 export async function fetchAdministeredPlugins(): Promise<AdministeredPlugin[]> {
   return (await answer<{ plugins: AdministeredPlugin[] }>(await authenticatedFetch(`${API_BASE}/plugin-admin`))).plugins ?? [];

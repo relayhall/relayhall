@@ -268,6 +268,18 @@ function Fact({ term, children }: { term: string; children: ReactNode }) {
   return <div><dt>{term}</dt><dd>{children}</dd></div>;
 }
 
+function MetaChip({ term, children }: { term: string; children: ReactNode }) {
+  return <div className="task-review-controls-meta-chip"><dt>{term}</dt><dd>{children}</dd></div>;
+}
+
+function ProseBlock({ term, tone = 'default', children }: { term: string; tone?: 'default' | 'emphasis' | 'calm'; children: ReactNode }) {
+  const cls = [
+    'task-review-controls-prose-block',
+    tone === 'emphasis' ? 'task-review-controls-prose-block--emphasis' : tone === 'calm' ? 'task-review-controls-prose-block--calm' : '',
+  ].filter(Boolean).join(' ');
+  return <div className={cls}><dt>{term}</dt><dd>{children}</dd></div>;
+}
+
 type Submit = (path: string, body: Record<string, unknown>) => Promise<void>;
 
 function ActionError({ message }: { message: string }) {
@@ -550,24 +562,28 @@ export function TaskReviewControlsPanel({ taskId, onChanged, showCounts = true }
         <section className="task-review-controls-card task-review-controls-card--warning" aria-label="Success criteria missing">
           <h4>Success criteria missing</h4>
           <p>No success criteria are stored for this Task, so a Verifier has nothing to check the work against.</p>
-          <dl className="task-review-controls-facts">
-            <Fact term="How to add">{criteria.howToAdd}</Fact>
-            <Fact term="Who can add">{criteria.whoCanAdd}</Fact>
+          <dl className="task-review-controls-prose-stack" data-layout="prose-stack">
+            <ProseBlock term="How to add" tone="calm">{criteria.howToAdd}</ProseBlock>
+            <ProseBlock term="Who can add">{criteria.whoCanAdd}</ProseBlock>
           </dl>
         </section>
       ) : null}
 
       {stuck ? (
         <section className="task-review-controls-card task-review-controls-card--stuck" aria-label="Why this Task is Stuck">
-          <h4>Why this Task is Stuck</h4>
-          <p className="task-review-controls-origin" data-origin={stuck.origin}>{stuck.originLabel || STUCK_ORIGIN_LABELS[stuck.origin]}</p>
-          <dl className="task-review-controls-facts">
-            <Fact term="Stuck since">{when(stuck.since)}</Fact>
-            <Fact term="Latest blocker">{stuck.latestBlocker || 'No blocker was recorded'}</Fact>
-            <Fact term="Decision owner">{stuck.owner ? principalLabel(stuck.owner) : 'No owner recorded'}</Fact>
-            <Fact term="Decision needed">{stuck.decisionNeeded}</Fact>
-            <Fact term="How to resume">{stuck.howToResume}</Fact>
-            <Fact term="Review attempt used">{stuck.reviewConsumed ? 'Yes, this Stuck used one review attempt' : 'No review attempt was used'}</Fact>
+          <div className="task-review-controls-card-head">
+            <h4>Why this Task is Stuck</h4>
+            <p className="task-review-controls-origin" data-origin={stuck.origin}>{stuck.originLabel || STUCK_ORIGIN_LABELS[stuck.origin]}</p>
+          </div>
+          <dl className="task-review-controls-meta-strip" data-layout="meta-strip">
+            <MetaChip term="Stuck since">{when(stuck.since)}</MetaChip>
+            <MetaChip term="Decision owner">{stuck.owner ? principalLabel(stuck.owner) : 'No owner recorded'}</MetaChip>
+            <MetaChip term="Review attempt used">{stuck.reviewConsumed ? 'Yes, this Stuck used one review attempt' : 'No review attempt was used'}</MetaChip>
+          </dl>
+          <dl className="task-review-controls-prose-stack" data-layout="prose-stack">
+            <ProseBlock term="Decision needed" tone="emphasis">{stuck.decisionNeeded}</ProseBlock>
+            <ProseBlock term="Latest blocker" tone="emphasis">{stuck.latestBlocker || 'No blocker was recorded'}</ProseBlock>
+            <ProseBlock term="How to resume" tone="calm">{stuck.howToResume}</ProseBlock>
           </dl>
         </section>
       ) : null}
@@ -608,14 +624,16 @@ export function TaskReviewControlsPanel({ taskId, onChanged, showCounts = true }
               <span className="task-review-controls-origin" data-testid="shepherd-attempts-counter">{shepherdRecoveryText(shepherdRecovery)}</span>
             ) : null}
           </div>
-          <dl className="task-review-controls-shepherd-facts">
-            <div><dt>Work condition</dt><dd>{shepherdRecovery.conditionLabel}</dd></div>
-            <div><dt>Liveness</dt><dd>{shepherdRecovery.preflight.livenessState}{shepherdRecovery.preflight.activeLease ? ` (active ${shepherdRecovery.preflight.activeLease.harness} lease)` : ''}</dd></div>
-            <div><dt>Assigned Shepherd</dt><dd>{shepherdRecovery.preflight.assignedShepherd.handle ? `@${shepherdRecovery.preflight.assignedShepherd.handle}` : 'None'}{harnessTag}</dd></div>
-            <div><dt>Remaining blocker</dt><dd>{shepherdRecovery.remainingBlocker || 'None recorded'}</dd></div>
-            <div><dt>Next eligible action</dt><dd>{shepherdRecovery.nextEligibleAction || 'No recovery attempt eligible'}</dd></div>
-            {shepherdRecovery.cooldownUntil ? <div><dt>Cooldown until</dt><dd>{when(shepherdRecovery.cooldownUntil)}</dd></div> : null}
-            {shepherdRecovery.lastAckAt ? <div><dt>Last poll/ack</dt><dd>{when(shepherdRecovery.lastAckAt)} (non-counting)</dd></div> : null}
+          <dl className="task-review-controls-meta-strip" data-layout="meta-strip">
+            <MetaChip term="Work condition">{shepherdRecovery.conditionLabel}</MetaChip>
+            <MetaChip term="Liveness">{shepherdRecovery.preflight.livenessState}{shepherdRecovery.preflight.activeLease ? ` (active ${shepherdRecovery.preflight.activeLease.harness} lease)` : ''}</MetaChip>
+            <MetaChip term="Assigned Shepherd">{shepherdRecovery.preflight.assignedShepherd.handle ? `@${shepherdRecovery.preflight.assignedShepherd.handle}` : 'None'}{harnessTag}</MetaChip>
+            {shepherdRecovery.cooldownUntil ? <MetaChip term="Cooldown until">{when(shepherdRecovery.cooldownUntil)}</MetaChip> : null}
+            {shepherdRecovery.lastAckAt ? <MetaChip term="Last poll/ack">{when(shepherdRecovery.lastAckAt)} (non-counting)</MetaChip> : null}
+          </dl>
+          <dl className="task-review-controls-prose-stack" data-layout="prose-stack">
+            <ProseBlock term="Remaining blocker" tone={shepherdRecovery.remainingBlocker ? 'emphasis' : 'calm'}>{shepherdRecovery.remainingBlocker || 'None recorded'}</ProseBlock>
+            <ProseBlock term="Next eligible action" tone="calm">{shepherdRecovery.nextEligibleAction || 'No recovery attempt eligible'}</ProseBlock>
           </dl>
           {shepherdRecovery.preflight.currentAuthority.reasonsBlocked.length ? (
             <ul className="task-review-controls-refusals" aria-label="Recovery safety gates">
@@ -627,12 +645,14 @@ export function TaskReviewControlsPanel({ taskId, onChanged, showCounts = true }
               {shepherdRecovery.attempts.map(attempt => (
                 <li key={attempt.id} className="task-review-controls-item">
                   <p className="task-review-controls-extension-head">Attempt {attempt.attemptNo}/{shepherdRecovery.maxAttempts} · {RECOVERY_ACTION_LABELS[attempt.actionKind]} · {attempt.outcome}</p>
-                  <dl className="task-review-controls-shepherd-facts">
-                    <div><dt>When</dt><dd>{when(attempt.createdAt)}</dd></div>
-                    <div><dt>Summary</dt><dd>{attempt.summary}</dd></div>
-                    {attempt.question ? <div><dt>Question</dt><dd>{attempt.question}</dd></div> : null}
-                    {attempt.remainingBlocker ? <div><dt>Remaining blocker</dt><dd>{attempt.remainingBlocker}</dd></div> : null}
-                    {attempt.nextEligibleAction ? <div><dt>Next action</dt><dd>{attempt.nextEligibleAction}</dd></div> : null}
+                  <dl className="task-review-controls-meta-strip" data-layout="meta-strip">
+                    <MetaChip term="When">{when(attempt.createdAt)}</MetaChip>
+                  </dl>
+                  <dl className="task-review-controls-prose-stack" data-layout="prose-stack">
+                    <ProseBlock term="Summary">{attempt.summary}</ProseBlock>
+                    {attempt.question ? <ProseBlock term="Question" tone="emphasis">{attempt.question}</ProseBlock> : null}
+                    {attempt.remainingBlocker ? <ProseBlock term="Remaining blocker" tone="emphasis">{attempt.remainingBlocker}</ProseBlock> : null}
+                    {attempt.nextEligibleAction ? <ProseBlock term="Next action" tone="calm">{attempt.nextEligibleAction}</ProseBlock> : null}
                   </dl>
                 </li>
               ))}
@@ -650,23 +670,25 @@ export function TaskReviewControlsPanel({ taskId, onChanged, showCounts = true }
           <ol className="task-review-controls-list">
             {escalations.map(item => (
               <li key={item.id} className="task-review-controls-item">
-                <dl className="task-review-controls-facts">
-                  {item.blockerCategory ? <Fact term="Blocker category">{item.blockerCategory}</Fact> : null}
-                  <Fact term="Reason">{item.reason}</Fact>
-                  <Fact term="Question">{item.question}</Fact>
-                  <Fact term="Evidence">{item.evidence}</Fact>
-                  <Fact term="Safe next step">{item.safeNextStep}</Fact>
-                  {item.requiredAuthorityHint ? <Fact term="Required authority / device">{item.requiredAuthorityHint}</Fact> : null}
-                  <Fact term="Raised">{principalLabel(item.raisedBy)}, {when(item.raisedAt)}</Fact>
-                  <Fact term="Owner response">{item.response ? `${item.response} (${principalLabel(item.respondedBy)}, ${when(item.respondedAt)})` : 'Awaiting owner response'}</Fact>
-                  {item.supportGuidance ? <Fact term="Support guidance">{item.supportGuidance}</Fact> : null}
-                  {item.grantReference ? <Fact term="Grant reference">{item.grantReference}</Fact> : null}
-                  {item.resolvedAt ? <Fact term="Resolved">{principalLabel(item.resolvedBy)}, {when(item.resolvedAt)}</Fact> : null}
+                <dl className="task-review-controls-meta-strip" data-layout="meta-strip">
+                  {item.blockerCategory ? <MetaChip term="Blocker category">{item.blockerCategory}</MetaChip> : null}
+                  <MetaChip term="Raised">{principalLabel(item.raisedBy)}, {when(item.raisedAt)}</MetaChip>
+                  {item.resolvedAt ? <MetaChip term="Resolved">{principalLabel(item.resolvedBy)}, {when(item.resolvedAt)}</MetaChip> : null}
+                  {item.grantReference ? <MetaChip term="Grant reference">{item.grantReference}</MetaChip> : null}
+                </dl>
+                <dl className="task-review-controls-prose-stack" data-layout="prose-stack">
+                  <ProseBlock term="Question" tone="emphasis">{item.question}</ProseBlock>
+                  <ProseBlock term="Reason">{item.reason}</ProseBlock>
+                  <ProseBlock term="Evidence">{item.evidence}</ProseBlock>
+                  <ProseBlock term="Safe next step" tone="calm">{item.safeNextStep}</ProseBlock>
+                  {item.requiredAuthorityHint ? <ProseBlock term="Required authority / device">{item.requiredAuthorityHint}</ProseBlock> : null}
+                  <ProseBlock term="Owner response" tone={item.response ? 'emphasis' : 'calm'}>{item.response ? `${item.response} (${principalLabel(item.respondedBy)}, ${when(item.respondedAt)})` : 'Awaiting owner response'}</ProseBlock>
+                  {item.supportGuidance ? <ProseBlock term="Support guidance" tone="calm">{item.supportGuidance}</ProseBlock> : null}
                 </dl>
                 {viewer.canRespond && !item.resolvedAt && !item.response ? (
                   typeof openForm === 'object' && openForm?.answer === item.id
                     ? <AnswerForm taskId={taskId} escalation={item} submit={submit} onClose={close} />
-                    : <Button variant="secondary" size="compact" onClick={() => setOpenForm({ answer: item.id })}>Answer</Button>
+                    : <div className="task-review-controls-action-row"><Button variant="secondary" size="compact" onClick={() => setOpenForm({ answer: item.id })}>Answer</Button></div>
                 ) : null}
               </li>
             ))}
@@ -681,12 +703,14 @@ export function TaskReviewControlsPanel({ taskId, onChanged, showCounts = true }
             {extensions.map(item => (
               <li key={item.id} className="task-review-controls-item">
                 <p className="task-review-controls-extension-head">Limit {item.priorLimit} → {item.newLimit} · {item.attemptsUsed} used · remaining {item.remainingBefore} → {item.remainingAfter}</p>
-                <dl className="task-review-controls-facts">
-                  <Fact term="By">{principalLabel(item.actor)} via {channelLabel(item.channel)}{item.instructedBy ? `, instructed by ${principalLabel(item.instructedBy)}` : ''}</Fact>
-                  <Fact term="When">{when(item.createdAt)}</Fact>
-                  <Fact term="Reason">{item.reason}</Fact>
-                  {item.guidance ? <Fact term="Guidance">{item.guidance}</Fact> : null}
-                  {item.instruction ? <Fact term="Instruction">{item.instruction}</Fact> : null}
+                <dl className="task-review-controls-meta-strip" data-layout="meta-strip">
+                  <MetaChip term="By">{principalLabel(item.actor)} via {channelLabel(item.channel)}{item.instructedBy ? `, instructed by ${principalLabel(item.instructedBy)}` : ''}</MetaChip>
+                  <MetaChip term="When">{when(item.createdAt)}</MetaChip>
+                </dl>
+                <dl className="task-review-controls-prose-stack" data-layout="prose-stack">
+                  <ProseBlock term="Reason">{item.reason}</ProseBlock>
+                  {item.guidance ? <ProseBlock term="Guidance" tone="calm">{item.guidance}</ProseBlock> : null}
+                  {item.instruction ? <ProseBlock term="Instruction" tone="calm">{item.instruction}</ProseBlock> : null}
                 </dl>
               </li>
             ))}

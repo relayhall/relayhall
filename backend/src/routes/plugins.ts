@@ -6,7 +6,7 @@
  */
 import { Router, Request, Response } from 'express';
 import { pollReadCache } from '../middleware/pollCache';
-import { generateThemeCss } from '../services/pluginTheme';
+import { generateThemeCss, resolveTheme } from '../services/pluginTheme';
 import { appearanceService } from '../services/AppearanceService';
 import { PluginLoader } from '../services/PluginLoader';
 import type { AuthRequest } from '../middleware/auth';
@@ -32,7 +32,8 @@ export const publicPluginThemeRoutes = Router();
  * deployment default through the closed enum in services/pluginTheme.ts.
  */
 publicPluginThemeRoutes.get('/theme.css', async (req: Request, res: Response) => {
-  const theme = typeof req.query.theme === 'string' ? req.query.theme : undefined;
+  const rawTheme = typeof req.query.theme === 'string' ? req.query.theme : undefined;
+  const theme = rawTheme !== undefined ? resolveTheme(rawTheme) : undefined;
   let css: string;
   try {
     const appearance = await appearanceService.get();
@@ -49,8 +50,9 @@ publicPluginThemeRoutes.get('/theme.css', async (req: Request, res: Response) =>
     css = pluginLoader ? pluginLoader.getThemeCSS({ theme }) : generateThemeCss({ theme });
   }
   res
-    .type('text/css')
+    .type('text/css; charset=utf-8')
     .set('Cache-Control', 'no-cache')
+    .set('X-Content-Type-Options', 'nosniff')
     .send(css);
 });
 let pluginLoader: PluginLoader | null = null;

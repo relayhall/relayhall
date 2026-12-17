@@ -88,12 +88,14 @@ export const OAUTH_REVOCATION_ENDPOINT_PATH = `${OAUTH_ROUTE_PATH}/revoke`;
  * deployment that serves it elsewhere declares it here rather than discovering
  * the mismatch as a 404 in the middle of someone's authorization.
  */
+import { stripTrailingSlashes } from './pathNormalization';
+
 export const DASHBOARD_BASE_PATH_ENV = 'RELAYHALL_DASHBOARD_BASE_PATH';
 export const DEFAULT_DASHBOARD_BASE_PATH = '/dashboard';
 
 export function consentPagePath(env: NodeJS.ProcessEnv = process.env): string {
   const declared = (env[DASHBOARD_BASE_PATH_ENV] || '').trim();
-  const base = (declared || DEFAULT_DASHBOARD_BASE_PATH).replace(/\/+$/, '');
+  const base = stripTrailingSlashes(declared || DEFAULT_DASHBOARD_BASE_PATH);
   return `${base}/oauth/consent`;
 }
 
@@ -108,7 +110,7 @@ export function consentPagePath(env: NodeJS.ProcessEnv = process.env): string {
  * some other deployment.
  */
 export function oauthIssuer(boardEndpoint: string): string {
-  return boardEndpoint.replace(/\/+$/, '');
+  return stripTrailingSlashes(boardEndpoint);
 }
 
 /** The resource identifier this authorization server issues tokens for. */

@@ -288,6 +288,7 @@ describe('Enterprise Branding & Appearance v2 (E1534 / 56a1a803)', () => {
 
     beforeEach(() => {
       versionRows.length = 0;
+      mockConsumeStepUp.mockResolvedValue({ tokenId: 'su-1', method: 'password' });
       // Behave like Postgres: an action outside the CHECK aborts the write.
       mockAuditRecord.mockImplementation(async (write: { action: string }) => {
         if (!auditActionCheck.test(write.action)) {
@@ -318,7 +319,18 @@ describe('Enterprise Branding & Appearance v2 (E1534 / 56a1a803)', () => {
       expect(appearanceClearAuditAction(kind)).toBe(action);
       expect(auditActionCheck.test(action)).toBe(true);
       const svc = new AppearanceService();
-      await svc.clearAsset(kind, 'p-root', { principalId: 'p-root', handle: 'root', authMethod: 'session' });
+      await svc.clearAsset(
+        kind,
+        'p-root',
+        { principalId: 'p-root', handle: 'root', authMethod: 'session' },
+        kind === 'custom-css' ? { principalId: 'p-root', stepUpToken: 'tok-clear', authMethod: 'session' } : undefined,
+      );
+      if (kind === 'custom-css') {
+        expect(mockConsumeStepUp).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ action: 'appearance.custom_css.clear', targetId: 'singleton', token: 'tok-clear' }),
+        );
+      }
       expect(mockAuditRecord).toHaveBeenCalledWith(expect.objectContaining({ action }), expect.anything());
       expect(versionRows).toHaveLength(1);
       expect(versionRows[0].reason).toBe(kind === 'custom-css' || kind === 'custom-js' ? 'safe-disable' : 'save');
@@ -326,23 +338,65 @@ describe('Enterprise Branding & Appearance v2 (E1534 / 56a1a803)', () => {
       expect(mockClientQuery).not.toHaveBeenCalledWith('ROLLBACK');
     });
 
-    it('DELETE /custom-css answers 200 with a new Version History entry instead of "Failed to clear custom css appearance"', async () => {
+    it('DELETE /custom-css succeeds with valid step-up token (body or header) and appends safe-disable Version History', async () => {
+      const server = mountRouter();
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const addr = server.address() as { port: number };
+        const resp = await fetch(`http://127.0.0.1:${addr.port}/api/admin/appearance/custom-css`, {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ stepUpToken: 'tok-clear-css' }),
+        });
+        const json = (await resp.json()) as any;
+        expect(resp.status).toBe(200);
+        expect(json.success).toBe(true);
+        expect(json.data.appearance.assets['custom-css']).toBeUndefined();
+        expect(mockConsumeStepUp).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ action: 'appearance.custom_css.clear', targetId: 'singleton', token: 'tok-clear-css' }),
+        );
+        expect(versionRows).toEqual([expect.objectContaining({ reason: 'safe-disable', asset_refs: {} })]);
+        expect(mockAuditRecord).toHaveBeenCalledWith(
+          expect.objectContaining({
+            action: 'appearance.custom_css.clear',
+            metadata: expect.objectContaining({ kind: 'custom-css', versionNo: 2, stepUpTokenId: 'su-1', stepUpMethod: 'password' }),
+          }),
+          expect.anything(),
+        );
+
+        // Also supports X-Step-Up-Token header for DELETE requests when proxy strips body.
+        const respHdr = await fetch(`http://127.0.0.1:${addr.port}/api/admin/appearance/custom-css`, {
+          method: 'DELETE',
+          headers: { 'X-Step-Up-Token': 'tok-clear-hdr' },
+        });
+        expect(respHdr.status).toBe(200);
+        expect(mockConsumeStepUp).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ action: 'appearance.custom_css.clear', targetId: 'singleton', token: 'tok-clear-hdr' }),
+        );
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it('DELETE /custom-css refuses without a valid step-up token and leaves active CSS and Version History unchanged', async () => {
+      mockConsumeStepUp.mockRejectedValueOnce(
+        new StepUpError(403, 'STEP_UP_REQUIRED', 'Step-up authentication required', {
+          error: 'insufficient_user_authentication', action: 'appearance.custom_css.clear', targetId: 'singleton', max_age: 0, methods: ['password'],
+        }),
+      );
       const server = mountRouter();
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
       try {
         const addr = server.address() as { port: number };
         const resp = await fetch(`http://127.0.0.1:${addr.port}/api/admin/appearance/custom-css`, { method: 'DELETE' });
         const json = (await resp.json()) as any;
-        expect(json.message).not.toBe('Failed to clear custom css appearance');
-        expect(resp.status).toBe(200);
-        expect(json.success).toBe(true);
-        expect(versionRows).toEqual([expect.objectContaining({ reason: 'safe-disable', asset_refs: {} })]);
-        expect(mockAuditRecord).toHaveBeenCalledWith(
-          expect.objectContaining({ action: 'appearance.custom_css.clear', metadata: expect.objectContaining({ kind: 'custom-css', versionNo: 2 }) }),
-          expect.anything(),
-        );
-        // Clearing is the safe-disable path; it never consumes or asks for a step-up token.
-        expect(mockConsumeStepUp).not.toHaveBeenCalled();
+        expect(resp.status).toBe(403);
+        expect(json.code).toBe('STEP_UP_REQUIRED');
+        expect(json.stepUp).toEqual(expect.objectContaining({ action: 'appearance.custom_css.clear', targetId: 'singleton' }));
+        expect(versionRows).toHaveLength(0);
+        expect(mockAuditRecord).not.toHaveBeenCalled();
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
@@ -541,5 +595,54 @@ describe('Enterprise Branding & Appearance v2 (E1534 / 56a1a803)', () => {
       bumpSpy.mockRestore();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+describe('AppearanceEnterprise orbBranding multi-char comment sanitization', () => {
+  it('rejects nested and unclosed multi-char XML comment smuggling in orbBranding.svg', async () => {
+    const app = express();
+    app.use(express.json());
+    app.use((req: any, _res, next) => {
+      req.scopes = ['root'];
+      req.principal = { id: 'p-root', role: 'admin', handle: 'root' };
+      next();
+    });
+    app.use('/api/appearance', appearanceAdminRouter);
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const port = (server.address() as { port: number }).port;
+      for (const payload of [
+        '<svg viewBox="0 0 24 24"><!--<!---->--><script>alert(1)</script><circle cx="12" cy="12" r="8"/></svg>',
+        '<svg viewBox="0 0 24 24"><!-- unclosed comment<circle cx="12" cy="12" r="8"/></svg>',
+        '<svg viewBox="0 0 24 24">trailing --><circle cx="12" cy="12" r="8"/></svg>',
+      ]) {
+        const res = await fetch(`http://127.0.0.1:${port}/api/appearance`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orbBranding: { mode: 'svg', svg: payload } }),
+        });
+        expect(res.status).toBe(400);
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('rejects adversarial ReDoS url() CSS and repeated SVG comment opens in bounded linear time', () => {
+    const startCss = Date.now();
+    const evilCss = `.a { background: ${'url('.repeat(8000)}none; }`;
+    expect(() => sanitizeCustomCss(evilCss, AppearanceValidationError)).not.toThrow();
+    expect(Date.now() - startCss).toBeLessThan(200);
+
+    expect(() =>
+      sanitizeCustomCss('.a { background: url("https://evil.test/x.png"); }', AppearanceValidationError),
+    ).toThrow(AppearanceValidationError);
+
+    const startSvg = Date.now();
+    const evilSvg = `<svg viewBox="0 0 10 10">${'<!--'.repeat(4000)}<circle cx="5" cy="5" r="2"/></svg>`;
+    expect(() => parseOrbBranding({ mode: 'svg', svg: evilSvg }, AppearanceValidationError)).toThrow(/malformed XML comments/);
+    expect(Date.now() - startSvg).toBeLessThan(200);
   });
 });

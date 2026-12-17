@@ -1,4 +1,5 @@
 import { isLoginSessionKind, isStoredLoginSessionKind } from '../utils/administratorSession';
+import { stripTrailingSlashes } from '../utils/pathNormalization';
 // KnowledgeWriteExecutor.ts — RB-11 Governor v0 (card `b796067e`), THE CORE
 // DOOR for note writes (ratified design C.12, ruling E97; declared change D-8).
 //
@@ -1043,24 +1044,24 @@ async function auditedRefusal(act: ActContext, outcome: string, refusal: Knowled
   return refusal.ok ? refusal : { ...refusal, auditRef: act.auditRef };
 }
 
+function appendKnowledgeWritePath(base: string, suffix: string): string {
+  const url = new URL(base);
+  url.pathname = `${stripTrailingSlashes(url.pathname)}/${suffix}`;
+  return url.toString();
+}
+
 /** The verb URL: the owner-plane BASE URL with `/<op>` appended to its path. */
 export function knowledgeWriteVerbUrl(base: string, op: KnowledgeWriteOp): string {
-  const url = new URL(base);
-  url.pathname = `${url.pathname.replace(/\/+$/, '')}/${op}`;
-  return url.toString();
+  return appendKnowledgeWritePath(base, op);
 }
 
 /** The streaming document propose URL (`PUT ${knowledge_write_endpoint}/document/propose`, DD-5 §3.1). */
 export function knowledgeDocumentProposeUrl(base: string): string {
-  const url = new URL(base);
-  url.pathname = `${url.pathname.replace(/\/+$/, '')}/document/propose`;
-  return url.toString();
+  return appendKnowledgeWritePath(base, 'document/propose');
 }
 
 export function knowledgeMediaProposeUrl(base: string): string {
-  const url = new URL(base);
-  url.pathname = `${url.pathname.replace(/\/+$/, '')}/media/propose`;
-  return url.toString();
+  return appendKnowledgeWritePath(base, 'media/propose');
 }
 
 /** Seal a committed ref into a v2 handle against the source's CURRENT descriptor version. */

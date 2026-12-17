@@ -6,13 +6,18 @@
  * Connector-only capability fields (hidden for Humans, Groups, or Unassigned),
  * and read-only `Auto` permission display.
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { authenticatedFetch } from '../../utils/auth';
 import { Button } from '../Button';
 import { useConnectors } from '../../hooks/useConnectorOptions';
 import { useMyPrincipal } from '../../hooks/usePrincipals';
-import { RoleExecutorPicker, resolveExecutorSelection } from '../tasks/RoleExecutorPicker';
-import { RolePermissionPicker } from '../tasks/RolePermissionPicker';
+import { RoleExecutorPicker, resolveExecutorSelection, type RoleExecutorKind } from '../tasks/RoleExecutorPicker';
+import {
+  RolePermissionPicker,
+  useConnectorAccountWarrants,
+  type RoleWarrantOption,
+} from '../tasks/RolePermissionPicker';
+import type { ConnectorSummary } from '../../hooks/useConnectorOptions';
 import { RoleProfileEditor, type RoleProfilePersonality } from '../tasks/RoleProfileEditor';
 import { RoleProfileSummary } from '../tasks/RoleProfileSummary';
 import {
@@ -74,6 +79,117 @@ const DEFAULT_ROLE_HINT: Record<ProfileRole, string> = {
   verifier: 'Reviews work before completion',
 };
 
+function DefaultRolePermissionSlot({
+  id,
+  role,
+  target,
+  objectId,
+  projectId,
+  executorKind,
+  effectivePid,
+  matchedConnector,
+  stored,
+  editable,
+  pickOpen,
+  onPickOpenChange,
+  onSaveWarrant,
+  saving,
+}: {
+  id: string;
+  role: ProfileRole;
+  target: 'projects' | 'phases';
+  objectId: string;
+  projectId: string;
+  executorKind: RoleExecutorKind;
+  effectivePid: string | null;
+  matchedConnector: ConnectorSummary | null;
+  stored: StoredRoleProfile | null | undefined;
+  editable: boolean;
+  pickOpen: boolean;
+  onPickOpenChange: (open: boolean) => void;
+  onSaveWarrant: (warrantId: string | null) => void;
+  saving: boolean;
+}) {
+  const label = PROFILE_ROLE_LABEL[role];
+  const isWarrantMode = Boolean(stored?.warrantId) || stored?.permissionMode === 'warrant';
+  const selectMode = isWarrantMode || pickOpen;
+
+  const { warrants: accountWarrants, loading: warrantsLoading } = useConnectorAccountWarrants({
+    connectorPrincipalId: matchedConnector?.principalId ?? (executorKind === 'connector' ? effectivePid : null),
+    accountPrincipalId: matchedConnector?.ownerPrincipalId ?? null,
+    role,
+    projectId: target === 'projects' ? objectId : projectId,
+    phaseId: target === 'phases' ? objectId : null,
+    enabled: executorKind === 'connector' && editable && selectMode,
+  });
+
+  const activeWarrant = useMemo<RoleWarrantOption | null>(() => {
+    if (stored?.warrant) {
+      return {
+        id: stored.warrant.id,
+        name: stored.warrant.name ?? null,
+        status: stored.warrant.status ?? null,
+        expiresAt: stored.warrant.expiresAt ?? null,
+        autoManaged: stored.warrant.autoManaged,
+        ceilingScopes: stored.warrant.ceilingScopes,
+        ceilingProfileId: stored.warrant.ceilingProfileId,
+        ceilingRulesCount: stored.warrant.ceilingRulesCount,
+        anchors: stored.warrant.anchors,
+      };
+    }
+    if (stored?.warrantId) {
+      return { id: stored.warrantId, name: stored.warrantId, status: 'active' };
+    }
+    return null;
+  }, [stored?.warrant, stored?.warrantId]);
+
+  const concealedNamed = isWarrantMode && !activeWarrant;
+  const warrantStatus = activeWarrant?.status ?? 'active';
+  const inactiveWarrant = isWarrantMode && Boolean(activeWarrant) && warrantStatus !== 'active';
+  const stateSummary = isWarrantMode
+    ? concealedNamed
+      ? 'Named Warrant'
+      : inactiveWarrant
+        ? `Named Warrant: ${activeWarrant?.name || activeWarrant?.id} (${warrantStatus} — pick an active Warrant or switch to Auto)`
+        : `Named Warrant: ${activeWarrant?.name || activeWarrant?.id}`
+    : undefined;
+
+  return (
+    <RolePermissionPicker
+      id={id}
+      role={role}
+      roleLabel={`Default ${label}`}
+      radioGroupName={`${id}-mode`}
+      executorKind={executorKind}
+      scopeProjectId={projectId}
+      scopePhaseId={target === 'phases' ? objectId : null}
+      mode={selectMode ? 'warrant' : 'auto'}
+      onModeChange={(nextMode) => {
+        if (nextMode === 'auto') {
+          if (stored?.warrantId || isWarrantMode) {
+            onSaveWarrant(null);
+          } else {
+            onPickOpenChange(false);
+          }
+        } else {
+          onPickOpenChange(true);
+        }
+      }}
+      warrantId={stored?.warrantId ?? activeWarrant?.id ?? null}
+      onWarrantChange={(nextId) => {
+        if (nextId) onSaveWarrant(nextId);
+      }}
+      warrantOptions={accountWarrants}
+      warrantsLoading={warrantsLoading && accountWarrants.length === 0}
+      stateSummary={stateSummary}
+      activeWarrant={activeWarrant}
+      editable={editable}
+      disabled={saving}
+      emptyOptionsMessage={`No eligible active Warrant covers this ${target === 'projects' ? 'Project' : 'Phase'} for Default ${label}.`}
+    />
+  );
+}
+
 export function DefaultRolesSection({
   target,
   objectId,
@@ -106,6 +222,7 @@ export function DefaultRolesSection({
   const [draft, setDraft] = useState<RoleProfileDraft>(EMPTY_ROLE_PROFILE_DRAFT);
   const [saving, setSaving] = useState(false);
   const [savingIdentityRole, setSavingIdentityRole] = useState<ProfileRole | null>(null);
+  const [warrantPickOpen, setWarrantPickOpen] = useState<Partial<Record<ProfileRole, boolean>>>({});
   const [refusal, setRefusal] = useState<{ role: ProfileRole; text: string } | null>(null);
   const refusalRef = useRef<HTMLParagraphElement | null>(null);
 
@@ -201,14 +318,17 @@ export function DefaultRolesSection({
 
   useEffect(() => {
     setEditing(current => (current === 'implementer' ? null : current));
+    setWarrantPickOpen(prev => ({ ...prev, implementer: false }));
   }, [workerPrincipalId]);
 
   useEffect(() => {
     setEditing(current => (current === 'shepherd' ? null : current));
+    setWarrantPickOpen(prev => ({ ...prev, shepherd: false }));
   }, [shepherdPrincipalId]);
 
   useEffect(() => {
     setEditing(current => (current === 'verifier' ? null : current));
+    setWarrantPickOpen(prev => ({ ...prev, verifier: false }));
   }, [verifierPrincipalId]);
 
   useEffect(() => {
@@ -389,7 +509,7 @@ export function DefaultRolesSection({
           const cardHeadingId = `${idStem}-${role}-heading`;
           const identityFieldId = `${idStem}-${role}-identity`;
           const storedPrincipalId = roleValue(role) ?? '';
-          const { candidates, executorKind, isConnector, matchedConnector } = resolveRoleConnectorState(role);
+          const { effectivePid, candidates, executorKind, isConnector, matchedConnector } = resolveRoleConnectorState(role);
           const candidatesFailed = Boolean(candidatesFailedByRole[role]);
           const storedCandidateKnown = storedPrincipalId === '' || candidates.some(c => c.id === storedPrincipalId);
 
@@ -434,7 +554,7 @@ export function DefaultRolesSection({
                     connectors={connectors}
                     viewerPrincipal={viewerPrincipal}
                     candidates={pickerCandidates}
-                    allowGroups={role === 'implementer'}
+                    allowGroups
                     leadingOptions={[{ value: '', label: emptyIdentityLabel }]}
                     disabled={!canEdit || savingIdentityRole === role}
                     onChange={(nextId) => {
@@ -475,7 +595,14 @@ export function DefaultRolesSection({
                           disabled={saving}
                           ariaLabel={`Save execution options for ${label}`}
                           onClick={() => {
-                            void writeProfile(role, roleProfileBody(draft, { connector: true }), false);
+                            void writeProfile(
+                              role,
+                              roleProfileBody(
+                                { ...draft, warrantId: stored?.warrantId ?? null },
+                                { connector: true, includeWarrant: Boolean(stored?.warrantId) },
+                              ),
+                              false,
+                            );
                           }}
                         >
                           {saving ? 'Saving…' : 'Save execution'}
@@ -537,16 +664,40 @@ export function DefaultRolesSection({
                 </div>
               ) : null}
 
-              <RolePermissionPicker
+              <DefaultRolePermissionSlot
                 id={`${idStem}-${role}-permission`}
-                roleLabel={`Default ${label}`}
-                radioGroupName={`${idStem}-${role}-perm`}
+                role={role}
+                target={target}
+                objectId={objectId}
+                projectId={projectId}
                 executorKind={executorKind}
-                defaultAutoOnly
-                mode="auto"
-                warrantId={null}
-                warrantOptions={[]}
-                editable={false}
+                effectivePid={effectivePid}
+                matchedConnector={matchedConnector}
+                stored={stored}
+                editable={canEdit}
+                pickOpen={Boolean(warrantPickOpen[role])}
+                onPickOpenChange={(open) => setWarrantPickOpen(prev => ({ ...prev, [role]: open }))}
+                saving={saving}
+                onSaveWarrant={(nextWarrantId) => {
+                  const baseDraft = draftFromStored(stored);
+                  const conn = matchedConnector;
+                  if (conn && (!baseDraft.execution?.serviceId || baseDraft.execution.serviceId !== conn.id)) {
+                    baseDraft.execution = {
+                      serviceId: conn.id,
+                      ...(typeof conn.currentDescriptorVersion === 'number'
+                        ? { descriptorVersion: conn.currentDescriptorVersion }
+                        : {}),
+                      options: {},
+                    };
+                    baseDraft.unitRef = '';
+                  }
+                  const body = roleProfileBody(
+                    { ...baseDraft, warrantId: nextWarrantId },
+                    { connector: true, includeWarrant: true },
+                  );
+                  setWarrantPickOpen(prev => ({ ...prev, [role]: false }));
+                  void writeProfile(role, body, false);
+                }}
               />
 
               {refusal?.role === role ? (

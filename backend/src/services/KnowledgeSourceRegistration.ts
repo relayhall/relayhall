@@ -67,6 +67,7 @@
  */
 import crypto from 'crypto';
 import type { PoolClient } from 'pg';
+import { trimMatchingChar } from '../utils/pathNormalization';
 import { pool } from '../db/connection';
 import { serviceRegistry, ServiceRegistryError, type ServiceRecord } from './ServiceRegistry';
 import { validateDescriptor, DescriptorError, type ServiceDescriptor } from '../utils/serviceDescriptor';
@@ -183,8 +184,22 @@ export function displayFingerprint(sha256: string): string {
 
 /** A slug the Service registry accepts, derived from the bundle's name when it names none. */
 export function slugFrom(name: string): string {
-  const slug = name.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
-    .replace(/-+$/g, '');
+  const normalized = name.toLowerCase().normalize('NFKD');
+  let slug = '';
+  let pendingHyphen = false;
+  for (let i = 0; i < normalized.length && slug.length < 64; i += 1) {
+    const code = normalized.charCodeAt(i);
+    if ((code >= 97 && code <= 122) || (code >= 48 && code <= 57)) {
+      if (pendingHyphen && slug.length > 0) {
+        if (slug.length >= 63) break;
+        slug += '-';
+      }
+      slug += normalized[i];
+      pendingHyphen = false;
+    } else {
+      pendingHyphen = true;
+    }
+  }
   return slug.length > 0 ? slug : 'knowledge-source';
 }
 
@@ -201,10 +216,12 @@ export function credentialReferenceFor(slug: string): string {
  * '-' as one separator and every run of '/' as one '/', trimmed at each '/'.
  */
 export function credentialReferenceKey(reference: string): string {
-  return reference.normalize('NFKD').replace(/[\p{M}\p{Cf}]/gu, '').toLowerCase()
-    .replace(/[\s._:\-]+/gu, '-').replace(/\/+/g, '/')
-    .split('/').map((segment) => segment.replace(/^-+|-+$/g, '')).join('/')
-    .replace(/^\/+|\/+$/g, '');
+  const collapsed = reference.normalize('NFKD').replace(/[\p{M}\p{Cf}]/gu, '').toLowerCase()
+    .replace(/[\s._:\-]+/gu, '-').replace(/\/+/g, '/');
+  return trimMatchingChar(
+    collapsed.split('/').map((segment) => trimMatchingChar(segment, '-')).join('/'),
+    '/',
+  );
 }
 
 /** Why a derived reference name is not free (the `reason` of REGISTRATION_CREDENTIAL_REFERENCE_TAKEN). */

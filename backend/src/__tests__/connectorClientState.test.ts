@@ -354,4 +354,50 @@ describe('LC-L5 connector setup & client-state full app mount', () => {
       architecture: 'x64',
     });
   });
+
+  it('rejects malformed or secret-carrying discoveredCapabilities payloads cleanly', async () => {
+    mockActor({ id: CONNECTOR_ID, kind: 'service', role: 'agent', scopes: ['telemetry:write'] });
+
+    const badField = await fetch(`${baseUrl}/connectors/client-state`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer rh_dev_conn00000001.0000000000000000000000',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        ...VALID_REPORT,
+        discoveredCapabilities: { models: ['gpt-5.4'], adminOverride: true },
+      }),
+    });
+    expect(badField.status).toBe(400);
+    expect(((await badField.json()) as any).code).toBe('UNKNOWN_FIELD');
+
+    const badModel = await fetch(`${baseUrl}/connectors/client-state`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer rh_dev_conn00000001.0000000000000000000000',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        ...VALID_REPORT,
+        discoveredCapabilities: { models: ['bad model with spaces!'] },
+      }),
+    });
+    expect(badModel.status).toBe(400);
+    expect(((await badModel.json()) as any).code).toBe('INVALID_CLIENT_STATE');
+
+    const badEffort = await fetch(`${baseUrl}/connectors/client-state`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer rh_dev_conn00000001.0000000000000000000000',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        ...VALID_REPORT,
+        discoveredCapabilities: { models: ['gpt-5.4'], efforts: ['invalid-level'] },
+      }),
+    });
+    expect(badEffort.status).toBe(400);
+    expect(((await badEffort.json()) as any).code).toBe('INVALID_CLIENT_STATE');
+  });
 });

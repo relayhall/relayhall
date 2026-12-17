@@ -2126,8 +2126,11 @@ export const MCP_TOOLS: McpTool[] = [
       const fingerprint = envelope.configured ? ` Instance key fingerprint ${String(envelope.instanceKeyFingerprint ?? '?')}.` : '';
       const head = `Connector client distribution: ${platforms.length} platform(s) discovered.${fingerprint}`;
       const status = untrusted('Distribution status', String(envelope.message ?? envelope.reason ?? 'Status unavailable'));
-      const lines = platforms.map((row) =>
-        `${String(row.platform ?? '?')}: version ${String(row.version ?? '?')}, digest ${String(row.sourceDigest ?? '?').slice(0, 12)}, verified=${String(Boolean(row.verified))}, servable=${String(Boolean(row.servable))}`);
+      const lines = platforms.map((row) => {
+        const verified = Boolean(row.verified);
+        const note = !verified && row.verificationNote ? `, note=${String(row.verificationNote)}` : '';
+        return `${String(row.platform ?? '?')}: version ${String(row.version ?? '?')}, digest ${String(row.sourceDigest ?? '?').slice(0, 12)}, verified=${String(verified)}, servable=${String(Boolean(row.servable))}${note}`;
+      });
       return sections(head, status, lines.length ? untrusted('Connector client platforms', lines.join('\n')) : null);
     },
   },
@@ -2386,7 +2389,7 @@ export const MCP_TOOLS: McpTool[] = [
   },
   {
     name: 'relayhall_task_create',
-    description: 'Create a Task; personality is optional. Without phaseId the Task lands in the project\'s inbox phase when the project names one, with status Ideas unless status is given; in a project with no inbox phase it stays unphased and status defaults to To-Do. An explicit phaseId (null = the project backlog) or status always wins. The new Task inherits the landing Phase\'s default Verifier, else the project\'s; verifierPrincipalId may name one of those defaults explicitly and is refused otherwise. verificationNone: true creates it with no verification (no Verifier; its finish completes it); the server decides who may. executionProfile targets a Connector and requires services:invoke on the caller\'s credential (the REST layer enforces it).',
+    description: 'Create a Task; personality is optional. Without phaseId the Task lands in the project\'s inbox phase when the project names one, with status Ideas unless status is given; in a project with no inbox phase it stays unphased and status defaults to To-Do. An explicit phaseId (null = the project backlog) or status always wins. The new Task inherits the landing Phase\'s default Verifier, else the project\'s; verifierPrincipalId may name one of those defaults explicitly and is refused otherwise. verificationNone: true creates it with no verification (no Verifier; its finish completes it); the server decides who may. executionProfile targets a Connector and requires services:invoke on the caller\'s credential (the REST layer enforces it). Prefer creating Tasks as todo and calling relayhall_task_claim first before starting work; if an authenticated agent or service principal creates a Task directly in in-progress without a conflicting intendedAssigneePrincipalId, the board auto-claims it for the caller while preserving role-conflict guards.',
     plane: 'work',
     scope: 'tasks:write',
     inputSchema: {
@@ -2631,7 +2634,7 @@ export const MCP_TOOLS: McpTool[] = [
   },
   {
     name: 'relayhall_task_move',
-    description: 'Move a Task through Ideas, To Do, In Progress, Review, Stuck, Completed or Archived. REST enforces completion authority (the human Account Owner directly; a Connector or Agent only as the assigned Verifier that neither claimed nor moved the Task to review) and completed/skipped children. Use relayhall_task_restore to restore an archived Task to its prior state.',
+    description: 'Move a Task through Ideas, To Do, In Progress, Review, Stuck, Completed or Archived. When starting work, call relayhall_task_claim first before moving to in-progress; if an authenticated agent or service principal moves an unassigned, unleased Task to in-progress without a conflicting intendedAssigneePrincipalId, the board auto-claims it for the caller while preserving existing claims, active leases, and Shepherd/Verifier separation-of-duties. REST enforces completion authority (the human Account Owner directly; a Connector or Agent only as the assigned Verifier that neither claimed nor moved the Task to review) and completed/skipped children. Use relayhall_task_restore to restore an archived Task to its prior state.',
     plane: 'work',
     scope: 'tasks:write',
     inputSchema: {

@@ -31,7 +31,7 @@ const CONN_AGY = '33333333-3333-4333-8333-333333333333';
 
 const SOURCES = [
   {
-    connectorId: CONN_CLAUDE, connectorHandle: 'pc-turbo-claude', connectorDisplayName: 'PC Turbo Claude',
+    connectorId: CONN_CLAUDE, connectorHandle: 'workstation-claude', connectorDisplayName: 'Workstation Claude',
     device: 'PC Turbo', activeSessionCount: 3,
     accountId: 'acct-me', sourceProduct: 'claude-code', adapter: 'claude-code-otlp', adapterVersion: '1.0.0',
     mechanism: 'push', supportLevel: 'tested', lastVerified: '2026-12-06', policyTier: 0, schemaVersion: '1.2',
@@ -62,8 +62,8 @@ const SOURCES = [
 
 const SESSIONS = [
   {
-    sessionRef: 'rhp_mineaaaaaaaaaaaaaaaaaaaaaa', connectorId: CONN_CLAUDE, connectorHandle: 'pc-turbo-claude',
-    connectorDisplayName: 'PC Turbo Claude', sourceProduct: 'claude-code', state: 'active' as const,
+    sessionRef: 'rhp_mineaaaaaaaaaaaaaaaaaaaaaa', connectorId: CONN_CLAUDE, connectorHandle: 'workstation-claude',
+    connectorDisplayName: 'Workstation Claude', sourceProduct: 'claude-code', state: 'active' as const,
     startedAt: '2026-12-06T19:00:00.000Z', lastSeenAt: '2026-12-06T20:00:00.000Z', lastPhase: 'running',
     eventCount: 25, errorCount: 0, models: ['claude-sonnet-5'], efforts: [], inputTokens: 100, outputTokens: 50,
     totalTokens: 150, allTokens: 150, allTokensUnknownConvention: 0, requests: 2, linkedTasks: [],
@@ -154,7 +154,7 @@ test('recovers selected native channels serially and never uses a Board-only cha
     return respond({ success: true, whose: 'all', canWiden: true, sessions: [], total: 0, shortCount: 0 });
   });
   renderPage();
-  await user.click(await screen.findByRole('button', { name: /PC Turbo Claude/ }));
+  await user.click(await screen.findByRole('button', { name: /Workstation Claude/ }));
   await waitFor(() => expect(pending).toHaveLength(1));
   const first = pending[0].url.searchParams.get('usageSourceProduct');
   expect(first).not.toBe('mcp');
@@ -605,7 +605,7 @@ describe('E1452 + E1453 Sessions header, compact Reporting sources tiles, and ow
 
   test('compact tiles display agent name, status, active session count, device, and icon; clicking selects, opens details, and syncs table', async () => {
     renderPage();
-    const claudeBtn = await screen.findByRole('button', { name: /PC Turbo Claude/i });
+    const claudeBtn = await screen.findByRole('button', { name: /Workstation Claude/i });
     expect(within(claudeBtn).getByText('3 active sessions')).toBeInTheDocument();
     expect(within(claudeBtn).getByText('PC Turbo')).toBeInTheDocument();
     expect(within(claudeBtn).getByText('Active')).toBeInTheDocument();
@@ -618,7 +618,7 @@ describe('E1452 + E1453 Sessions header, compact Reporting sources tiles, and ow
     expect(claudeBtn).toHaveAttribute('aria-pressed', 'true');
     expect(claudeBtn).toHaveClass('telemetry-source-tile--selected');
 
-    const details = await screen.findByRole('region', { name: 'Details for PC Turbo Claude (claude-code)' });
+    const details = await screen.findByRole('region', { name: 'Details for Workstation Claude (claude-code)' });
     expect(within(details).getByText('93,914')).toBeInTheDocument();
     expect(within(details).getByText('107')).toBeInTheDocument();
     expect(within(details).getByText('native-envelope: healthy')).toBeInTheDocument();
@@ -639,7 +639,7 @@ describe('E1452 + E1453 Sessions header, compact Reporting sources tiles, and ow
 
   test('sort and group controls organize tiles by connector type and by device', async () => {
     renderPage();
-    await screen.findByRole('button', { name: /PC Turbo Claude/i });
+    await screen.findByRole('button', { name: /Workstation Claude/i });
     await userEvent.selectOptions(screen.getByLabelText('Group sources'), 'device');
     expect(screen.getByRole('heading', { name: /Mac Studio/ })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /PC Turbo/ })).toBeInTheDocument();
@@ -663,7 +663,7 @@ describe('E1452 + E1453 Sessions header, compact Reporting sources tiles, and ow
     const CONN_HERMES = '44444444-4444-4444-8444-444444444444';
     const MULTI_SOURCES = [
       ...SOURCES,
-      // Same Connector (PC Turbo Claude) also reports via MCP calls
+      // Same Connector (Workstation Claude) also reports via MCP calls
       {
         ...SOURCES[0],
         sourceProduct: 'mcp',
@@ -748,13 +748,13 @@ describe('E1452 + E1453 Sessions header, compact Reporting sources tiles, and ow
 
     renderPage();
 
-    // Wait for tiles: 6 channel rows -> 4 Connector tiles (PC Turbo Claude, Tolster Codex, Brother Mac, Hermes Runner)
+    // Wait for tiles: 6 channel rows -> 4 Connector tiles (Workstation Claude, Tolster Codex, Brother Mac, Hermes Runner)
     const hermesTile = await screen.findByRole('button', { name: /Hermes Runner/i });
-    const claudeTile = screen.getByRole('button', { name: /PC Turbo Claude/i });
+    const claudeTile = screen.getByRole('button', { name: /Workstation Claude/i });
     expect(screen.getAllByRole('button', { name: /Hermes Runner/i })).toHaveLength(1);
-    expect(screen.getAllByRole('button', { name: /PC Turbo Claude/i })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: /Workstation Claude/i })).toHaveLength(1);
 
-    // Combined active sessions: 2 + 1 = 3 for Hermes Runner; 3 + 1 = 4 for PC Turbo Claude
+    // Combined active sessions: 2 + 1 = 3 for Hermes Runner; 3 + 1 = 4 for Workstation Claude
     expect(within(hermesTile).getByText('3 active sessions')).toBeInTheDocument();
     expect(within(claudeTile).getByText('4 active sessions')).toBeInTheDocument();
 
@@ -785,7 +785,7 @@ describe('E1452 + E1453 Sessions header, compact Reporting sources tiles, and ow
     });
     expect(screen.queryByRole('button', { name: /Tolster Codex/i })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Hermes Runner/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /PC Turbo Claude/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Workstation Claude/i })).toBeInTheDocument();
   });
 
   test('d841d490: .telemetry-source-grouping-note overrides .telemetry-note margin-bottom in telemetry-projection.css', async () => {
@@ -809,7 +809,7 @@ describe('E1452 + E1453 Sessions header, compact Reporting sources tiles, and ow
 
   test('d841d490: quick search filters tiles and sessions, Clear all resets active filters, and Key popover toggles accessibly', async () => {
     const { container } = renderPage();
-    await screen.findByRole('button', { name: /PC Turbo Claude/i });
+    await screen.findByRole('button', { name: /Workstation Claude/i });
 
     // Key legend popover toggles open and closes cleanly on Escape
     const keyBtn = screen.getByRole('button', { name: 'Key' });
@@ -825,7 +825,7 @@ describe('E1452 + E1453 Sessions header, compact Reporting sources tiles, and ow
     const searchInput = screen.getByLabelText('Search sources or sessions');
     await userEvent.type(searchInput, 'Brother');
     expect(screen.getByRole('button', { name: /Brother Mac Antigravity/i })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /PC Turbo Claude/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Workstation Claude/i })).not.toBeInTheDocument();
     expect(screen.getByText(/Matching “Brother” · 1 shown/i)).toBeInTheDocument();
     expect(screen.getByText('1 filter active')).toBeInTheDocument();
     expect(screen.getByText(/rhp_other/)).toBeInTheDocument();
@@ -837,7 +837,7 @@ describe('E1452 + E1453 Sessions header, compact Reporting sources tiles, and ow
     expect(screen.getByText('2 filters active')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Clear all' }));
     expect((searchInput as HTMLInputElement).value).toBe('');
-    expect(screen.getByRole('button', { name: /PC Turbo Claude/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Workstation Claude/i })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Clear all' })).toBeNull();
 
     expect(
@@ -880,7 +880,7 @@ describe('E1452 + E1453 Sessions header, compact Reporting sources tiles, and ow
     });
 
     const { container } = renderPage();
-    const multiBtn = await screen.findByRole('button', { name: /PC Turbo Claude/i });
+    const multiBtn = await screen.findByRole('button', { name: /Workstation Claude/i });
     expect(within(multiBtn).getByText('Work Mac Studio')).toBeInTheDocument();
     expect(within(multiBtn).getByText('Multiple hosts (2)')).toBeInTheDocument();
 
@@ -888,7 +888,7 @@ describe('E1452 + E1453 Sessions header, compact Reporting sources tiles, and ow
     expect(within(singleBtn).queryByText(/Multiple hosts/i)).toBeNull();
 
     await userEvent.click(multiBtn);
-    const details = await screen.findByRole('region', { name: 'Details for PC Turbo Claude (claude-code)' });
+    const details = await screen.findByRole('region', { name: 'Details for Workstation Claude (claude-code)' });
     expect(within(details).getByText('Work Mac Studio (custom)')).toBeInTheDocument();
     expect(within(details).getByRole('status')).toHaveTextContent(
       'Multiple hosts reported for this Connector (mac-a.local, linux-b.local). Consider separate Connectors per machine.',
@@ -913,5 +913,106 @@ describe('E1452 + E1453 Sessions header, compact Reporting sources tiles, and ow
     const boundedSection = scrollTableCss.slice(boundedIndex);
     expect(boundedSection).toMatch(/\.scroll-table\[data-bounded\]\s*>\s*\.scroll-table-viewport\s*\{[\s\S]*?max-block-size:\s*min\(70dvh,\s*48rem\);/);
     expect(boundedSection).not.toMatch(/@container\s+scroll-table-frame\s*\(min-width:\s*768px\)/);
+  });
+
+  test('97dcad3f: omits Show retired toggle when zero retired connectors exist', async () => {
+    wire();
+    renderPage();
+    await screen.findByRole('button', { name: /Workstation Claude/i });
+    expect(screen.queryByRole('button', { name: /Show retired/i })).toBeNull();
+  });
+
+  test('97dcad3f: hides retired connectors by default in grid and dropdown, toggles Show retired (N), marks retired tiles, and resets on Clear all', async () => {
+    const CONN_RETIRED = '44444444-4444-4444-8444-444444444444';
+    const mixedSources = [
+      ...SOURCES,
+      {
+        connectorId: CONN_RETIRED, connectorHandle: 'old-hermes-retired', connectorDisplayName: 'Old Hermes Retired',
+        device: 'Retired Box', activeSessionCount: 0,
+        accountId: 'acct-me', sourceProduct: 'hermes', adapter: 'hermes-otlp', adapterVersion: '1.0.0',
+        mechanism: 'push', supportLevel: 'tested', lastVerified: '2026-12-01', policyTier: 0, schemaVersion: '1.2',
+        lastSeenAt: '2026-12-01T10:00:00.000Z', firstSeenAt: '2026-12-01T08:00:00.000Z', lastPhase: 'completed',
+        eventCount: 120, sessionCount: 4, errorCount: 0, state: 'stale' as const, basis: 'envelope' as const,
+        connectorRetired: true, connectorFrame: null, adapterHealth: [],
+      },
+    ];
+    mockFetch.mockImplementation(async (input: string) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes('/telemetry/presence')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, whose: 'all', canWiden: true, sources: mixedSources }) } as Response;
+      }
+      if (url.includes('/telemetry/sessions')) {
+        const parsed = new URL(url, 'https://board.example');
+        const cid = parsed.searchParams.get('connectorId');
+        const filtered = SESSIONS.filter((s) => !cid || s.connectorId === cid);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true, whose: 'all', canWiden: true, sessions: filtered,
+            hiddenCount: 0, shortCount: 0, total: filtered.length, offset: 0, nextOffset: null, nextCursor: null, shortSession: null,
+          }),
+        } as Response;
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    const { container } = renderPage();
+    await screen.findByRole('button', { name: /Workstation Claude/i });
+
+    // Top summary reflects visible (non-retired) reporting sources = 3.
+    const statusLine = container.querySelector('.telemetry-status');
+    expect(statusLine).toHaveTextContent(/3 reporting source\(s\)/);
+
+    // Retired tile is hidden from grid and from Reporter select dropdown.
+    expect(screen.queryByRole('button', { name: /Old Hermes Retired/i })).toBeNull();
+    const reporterSelect = screen.getByLabelText('Reporter') as HTMLSelectElement;
+    const optionLabels = Array.from(reporterSelect.options).map((o) => o.textContent);
+    expect(optionLabels).not.toContain('Old Hermes Retired');
+    expect(optionLabels).toContain('Workstation Claude');
+
+    // Toggle pill sits in the toolbar alongside Group: None and Key.
+    const toggleBtn = screen.getByRole('button', { name: 'Show retired (1)' });
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(toggleBtn).not.toHaveClass('telemetry-retired-toggle--active');
+    expect(toggleBtn.closest('.telemetry-toolbar-primary')).not.toBeNull();
+
+    // Toggle ON: retired tile and dropdown option appear, count increments, pill becomes active.
+    await userEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(toggleBtn).toHaveClass('telemetry-retired-toggle--active');
+    expect(statusLine).toHaveTextContent(/4 reporting source\(s\)/);
+
+    const retiredTile = screen.getByRole('button', { name: /Old Hermes Retired/i });
+    expect(retiredTile).toHaveClass('telemetry-source-tile--retired');
+    expect(within(retiredTile).getByText('Retired')).toBeInTheDocument();
+    expect(Array.from(reporterSelect.options).map((o) => o.textContent)).toContain('Old Hermes Retired');
+
+    // Select the retired tile -> detail card also shows Retired distinction.
+    await userEvent.click(retiredTile);
+    const details = await screen.findByRole('region', { name: 'Details for Old Hermes Retired (hermes)' });
+    expect(within(details).getByText('Retired')).toBeInTheDocument();
+
+    // Clear all resets Show retired back to OFF, hides retired tile & dropdown option, and restores summary count.
+    await userEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(toggleBtn).not.toHaveClass('telemetry-retired-toggle--active');
+    expect(screen.queryByRole('button', { name: /Old Hermes Retired/i })).toBeNull();
+    expect(Array.from(reporterSelect.options).map((o) => o.textContent)).not.toContain('Old Hermes Retired');
+    expect(statusLine).toHaveTextContent(/3 reporting source\(s\)/);
+
+    // Re-open, select retired in dropdown, then toggle Show retired OFF -> clears retired filter cleanly.
+    await userEvent.click(toggleBtn);
+    await userEvent.selectOptions(reporterSelect, CONN_RETIRED);
+    expect(reporterSelect.value).toBe(CONN_RETIRED);
+    await userEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(reporterSelect.value).toBe('');
+    expect(screen.queryByRole('button', { name: /Old Hermes Retired/i })).toBeNull();
+
+    expect(
+      (await axe.run(container, { rules: { 'color-contrast': { enabled: false } }, resultTypes: ['violations'] })).violations,
+    ).toEqual([]);
   });
 });

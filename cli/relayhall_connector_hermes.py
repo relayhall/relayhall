@@ -471,7 +471,7 @@ def render_run_hermes_config(proxy_command, *, model=None, provider=None):
 # ── binary integrity & ring run isolation ─────────────────────────────────────
 
 def resolve_hermes_binary(binary_override=None, environ=None):
-    """Resolve the `hermes` CLI executable from policy override or PATH."""
+    """Resolve the `hermes` CLI executable from policy override, PATH, or common user install paths."""
     env = os.environ if environ is None else environ
     if binary_override:
         cand = Path(str(binary_override))
@@ -479,9 +479,32 @@ def resolve_hermes_binary(binary_override=None, environ=None):
             raise HermesTrustError("UNTRUSTED_BINARY")
         return cand
     found = shutil.which("hermes", path=env.get("PATH"))
-    if not found:
-        raise HermesTrustError("UNTRUSTED_BINARY")
-    return Path(found)
+    if found:
+        return Path(found)
+    candidates = []
+    home_raw = str(env.get("USERPROFILE") or env.get("HOME") or "").strip()
+    if home_raw:
+        home_dir = Path(home_raw)
+        candidates.extend((
+            home_dir / ".local" / "bin" / "hermes",
+            home_dir / ".local" / "bin" / "hermes.exe",
+            home_dir / ".hermes" / "hermes-agent" / "venv" / "bin" / "hermes",
+            home_dir / ".hermes" / "hermes-agent" / "venv" / "Scripts" / "hermes.exe",
+        ))
+    local_app = str(env.get("LOCALAPPDATA") or "").strip()
+    if local_app:
+        local_dir = Path(local_app)
+        candidates.extend((
+            local_dir / "Programs" / "hermes" / "hermes.exe",
+            local_dir / "Microsoft" / "WindowsApps" / "hermes.exe",
+        ))
+    appdata = str(env.get("APPDATA") or "").strip()
+    if appdata:
+        candidates.append(Path(appdata) / "Python" / "Scripts" / "hermes.exe")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise HermesTrustError("UNTRUSTED_BINARY")
 
 
 def resolve_docker_binary(binary_override=None, environ=None):

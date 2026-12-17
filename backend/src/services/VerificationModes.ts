@@ -126,10 +126,27 @@ export async function verifierStanding(q: Queryable, task: { id: string; verifie
   if (!principalId) return null;
   const result = await q.query(
     `SELECT (t.verifier_principal_id = $2::uuid AND NOT ${exactVerifierGuardedSql('t.id')}) AS exact,
+            (t.verifier_principal_id IS NOT NULL
+             AND t.owner_principal_id IS DISTINCT FROM $2::uuid
+             AND t.intended_assignee_principal_id IS DISTINCT FROM $2::uuid
+             AND EXISTS (
+               SELECT 1
+                 FROM principals vg
+                 JOIN group_members vgm ON vgm.group_id = vg.id
+                 JOIN principals va ON va.id = vgm.account_principal_id
+                WHERE vg.id = t.verifier_principal_id
+                  AND vg.kind = 'group'
+                  AND vg.status = 'active'
+                  AND va.id = $2::uuid
+                  AND va.status = 'active'
+                  AND va.parent_principal_id IS NULL
+             )
+             AND NOT ($2::uuid IN ${guardedPrincipalsSql('t.id')})
+             AND NOT ($2::uuid IN ${currentRoundReviewMoversSql('t.id')})) AS group_member,
             ${verifierAgentEligibleSql('t.id', '$2::uuid')} AS agent
        FROM tasks t WHERE t.id = $1::uuid`, [task.id, principalId]);
   const answer = result.rows[0];
-  if (answer?.exact === true) return 'exact';
+  if (answer?.exact === true || answer?.group_member === true) return 'exact';
   return answer?.agent === true ? 'agent' : null;
 }
 

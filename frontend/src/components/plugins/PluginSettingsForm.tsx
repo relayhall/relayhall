@@ -1,7 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import { Button } from '../Button';
 import { Select } from '../ui/Select';
-import type { PluginSettingDeclaration, SettingSource } from '../../utils/pluginSettingsApi';
+import type {
+  AuthorizedConnectorSummary,
+  PluginSettingDeclaration,
+  QuotaAccountSnapshotSummary,
+  SettingSource,
+  UsagePreferences,
+} from '../../utils/pluginSettingsApi';
+import { UsageLimitsSettingsSection } from './UsageLimitsSettingsSection';
 import './PluginSettingsPanels.css';
 
 /**
@@ -65,12 +72,19 @@ interface FormProps {
   initialLocked?: string[];
   busy?: boolean;
   onSubmit: (values: Record<string, unknown>, lockedKeys: string[]) => void;
+  usageContext?: {
+    authorizedConnectors: AuthorizedConnectorSummary[];
+    availableAccounts: QuotaAccountSnapshotSummary[];
+    usagePreferences: UsagePreferences;
+  };
+  onSubmitUsagePreferences?: (usagePreferences: UsagePreferences) => void;
 }
 
 export const PluginSettingsForm: React.FC<FormProps> = ({ pluginName, schema, mode, initial, effective = {}, sources = {},
-  initialLocked = [], busy = false, onSubmit }) => {
+  initialLocked = [], busy = false, onSubmit, usageContext, onSubmitUsagePreferences }) => {
   const [draft, setDraft] = useState<Record<string, unknown>>(() => ({ ...initial }));
   const [locked, setLocked] = useState<string[]>(() => [...initialLocked]);
+  const [usagePrefs, setUsagePrefs] = useState<UsagePreferences | undefined>(() => usageContext?.usagePreferences);
   const shown = useMemo(() => schema.filter((entry) => mode === 'account' || entry.scope !== 'account'), [schema, mode]);
   const id = (key: string) => `plugin-setting-${pluginName}-${mode}-${key}`;
   const set = (key: string, value: unknown) => setDraft((current) => {
@@ -86,10 +100,13 @@ export const PluginSettingsForm: React.FC<FormProps> = ({ pluginName, schema, mo
       if (!settingEditable(entry, mode, mode === 'account' && Boolean(sources[entry.key]?.locked))) continue;
       if (Object.prototype.hasOwnProperty.call(draft, entry.key)) values[entry.key] = draft[entry.key];
     }
+    if (usagePrefs && onSubmitUsagePreferences) {
+      onSubmitUsagePreferences(usagePrefs);
+    }
     onSubmit(values, mode === 'deployment' ? [...locked].sort() : []);
   };
 
-  if (shown.length === 0) return <p className="plugin-host-settings-note">This plugin declares no settings here.</p>;
+  if (shown.length === 0 && !usageContext) return <p className="plugin-host-settings-note">This plugin declares no settings here.</p>;
 
   return <form className="plugin-host-settings-form" onSubmit={submit} aria-label={`${pluginName} settings`}>
     {shown.map((entry) => {
@@ -152,13 +169,22 @@ export const PluginSettingsForm: React.FC<FormProps> = ({ pluginName, schema, mo
           control = <input id={id(entry.key)} className="form-input" type="text" value={typeof value === 'string' ? value : ''}
             maxLength={entry.max_length} aria-describedby={describedBy} onChange={(event) => set(entry.key, parseSettingInput(entry, event.target.value))} />;
       }
-      return <div key={entry.key} className="form-group">
-        {entry.type !== 'multi_enum' && <label htmlFor={id(entry.key)}>{entry.label}</label>}
-        {control}
+      return <div key={entry.key} className={entry.type === 'boolean' ? 'form-group plugin-host-settings-toggle-field' : 'form-group plugin-host-settings-field'}>
+        {entry.type === 'boolean' ? (
+          <label htmlFor={id(entry.key)} className="plugin-host-settings-choice plugin-host-settings-toggle-label">
+            {control}
+            <span>{entry.label}</span>
+          </label>
+        ) : (
+          <>
+            {entry.type !== 'multi_enum' && <label htmlFor={id(entry.key)} className="plugin-host-settings-label">{entry.label}</label>}
+            {control}
+          </>
+        )}
         {mode === 'account' && entry.deliver === 'backend'
           ? <span className="plugin-host-settings-note">{BACKEND_ONLY_NOTE}</span>
-          : mode === 'account' && sources[entry.key] && !Object.prototype.hasOwnProperty.call(draft, entry.key)
-            && <span className="plugin-host-settings-note">Now: {display(effective[entry.key])}</span>}
+          : mode === 'account' && sources[entry.key] && !Object.prototype.hasOwnProperty.call(draft, entry.key) && entry.scope !== 'account'
+            && <span className="plugin-host-settings-note">Inherited ({sources[entry.key].source}): {display(effective[entry.key])}</span>}
         {mode === 'account' && entry.deliver === 'backend' && sources[entry.key]?.source === 'account'
           && <label className="plugin-host-settings-choice">
             <input type="checkbox" checked={draft[entry.key] === null}
@@ -173,6 +199,14 @@ export const PluginSettingsForm: React.FC<FormProps> = ({ pluginName, schema, mo
         {help}
       </div>;
     })}
+    {mode === 'account' && usageContext && usagePrefs && (
+      <UsageLimitsSettingsSection
+        authorizedConnectors={usageContext.authorizedConnectors}
+        availableAccounts={usageContext.availableAccounts}
+        value={usagePrefs}
+        onChange={setUsagePrefs}
+      />
+    )}
     <div className="form-actions">
       <Button type="submit" variant="primary" size="compact" disabled={busy}>Save settings</Button>
     </div>

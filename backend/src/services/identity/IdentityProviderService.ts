@@ -40,6 +40,7 @@
  */
 import crypto from 'crypto';
 import type { PoolClient } from 'pg';
+import { stripTrailingSlashes } from '../../utils/pathNormalization';
 import { pool } from '../../db/connection';
 import { auditService, type AuditActor } from '../AuditService';
 import { directoryCarriageService } from '../DirectoryCarriageService';
@@ -452,8 +453,8 @@ function validateScimGroupRefAttribute(value: unknown): ScimGroupRefAttribute | 
 }
 
 /** The default discovery path, overridable because not every issuer sits there. */
-function defaultDiscoveryUrl(issuer: string): string {
-  return `${issuer.replace(/\/+$/, '')}/.well-known/openid-configuration`;
+export function defaultDiscoveryUrl(issuer: string): string {
+  return `${stripTrailingSlashes(issuer)}/.well-known/openid-configuration`;
 }
 
 /**

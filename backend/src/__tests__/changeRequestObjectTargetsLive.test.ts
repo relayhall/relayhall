@@ -503,7 +503,7 @@ describe('(V) Verifier and role targets (slice S5)', () => {
     expect([own.status, await column('projects', 'default_verifier_principal_id', P)]).toEqual([200, OTHER2.principalId]);
   });
 
-  it("V2b: E311's 403 binds the Phase default-Verifier route for a caller who reads the Phase; a Group value is refused at filing", async () => {
+  it("V2b: E311's 403 binds the Phase default-Verifier route for a caller who reads the Phase; an active Group files cleanly", async () => {
     const P = await project(OWNER);
     const PH = await phase(OWNER, P);
     // The Project write grant lends read on its Phase: the Phase route answers by name, never concealed.
@@ -513,8 +513,8 @@ describe('(V) Verifier and role targets (slice S5)', () => {
     expect([onPhase.status, onPhase.json?.code, await column('phases', 'default_verifier_principal_id', PH)])
       .toEqual([403, 'DEFAULT_VERIFIER_REQUIRES_OWNER', null]);
     const G = await ownedGroup(OTHER2);
-    expect(codeOf(await fileSession(OPERATOR, { targetType: 'phase.default_verifier', targetId: PH, change: { defaultVerifierPrincipalId: G } })))
-      .toEqual([422, 'DEFAULT_VERIFIER_GROUP_PRINCIPAL']);
+    const filedGroupDefault = await fileSession(OPERATOR, { targetType: 'phase.default_verifier', targetId: PH, change: { defaultVerifierPrincipalId: G } });
+    expect(filedGroupDefault.ok).toBe(true);
     const own = await call(OWNER, 'PUT', `/phases/${PH}/default-verifier`, { principalId: OTHER2.principalId },
       { 'If-Match': String(await column('phases', 'revision', PH)) });
     expect([own.status, await column('phases', 'default_verifier_principal_id', PH)]).toEqual([200, OTHER2.principalId]);

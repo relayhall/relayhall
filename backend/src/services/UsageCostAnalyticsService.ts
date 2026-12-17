@@ -29,7 +29,6 @@ import {
   parseDecimalToScaled,
   selectMatchingPriceVersion,
   type FxConversionMode,
-  type ModelFxRateRecord,
   type PricingStatus,
   type UsageAttributionForPricing,
 } from './ModelPricingService';
@@ -134,6 +133,31 @@ export interface ProjectRollupRow {
   actualCharges: CurrencyAmountSummary[];
 }
 
+export interface ConnectorRollupRow {
+  connectorId: string | null;
+  connectorName: string;
+  calls: number;
+  pricedCalls: number;
+  unpricedCalls: number;
+  tokens: TokenSummary;
+  duration: DurationSummary;
+  estimatedCharges: CurrencyAmountSummary[];
+  actualCharges: CurrencyAmountSummary[];
+}
+
+export interface AccountRollupRow {
+  accountId: string | null;
+  accountName: string;
+  accountHandle: string | null;
+  calls: number;
+  pricedCalls: number;
+  unpricedCalls: number;
+  tokens: TokenSummary;
+  duration: DurationSummary;
+  estimatedCharges: CurrencyAmountSummary[];
+  actualCharges: CurrencyAmountSummary[];
+}
+
 export interface TimeBucketUsageRow {
   bucket: string;
   timezone: string;
@@ -200,6 +224,8 @@ export interface UsageCostAnalyticsResult {
   audience: 'estate' | 'own';
   from: string;
   to: string;
+  recordedFrom: string | null;
+  pendingBackfillCount: number;
   grain: UsageCostGrain;
   billingTimezone: string;
   fxConversionMode: FxConversionMode;
@@ -223,16 +249,24 @@ export interface UsageCostAnalyticsResult {
     scopeCalls: number;
     groupRollupCallsSum: number;
     projectRollupCallsSum: number;
+    connectorRollupCallsSum: number;
+    accountRollupCallsSum: number;
     callsDeltaGroup: number;
     callsDeltaProject: number;
+    callsDeltaConnector: number;
+    callsDeltaAccount: number;
     estimatedByCurrency: CurrencyAmountSummary[];
     groupEstimatedDeltaByCurrency: Record<string, string>;
     projectEstimatedDeltaByCurrency: Record<string, string>;
+    connectorEstimatedDeltaByCurrency: Record<string, string>;
+    accountEstimatedDeltaByCurrency: Record<string, string>;
     reconciled: boolean;
   };
   modelBreakdown: ModelUsageBreakdownRow[];
   groupRollups: GroupRollupRow[];
   projectRollups: ProjectRollupRow[];
+  connectorRollups: ConnectorRollupRow[];
+  accountRollups: AccountRollupRow[];
   timeBuckets: TimeBucketUsageRow[];
   drillDown: {
     page: number;
@@ -256,6 +290,10 @@ export interface UsageCostQueryOptions {
   groupId?: string | null;
   accountIds?: readonly string[] | null;
   connectorId?: string | null;
+  unattributedProject?: boolean;
+  unattributedGroup?: boolean;
+  unattributedAccount?: boolean;
+  unattributedConnector?: boolean;
   currencyConversion?: FxConversionMode | null;
   targetCurrency?: string | null;
   page?: number;
@@ -263,50 +301,9 @@ export interface UsageCostQueryOptions {
   readableProjectIds?: (candidateIds: string[]) => Promise<Set<string>>;
 }
 
-interface InternalRow {
-  eventId: string;
-  occurredAt: Date;
-  observedAt: Date;
-  accountId: string | null;
-  accountHandle: string | null;
-  connectorId: string | null;
-  sourceProduct: string;
-  sessionRef: string | null;
-  primaryTaskId: string | null;
-  taskIds: string[];
-  projectId: string | null;
-  projectName: string | null;
-  groupId: string | null;
-  groupName: string | null;
-  sharedGroupIds: string[];
-  attributionStatus: UsageAttributionStatus;
-  attributionNotes: string | null;
-  provider: string | null;
-  api: string | null;
-  modelResolved: string | null;
-  modelVersion: string;
-  calls: number;
-  inputTokens: number | null;
-  standardInputTokens: number | null;
-  outputTokens: number | null;
-  cachedReadTokens: number | null;
-  cachedWriteTokens: number | null;
-  reasoningTokens: number | null;
-  toolTokens: number | null;
-  totalTokens: number | null;
-  durationMs: number | null;
-  usagePresent: boolean;
-  durationPresent: boolean;
-  providerActualAmount: string | null;
-  providerActualCurrency: string | null;
-  providerActualBasis: string | null;
-  pricingStatus: PricingStatus;
-  priceVersionId: string | null;
-  currency: string | null;
-  baseAmount: string | null;
-  discountAmount: string | null;
-  estimatedAmount: string | null;
-  bucketKey: string;
+interface WallClockDimensionSpec {
+  selectSql: string;
+  colsSql: string;
 }
 
 const CACHE_ADDITIVE_ADAPTERS = new Set(['otlp.openinference', 'claudecode']);
@@ -315,6 +312,17 @@ const CACHE_IN_INPUT_ADAPTERS = new Set(['otlp.genai', 'rh.ai.telemetry']);
 function optionalNonNegInt(raw: unknown): number | null {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return null;
   return Math.trunc(raw);
+}
+
+function parseOptionalCount(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function formatOptionalDecimal(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  return formatScaledDecimal(parseDecimalToScaled(String(raw)), 8);
 }
 
 function inferCacheIncludedInInput(provider: string | null, adapter: string | null): boolean | null {
@@ -356,55 +364,45 @@ export function mergeDurationIntervalsMs(rows: ReadonlyArray<{ occurredAt: Date;
   return merged;
 }
 
-function sumNullable(values: Array<number | null>): number | null {
-  let seen = false;
-  let acc = 0;
-  for (const v of values) {
-    if (v !== null) {
-      seen = true;
-      acc += v;
-    }
+function buildTokenSummaryFromRow(r: Record<string, unknown> | undefined): TokenSummary {
+  if (!r) {
+    return {
+      inputTokens: null,
+      standardInputTokens: null,
+      outputTokens: null,
+      cachedReadTokens: null,
+      cachedWriteTokens: null,
+      reasoningTokens: null,
+      toolTokens: null,
+      totalTokens: null,
+    };
   }
-  return seen ? acc : null;
-}
-
-function summarizeTokens(rows: readonly InternalRow[]): TokenSummary {
   return {
-    inputTokens: sumNullable(rows.map((r) => r.inputTokens)),
-    standardInputTokens: sumNullable(rows.map((r) => r.standardInputTokens)),
-    outputTokens: sumNullable(rows.map((r) => r.outputTokens)),
-    cachedReadTokens: sumNullable(rows.map((r) => r.cachedReadTokens)),
-    cachedWriteTokens: sumNullable(rows.map((r) => r.cachedWriteTokens)),
-    reasoningTokens: sumNullable(rows.map((r) => r.reasoningTokens)),
-    toolTokens: sumNullable(rows.map((r) => r.toolTokens)),
-    totalTokens: sumNullable(rows.map((r) => r.totalTokens)),
+    inputTokens: parseOptionalCount(r.input_tokens),
+    standardInputTokens: parseOptionalCount(r.standard_input_tokens),
+    outputTokens: parseOptionalCount(r.output_tokens),
+    cachedReadTokens: parseOptionalCount(r.cached_read_tokens),
+    cachedWriteTokens: parseOptionalCount(r.cached_write_tokens),
+    reasoningTokens: parseOptionalCount(r.reasoning_tokens),
+    toolTokens: parseOptionalCount(r.tool_tokens),
+    totalTokens: parseOptionalCount(r.total_tokens),
   };
 }
 
-function summarizeDuration(rows: readonly InternalRow[]): DurationSummary {
-  let presentCalls = 0;
-  let zeroDurationCalls = 0;
-  let missingDurationCalls = 0;
-  let sumMs = 0;
-
-  for (const r of rows) {
-    if (!r.durationPresent || r.durationMs === null) {
-      missingDurationCalls += r.calls;
-    } else {
-      presentCalls += r.calls;
-      if (r.durationMs === 0) zeroDurationCalls += r.calls;
-      sumMs += r.durationMs;
-    }
-  }
-  const inferenceDurationMs = presentCalls > 0 ? sumMs : null;
-  const wallClockDurationMs = mergeDurationIntervalsMs(rows);
+function buildDurationSummary(
+  inferenceDurationMs: number | null,
+  wallClockDurationMs: number | null,
+  presentCalls: number,
+  zeroDurationCalls: number,
+  missingDurationCalls: number,
+): DurationSummary {
+  const effectiveInference = presentCalls > 0 ? inferenceDurationMs : null;
   const concurrencyFactor =
-    inferenceDurationMs !== null && wallClockDurationMs !== null && wallClockDurationMs > 0
-      ? Number((inferenceDurationMs / wallClockDurationMs).toFixed(2))
+    effectiveInference !== null && wallClockDurationMs !== null && wallClockDurationMs > 0
+      ? Number((effectiveInference / wallClockDurationMs).toFixed(2))
       : null;
-
   return {
-    inferenceDurationMs,
+    inferenceDurationMs: effectiveInference,
     wallClockDurationMs,
     concurrencyFactor,
     presentCalls,
@@ -413,45 +411,89 @@ function summarizeDuration(rows: readonly InternalRow[]): DurationSummary {
   };
 }
 
-function summarizeEstimatedCharges(rows: readonly InternalRow[]): CurrencyAmountSummary[] {
-  const map = new Map<string, { amount: bigint; base: bigint; discount: bigint; calls: number }>();
-  for (const r of rows) {
-    if (r.pricingStatus !== 'priced' || !r.currency || r.estimatedAmount === null) continue;
-    const entry = map.get(r.currency) ?? { amount: 0n, base: 0n, discount: 0n, calls: 0 };
-    entry.amount += parseDecimalToScaled(r.estimatedAmount);
-    entry.base += parseDecimalToScaled(r.baseAmount ?? r.estimatedAmount);
-    entry.discount += parseDecimalToScaled(r.discountAmount ?? '0');
-    entry.calls += r.calls;
-    map.set(r.currency, entry);
-  }
-  return [...map.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([currency, v]) => ({
-      currency,
-      amount: formatScaledDecimal(v.amount, 8),
-      baseAmount: formatScaledDecimal(v.base, 8),
-      discountAmount: formatScaledDecimal(v.discount, 8),
-      calls: v.calls,
-    }));
+function buildWallClockSql(whereSql: string, dim: WallClockDimensionSpec): string {
+  const selectDims = dim.selectSql ? `${dim.selectSql}
+              ` : '';
+  const groupPrefix = dim.colsSql ? `${dim.colsSql},
+              ` : '';
+  const groupSelect = dim.colsSql ? `${dim.colsSql},
+            ` : '';
+  const partitionClause = dim.colsSql ? `PARTITION BY ${dim.colsSql}
+                ` : '';
+  const outerGroupBy = dim.colsSql ? `
+      GROUP BY ${dim.colsSql}` : '';
+  return `WITH intervals AS (
+       SELECT ${selectDims}a.occurred_at - (GREATEST(0, a.duration_ms)::numeric * INTERVAL '1 millisecond') AS start_ts,
+              a.occurred_at AS end_ts
+         FROM telemetry_usage_attributions a
+        WHERE ${whereSql}
+          AND a.duration_ms IS NOT NULL
+     ),
+     ordered AS (
+       SELECT ${groupPrefix}start_ts,
+              end_ts,
+              MAX(end_ts) OVER (
+                ${partitionClause}ORDER BY start_ts ASC, end_ts ASC
+                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+              ) AS prev_max_end
+         FROM intervals
+     ),
+     islands AS (
+       SELECT ${groupPrefix}start_ts,
+              end_ts,
+              SUM(CASE WHEN prev_max_end IS NULL OR start_ts > prev_max_end THEN 1 ELSE 0 END) OVER (
+                ${partitionClause}ORDER BY start_ts ASC, end_ts ASC
+                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+              ) AS island_id
+         FROM ordered
+     ),
+     merged AS (
+       SELECT ${groupPrefix}ROUND(EXTRACT(EPOCH FROM (MAX(end_ts) - MIN(start_ts))) * 1000)::bigint AS island_ms
+         FROM islands
+        GROUP BY ${groupPrefix.trimEnd()} island_id
+     )
+     SELECT ${groupSelect}SUM(island_ms)::bigint AS wall_clock_duration_ms
+       FROM merged${outerGroupBy}`;
 }
 
-function summarizeActualCharges(rows: readonly InternalRow[]): CurrencyAmountSummary[] {
-  const map = new Map<string, { amount: bigint; calls: number }>();
-  for (const r of rows) {
-    if (r.providerActualAmount === null || !r.providerActualCurrency) continue;
-    if (r.providerActualBasis !== 'provider' && r.providerActualBasis !== 'reconciled') continue;
-    const entry = map.get(r.providerActualCurrency) ?? { amount: 0n, calls: 0 };
-    entry.amount += parseDecimalToScaled(r.providerActualAmount);
-    entry.calls += r.calls;
-    map.set(r.providerActualCurrency, entry);
+function addChargeToMap(
+  map: Map<string, CurrencyAmountSummary[]>,
+  key: string,
+  entry: CurrencyAmountSummary,
+): void {
+  const list = map.get(key) ?? [];
+  list.push(entry);
+  map.set(key, list);
+}
+
+function getSortedCharges(map: Map<string, CurrencyAmountSummary[]>, key: string): CurrencyAmountSummary[] {
+  const list = map.get(key);
+  if (!list || list.length === 0) return [];
+  return [...list].sort((a, b) => a.currency.localeCompare(b.currency));
+}
+
+function rollupKeyFromRow(r: Record<string, unknown>, dim: string): string {
+  if (dim === 'totals') return 'totals';
+  if (dim === 'by_model') {
+    const provider = r.provider ? String(r.provider) : 'unknown';
+    const api = r.api ? String(r.api) : 'unknown';
+    const model = r.model_resolved ? String(r.model_resolved) : 'unknown';
+    const modelVersion = String(r.model_version ?? '');
+    return `model:${provider}|${api}|${model}|${modelVersion}`;
   }
-  return [...map.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([currency, v]) => ({
-      currency,
-      amount: formatScaledDecimal(v.amount, 8),
-      calls: v.calls,
-    }));
+  if (dim === 'by_group') {
+    return `group:${r.group_id ? String(r.group_id) : '__unattributed__'}`;
+  }
+  if (dim === 'by_project') {
+    return `project:${r.project_id ? String(r.project_id) : '__unattributed__'}`;
+  }
+  if (dim === 'by_connector') {
+    return `connector:${r.connector_id ? String(r.connector_id) : '__unattributed__'}`;
+  }
+  if (dim === 'by_account') {
+    return `account:${r.account_id ? String(r.account_id) : '__unattributed__'}`;
+  }
+  return `bucket:${String(r.bucket_key ?? '')}`;
 }
 
 export class UsageCostAnalyticsService implements TelemetryUsageAttributionRecorder {
@@ -757,8 +799,12 @@ export class UsageCostAnalyticsService implements TelemetryUsageAttributionRecor
   }
 
   /**
-   * Idempotent backfill of existing `session_events` rows that pre-date migration 245
+   * Idempotent backfill of existing `session_events` rows that pre-date migration 250
    * or were written directly. Preserves historical timestamps and existing rows.
+   *
+   * Only selects events with non-null `account_id` and `connector_id` and whose
+   * `idempotency_key` is not already present in `telemetry_usage_attributions`, so
+   * unattributable or duplicate-idempotency rows never stall bounded `LIMIT` windows.
    */
   async backfillMissingAttributions(limit = 500): Promise<number> {
     const res = await this.pool.query(
@@ -769,7 +815,14 @@ export class UsageCostAnalyticsService implements TelemetryUsageAttributionRecor
          FROM session_events e
          LEFT JOIN telemetry_usage_attributions a ON a.event_id = e.event_id
         WHERE a.event_id IS NULL
+          AND e.account_id IS NOT NULL
+          AND e.connector_id IS NOT NULL
           AND e.event_kind IN ('model_call', 'usage', 'turn', 'agent_step', 'session', 'tool_call')
+          AND NOT EXISTS (
+            SELECT 1
+              FROM telemetry_usage_attributions ak
+             WHERE ak.idempotency_key = e.idempotency_key
+          )
         ORDER BY e.observed_at ASC, e.event_id ASC
         LIMIT $1`,
       [Math.min(5000, Math.max(1, limit))],
@@ -802,6 +855,22 @@ export class UsageCostAnalyticsService implements TelemetryUsageAttributionRecor
       if (didInsert) inserted += 1;
     }
     return inserted;
+  }
+
+  /**
+   * Bounded multi-batch historical attribution sweeper called on a short
+   * periodic cadence until pending rows catch up to zero.
+   */
+  async sweepBackfillBatches(batchSize = 500, maxBatches = 4): Promise<number> {
+    const safeBatch = Math.min(5000, Math.max(1, Math.trunc(batchSize)));
+    const safeMax = Math.min(20, Math.max(1, Math.trunc(maxBatches)));
+    let totalInserted = 0;
+    for (let i = 0; i < safeMax; i += 1) {
+      const inserted = await this.backfillMissingAttributions(safeBatch);
+      totalInserted += inserted;
+      if (inserted < safeBatch) break;
+    }
+    return totalInserted;
   }
 
   async getUsageCostAnalytics(
@@ -846,41 +915,90 @@ export class UsageCostAnalyticsService implements TelemetryUsageAttributionRecor
       'a.occurred_at < $2::timestamptz',
     ];
     const params: unknown[] = [fromDate.toISOString(), toDate.toISOString()];
+    const scopeWhere: string[] = [];
+    const scopeParams: unknown[] = [];
+    const addScopeCondition = (buildClause: (paramRef: string) => string, value: unknown) => {
+      params.push(value);
+      where.push(buildClause(`$${params.length}`));
+      scopeParams.push(value);
+      scopeWhere.push(buildClause(`$${scopeParams.length}`));
+    };
 
     if (scope.kind === 'account') {
-      params.push(scope.accountId.toLowerCase());
-      where.push(`a.account_id = $${params.length}::uuid`);
+      addScopeCondition((p) => `a.account_id = ${p}::uuid`, scope.accountId.toLowerCase());
+      if (options.unattributedAccount) {
+        where.push('FALSE');
+        scopeWhere.push('FALSE');
+      }
+    } else if (options.unattributedAccount) {
+      where.push('a.account_id IS NULL');
+      scopeWhere.push('a.account_id IS NULL');
     } else if (options.accountIds && options.accountIds.length > 0) {
-      params.push(options.accountIds.map((id) => id.toLowerCase()));
-      where.push(`a.account_id = ANY($${params.length}::uuid[])`);
+      addScopeCondition(
+        (p) => `a.account_id = ANY(${p}::uuid[])`,
+        options.accountIds.map((id) => id.toLowerCase()),
+      );
     }
 
-    if (options.groupId) {
-      params.push(options.groupId.toLowerCase());
-      where.push(`a.group_id = $${params.length}::uuid`);
+    if (options.unattributedGroup) {
+      where.push('a.group_id IS NULL');
+      scopeWhere.push('a.group_id IS NULL');
+    } else if (options.groupId) {
+      addScopeCondition((p) => `a.group_id = ${p}::uuid`, options.groupId.toLowerCase());
     }
-    if (options.projectId) {
-      params.push(options.projectId.toLowerCase());
-      where.push(`a.project_id = $${params.length}::uuid`);
+    if (options.unattributedProject) {
+      where.push('a.project_id IS NULL');
+      scopeWhere.push('a.project_id IS NULL');
+    } else if (options.projectId) {
+      addScopeCondition((p) => `a.project_id = ${p}::uuid`, options.projectId.toLowerCase());
     }
-    if (options.connectorId) {
-      params.push(options.connectorId.toLowerCase());
-      where.push(`a.connector_id = $${params.length}::uuid`);
+    if (options.unattributedConnector) {
+      where.push('a.connector_id IS NULL');
+      scopeWhere.push('a.connector_id IS NULL');
+    } else if (options.connectorId) {
+      addScopeCondition((p) => `a.connector_id = ${p}::uuid`, options.connectorId.toLowerCase());
     }
     if (options.provider) {
-      params.push(options.provider.trim());
-      where.push(`lower(a.provider) = lower($${params.length})`);
+      addScopeCondition((p) => `lower(a.provider) = lower(${p})`, options.provider.trim());
     }
     if (options.api) {
-      params.push(options.api.trim());
-      where.push(`lower(a.api) = lower($${params.length})`);
+      addScopeCondition((p) => `lower(a.api) = lower(${p})`, options.api.trim());
     }
     if (options.model) {
-      params.push(options.model.trim());
-      where.push(`lower(a.model_resolved) = lower($${params.length})`);
+      addScopeCondition((p) => `lower(a.model_resolved) = lower(${p})`, options.model.trim());
     }
 
-    const tzParamIndex = params.length + 1;
+    // Strict Project visibility filtering for non-estate callers:
+    // Fetch only distinct candidate project UUIDs in the window (never full event rows),
+    // resolve authorized project IDs, and enforce Project visibility directly in SQL.
+    let checkedProjectSet = new Set<string>();
+    let readableProjects = new Set<string>();
+    if (scope.kind !== 'estate' && options.readableProjectIds) {
+      const candidateRes = await this.pool.query(
+        `SELECT DISTINCT a.project_id::text AS project_id
+           FROM telemetry_usage_attributions a
+          WHERE ${where.join(' AND ')}
+            AND a.project_id IS NOT NULL`,
+        params,
+      );
+      const candidateProjectIds = candidateRes.rows
+        .map((r) => (r.project_id ? String(r.project_id) : null))
+        .filter((id): id is string => id !== null);
+      checkedProjectSet = new Set(candidateProjectIds);
+      readableProjects = candidateProjectIds.length > 0
+        ? await options.readableProjectIds(candidateProjectIds)
+        : new Set<string>();
+      if (readableProjects.size > 0) {
+        params.push([...readableProjects]);
+        where.push(`(a.project_id IS NULL OR a.project_id = ANY($${params.length}::uuid[]))`);
+      } else {
+        where.push('a.project_id IS NULL');
+      }
+    }
+
+    const filteredWhereSql = where.join(' AND ');
+    const baseParams = [...params];
+    const tzParamIndex = baseParams.length + 1;
     const grainSql =
       grain === 'hour'
         ? `to_char(date_trunc('hour', a.occurred_at AT TIME ZONE $${tzParamIndex}), 'YYYY-MM-DD"T"HH24:00:00')`
@@ -889,9 +1007,376 @@ export class UsageCostAnalyticsService implements TelemetryUsageAttributionRecor
           : grain === 'month'
             ? `to_char(date_trunc('month', a.occurred_at AT TIME ZONE $${tzParamIndex}), 'YYYY-MM')`
             : `to_char(date_trunc('day', a.occurred_at AT TIME ZONE $${tzParamIndex}), 'YYYY-MM-DD')`;
-    params.push(billingTimezone);
+    const tzParams = [...baseParams, billingTimezone];
 
-    const res = await this.pool.query(
+    const scopeWhereSql = scopeWhere.length > 0 ? scopeWhere.join(' AND ') : 'TRUE';
+    let recordedFrom: string | null = null;
+    if (scope.kind !== 'estate' && options.readableProjectIds) {
+      const earliestRes = await this.pool.query(
+        `SELECT a.project_id::text AS project_id, MIN(a.occurred_at) AS min_occurred_at
+           FROM telemetry_usage_attributions a
+          WHERE ${scopeWhereSql}
+          GROUP BY a.project_id`,
+        scopeParams,
+      );
+      const uncheckedMetaProjectIds = [
+        ...new Set(
+          earliestRes.rows
+            .map((r) => (r.project_id ? String(r.project_id) : null))
+            .filter((id): id is string => id !== null && !checkedProjectSet.has(id)),
+        ),
+      ];
+      if (uncheckedMetaProjectIds.length > 0) {
+        const extraReadable = await options.readableProjectIds(uncheckedMetaProjectIds);
+        for (const id of extraReadable) readableProjects.add(id);
+      }
+      let minMs = Number.POSITIVE_INFINITY;
+      for (const row of earliestRes.rows) {
+        const pid = row.project_id ? String(row.project_id) : null;
+        if (pid !== null && !readableProjects.has(pid)) continue;
+        if (row.min_occurred_at) {
+          const ms = new Date(String(row.min_occurred_at)).getTime();
+          if (!Number.isNaN(ms) && ms < minMs) minMs = ms;
+        }
+      }
+      if (Number.isFinite(minMs)) recordedFrom = new Date(minMs).toISOString();
+    } else {
+      const earliestRes = await this.pool.query(
+        `SELECT MIN(a.occurred_at) AS min_occurred_at
+           FROM telemetry_usage_attributions a
+          WHERE ${scopeWhereSql}`,
+        scopeParams,
+      );
+      const rawMin = earliestRes.rows[0]?.min_occurred_at;
+      if (rawMin) {
+        const parsed = new Date(String(rawMin));
+        if (!Number.isNaN(parsed.getTime())) recordedFrom = parsed.toISOString();
+      }
+    }
+
+    const pendingWhereSql = scope.kind === 'account'
+      ? 'AND e.account_id = $1::uuid'
+      : 'AND e.account_id IS NOT NULL';
+    const pendingParams = scope.kind === 'account' ? [scope.accountId.toLowerCase()] : [];
+    const pendingPromise = this.pool.query(
+      `SELECT COUNT(*)::int AS cnt
+         FROM (
+           SELECT 1
+             FROM session_events e
+             LEFT JOIN telemetry_usage_attributions a ON a.event_id = e.event_id
+            WHERE a.event_id IS NULL
+              ${pendingWhereSql}
+              AND e.connector_id IS NOT NULL
+              AND e.event_kind IN ('model_call', 'usage', 'turn', 'agent_step', 'session', 'tool_call')
+              AND NOT EXISTS (
+                SELECT 1
+                  FROM telemetry_usage_attributions ak
+                 WHERE ak.idempotency_key = e.idempotency_key
+              )
+            LIMIT 100000
+         ) pending`,
+      pendingParams,
+    );
+
+    const providerExpr = `COALESCE(NULLIF(a.provider, ''), 'unknown')`;
+    const apiExpr = `COALESCE(NULLIF(a.api, ''), 'unknown')`;
+    const modelExpr = `COALESCE(NULLIF(a.model_resolved, ''), 'unknown')`;
+    const modelVerExpr = `COALESCE(a.model_version, '')`;
+    const pricingExpr = `COALESCE(est.pricing_status, 'missing_rate')`;
+    const groupingMaskSql = `GROUPING(dim_provider, dim_group_id, dim_project_id, dim_connector_id, dim_account_id, dim_bucket)`;
+    const rollupDimCaseSql = `CASE ${groupingMaskSql}
+              WHEN 63 THEN 'totals'
+              WHEN 31 THEN 'by_model'
+              WHEN 47 THEN 'by_group'
+              WHEN 55 THEN 'by_project'
+              WHEN 59 THEN 'by_connector'
+              WHEN 61 THEN 'by_account'
+              ELSE 'by_bucket'
+            END AS rollup_dim`;
+
+    const metricsPromise = this.pool.query(
+      `WITH scoped AS (
+         SELECT a.calls,
+                a.input_tokens,
+                a.standard_input_tokens,
+                a.output_tokens,
+                a.cached_read_tokens,
+                a.cached_write_tokens,
+                a.reasoning_tokens,
+                a.tool_tokens,
+                a.total_tokens,
+                a.duration_ms,
+                a.usage_present,
+                a.duration_present,
+                a.attribution_status,
+                (jsonb_array_length(a.task_ids) > 1) AS is_multi_task,
+                a.shared_group_ids,
+                a.occurred_at,
+                ${pricingExpr} AS pricing_status,
+                ${providerExpr} AS dim_provider,
+                ${apiExpr} AS dim_api,
+                ${modelExpr} AS dim_model,
+                ${modelVerExpr} AS dim_model_version,
+                a.group_id::text AS dim_group_id,
+                grp.name AS dim_group_name,
+                a.project_id::text AS dim_project_id,
+                proj.name AS dim_project_name,
+                a.connector_id::text AS dim_connector_id,
+                COALESCE(NULLIF(BTRIM(conn.display_name), ''), NULLIF(BTRIM(conn.handle), '')) AS dim_connector_name,
+                a.account_id::text AS dim_account_id,
+                COALESCE(NULLIF(BTRIM(acc.display_name), ''), NULLIF(BTRIM(acc.handle), '')) AS dim_account_name,
+                NULLIF(BTRIM(acc.handle), '') AS dim_account_handle,
+                ${grainSql} AS dim_bucket
+           FROM telemetry_usage_attributions a
+           LEFT JOIN telemetry_event_price_estimates est
+             ON est.event_id = a.event_id AND est.is_current = TRUE
+           LEFT JOIN projects proj ON proj.id = a.project_id
+           LEFT JOIN groups grp ON grp.id = a.group_id
+           LEFT JOIN principals conn ON conn.id = a.connector_id
+           LEFT JOIN principals acc ON acc.id = a.account_id
+          WHERE ${filteredWhereSql}
+       )
+       SELECT ${rollupDimCaseSql},
+              dim_provider AS provider,
+              dim_api AS api,
+              dim_model AS model_resolved,
+              dim_model_version AS model_version,
+              dim_group_id AS group_id,
+              MAX(dim_group_name) AS group_name,
+              BOOL_OR(jsonb_array_length(shared_group_ids) > 1) AS has_shared_group,
+              dim_project_id AS project_id,
+              MAX(dim_project_name) AS project_name,
+              dim_connector_id AS connector_id,
+              MAX(dim_connector_name) AS connector_name,
+              dim_account_id AS account_id,
+              MAX(dim_account_name) AS account_name,
+              MAX(dim_account_handle) AS account_handle,
+              dim_bucket AS bucket_key,
+              COUNT(*)::int AS row_count,
+              MIN(occurred_at) AS min_occurred_at,
+              COALESCE(SUM(calls), 0)::bigint AS calls,
+              COALESCE(SUM(calls) FILTER (WHERE pricing_status = 'priced'), 0)::bigint AS priced_calls,
+              COALESCE(SUM(calls) FILTER (WHERE pricing_status <> 'priced'), 0)::bigint AS unpriced_calls,
+              COALESCE(SUM(calls) FILTER (WHERE pricing_status = 'missing_rate'), 0)::bigint AS missing_rate_calls,
+              COALESCE(SUM(calls) FILTER (WHERE pricing_status = 'missing_usage'), 0)::bigint AS missing_usage_calls,
+              COALESCE(SUM(calls) FILTER (WHERE usage_present), 0)::bigint AS usage_present_calls,
+              COALESCE(SUM(calls) FILTER (WHERE NOT usage_present), 0)::bigint AS missing_usage_metric_calls,
+              COALESCE(SUM(calls) FILTER (WHERE duration_present AND duration_ms IS NOT NULL), 0)::bigint AS duration_present_calls,
+              COALESCE(SUM(calls) FILTER (WHERE duration_present AND duration_ms IS NOT NULL AND duration_ms = 0), 0)::bigint AS zero_duration_calls,
+              COALESCE(SUM(calls) FILTER (WHERE NOT (duration_present AND duration_ms IS NOT NULL)), 0)::bigint AS missing_duration_calls,
+              COALESCE(SUM(calls) FILTER (WHERE attribution_status = 'attributed'), 0)::bigint AS attributed_calls,
+              COALESCE(SUM(calls) FILTER (WHERE attribution_status = 'partial'), 0)::bigint AS partial_attribution_calls,
+              COALESCE(SUM(calls) FILTER (WHERE attribution_status = 'external_connector'), 0)::bigint AS external_connector_calls,
+              COALESCE(SUM(calls) FILTER (WHERE attribution_status NOT IN ('attributed', 'partial', 'external_connector')), 0)::bigint AS unattributed_calls,
+              COALESCE(SUM(calls) FILTER (WHERE is_multi_task), 0)::bigint AS multi_task_calls,
+              COALESCE(SUM(calls) FILTER (WHERE jsonb_array_length(shared_group_ids) > 1), 0)::bigint AS shared_group_membership_calls,
+              SUM(input_tokens)::bigint AS input_tokens,
+              SUM(standard_input_tokens)::bigint AS standard_input_tokens,
+              SUM(output_tokens)::bigint AS output_tokens,
+              SUM(cached_read_tokens)::bigint AS cached_read_tokens,
+              SUM(cached_write_tokens)::bigint AS cached_write_tokens,
+              SUM(reasoning_tokens)::bigint AS reasoning_tokens,
+              SUM(tool_tokens)::bigint AS tool_tokens,
+              SUM(total_tokens)::bigint AS total_tokens,
+              (SUM(duration_ms) FILTER (WHERE duration_present AND duration_ms IS NOT NULL))::bigint AS inference_duration_ms
+         FROM scoped
+        GROUP BY GROUPING SETS (
+          (),
+          (dim_provider, dim_api, dim_model, dim_model_version),
+          (dim_group_id),
+          (dim_project_id),
+          (dim_connector_id),
+          (dim_account_id),
+          (dim_bucket)
+        )`,
+      tzParams,
+    );
+
+    const estimatedPromise = this.pool.query(
+      `WITH scoped AS (
+         SELECT a.calls,
+                ${providerExpr} AS dim_provider,
+                ${apiExpr} AS dim_api,
+                ${modelExpr} AS dim_model,
+                ${modelVerExpr} AS dim_model_version,
+                a.group_id::text AS dim_group_id,
+                a.project_id::text AS dim_project_id,
+                a.connector_id::text AS dim_connector_id,
+                a.account_id::text AS dim_account_id,
+                ${grainSql} AS dim_bucket,
+                est.currency,
+                est.estimated_amount,
+                COALESCE(est.base_amount, est.estimated_amount) AS base_amount,
+                COALESCE(est.discount_amount, 0) AS discount_amount
+           FROM telemetry_usage_attributions a
+           JOIN telemetry_event_price_estimates est
+             ON est.event_id = a.event_id AND est.is_current = TRUE
+          WHERE ${filteredWhereSql}
+            AND est.pricing_status = 'priced'
+            AND est.currency IS NOT NULL
+            AND est.estimated_amount IS NOT NULL
+       )
+       SELECT ${rollupDimCaseSql},
+              dim_provider AS provider,
+              dim_api AS api,
+              dim_model AS model_resolved,
+              dim_model_version AS model_version,
+              dim_group_id AS group_id,
+              dim_project_id AS project_id,
+              dim_connector_id AS connector_id,
+              dim_account_id AS account_id,
+              dim_bucket AS bucket_key,
+              currency,
+              SUM(estimated_amount)::text AS amount,
+              SUM(base_amount)::text AS base_amount,
+              SUM(discount_amount)::text AS discount_amount,
+              COALESCE(SUM(calls), 0)::bigint AS calls
+         FROM scoped
+        GROUP BY GROUPING SETS (
+          (currency),
+          (dim_provider, dim_api, dim_model, dim_model_version, currency),
+          (dim_group_id, currency),
+          (dim_project_id, currency),
+          (dim_connector_id, currency),
+          (dim_account_id, currency),
+          (dim_bucket, currency)
+        )`,
+      tzParams,
+    );
+
+    const actualPromise = this.pool.query(
+      `WITH scoped AS (
+         SELECT a.calls,
+                ${providerExpr} AS dim_provider,
+                ${apiExpr} AS dim_api,
+                ${modelExpr} AS dim_model,
+                ${modelVerExpr} AS dim_model_version,
+                a.group_id::text AS dim_group_id,
+                a.project_id::text AS dim_project_id,
+                a.connector_id::text AS dim_connector_id,
+                a.account_id::text AS dim_account_id,
+                ${grainSql} AS dim_bucket,
+                a.provider_actual_currency AS currency,
+                a.provider_actual_amount AS actual_amount
+           FROM telemetry_usage_attributions a
+          WHERE ${filteredWhereSql}
+            AND a.provider_actual_amount IS NOT NULL
+            AND a.provider_actual_currency IS NOT NULL
+            AND a.provider_actual_basis IN ('provider', 'reconciled')
+       )
+       SELECT ${rollupDimCaseSql},
+              dim_provider AS provider,
+              dim_api AS api,
+              dim_model AS model_resolved,
+              dim_model_version AS model_version,
+              dim_group_id AS group_id,
+              dim_project_id AS project_id,
+              dim_connector_id AS connector_id,
+              dim_account_id AS account_id,
+              dim_bucket AS bucket_key,
+              currency,
+              SUM(actual_amount)::text AS amount,
+              COALESCE(SUM(calls), 0)::bigint AS calls
+         FROM scoped
+        GROUP BY GROUPING SETS (
+          (currency),
+          (dim_provider, dim_api, dim_model, dim_model_version, currency),
+          (dim_group_id, currency),
+          (dim_project_id, currency),
+          (dim_connector_id, currency),
+          (dim_account_id, currency),
+          (dim_bucket, currency)
+        )`,
+      tzParams,
+    );
+
+    const wcTotalPromise = this.pool.query(
+      buildWallClockSql(filteredWhereSql, { selectSql: '', colsSql: '' }),
+      baseParams,
+    );
+    const wcModelPromise = this.pool.query(
+      buildWallClockSql(filteredWhereSql, {
+        selectSql: `${providerExpr} AS dim_provider, ${apiExpr} AS dim_api, ${modelExpr} AS dim_model, ${modelVerExpr} AS dim_model_version,`,
+        colsSql: 'dim_provider, dim_api, dim_model, dim_model_version',
+      }),
+      baseParams,
+    );
+    const wcGroupPromise = this.pool.query(
+      buildWallClockSql(filteredWhereSql, {
+        selectSql: 'a.group_id::text AS dim_group_id,',
+        colsSql: 'dim_group_id',
+      }),
+      baseParams,
+    );
+    const wcProjectPromise = this.pool.query(
+      buildWallClockSql(filteredWhereSql, {
+        selectSql: 'a.project_id::text AS dim_project_id,',
+        colsSql: 'dim_project_id',
+      }),
+      baseParams,
+    );
+    const wcConnectorPromise = this.pool.query(
+      buildWallClockSql(filteredWhereSql, {
+        selectSql: 'a.connector_id::text AS dim_connector_id,',
+        colsSql: 'dim_connector_id',
+      }),
+      baseParams,
+    );
+    const wcAccountPromise = this.pool.query(
+      buildWallClockSql(filteredWhereSql, {
+        selectSql: 'a.account_id::text AS dim_account_id,',
+        colsSql: 'dim_account_id',
+      }),
+      baseParams,
+    );
+    const wcBucketPromise = this.pool.query(
+      buildWallClockSql(filteredWhereSql, {
+        selectSql: `${grainSql} AS dim_bucket,`,
+        colsSql: 'dim_bucket',
+      }),
+      tzParams,
+    );
+
+    const fxMode = options.currencyConversion ?? settings.fxConversionMode;
+    const targetCurrency = (options.targetCurrency?.trim().toUpperCase()) || settings.defaultCurrency;
+    const fxParams = [...baseParams, targetCurrency];
+    const targetCurParam = `$${fxParams.length}`;
+    const fxPromise = fxMode === 'explicit_dated_fx'
+      ? this.pool.query(
+        `SELECT est.currency,
+                fx.rate IS NOT NULL AS has_rate,
+                COALESCE(SUM(a.calls), 0)::bigint AS calls,
+                SUM(est.estimated_amount)::text AS same_cur_amount,
+                SUM(CASE WHEN fx.rate IS NOT NULL THEN ROUND(est.estimated_amount * fx.rate, 8) ELSE 0 END)::text AS converted_amount
+           FROM telemetry_usage_attributions a
+           JOIN telemetry_event_price_estimates est
+             ON est.event_id = a.event_id AND est.is_current = TRUE
+           LEFT JOIN LATERAL (
+             SELECT r.rate
+               FROM model_fx_rates r
+              WHERE r.from_currency = est.currency
+                AND r.to_currency = ${targetCurParam}
+                AND a.occurred_at >= r.effective_from
+                AND (r.effective_to IS NULL OR a.occurred_at < r.effective_to)
+              ORDER BY r.effective_from ASC
+              LIMIT 1
+           ) fx ON est.currency <> ${targetCurParam}
+          WHERE ${filteredWhereSql}
+            AND est.pricing_status = 'priced'
+            AND est.currency IS NOT NULL
+            AND est.estimated_amount IS NOT NULL
+          GROUP BY est.currency, (fx.rate IS NOT NULL)`,
+        fxParams,
+      )
+      : Promise.resolve(null);
+
+    const page = Math.max(1, Math.trunc(options.page ?? 1));
+    const pageSize = Math.min(200, Math.max(1, Math.trunc(options.pageSize ?? 50)));
+    const offset = (page - 1) * pageSize;
+    const drillDownParams = [...baseParams, pageSize, offset];
+    const limitParam = `$${drillDownParams.length - 1}`;
+    const offsetParam = `$${drillDownParams.length}`;
+    const drillDownPromise = this.pool.query(
       `SELECT a.event_id::text AS event_id,
               a.occurred_at,
               a.observed_at,
@@ -906,7 +1391,6 @@ export class UsageCostAnalyticsService implements TelemetryUsageAttributionRecor
               proj.name AS project_name,
               a.group_id::text AS group_id,
               grp.name AS group_name,
-              a.shared_group_ids,
               a.attribution_status,
               a.attribution_notes,
               a.provider,
@@ -923,33 +1407,379 @@ export class UsageCostAnalyticsService implements TelemetryUsageAttributionRecor
               a.tool_tokens,
               a.total_tokens,
               a.duration_ms,
-              a.usage_present,
-              a.duration_present,
               a.provider_actual_amount,
               a.provider_actual_currency,
               a.provider_actual_basis,
-              COALESCE(est.pricing_status, 'missing_rate') AS pricing_status,
+              ${pricingExpr} AS pricing_status,
               est.price_version_id::text AS price_version_id,
               est.currency,
               est.base_amount,
               est.discount_amount,
-              est.estimated_amount,
-              ${grainSql} AS bucket_key
+              est.estimated_amount
          FROM telemetry_usage_attributions a
          LEFT JOIN telemetry_event_price_estimates est
            ON est.event_id = a.event_id AND est.is_current = TRUE
          LEFT JOIN principals acc ON acc.id = a.account_id
          LEFT JOIN projects proj ON proj.id = a.project_id
          LEFT JOIN groups grp ON grp.id = a.group_id
-        WHERE ${where.join(' AND ')}
-        ORDER BY a.occurred_at DESC, a.event_id DESC`,
-      params,
+        WHERE ${filteredWhereSql}
+        ORDER BY a.occurred_at DESC, a.event_id DESC
+        LIMIT ${limitParam} OFFSET ${offsetParam}`,
+      drillDownParams,
     );
 
-    let allRows: InternalRow[] = res.rows.map((r) => ({
+    const [
+      pendingRes,
+      metricsRes,
+      estimatedRes,
+      actualRes,
+      wcTotalRes,
+      wcModelRes,
+      wcGroupRes,
+      wcProjectRes,
+      wcConnectorRes,
+      wcAccountRes,
+      wcBucketRes,
+      fxRes,
+      drillDownRes,
+    ] = await Promise.all([
+      pendingPromise,
+      metricsPromise,
+      estimatedPromise,
+      actualPromise,
+      wcTotalPromise,
+      wcModelPromise,
+      wcGroupPromise,
+      wcProjectPromise,
+      wcConnectorPromise,
+      wcAccountPromise,
+      wcBucketPromise,
+      fxPromise,
+      drillDownPromise,
+    ]);
+
+    const pendingBackfillCount = Number(pendingRes.rows[0]?.cnt ?? 0);
+
+    const estimatedByKey = new Map<string, CurrencyAmountSummary[]>();
+    for (const r of estimatedRes.rows as Array<Record<string, unknown>>) {
+      if (!r.currency || r.amount === null || r.amount === undefined) continue;
+      const key = rollupKeyFromRow(r, String(r.rollup_dim));
+      addChargeToMap(estimatedByKey, key, {
+        currency: String(r.currency),
+        amount: formatScaledDecimal(parseDecimalToScaled(String(r.amount)), 8),
+        baseAmount: formatScaledDecimal(parseDecimalToScaled(String(r.base_amount ?? r.amount)), 8),
+        discountAmount: formatScaledDecimal(parseDecimalToScaled(String(r.discount_amount ?? '0')), 8),
+        calls: Number(r.calls ?? 0),
+      });
+    }
+
+    const actualByKey = new Map<string, CurrencyAmountSummary[]>();
+    for (const r of actualRes.rows as Array<Record<string, unknown>>) {
+      if (!r.currency || r.amount === null || r.amount === undefined) continue;
+      const key = rollupKeyFromRow(r, String(r.rollup_dim));
+      addChargeToMap(actualByKey, key, {
+        currency: String(r.currency),
+        amount: formatScaledDecimal(parseDecimalToScaled(String(r.amount)), 8),
+        calls: Number(r.calls ?? 0),
+      });
+    }
+
+    const wcTotalMs = parseOptionalCount(wcTotalRes.rows[0]?.wall_clock_duration_ms);
+    const wcModelMap = new Map<string, number | null>();
+    for (const r of wcModelRes.rows as Array<Record<string, unknown>>) {
+      const key = `model:${String(r.dim_provider ?? 'unknown')}|${String(r.dim_api ?? 'unknown')}|${String(r.dim_model ?? 'unknown')}|${String(r.dim_model_version ?? '')}`;
+      wcModelMap.set(key, parseOptionalCount(r.wall_clock_duration_ms));
+    }
+    const wcGroupMap = new Map<string, number | null>();
+    for (const r of wcGroupRes.rows as Array<Record<string, unknown>>) {
+      const key = `group:${r.dim_group_id ? String(r.dim_group_id) : '__unattributed__'}`;
+      wcGroupMap.set(key, parseOptionalCount(r.wall_clock_duration_ms));
+    }
+    const wcProjectMap = new Map<string, number | null>();
+    for (const r of wcProjectRes.rows as Array<Record<string, unknown>>) {
+      const key = `project:${r.dim_project_id ? String(r.dim_project_id) : '__unattributed__'}`;
+      wcProjectMap.set(key, parseOptionalCount(r.wall_clock_duration_ms));
+    }
+    const wcConnectorMap = new Map<string, number | null>();
+    for (const r of wcConnectorRes.rows as Array<Record<string, unknown>>) {
+      const key = `connector:${r.dim_connector_id ? String(r.dim_connector_id) : '__unattributed__'}`;
+      wcConnectorMap.set(key, parseOptionalCount(r.wall_clock_duration_ms));
+    }
+    const wcAccountMap = new Map<string, number | null>();
+    for (const r of wcAccountRes.rows as Array<Record<string, unknown>>) {
+      const key = `account:${r.dim_account_id ? String(r.dim_account_id) : '__unattributed__'}`;
+      wcAccountMap.set(key, parseOptionalCount(r.wall_clock_duration_ms));
+    }
+    const wcBucketMap = new Map<string, number | null>();
+    for (const r of wcBucketRes.rows as Array<Record<string, unknown>>) {
+      const key = `bucket:${String(r.dim_bucket ?? '')}`;
+      wcBucketMap.set(key, parseOptionalCount(r.wall_clock_duration_ms));
+    }
+
+    const totalsRow = (metricsRes.rows as Array<Record<string, unknown>>).find(
+      (r) => r.rollup_dim === 'totals',
+    );
+    if (recordedFrom === null && totalsRow?.min_occurred_at) {
+      const parsed = new Date(String(totalsRow.min_occurred_at));
+      if (!Number.isNaN(parsed.getTime())) recordedFrom = parsed.toISOString();
+    }
+
+    const coverage: UsageCoverageSummary = {
+      totalCalls: Number(totalsRow?.calls ?? 0),
+      pricedCalls: Number(totalsRow?.priced_calls ?? 0),
+      unpricedCalls: Number(totalsRow?.unpriced_calls ?? 0),
+      missingRateCalls: Number(totalsRow?.missing_rate_calls ?? 0),
+      missingUsageCalls: Number(totalsRow?.missing_usage_calls ?? 0),
+      usagePresentCalls: Number(totalsRow?.usage_present_calls ?? 0),
+      missingUsageMetricCalls: Number(totalsRow?.missing_usage_metric_calls ?? 0),
+      durationPresentCalls: Number(totalsRow?.duration_present_calls ?? 0),
+      zeroDurationCalls: Number(totalsRow?.zero_duration_calls ?? 0),
+      missingDurationCalls: Number(totalsRow?.missing_duration_calls ?? 0),
+      attributedCalls: Number(totalsRow?.attributed_calls ?? 0),
+      partialAttributionCalls: Number(totalsRow?.partial_attribution_calls ?? 0),
+      unattributedCalls: Number(totalsRow?.unattributed_calls ?? 0),
+      externalConnectorCalls: Number(totalsRow?.external_connector_calls ?? 0),
+      multiTaskCalls: Number(totalsRow?.multi_task_calls ?? 0),
+      sharedGroupMembershipCalls: Number(totalsRow?.shared_group_membership_calls ?? 0),
+    };
+
+    const totalTokensSummary = buildTokenSummaryFromRow(totalsRow);
+    const totalDurationSummary = buildDurationSummary(
+      parseOptionalCount(totalsRow?.inference_duration_ms),
+      wcTotalMs,
+      coverage.durationPresentCalls,
+      coverage.zeroDurationCalls,
+      coverage.missingDurationCalls,
+    );
+    const totalEstimated = getSortedCharges(estimatedByKey, 'totals');
+    const totalActual = getSortedCharges(actualByKey, 'totals');
+
+    let convertedEstimate: ConvertedCurrencySummary | null = null;
+    if (fxMode === 'explicit_dated_fx') {
+      let convertedScaled = 0n;
+      let convertedCalls = 0;
+      const unconvertedCurrencies = new Set<string>();
+      let unconvertedCalls = 0;
+      for (const r of (fxRes?.rows ?? []) as Array<Record<string, unknown>>) {
+        const currency = r.currency ? String(r.currency) : '';
+        if (!currency) continue;
+        const calls = Number(r.calls ?? 0);
+        if (currency === targetCurrency) {
+          if (r.same_cur_amount !== null && r.same_cur_amount !== undefined) {
+            convertedScaled += parseDecimalToScaled(String(r.same_cur_amount));
+          }
+          convertedCalls += calls;
+        } else if (Boolean(r.has_rate)) {
+          if (r.converted_amount !== null && r.converted_amount !== undefined) {
+            convertedScaled += parseDecimalToScaled(String(r.converted_amount));
+          }
+          convertedCalls += calls;
+        } else {
+          unconvertedCurrencies.add(currency);
+          unconvertedCalls += calls;
+        }
+      }
+      convertedEstimate = {
+        targetCurrency,
+        amount: formatScaledDecimal(convertedScaled, 8),
+        convertedCalls,
+        unconvertedCurrencies: [...unconvertedCurrencies].sort(),
+        unconvertedCalls,
+      };
+    }
+
+    const modelBreakdown: ModelUsageBreakdownRow[] = [];
+    const groupRollups: GroupRollupRow[] = [];
+    const projectRollups: ProjectRollupRow[] = [];
+    const connectorRollups: ConnectorRollupRow[] = [];
+    const accountRollups: AccountRollupRow[] = [];
+    const timeBuckets: TimeBucketUsageRow[] = [];
+
+    for (const r of metricsRes.rows as Array<Record<string, unknown>>) {
+      const dim = String(r.rollup_dim);
+      if (dim === 'totals') continue;
+      const key = rollupKeyFromRow(r, dim);
+      const calls = Number(r.calls ?? 0);
+      const pricedCalls = Number(r.priced_calls ?? 0);
+      const unpricedCalls = Number(r.unpriced_calls ?? 0);
+      const tokens = buildTokenSummaryFromRow(r);
+      const estimatedCharges = getSortedCharges(estimatedByKey, key);
+      const actualCharges = getSortedCharges(actualByKey, key);
+      const presentCalls = Number(r.duration_present_calls ?? 0);
+      const zeroDurationCalls = Number(r.zero_duration_calls ?? 0);
+      const missingDurationCalls = Number(r.missing_duration_calls ?? 0);
+      const inferenceDurationMs = parseOptionalCount(r.inference_duration_ms);
+
+      if (dim === 'by_model') {
+        modelBreakdown.push({
+          provider: r.provider ? String(r.provider) : 'unknown',
+          api: r.api ? String(r.api) : 'unknown',
+          model: r.model_resolved ? String(r.model_resolved) : 'unknown',
+          modelVersion: String(r.model_version ?? ''),
+          calls,
+          pricedCalls,
+          unpricedCalls,
+          tokens,
+          duration: buildDurationSummary(
+            inferenceDurationMs,
+            wcModelMap.get(key) ?? null,
+            presentCalls,
+            zeroDurationCalls,
+            missingDurationCalls,
+          ),
+          estimatedCharges,
+          actualCharges,
+        });
+      } else if (dim === 'by_group') {
+        const groupId = r.group_id ? String(r.group_id) : null;
+        const attributionKind: GroupRollupRow['attributionKind'] =
+          groupId === null
+            ? 'unattributed'
+            : Boolean(r.has_shared_group)
+              ? 'home_group'
+              : 'single_membership';
+        groupRollups.push({
+          groupId,
+          groupName: groupId === null ? 'Unattributed Group' : (r.group_name ? String(r.group_name) : groupId),
+          attributionKind,
+          calls,
+          pricedCalls,
+          unpricedCalls,
+          tokens,
+          duration: buildDurationSummary(
+            inferenceDurationMs,
+            wcGroupMap.get(key) ?? null,
+            presentCalls,
+            zeroDurationCalls,
+            missingDurationCalls,
+          ),
+          estimatedCharges,
+          actualCharges,
+        });
+      } else if (dim === 'by_project') {
+        const projectId = r.project_id ? String(r.project_id) : null;
+        projectRollups.push({
+          projectId,
+          projectName: projectId === null ? 'Unattributed Project' : (r.project_name ? String(r.project_name) : projectId),
+          calls,
+          pricedCalls,
+          unpricedCalls,
+          tokens,
+          duration: buildDurationSummary(
+            inferenceDurationMs,
+            wcProjectMap.get(key) ?? null,
+            presentCalls,
+            zeroDurationCalls,
+            missingDurationCalls,
+          ),
+          estimatedCharges,
+          actualCharges,
+        });
+      } else if (dim === 'by_connector') {
+        const connectorId = r.connector_id ? String(r.connector_id) : null;
+        connectorRollups.push({
+          connectorId,
+          connectorName: connectorId === null ? 'Unattributed Connector' : (r.connector_name ? String(r.connector_name) : connectorId),
+          calls,
+          pricedCalls,
+          unpricedCalls,
+          tokens,
+          duration: buildDurationSummary(
+            inferenceDurationMs,
+            wcConnectorMap.get(key) ?? null,
+            presentCalls,
+            zeroDurationCalls,
+            missingDurationCalls,
+          ),
+          estimatedCharges,
+          actualCharges,
+        });
+      } else if (dim === 'by_account') {
+        const accountId = r.account_id ? String(r.account_id) : null;
+        accountRollups.push({
+          accountId,
+          accountName: accountId === null ? 'Unattributed Account' : (r.account_name ? String(r.account_name) : accountId),
+          accountHandle: accountId === null ? null : (r.account_handle ? String(r.account_handle) : null),
+          calls,
+          pricedCalls,
+          unpricedCalls,
+          tokens,
+          duration: buildDurationSummary(
+            inferenceDurationMs,
+            wcAccountMap.get(key) ?? null,
+            presentCalls,
+            zeroDurationCalls,
+            missingDurationCalls,
+          ),
+          estimatedCharges,
+          actualCharges,
+        });
+      } else if (dim === 'by_bucket') {
+        timeBuckets.push({
+          bucket: String(r.bucket_key ?? ''),
+          timezone: billingTimezone,
+          calls,
+          pricedCalls,
+          unpricedCalls,
+          tokens,
+          duration: buildDurationSummary(
+            inferenceDurationMs,
+            wcBucketMap.get(key) ?? null,
+            presentCalls,
+            zeroDurationCalls,
+            missingDurationCalls,
+          ),
+          estimatedCharges,
+          actualCharges,
+        });
+      }
+    }
+
+    modelBreakdown.sort((a, b) => b.calls - a.calls || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
+    groupRollups.sort((a, b) => (a.groupId === null ? 1 : b.groupId === null ? -1 : b.calls - a.calls || a.groupName.localeCompare(b.groupName)));
+    projectRollups.sort((a, b) => (a.projectId === null ? 1 : b.projectId === null ? -1 : b.calls - a.calls || a.projectName.localeCompare(b.projectName)));
+    connectorRollups.sort((a, b) => (a.connectorId === null ? 1 : b.connectorId === null ? -1 : b.calls - a.calls || a.connectorName.localeCompare(b.connectorName)));
+    accountRollups.sort((a, b) => (a.accountId === null ? 1 : b.accountId === null ? -1 : b.calls - a.calls || a.accountName.localeCompare(b.accountName)));
+    timeBuckets.sort((a, b) => a.bucket.localeCompare(b.bucket));
+
+    // Reconciliation check
+    const groupRollupCallsSum = groupRollups.reduce((s, g) => s + g.calls, 0);
+    const projectRollupCallsSum = projectRollups.reduce((s, p) => s + p.calls, 0);
+    const connectorRollupCallsSum = connectorRollups.reduce((s, c) => s + c.calls, 0);
+    const accountRollupCallsSum = accountRollups.reduce((s, a) => s + a.calls, 0);
+    const groupEstimatedDeltaByCurrency = computeCurrencyDelta(
+      totalEstimated,
+      groupRollups.flatMap((g) => g.estimatedCharges),
+    );
+    const projectEstimatedDeltaByCurrency = computeCurrencyDelta(
+      totalEstimated,
+      projectRollups.flatMap((p) => p.estimatedCharges),
+    );
+    const connectorEstimatedDeltaByCurrency = computeCurrencyDelta(
+      totalEstimated,
+      connectorRollups.flatMap((c) => c.estimatedCharges),
+    );
+    const accountEstimatedDeltaByCurrency = computeCurrencyDelta(
+      totalEstimated,
+      accountRollups.flatMap((a) => a.estimatedCharges),
+    );
+    const reconciled =
+      groupRollupCallsSum === coverage.totalCalls
+      && projectRollupCallsSum === coverage.totalCalls
+      && connectorRollupCallsSum === coverage.totalCalls
+      && accountRollupCallsSum === coverage.totalCalls
+      && Object.values(groupEstimatedDeltaByCurrency).every((v) => parseDecimalToScaled(v) === 0n)
+      && Object.values(projectEstimatedDeltaByCurrency).every((v) => parseDecimalToScaled(v) === 0n)
+      && Object.values(connectorEstimatedDeltaByCurrency).every((v) => parseDecimalToScaled(v) === 0n)
+      && Object.values(accountEstimatedDeltaByCurrency).every((v) => parseDecimalToScaled(v) === 0n);
+
+    // Paginated Drill-Down (ONLY the requested page fetched from PostgreSQL)
+    const totalRows = Number(totalsRow?.row_count ?? 0);
+    const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
+    const pagedRows: UsageDrillDownRow[] = (drillDownRes.rows as Array<Record<string, unknown>>).map((r) => ({
       eventId: String(r.event_id),
-      occurredAt: new Date(String(r.occurred_at)),
-      observedAt: new Date(String(r.observed_at)),
+      occurredAt: new Date(String(r.occurred_at)).toISOString(),
+      observedAt: new Date(String(r.observed_at)).toISOString(),
       accountId: r.account_id ? String(r.account_id) : null,
       accountHandle: r.account_handle ? String(r.account_handle) : null,
       connectorId: r.connector_id ? String(r.connector_id) : null,
@@ -961,292 +1791,39 @@ export class UsageCostAnalyticsService implements TelemetryUsageAttributionRecor
       projectName: r.project_name ? String(r.project_name) : null,
       groupId: r.group_id ? String(r.group_id) : null,
       groupName: r.group_name ? String(r.group_name) : null,
-      sharedGroupIds: Array.isArray(r.shared_group_ids) ? r.shared_group_ids.map(String) : [],
       attributionStatus: r.attribution_status as UsageAttributionStatus,
       attributionNotes: r.attribution_notes ? String(r.attribution_notes) : null,
       provider: r.provider ? String(r.provider) : null,
       api: r.api ? String(r.api) : null,
-      modelResolved: r.model_resolved ? String(r.model_resolved) : null,
+      model: r.model_resolved ? String(r.model_resolved) : null,
       modelVersion: String(r.model_version ?? ''),
       calls: Number(r.calls ?? 1),
-      inputTokens: r.input_tokens !== null && r.input_tokens !== undefined ? Number(r.input_tokens) : null,
-      standardInputTokens: r.standard_input_tokens !== null && r.standard_input_tokens !== undefined ? Number(r.standard_input_tokens) : null,
-      outputTokens: r.output_tokens !== null && r.output_tokens !== undefined ? Number(r.output_tokens) : null,
-      cachedReadTokens: r.cached_read_tokens !== null && r.cached_read_tokens !== undefined ? Number(r.cached_read_tokens) : null,
-      cachedWriteTokens: r.cached_write_tokens !== null && r.cached_write_tokens !== undefined ? Number(r.cached_write_tokens) : null,
-      reasoningTokens: r.reasoning_tokens !== null && r.reasoning_tokens !== undefined ? Number(r.reasoning_tokens) : null,
-      toolTokens: r.tool_tokens !== null && r.tool_tokens !== undefined ? Number(r.tool_tokens) : null,
-      totalTokens: r.total_tokens !== null && r.total_tokens !== undefined ? Number(r.total_tokens) : null,
-      durationMs: r.duration_ms !== null && r.duration_ms !== undefined ? Number(r.duration_ms) : null,
-      usagePresent: Boolean(r.usage_present),
-      durationPresent: Boolean(r.duration_present),
-      providerActualAmount: r.provider_actual_amount !== null && r.provider_actual_amount !== undefined
-        ? formatScaledDecimal(parseDecimalToScaled(r.provider_actual_amount as string), 8)
-        : null,
-      providerActualCurrency: r.provider_actual_currency ? String(r.provider_actual_currency) : null,
-      providerActualBasis: r.provider_actual_basis ? String(r.provider_actual_basis) : null,
+      inputTokens: parseOptionalCount(r.input_tokens),
+      standardInputTokens: parseOptionalCount(r.standard_input_tokens),
+      cachedReadTokens: parseOptionalCount(r.cached_read_tokens),
+      cachedWriteTokens: parseOptionalCount(r.cached_write_tokens),
+      outputTokens: parseOptionalCount(r.output_tokens),
+      reasoningTokens: parseOptionalCount(r.reasoning_tokens),
+      toolTokens: parseOptionalCount(r.tool_tokens),
+      totalTokens: parseOptionalCount(r.total_tokens),
+      durationMs: parseOptionalCount(r.duration_ms),
       pricingStatus: r.pricing_status as PricingStatus,
       priceVersionId: r.price_version_id ? String(r.price_version_id) : null,
       currency: r.currency ? String(r.currency) : null,
-      baseAmount: r.base_amount !== null && r.base_amount !== undefined
-        ? formatScaledDecimal(parseDecimalToScaled(r.base_amount as string), 8)
-        : null,
-      discountAmount: r.discount_amount !== null && r.discount_amount !== undefined
-        ? formatScaledDecimal(parseDecimalToScaled(r.discount_amount as string), 8)
-        : null,
-      estimatedAmount: r.estimated_amount !== null && r.estimated_amount !== undefined
-        ? formatScaledDecimal(parseDecimalToScaled(r.estimated_amount as string), 8)
-        : null,
-      bucketKey: String(r.bucket_key),
-    }));
-
-    // Strict Project visibility filtering for non-estate callers:
-    // Any row belonging to an unreadable project is dropped completely (zero Project B leakage).
-    if (scope.kind !== 'estate' && options.readableProjectIds) {
-      const candidateProjectIds = [
-        ...new Set(allRows.map((r) => r.projectId).filter((id): id is string => id !== null)),
-      ];
-      const readableProjects = candidateProjectIds.length > 0
-        ? await options.readableProjectIds(candidateProjectIds)
-        : new Set<string>();
-      allRows = allRows.filter((r) => r.projectId === null || readableProjects.has(r.projectId));
-    }
-
-    // Coverage metrics
-    const coverage: UsageCoverageSummary = {
-      totalCalls: 0,
-      pricedCalls: 0,
-      unpricedCalls: 0,
-      missingRateCalls: 0,
-      missingUsageCalls: 0,
-      usagePresentCalls: 0,
-      missingUsageMetricCalls: 0,
-      durationPresentCalls: 0,
-      zeroDurationCalls: 0,
-      missingDurationCalls: 0,
-      attributedCalls: 0,
-      partialAttributionCalls: 0,
-      unattributedCalls: 0,
-      externalConnectorCalls: 0,
-      multiTaskCalls: 0,
-      sharedGroupMembershipCalls: 0,
-    };
-
-    for (const r of allRows) {
-      coverage.totalCalls += r.calls;
-      if (r.pricingStatus === 'priced') coverage.pricedCalls += r.calls;
-      else {
-        coverage.unpricedCalls += r.calls;
-        if (r.pricingStatus === 'missing_rate') coverage.missingRateCalls += r.calls;
-        else if (r.pricingStatus === 'missing_usage') coverage.missingUsageCalls += r.calls;
-      }
-      if (r.usagePresent) coverage.usagePresentCalls += r.calls;
-      else coverage.missingUsageMetricCalls += r.calls;
-
-      if (r.durationPresent && r.durationMs !== null) {
-        coverage.durationPresentCalls += r.calls;
-        if (r.durationMs === 0) coverage.zeroDurationCalls += r.calls;
-      } else {
-        coverage.missingDurationCalls += r.calls;
-      }
-
-      if (r.attributionStatus === 'attributed') coverage.attributedCalls += r.calls;
-      else if (r.attributionStatus === 'partial') coverage.partialAttributionCalls += r.calls;
-      else if (r.attributionStatus === 'external_connector') coverage.externalConnectorCalls += r.calls;
-      else coverage.unattributedCalls += r.calls;
-
-      if (r.taskIds.length > 1) coverage.multiTaskCalls += r.calls;
-      if (r.sharedGroupIds.length > 1) coverage.sharedGroupMembershipCalls += r.calls;
-    }
-
-    const totalTokensSummary = summarizeTokens(allRows);
-    const totalDurationSummary = summarizeDuration(allRows);
-    const totalEstimated = summarizeEstimatedCharges(allRows);
-    const totalActual = summarizeActualCharges(allRows);
-
-    // Optional explicit dated FX conversion (never silent!)
-    const fxMode = options.currencyConversion ?? settings.fxConversionMode;
-    const targetCurrency = (options.targetCurrency?.trim().toUpperCase()) || settings.defaultCurrency;
-    let convertedEstimate: ConvertedCurrencySummary | null = null;
-    if (fxMode === 'explicit_dated_fx') {
-      const fxCatalogue = (await modelPricingService.listCatalogue({}, this.pool)).fxRates;
-      convertedEstimate = convertEstimatesWithDatedFx(allRows, fxCatalogue, targetCurrency);
-    }
-
-    // Model & API Breakdown
-    const modelMap = new Map<string, InternalRow[]>();
-    for (const r of allRows) {
-      const key = `${r.provider ?? 'unknown'}|${r.api ?? 'unknown'}|${r.modelResolved ?? 'unknown'}|${r.modelVersion}`;
-      const list = modelMap.get(key) ?? [];
-      list.push(r);
-      modelMap.set(key, list);
-    }
-    const modelBreakdown: ModelUsageBreakdownRow[] = [...modelMap.values()]
-      .map((rows) => {
-        const first = rows[0];
-        return {
-          provider: first.provider ?? 'unknown',
-          api: first.api ?? 'unknown',
-          model: first.modelResolved ?? 'unknown',
-          modelVersion: first.modelVersion,
-          calls: rows.reduce((s, x) => s + x.calls, 0),
-          pricedCalls: rows.filter((x) => x.pricingStatus === 'priced').reduce((s, x) => s + x.calls, 0),
-          unpricedCalls: rows.filter((x) => x.pricingStatus !== 'priced').reduce((s, x) => s + x.calls, 0),
-          tokens: summarizeTokens(rows),
-          duration: summarizeDuration(rows),
-          estimatedCharges: summarizeEstimatedCharges(rows),
-          actualCharges: summarizeActualCharges(rows),
-        };
-      })
-      .sort((a, b) => b.calls - a.calls || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
-
-    // Group Rollups (each event counted in at most one home/single group or unattributed -> reconciles 1:1)
-    const groupMap = new Map<string, InternalRow[]>();
-    for (const r of allRows) {
-      const key = r.groupId ?? '__unattributed__';
-      const list = groupMap.get(key) ?? [];
-      list.push(r);
-      groupMap.set(key, list);
-    }
-    const groupRollups: GroupRollupRow[] = [...groupMap.entries()]
-      .map(([key, rows]) => {
-        const first = rows[0];
-        const attributionKind: GroupRollupRow['attributionKind'] =
-          key === '__unattributed__'
-            ? 'unattributed'
-            : first.sharedGroupIds.length > 1
-              ? 'home_group'
-              : 'single_membership';
-        return {
-          groupId: key === '__unattributed__' ? null : first.groupId,
-          groupName: key === '__unattributed__' ? 'Unattributed Group' : (first.groupName ?? first.groupId!),
-          attributionKind,
-          calls: rows.reduce((s, x) => s + x.calls, 0),
-          pricedCalls: rows.filter((x) => x.pricingStatus === 'priced').reduce((s, x) => s + x.calls, 0),
-          unpricedCalls: rows.filter((x) => x.pricingStatus !== 'priced').reduce((s, x) => s + x.calls, 0),
-          tokens: summarizeTokens(rows),
-          duration: summarizeDuration(rows),
-          estimatedCharges: summarizeEstimatedCharges(rows),
-          actualCharges: summarizeActualCharges(rows),
-        };
-      })
-      .sort((a, b) => (a.groupId === null ? 1 : b.groupId === null ? -1 : b.calls - a.calls || a.groupName.localeCompare(b.groupName)));
-
-    // Project Rollups
-    const projectMap = new Map<string, InternalRow[]>();
-    for (const r of allRows) {
-      const key = r.projectId ?? '__unattributed__';
-      const list = projectMap.get(key) ?? [];
-      list.push(r);
-      projectMap.set(key, list);
-    }
-    const projectRollups: ProjectRollupRow[] = [...projectMap.entries()]
-      .map(([key, rows]) => {
-        const first = rows[0];
-        return {
-          projectId: key === '__unattributed__' ? null : first.projectId,
-          projectName: key === '__unattributed__' ? 'Unattributed Project' : (first.projectName ?? first.projectId!),
-          calls: rows.reduce((s, x) => s + x.calls, 0),
-          pricedCalls: rows.filter((x) => x.pricingStatus === 'priced').reduce((s, x) => s + x.calls, 0),
-          unpricedCalls: rows.filter((x) => x.pricingStatus !== 'priced').reduce((s, x) => s + x.calls, 0),
-          tokens: summarizeTokens(rows),
-          duration: summarizeDuration(rows),
-          estimatedCharges: summarizeEstimatedCharges(rows),
-          actualCharges: summarizeActualCharges(rows),
-        };
-      })
-      .sort((a, b) => (a.projectId === null ? 1 : b.projectId === null ? -1 : b.calls - a.calls || a.projectName.localeCompare(b.projectName)));
-
-    // Time Buckets
-    const bucketMap = new Map<string, InternalRow[]>();
-    for (const r of allRows) {
-      const list = bucketMap.get(r.bucketKey) ?? [];
-      list.push(r);
-      bucketMap.set(r.bucketKey, list);
-    }
-    const timeBuckets: TimeBucketUsageRow[] = [...bucketMap.entries()]
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([bucket, rows]) => ({
-        bucket,
-        timezone: billingTimezone,
-        calls: rows.reduce((s, x) => s + x.calls, 0),
-        pricedCalls: rows.filter((x) => x.pricingStatus === 'priced').reduce((s, x) => s + x.calls, 0),
-        unpricedCalls: rows.filter((x) => x.pricingStatus !== 'priced').reduce((s, x) => s + x.calls, 0),
-        tokens: summarizeTokens(rows),
-        duration: summarizeDuration(rows),
-        estimatedCharges: summarizeEstimatedCharges(rows),
-        actualCharges: summarizeActualCharges(rows),
-      }));
-
-    // Reconciliation check
-    const groupRollupCallsSum = groupRollups.reduce((s, g) => s + g.calls, 0);
-    const projectRollupCallsSum = projectRollups.reduce((s, p) => s + p.calls, 0);
-    const groupEstimatedDeltaByCurrency = computeCurrencyDelta(
-      totalEstimated,
-      groupRollups.flatMap((g) => g.estimatedCharges),
-    );
-    const projectEstimatedDeltaByCurrency = computeCurrencyDelta(
-      totalEstimated,
-      projectRollups.flatMap((p) => p.estimatedCharges),
-    );
-    const reconciled =
-      groupRollupCallsSum === coverage.totalCalls
-      && projectRollupCallsSum === coverage.totalCalls
-      && Object.values(groupEstimatedDeltaByCurrency).every((v) => parseDecimalToScaled(v) === 0n)
-      && Object.values(projectEstimatedDeltaByCurrency).every((v) => parseDecimalToScaled(v) === 0n);
-
-    // Paginated Drill-Down
-    const page = Math.max(1, Math.trunc(options.page ?? 1));
-    const pageSize = Math.min(200, Math.max(1, Math.trunc(options.pageSize ?? 50)));
-    const totalRows = allRows.length;
-    const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
-    const startIdx = (page - 1) * pageSize;
-    const pagedRows: UsageDrillDownRow[] = allRows.slice(startIdx, startIdx + pageSize).map((r) => ({
-      eventId: r.eventId,
-      occurredAt: r.occurredAt.toISOString(),
-      observedAt: r.observedAt.toISOString(),
-      accountId: r.accountId,
-      accountHandle: r.accountHandle,
-      connectorId: r.connectorId,
-      sourceProduct: r.sourceProduct,
-      sessionRef: r.sessionRef,
-      primaryTaskId: r.primaryTaskId,
-      taskIds: r.taskIds,
-      projectId: r.projectId,
-      projectName: r.projectName,
-      groupId: r.groupId,
-      groupName: r.groupName,
-      attributionStatus: r.attributionStatus,
-      attributionNotes: r.attributionNotes,
-      provider: r.provider,
-      api: r.api,
-      model: r.modelResolved,
-      modelVersion: r.modelVersion,
-      calls: r.calls,
-      inputTokens: r.inputTokens,
-      standardInputTokens: r.standardInputTokens,
-      cachedReadTokens: r.cachedReadTokens,
-      cachedWriteTokens: r.cachedWriteTokens,
-      outputTokens: r.outputTokens,
-      reasoningTokens: r.reasoningTokens,
-      toolTokens: r.toolTokens,
-      totalTokens: r.totalTokens,
-      durationMs: r.durationMs,
-      pricingStatus: r.pricingStatus,
-      priceVersionId: r.priceVersionId,
-      currency: r.currency,
-      baseAmount: r.baseAmount,
-      discountAmount: r.discountAmount,
-      estimatedAmount: r.estimatedAmount,
-      actualAmount: r.providerActualAmount,
-      actualCurrency: r.providerActualCurrency,
-      actualBasis: r.providerActualBasis,
+      baseAmount: formatOptionalDecimal(r.base_amount),
+      discountAmount: formatOptionalDecimal(r.discount_amount),
+      estimatedAmount: formatOptionalDecimal(r.estimated_amount),
+      actualAmount: formatOptionalDecimal(r.provider_actual_amount),
+      actualCurrency: r.provider_actual_currency ? String(r.provider_actual_currency) : null,
+      actualBasis: r.provider_actual_basis ? String(r.provider_actual_basis) : null,
     }));
 
     return {
       audience: scope.kind === 'estate' ? 'estate' : 'own',
       from: fromDate.toISOString(),
       to: toDate.toISOString(),
+      recordedFrom,
+      pendingBackfillCount,
       grain,
       billingTimezone,
       fxConversionMode: fxMode,
@@ -1274,16 +1851,24 @@ export class UsageCostAnalyticsService implements TelemetryUsageAttributionRecor
         scopeCalls: coverage.totalCalls,
         groupRollupCallsSum,
         projectRollupCallsSum,
+        connectorRollupCallsSum,
+        accountRollupCallsSum,
         callsDeltaGroup: coverage.totalCalls - groupRollupCallsSum,
         callsDeltaProject: coverage.totalCalls - projectRollupCallsSum,
+        callsDeltaConnector: coverage.totalCalls - connectorRollupCallsSum,
+        callsDeltaAccount: coverage.totalCalls - accountRollupCallsSum,
         estimatedByCurrency: totalEstimated,
         groupEstimatedDeltaByCurrency,
         projectEstimatedDeltaByCurrency,
+        connectorEstimatedDeltaByCurrency,
+        accountEstimatedDeltaByCurrency,
         reconciled,
       },
       modelBreakdown,
       groupRollups,
       projectRollups,
+      connectorRollups,
+      accountRollups,
       timeBuckets,
       drillDown: {
         page,
@@ -1318,51 +1903,5 @@ function computeCurrencyDelta(
   }
   return deltas;
 }
-
-function convertEstimatesWithDatedFx(
-  rows: readonly InternalRow[],
-  fxRates: readonly ModelFxRateRecord[],
-  targetCurrency: string,
-): ConvertedCurrencySummary {
-  let convertedScaled = 0n;
-  let convertedCalls = 0;
-  const unconvertedCurrencies = new Set<string>();
-  let unconvertedCalls = 0;
-  const rateScale = 100_000_000n;
-
-  for (const r of rows) {
-    if (r.pricingStatus !== 'priced' || !r.currency || r.estimatedAmount === null) continue;
-    if (r.currency === targetCurrency) {
-      convertedScaled += parseDecimalToScaled(r.estimatedAmount);
-      convertedCalls += r.calls;
-      continue;
-    }
-    const atMs = r.occurredAt.getTime();
-    const match = fxRates.find((fx) => {
-      if (fx.fromCurrency !== r.currency || fx.toCurrency !== targetCurrency) return false;
-      const fromMs = Date.parse(fx.effectiveFrom);
-      const toMs = fx.effectiveTo ? Date.parse(fx.effectiveTo) : null;
-      return atMs >= fromMs && (toMs === null || atMs < toMs);
-    });
-    if (!match) {
-      unconvertedCurrencies.add(r.currency);
-      unconvertedCalls += r.calls;
-      continue;
-    }
-    const amt = parseDecimalToScaled(r.estimatedAmount);
-    const fxRate = parseDecimalToScaled(match.rate);
-    convertedScaled += (amt * fxRate + rateScale / 2n) / rateScale;
-    convertedCalls += r.calls;
-  }
-
-  return {
-    targetCurrency,
-    amount: formatScaledDecimal(convertedScaled, 8),
-    convertedCalls,
-    unconvertedCurrencies: [...unconvertedCurrencies].sort(),
-    unconvertedCalls,
-  };
-}
-
 export { addDecimalStrings };
 export const usageCostAnalyticsService = new UsageCostAnalyticsService();

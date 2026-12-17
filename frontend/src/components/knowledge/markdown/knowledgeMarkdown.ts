@@ -69,6 +69,16 @@ export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => ESCAPES[char]);
 }
 
+function stripHtmlTags(html: string): string {
+  let out = html;
+  let prev: string;
+  do {
+    prev = out;
+    out = out.replace(/<[^>]*>/g, '');
+  } while (out !== prev);
+  return out;
+}
+
 /** A heading's anchor: `kn-h-` plus a lower-case slug, made unique in the note. */
 export function slugOf(text: string): string {
   const slug = text.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '')
@@ -330,8 +340,7 @@ export function renderKnowledgeMarkdown(
         const inner = this.parser.parseInline(token.tokens);
         // The text renderer still runs the link rewrite's own renderer (S2): its tags are the renderer's, never the
         // note's (note text arrives escaped), so they are dropped before the entities are decoded.
-        const plain = this.parser.parseInline(token.tokens, this.parser.textRenderer)
-          .replace(/<[^>]*>/g, '')
+        const plain = stripHtmlTags(this.parser.parseInline(token.tokens, this.parser.textRenderer))
           .replace(/&(amp|lt|gt|quot|#39);/g, (_m, e: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" } as Record<string, string>)[e]);
         const id = uniqueId(slugOf(plain));
         headings.push({ id, level: token.depth, text: plain.trim() });

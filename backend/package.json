@@ -1,6 +1,6 @@
 {
   "name": "relayhall-backend",
-  "version": "1.0.0-beta.285",
+  "version": "1.0.0-beta.293",
   "description": "Backend API for RelayHall",
   "main": "dist/server.js",
   "scripts": {
@@ -204,6 +204,8 @@
     "test:wave8-unified-roles": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/wave8UnifiedRolesLive.test.ts",
     "test:connector-device-inventory": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/connectorDeviceInventoryLive.test.ts",
     "test:report-link-recompute": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/reportLinkRoleRecomputeLive.test.ts",
+    "test:board-publication-eligibility": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/boardPublicationEligibilityLive.test.ts",
+    "test:board-publication-projects": "jest --runInBand --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/boardPublicationProjectsLive.test.ts",
     "test:k8s-multireplica-smoke": "jest --runInBand --forceExit --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/k8sMultiReplicaSmokeLive.test.ts"
   },
   "keywords": [
@@ -215,8 +217,8 @@
   "license": "MIT",
   "dependencies": {
     "@cfworker/json-schema": "^4.1.1",
-    "@modelcontextprotocol/server": "2.0.0",
-    "bcrypt": "^5.1.1",
+    "@modelcontextprotocol/server": "2.5.0",
+    "bcrypt": "^6.0.0",
     "busboy": "^1.6.0",
     "chokidar": "^5.0.0",
     "cors": "^2.8.5",
@@ -228,9 +230,9 @@
     "pg": "^8.11.3",
     "semver": "7.7.3",
     "uuid": "^9.0.1",
-    "ws": "^8.19.0",
+    "ws": "^8.23.3",
     "yaml": "^2.9.0",
-    "zod": "^4"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@grpc/grpc-js": "1.14.5",

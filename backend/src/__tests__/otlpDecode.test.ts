@@ -20,7 +20,8 @@
  *   rounded by JSON.parse, so it arrives as UNREPRESENTABLE, never as a number.
  */
 import {
-  decodeOtlpJson, decodeOtlpProtobuf, OtlpDecodeError, OTLP_MAX_RECORDS, OTLP_MAX_RETAINED_ATTRIBUTES,
+  decodeOtlpJson, decodeOtlpProtobuf, OtlpDecodeError, tryDecodeOtlp,
+  OTLP_MAX_RECORDS, OTLP_MAX_RETAINED_ATTRIBUTES,
   type OtlpDecodedExport,
 } from '../utils/otlp/otlpDecode';
 import {
@@ -193,5 +194,15 @@ describe('malformed exports are refused as such', () => {
   it('accepts an empty export as zero records', () => {
     expect(decodeOtlpProtobuf('traces', Buffer.alloc(0)).items).toHaveLength(0);
     expect(decodeOtlpJson('metrics', {}).items).toHaveLength(0);
+  });
+
+  it('refuses parameter-tampered non-Uint8Array payloads cleanly without type confusion', () => {
+    for (const tampered of [{ length: 999999 }, 'raw-string', [1, 2, 3], 42, null]) {
+      expect(() => decodeOtlpProtobuf('logs', tampered as any)).toThrow(OtlpDecodeError);
+      expect(tryDecodeOtlp('logs', 'protobuf', tampered)).toEqual({ ok: false, code: 'OTLP_UNDECODABLE' });
+    }
+    expect(tryDecodeOtlp('logs', 'protobuf', undefined)).toMatchObject({ ok: true });
+    expect(() => decodeOtlpJson('logs', new Date() as any)).toThrow(OtlpDecodeError);
+    expect(() => decodeOtlpJson('logs', Buffer.from('abc') as any)).toThrow(OtlpDecodeError);
   });
 });

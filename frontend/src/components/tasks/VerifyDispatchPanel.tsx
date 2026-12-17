@@ -247,17 +247,20 @@ export function VerifyDispatchPanel({ taskId, subtasks = [], onChanged }: Verify
               </div>
             ) : null}
           </div>
-          <dl className="verify-dispatch-facts">
-            <div><dt>Verifier / target</dt><dd>{verifierLabel}{executionMetaParts.length ? ` (${executionMetaParts.join(' · ')})` : ''}</dd></div>
-            <div><dt>Evidence revision</dt><dd>{data.scope.evidenceRevision}</dd></div>
-            <div><dt>Permitted actions</dt><dd>{data.scope.permittedActions.join(', ')}</dd></div>
-            <div><dt>Parent state</dt><dd>{data.scope.parentState.status} ({data.scope.parentState.subtaskCount} subtasks; siblings/parent never auto-completed)</dd></div>
+          <dl className="verify-dispatch-meta-strip" data-layout="meta-strip">
+            <div className="verify-dispatch-meta-chip"><dt>Action bucket</dt><dd>{BUCKET_LABELS[data.scope.interactionSummary.actionCenterBucket]}</dd></div>
             {data.scope.effectiveSuccessCriteria ? (
-              <div><dt>Success criteria</dt><dd>{data.scope.usingDefaultCriteria ? 'Built-in default baseline' : `Custom (${data.scope.effectiveSuccessCriteria.length})`}</dd></div>
+              <div className="verify-dispatch-meta-chip"><dt>Success criteria</dt><dd>{data.scope.usingDefaultCriteria ? 'Built-in default baseline' : `Custom (${data.scope.effectiveSuccessCriteria.length})`}</dd></div>
             ) : null}
-            <div><dt>Service Verifier</dt><dd>{data.scope.interactionSummary.serviceVerifierAuthority}</dd></div>
-            <div><dt>Native review link</dt><dd>{data.scope.interactionSummary.nativeReviewCoexistence}</dd></div>
-            <div><dt>Action bucket</dt><dd>{BUCKET_LABELS[data.scope.interactionSummary.actionCenterBucket]}</dd></div>
+            <div className="verify-dispatch-meta-chip"><dt>Parent state</dt><dd>{data.scope.parentState.status} · {data.scope.parentState.subtaskCount} subtasks</dd></div>
+          </dl>
+
+          <dl className="verify-dispatch-prose-stack" data-layout="prose-stack">
+            <div className="verify-dispatch-prose-block verify-dispatch-prose-block--calm"><dt>Verifier / target</dt><dd>{verifierLabel}{executionMetaParts.length ? ` (${executionMetaParts.join(' · ')})` : ''}</dd></div>
+            <div className="verify-dispatch-prose-block"><dt>Evidence revision</dt><dd>{data.scope.evidenceRevision}</dd></div>
+            <div className="verify-dispatch-prose-block"><dt>Permitted actions</dt><dd>{data.scope.permittedActions.join(', ')} (siblings/parent never auto-completed)</dd></div>
+            <div className="verify-dispatch-prose-block"><dt>Service Verifier</dt><dd>{data.scope.interactionSummary.serviceVerifierAuthority}</dd></div>
+            <div className="verify-dispatch-prose-block verify-dispatch-prose-block--emphasis"><dt>Native review link</dt><dd>{data.scope.interactionSummary.nativeReviewCoexistence}</dd></div>
           </dl>
 
           {data.eligibility.reasons.length > 0 ? (
@@ -299,13 +302,17 @@ export function VerifyDispatchPanel({ taskId, subtasks = [], onChanged }: Verify
                     <strong>{item.scopeKind === 'subtask' ? `Subtask #${item.subtaskId}` : 'Whole Task'} · {item.state}</strong>
                     <span className="verify-dispatch-badge">{BUCKET_LABELS[item.queueBucket]}</span>
                   </div>
-                  <dl className="verify-dispatch-facts">
-                    <div><dt>Channel / run</dt><dd>{item.dispatchChannel}{item.targetHarness ? ` · ${item.targetHarness}` : ''}{runTag ? ` (${runTag})` : ''}</dd></div>
-                    <div><dt>Acknowledgements</dt><dd>{item.ackCount} ({item.ackedAt ? formatDateTime(item.ackedAt, item.ackedAt) : 'not yet acked'})</dd></div>
-                    {item.reconciliationReason ? <div><dt>Reconciliation</dt><dd>{item.reconciliationReason}</dd></div> : null}
-                    {item.verdict?.summary ? <div><dt>Verdict</dt><dd>{item.verdict.decision}: {item.verdict.summary}</dd></div> : null}
-                    {item.reworkFeedback ? <div><dt>Rework feedback</dt><dd>{item.reworkFeedback}</dd></div> : null}
+                  <dl className="verify-dispatch-meta-strip" data-layout="meta-strip">
+                    <div className="verify-dispatch-meta-chip"><dt>Channel / run</dt><dd>{item.dispatchChannel}{item.targetHarness ? ` · ${item.targetHarness}` : ''}{runTag ? ` (${runTag})` : ''}</dd></div>
+                    <div className="verify-dispatch-meta-chip"><dt>Acknowledgements</dt><dd>{item.ackCount} ({item.ackedAt ? formatDateTime(item.ackedAt, item.ackedAt) : 'not yet acked'})</dd></div>
                   </dl>
+                  {(item.reconciliationReason || item.verdict?.summary || item.reworkFeedback) ? (
+                    <dl className="verify-dispatch-prose-stack" data-layout="prose-stack">
+                      {item.reconciliationReason ? <div className="verify-dispatch-prose-block"><dt>Reconciliation</dt><dd>{item.reconciliationReason}</dd></div> : null}
+                      {item.verdict?.summary ? <div className="verify-dispatch-prose-block verify-dispatch-prose-block--emphasis"><dt>Verdict</dt><dd>{item.verdict.decision}: {item.verdict.summary}</dd></div> : null}
+                      {item.reworkFeedback ? <div className="verify-dispatch-prose-block verify-dispatch-prose-block--calm"><dt>Rework feedback</dt><dd>{item.reworkFeedback}</dd></div> : null}
+                    </dl>
+                  ) : null}
                 </li>
                 );
               })}

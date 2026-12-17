@@ -11,7 +11,7 @@ export const BOARD_PUBLICATION_CAPABILITY_TYP = 'rh-board-publication-capability
 export const BOARD_PUBLICATION_DECISION_TYP = 'rh-board-publication-decision+jwt';
 export const BOARD_BROKER_GRANT_TYP = 'rh-board-broker-grant+jwt';
 
-export type BoardObjectKind = 'task' | 'report';
+export type BoardObjectKind = 'task' | 'report' | 'project';
 export type BoardDecisionKind = 'publish' | 'withdraw';
 
 export class BoardPublicationSignerError extends Error {

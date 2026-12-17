@@ -218,8 +218,15 @@ export async function saveCustomCss(input: { cssText: string; stepUpToken: strin
   }));
 }
 
-export async function clearCustomCss(): Promise<{ appearance: AppearanceView }> {
-  return bodyOrError(await authenticatedFetch(`${API_BASE}/appearance/custom-css`, { method: 'DELETE' }));
+export async function clearCustomCss(input: { stepUpToken: string }): Promise<{ appearance: AppearanceView }> {
+  return bodyOrError(await authenticatedFetch(`${API_BASE}/appearance/custom-css`, {
+    method: 'DELETE',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Step-Up-Token': input.stepUpToken,
+    },
+    body: JSON.stringify(input),
+  }));
 }
 
 /** The stored text of the active Custom CSS or JS, so the Advanced editors open on what is live. */

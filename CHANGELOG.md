@@ -2,6 +2,83 @@
 
 All notable changes to RelayHall.
 
+## [v1.0.0-beta.293] — 2026-12-17
+
+### Wave 22 Stats Work Linked Usage & Estimated Cost Drill-Down, and Wave 21 Test Hygiene
+
+- **Linked Usage & Estimated-Cost Rollups and Model Drill-Down (`d5dcbd421`, `38acafdcc`, Task `de79d9cd` Criterion 7)**: Extended `UsageCostAnalyticsService.ts` SQL `GROUPING SETS` and `buildWallClockSql` with `connectorRollups`, `accountRollups`, `__unattributed__` / `unattributed*` filters on `GET /api/stats/usage-cost`, strict `own` scope isolation (`404 SUBJECT_NOT_FOUND` on unattributed accounts), and zero-delta `reconciliation` checks; added sortable `StatsWorkUsageCostSection.tsx` inside `Stats -> Work` (`Project`, `Connector`, `Group`, `Account`) reusing the shared React Query analytics cache (`usageCostAnalyticsQueryKey`) with expandable single-counted model drill-down and explicit unattributed/missing/unpriced presentation.
+- **Test Fixture Clear-Text Storage Hygiene (`c2ec39c60`, `88bb77f3`, `37539c9f`, Track E)**: Replaced test-only literal credential identifiers (`SECRET` -> `CANARY` in `scripts/test-blueprints-examples-budget.py`, `OWN_ENTRY_SECRET` -> `OWN_ENTRY_MARKER` in `cli/test_connector_install.py`) to resolve CodeQL `py/clear-text-storage-sensitive-data` alerts without altering test assertions.
+
+## [v1.0.0-beta.292] — 2026-12-17
+
+### Wave 21 Usage Cost SQL Aggregation, Verifier Prose Classifier, CLI Logging Hygiene, Stats Coverage, and Dependabot Bumps
+
+- **Usage Cost Analytics SQL Aggregation (`39f85dcc8`, Track D)**: Refactored `UsageCostAnalyticsService.getUsageCostAnalytics` to execute project-scope resolution, `GROUPING SETS` rollups (`totals`, `by_model`, `by_group`, `by_project`, `by_bucket`), window-function interval-island merging (`buildWallClockSql`), `LATERAL model_fx_rates` currency conversion, and SQL `LIMIT`/`OFFSET` pagination in PostgreSQL instead of materializing unbounded rows in Node.js; added unit and live PG16 regression coverage (`modelPricingAndUsageCost.test.ts`, `modelPricingLive.test.ts`) and registered `taskReportLinkCensus.test.ts`.
+- **Stats Coverage & Cross-Endpoint Parity Tests (`fd8b5af76`, Task `de79d9cd`)**: Added unit and live PG16 coverage for `POST /stats/pricing/preview` (`200` dry-run admin + `403` non-admin/agent), multi-page `/stats/usage-cost` (`page`/`pageSize`) and `/stats/pricing/recalculations` (`limit`/`offset`) pagination, and `/stats/compare` vs `/stats/usage-cost` vs `/stats/work` parity and scoping.
+- **Verifier Prose Topic Classifier (`efd3a6b20`, Track A)**: Extended `BENIGN_NEGATIVE_TOPIC_PATTERN` in `TaskReviewerService.ts` with ReDoS-safe bounded patterns covering benign changelog/topic prose while retaining real conflicting-evidence rejection (`TaskReviewerService.test.ts`).
+- **Python CLI Sensitive-Logging Hygiene (`bdbbb4bb9`, Track C)**: Redacted `secretRef` output in `cli/relayhall` (`_render_knowledge_digestion`), scrubbed token shapes inside `cli/relayhall_connector.py` (`say`), preserved one-time operator `secretOnce` `stdout` handoff assertions (`test_identity_verbs.py`), and added unit regressions (`test_knowledge.py`, `test_connector_secret_census.py`).
+- **Core Backend & Frontend Dependency Updates (`68db96a17`, Track B4)**: Updated `backend` (`@modelcontextprotocol/server` `2.5.0`, `bcrypt` `^6.0.0`, `ws` `^8.23.3`, `zod` `^4.6.7`, lockfile transitive updates), `protocolRevision.ts` (`EXPECTED_MCP_SDK_VERSION = '2.5.0'` digests), `frontend` (`axios` `^1.22.0`, `dompurify` `^3.5.1`, `@typescript-eslint/*` `^8.76.0`, `eslint` `^8.57.1`, lockfile updates), `dependency-policy.json`, and regenerated CycloneDX 1.6 SBOMs (`deployment/sbom/`).
+
+## [v1.0.0-beta.291] — 2026-12-17
+
+### Wave 19 Access Map Relation Latency & Wave 20 Security Hardening / KPI Ellipsis
+
+- **Access Map Relation Latency (`0959088f`, `W19`)**: Accelerated high-degree indirect `mode=relation` trace queries in `AccessMapService.ts` and added live PG16 regression coverage (`accessMapV2PathLive.test.ts`).
+- **Frontend Security & XML/ReDoS Hardening (`e1d634d7`)**: Eliminated DTD/XML-bomb parsing and ReDoS patterns in `PluginSidebarWidget.tsx`, `knowledgeSentinels.ts`, and `diagramFrame/main.ts` with targeted unit tests.
+- **OTLP, Blueprint & CLI Relay Framing Hardening (`eb7c4b7a`)**: Hardened OTLP parameter type handling (`otlpDecode.ts`), bounded blueprint document loops (`blueprintDocument.ts`), and strengthened relay framing (`cli/relayhall_connector_relay.py`, `test_connector_ring.py`).
+- **Linear O(n) Route `If-Match` & Path Normalization Helpers (`966d6840`, `5d5fad42`, `facfe86e`, `0b0e7a00`)**: Replaced polynomial `If-Match` and trailing-slash/Knowledge-suffix regexes with linear O(n) helpers (`ifMatchHeader.ts`, `pathNormalization.ts`, `trimMatchingChar`), hardened `AppearanceEnterprise`, `KnowledgeSourceRegistration`, `TaskElementService`, and `OAuthAuthorizationService`/`IdentityProviderService` against ReDoS, and updated `test_connector_collector.py` SHA-256 `accountPin` test fixtures.
+- **Stats Usage & Cost KPI Overflow Ellipsis (`f894793a`, Task `e9535832`)**: Added `text-overflow: ellipsis` to `.rh-kpi-value-line` in `KpiGrid.css` and matching regression test assertion in `StatsUsageCostAndPricing.test.tsx`.
+
+## [v1.0.0-beta.290] — 2026-12-17
+
+### Wave 19 Unified Role-Group Defaults, Warrant Pickers, Connector Capability Sync, Sessions UI Polish, and Forge Cursor Pagination
+
+- **Unified 3-Role Groups & Warrant Pickers (`26a10e1e`, `960c9b2e`, Task `572888df`)**: Added migration `263_unified_role_groups_and_default_warrants.sql` (`scope_default_role_profiles.warrant_id`), enabled Group principals across all three Task roles (`Owner`, `Shepherd`, `Verifier`) and Warrant pickers across Project, Phase, and Task role defaults (`RolePermissionService`, `TaskRoleProfileService`, `DefaultRolesSection`, `RolePermissionPicker`), and aligned default-verifier and group-principal drill anchors.
+- **Connector Descriptor Sync & Multi-Instance Bootstrap (`c3ec3dfa`, Task `1f50a257`)**: Persisted `discoveredCapabilities` / descriptor metadata via `ConnectorClientStateService`, preserved `ConnectorHealthNotice` alert dismissals across reloads, and added 4-harness and alternate-origin connector bootstrap tests (`test_connector_l5.py`, `connectorClientStateLive.test.ts`).
+- **QA Bounceback Fixes (`f79ec3e7`, `ce785d47`)**: Added `RH-23` current-symlink `SettingsWatch` regression coverage in `test_connector_signing.py`, tightened `TaskReviewerService` negated-failure scrubbing, bounded `pluginHost.ts` `telemetryStats` contracts (`pluginTelemetryStats.test.ts`), and deflaked the daemon ring wake test (`test_connector_ring.py`).
+- **Sessions Page Layout & Mobile Expand Scroll (`919a2d43`, `cfc75737`, `RELAYHAL-86`, Task `2935f417`)**: Fixed overlapping `Linked Tasks` chips and provenance labels (`OverflowList.css`, `telemetry-projection.css`) and adjusted `ScrollTable` outer `scrollTop` by the sticky header height delta across inline <-> `Expand table` transitions below `768 px` while preserving nested event scroll offsets.
+- **Forge Alert Cursor Pagination (`15f2f431`)**: Followed validated RFC 8288 `Link` cursor pagination headers in `ForgeSecurityAlertService` and `outboundHttp.ts` without appending `page=` query parameters on cursor-paginated endpoints.
+
+## [v1.0.0-beta.289] — 2026-12-16
+
+### Wave 18 Forge Security Alert Intake UI, Task Detail Panel Redesign, Agent Auto-Claim, and Usage & Cost Attribution Sweeper
+
+- **Admin Forge Security Alert Intake UI & `minSeverity` Threshold (`efdf5772`, Track `3112669b`)**: Added migration `261_forge_alert_min_severity.sql` (`forge_alert_sources.min_severity` defaulting to `'high'`, `CHECK` `'critical','high','medium','low'`, always admitting `secret_scanning`), `ForgeSecurityAlertService` filtering (`ignored_below_threshold` while preserving `seenOpenIds` reconciliation), and `AdminForgePage.tsx` source creation, inline threshold update, read-only token/secret masking, Poll/Pause/Delete, and Recent tracked alerts table.
+- **Task Detail Stuck, Shepherd Recovery, Stuck Escalations & Verification Dispatch Redesign (`9f7b6aad`, Task `fab56dff`)**: Separated scalar metadata chips (`[data-layout="meta-strip"]`) from full-width structured prose stacks (`[data-layout="prose-stack"]`) with emphasis/calm container hierarchy and `overflow-wrap: anywhere` across `TaskReviewControlsPanel` and `VerifyDispatchPanel`.
+- **Agent/Connector `in-progress` Auto-Claim (`2ff83739`, Task `9d54c103`)**: Extracted `executeClaimInTx` and added `SAVEPOINT rh_auto_claim` auto-claim in `TaskManagerDB` (`createTask` / `updateTask` / `moveTask`) for authenticated agent/service principals on unassigned, unleased tasks while preserving active leases, `intendedAssigneePrincipalId`, Shepherd/Verifier separation-of-duties, and human UI flows, plus MCP/skill claim-first guidance.
+- **Stats Usage & Cost Historical Attribution Backfill Sweeper & KPI Overflow (`83781908`, Task `e9535832`)**: Added migration `262_session_events_usage_attribution_backfill_index.sql`, hardened `UsageCostAnalyticsService.backfillMissingAttributions` + `sweepBackfillBatches` under `withPgAdvisoryLock`, exposed project-visibility-scoped `recordedFrom` and `pendingBackfillCount` with a partial-history notice, and updated `KpiGrid` + `formatCurrencySummariesCompact` for grouped 2-decimal KPI tiles with full-precision tooltips.
+
+## [v1.0.0-beta.288] — 2026-12-16
+
+### Wave 17 Board Publication Fixes & Project Protocol, Connector Health/Upgrade Improvements, and Wave 16 UI Fixes
+
+- **Board Publication `tasks.subtasks` Fix (`ce6a3c83`, `RH-20` / `a573fa3e`)**: Replaced the non-existent `t.subtasks` column in `BoardPublicationEligibility.ts` with an ordered `jsonb_agg` subquery against `subtasks(task_id, index, title, status)` and added unit + live PG16 regression coverage (`boardPublicationEligibilityLive.test.ts`).
+- **Governed Project (`relayhall-project`) Board Publication Protocol (`c4440ca5`, `RB-12` / `05127ab9`)**: Added migration `260_board_publication_projects.sql` widening `board_publication_ledger`/`board_publication_heads` `object_kind` to `('task', 'report', 'project')` and trigger `trg_bp_authz_project_charters`, implemented `evaluateProjectPublicationEligibility` with deterministic project/phase/charter SHA-256 `sourceRevision` and fail-closed `projects:read` + `!is_hidden` broker checks, and added unit + live PG16 tests (`boardPublicationProjectsLive.test.ts`).
+- **Manual/Notify Connector Health & Hostname Normalization (`d6487074`, `RH-21` / `RH-24` / `7d4e835f`)**: Suppressed false `binding_unknown`/`device_unknown` blockers on healthy `manual_only`/`wakeRing: not_supported` harnesses while keeping explicit refusal/stale/offline blockers, rendered calm informational notices, and added `normalizeHostnameComparisonKey` + `resolveDistinctReportedHostnames` upgrade-aging and confirmed-fingerprint deduplication across BE inventory/telemetry and FE `.conn-warn` banners.
+- **Seamless Instance-Trust Upgrade & Daemon Restart/Skew Checks (`a54c53e7`, `RH-22` / `RH-23` / `e715a067`)**: Added companion `.instance.sig` + `publisherKeyFingerprint`/`publisherPublicKeyBase64` on `served-set` so legacy `trustRoot="instance"` clients upgrade cleanly while keeping `trustRoot="publisher"` fail-closed, plus automatic `systemd`/`launchd`/`schtasks` daemon restart and `SettingsWatch` target-change exit on `connector update` and live daemon skew warnings in `connector check`.
+- **Clear Custom CSS Step-Up Enforcement (`b1faf2f7`, `18f8c523`)**: Required `appearance.custom_css.clear` step-up inside the locked transaction on `DELETE /api/appearance/custom-css` (returning `403 STEP_UP_REQUIRED` with zero history/CSS mutation on refusal) and wired `StepUpDialog` + error banner in `AppearanceAdvancedTab.tsx`.
+- **Access Map Sequential Expand Scroll Anchor (`b7dafa61`, `RELAYHAL-103` / `58bb8c44`)**: Replaced transient `pendingAnchorRef` in `AccessMapCanvas.tsx` with persistent `activeAnchorNodeIdRef` + `prevTileCoordsRef` inside `useLayoutEffect` so sequential branch expansions, modal-confirmed `Load all`, and async `branchesByNode` updates preserve the interacted tile's screen position.
+- **Knowledge Graph Accessible Reset View Coverage (`8d9d7c39`, `RELAYHAL-55` / `59035266`)**: Added `userEvent` `Enter`/`Space` keyboard activation regression tests from Stage 2 drill-down in `KnowledgeVaultGraphTab.test.tsx`.
+
+## [v1.0.0-beta.287] — 2026-12-16
+
+### Wave 16 Security Alert Intake, CodeQL Remediation & Noise Filter, Access Map Path Latency, Branded macOS Notifications, and Live Model Discovery
+
+- **Automatic Forge Security & Dependency Alert Intake (`2a8b8791`, Track `3112669b`)**: Added `259_forge_security_alert_intake.sql` (`forge_alert_sources` and `forge_security_alerts`), `ForgeSecurityAlertService` + `/api/forge-security-alerts` routes (read-only token encryption/attestation, optional inbound HMAC-SHA256 webhook verification, idempotent deduplication, and task creation/reopening), and `forgeSecurityAlertSchedule` background polling.
+- **CodeQL Security & Hygiene Remediation (`afe87e2c`)**: Hardened URL scheme/origin validation, log-injection scrubbing, prototype-pollution guards, and workflow/test regressions across `backend/src/routes/{plugins,scim}.ts`, `backend/src/services/{AppearanceEnterprise,PrincipalService,StepUpService,TaskContentConsentService,pluginTheme}.ts`, `cli/relayhall_connector_{relay,ws}.py`, `frontend/src/components/appearance/AppearanceOrbCard.tsx`, and `frontend/src/components/knowledge/markdown/knowledgeMarkdown.ts`.
+- **CodeQL Noise-Filter Configuration (`f2f605c4`)**: Added `.github/codeql/codeql-config.yml` excluding test, script, QA, and example paths while preserving default security queries (`disable-default-queries: false`), plus byte-identical `.github/workflows/codeql.yml` and `.gitea/workflows/codeql.yml` gated to `github.server_url == 'https://github.com'`.
+- **Access Map Multi-Hop Path Latency Under 2s (`b04ddde5`, Track `5d16bbd1`)**: Optimized `AccessMapService.path()` multi-hop relation traversal and branch expansion so cold/warm principal-to-target relation traces complete under 2 seconds with existing unit and live regression coverage.
+- **macOS Branded Connector Notifications (`d66f507e`, Track `8e671641`)**: Updated `cli/relayhall_connector_notify.py`, `cli/relayhall_connector_ring.py`, and `scripts/build-connector-bundle.py` with pure-stdlib `.icns` icon synthesis (`relayhall-icon.icns`) and `RelayHall.app` bundle identity for macOS desktop notifications.
+- **Live Model & Effort Discovery Across Connectors (`9d3dd96a`, Track `242fbcd3`)**: Extended `cli/relayhall_connector_setup.py` and `cli/relayhall_connector_hermes.py` for Codex (`~/.codex/models_cache.json` + `config.toml`), Claude Code (`~/.claude/settings.json` + canonical aliases), and Hermes/Antigravity user install-path resolution, updated `HARNESS_DEFAULT_EFFORTS` to `(low, medium, high, xhigh, max)` for Codex and Claude Code, and normalized legacy `reasoningEffort` descriptors to `effort`.
+
+## [v1.0.0-beta.286] — 2026-12-16
+
+### Wave 15 Retired Connector Toggle, VS Code Onboarding/OTLP Completion, and Usage Limits Preferences
+
+- **Action Center Retired Connectors Toggle (`5183af93`, Track 15A)**: Exposed `connectorRetired` across `TelemetryProjectionService` (`presenceLegacy` and `presenceRollup`), excluded retired connectors by default from the Reporting sources grid and dropdown, and added an opt-in `Show retired (N)` toolbar toggle with `Retired` badges and `Clear all` reset.
+- **VS Code Connector B2-B7 Completion (`544758fa`, Track 15B)**: Completed VS Code pairing/onboarding instructions (`/connectors/client` + Ed25519 `served-set` + CLI install), Copilot `service.name` aliases (`copilot-chat`/`github-copilot`), `127.0.0.1` loopback OTLP relay custody, `/connectors/setup` flags + `docs/connectors.md`, `relayhall_connector_client_get` missing-prerequisite/verification diagnostics, and OTLP metric delta temporality handling (`docs/observability.md`).
+- **Usage Limits Authorized Connector Scoping, Preferences & Settings UI (`15d64401`, Track 15D)**: Added `258_plugin_usage_preferences.sql` and `PluginUsagePreferences` + `UsageQuotaService.readAuthorizedConnectors(accountId)`, additive authorized-connector/preferences delivery on `GET /plugin-host/:name/{bridge,settings}`, account-scoped `PUT /plugin-host/:name/settings/account` preference persistence, and Core `UsageLimitsSettingsSection` sidebar picker and shared-account deduplication controls.
+
 ## [v1.0.0-beta.285] — 2026-12-16
 
 ### Public-Release Residue Scrub & Packaging Parity

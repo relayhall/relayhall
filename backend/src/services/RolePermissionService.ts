@@ -48,6 +48,13 @@ export interface RolePermissionWarrantSummary {
   autoManaged?: boolean;
 }
 
+export interface ScopeDefaultWarrantSummary extends RolePermissionWarrantSummary {
+  ceilingScopes: string[] | null;
+  ceilingProfileId: string | null;
+  ceilingRulesCount: number;
+  anchors: Array<{ anchorType: string; anchorId: string }>;
+}
+
 export type RolePermissionEntry =
   | {
       mode: 'auto';
@@ -752,6 +759,170 @@ export class RolePermissionService {
       [taskId, role],
     );
     return r.rows[0]?.wid ? lower(String(r.rows[0].wid)) : null;
+  }
+
+  private normalizeCaller(caller: WarrantCallerContext): WarrantCallerContext {
+    return {
+      principalId: caller.principalId ? lower(String(caller.principalId)) : null,
+      principalKind: caller.principalKind ?? null,
+      legacyIdentity: Boolean(caller.legacyIdentity),
+      authMethod: caller.authMethod ?? null,
+      isRoot: Boolean(caller.isRoot),
+    };
+  }
+
+  private async connectorHolderMatches(
+    q: Queryable,
+    role: PermissionRole,
+    holderPrincipalId: string,
+    roleConnectorPrincipalId: string | null,
+  ): Promise<boolean> {
+    if (!roleConnectorPrincipalId) return false;
+    if (lower(holderPrincipalId) === lower(roleConnectorPrincipalId)) return true;
+    if (role !== 'implementer') return false;
+    const parentAcct = await q.query(
+      `SELECT acct.id::text AS id
+         FROM principals c
+         JOIN principals acct ON acct.id = c.parent_principal_id
+        WHERE c.id = $1::uuid
+          AND acct.kind = 'service'
+          AND acct.parent_principal_id IS NULL`,
+      [roleConnectorPrincipalId],
+    );
+    return Boolean(parentAcct.rows[0]?.id && lower(String(parentAcct.rows[0].id)) === lower(holderPrincipalId));
+  }
+
+  async validateScopeDefaultWarrantSelection(
+    q: Queryable,
+    input: {
+      scopeType: 'project' | 'phase';
+      scopeId: string;
+      role: PermissionRole;
+      warrantId: string;
+      roleConnectorPrincipalId: string | null;
+      caller: WarrantCallerContext;
+      fieldPrefix?: string;
+    },
+  ): Promise<string> {
+    const field = input.fieldPrefix ?? `defaultRoleProfiles.${input.role}.warrantId`;
+    const wid = lower(input.warrantId);
+    const scopeCheckSql = input.scopeType === 'project'
+      ? `EXISTS (
+           SELECT 1 FROM warrant_anchors wa
+            WHERE wa.warrant_id = w.id
+              AND wa.anchor_type = 'project'
+              AND wa.anchor_id = $2::uuid
+         )`
+      : `EXISTS (
+           SELECT 1 FROM warrant_anchors wa
+            WHERE wa.warrant_id = w.id
+              AND (
+                (wa.anchor_type = 'phase' AND wa.anchor_id = $2::uuid)
+                OR (wa.anchor_type = 'project' AND wa.anchor_id IN (SELECT ph.project_id FROM phases ph WHERE ph.id = $2::uuid))
+              )
+         )`;
+    const row = (await q.query(
+      `SELECT w.id::text AS id, w.status, w.expires_at, COALESCE(w.auto_managed, FALSE) AS auto_managed,
+              w.holder_principal_id::text AS holder_principal_id,
+              (${shepherdWarrantScopeSql('w')}) AS allows_shepherd,
+              (${verifierWarrantScopeSql('w')}) AS allows_verifier,
+              ${scopeCheckSql} AS covers_scope
+         FROM warrants w
+        WHERE w.id = $1::uuid`,
+      [wid, input.scopeId],
+    )).rows[0];
+
+    const normalizedCaller = this.normalizeCaller(input.caller);
+    const visible = row
+      ? await credentialLifecycleService.warrantVisibleToCaller(normalizedCaller, lower(String(row.holder_principal_id)))
+      : false;
+    if (!row || !visible) {
+      throw warrantValidationError(404, 'WARRANT_NOT_FOUND', 'No such warrant', field);
+    }
+    if (!input.roleConnectorPrincipalId) {
+      throw warrantValidationError(422, 'WARRANT_REQUIRES_CONNECTOR', `A named Warrant requires a Connector as default ${input.role}`, field);
+    }
+    if (!(await this.connectorHolderMatches(q, input.role, String(row.holder_principal_id), input.roleConnectorPrincipalId))) {
+      throw warrantValidationError(409, 'WARRANT_HOLDER_MISMATCH', `the warrant must be held by the ${input.role}'s own Connector principal`, field);
+    }
+    if (row.auto_managed === true) {
+      throw warrantValidationError(409, 'WARRANT_NOT_LIVE', 'auto-managed warrants cannot be picked on scope defaults', field);
+    }
+    if (String(row.status) !== 'active') {
+      throw warrantValidationError(409, 'WARRANT_NOT_LIVE', `the warrant is ${row.status} and cannot be selected`, field);
+    }
+    if (row.expires_at && new Date(row.expires_at).getTime() <= Date.now()) {
+      throw warrantValidationError(409, 'WARRANT_NOT_LIVE', 'the warrant has passed its expiry and cannot be selected', field);
+    }
+    if (input.role === 'shepherd' && row.allows_shepherd !== true) {
+      throw warrantValidationError(403, 'SHEPHERD_WARRANT_SCOPE_REQUIRED', 'a Shepherd Warrant must name tasks:shepherd in its scope ceiling', field);
+    }
+    if (input.role === 'verifier' && row.allows_verifier !== true) {
+      throw warrantValidationError(403, 'VERIFIER_WARRANT_SCOPE_REQUIRED', 'a Verifier Warrant must allow verification (tasks:verify or grandfathered tasks:write / unbounded ceiling)', field);
+    }
+    if (row.covers_scope !== true) {
+      throw warrantValidationError(409, 'WARRANT_DOES_NOT_CONTAIN_SCOPE', 'the warrant anchor union does not cover this Project or Phase', field);
+    }
+    return lower(String(row.id));
+  }
+
+  async summarizeScopeDefaultWarrants(
+    q: Queryable,
+    warrantIds: string[],
+    caller: WarrantCallerContext,
+  ): Promise<Map<string, { visible: boolean; warrant?: ScopeDefaultWarrantSummary }>> {
+    const out = new Map<string, { visible: boolean; warrant?: ScopeDefaultWarrantSummary }>();
+    const uniq = Array.from(new Set(warrantIds.filter(Boolean).map(lower)));
+    if (uniq.length === 0) return out;
+    const res = await q.query(
+      `SELECT w.id::text AS id, w.name, w.status, w.expires_at, COALESCE(w.auto_managed, FALSE) AS auto_managed,
+              w.holder_principal_id::text AS holder_principal_id,
+              w.ceiling_scopes, w.ceiling_rules, v.profile_id::text AS ceiling_profile_id
+         FROM warrants w
+         LEFT JOIN access_profile_versions v ON v.id = w.ceiling_profile_version_id
+        WHERE w.id = ANY($1::uuid[])`,
+      [uniq],
+    );
+    const anchorsRes = await q.query(
+      `SELECT warrant_id::text AS warrant_id, anchor_type, anchor_id::text AS anchor_id
+         FROM warrant_anchors
+        WHERE warrant_id = ANY($1::uuid[])
+        ORDER BY anchor_type, anchor_id`,
+      [uniq],
+    );
+    const anchorsByWarrant = new Map<string, Array<{ anchorType: string; anchorId: string }>>();
+    for (const a of anchorsRes.rows ?? []) {
+      const wid = lower(String(a.warrant_id));
+      const list = anchorsByWarrant.get(wid) ?? [];
+      list.push({ anchorType: String(a.anchor_type), anchorId: lower(String(a.anchor_id)) });
+      anchorsByWarrant.set(wid, list);
+    }
+    const normalizedCaller = this.normalizeCaller(caller);
+    for (const row of res.rows ?? []) {
+      const wid = lower(String(row.id));
+      const visible = await credentialLifecycleService.warrantVisibleToCaller(normalizedCaller, lower(String(row.holder_principal_id)));
+      if (!visible) {
+        out.set(wid, { visible: false });
+        continue;
+      }
+      const rawScopes = typeof row.ceiling_scopes === 'string' ? JSON.parse(row.ceiling_scopes) : row.ceiling_scopes;
+      const rawRules = typeof row.ceiling_rules === 'string' ? JSON.parse(row.ceiling_rules) : row.ceiling_rules;
+      out.set(wid, {
+        visible: true,
+        warrant: {
+          id: wid,
+          name: String(row.name),
+          status: effectiveWarrantStatus(row.status, row.expires_at),
+          expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+          ...(row.auto_managed === true ? { autoManaged: true } : {}),
+          ceilingScopes: Array.isArray(rawScopes) ? rawScopes.map(String) : null,
+          ceilingProfileId: row.ceiling_profile_id ? String(row.ceiling_profile_id) : null,
+          ceilingRulesCount: Array.isArray(rawRules) ? rawRules.length : 0,
+          anchors: anchorsByWarrant.get(wid) ?? [],
+        },
+      });
+    }
+    return out;
   }
 }
 

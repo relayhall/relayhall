@@ -30,10 +30,10 @@
   ],
   "disjunctive_elections": {
     "dompurify": {
-      "version": "3.4.13",
+      "version": "3.5.1",
       "lockfile_license": "(MPL-2.0 OR Apache-2.0)",
       "elected": "Apache-2.0",
-      "integrity": "sha512-2vmYIoqjze2d+kakP8S/nS5shfsl587kzwEjcGlTdiksUVgFHnFCsLYDVj/JNqJVOQZGSYBTmuycv0PodwmnMQ==",
+      "integrity": "sha512-9fRTM0QJhaSDzR2y4Ym59AW3J3wvNIsQrFQmDilCsExEA/Daks2t5UXh75tE38PB7v8S2/3+JP1UT89Zo9YvEg==",
       "basis": "C3 Option A: elect Apache-2.0 under dual license without admitting MPL-2.0 globally"
     }
   },
@@ -79,10 +79,22 @@
       "basis": "Dev/test-only accessibility test runner; never bundled into runtime image"
     },
     "caniuse-lite": {
-      "version": "1.0.30001766",
+      "version": "1.0.30001834",
       "license": "CC-BY-4.0",
-      "integrity": "sha512-4C0lfJ0/YPjJQHagaE9x2Elb69CIqEPZeG0anQt9SIvIoOH4a4uaRl73IavyO+0qZh6MDLH//DrXThEYKHkmYA==",
+      "integrity": "sha512-m7Jffh8Vc/0K0JdR3aX6Z7iwvq1uzJpGUCTdaiQwBCv2XY7RTB1+m4n102UYldosdAgKCDoilszszKnFxIetPA==",
       "basis": "Dev-only browserslist database; never bundled into runtime image"
+    },
+    "@isaacs/nonrecursive-glob-match": {
+      "version": "1.1.0",
+      "license": "BlueOak-1.0.0",
+      "integrity": "sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==",
+      "basis": "Dev-only transitive dependency of @typescript-eslint/typescript-estree; never bundled into runtime image"
+    },
+    "minimatch": {
+      "version": "11.0.13",
+      "license": "BlueOak-1.0.0",
+      "integrity": "sha512-TWcAlkmh2ownNpGJH476QHAIPg4OOf/tp1RsGS6xsvdc9xmrhRvImOZamqTrcW6z22e/DAuMnGwGPS0loIE88w==",
+      "basis": "Dev-only transitive dependency of @typescript-eslint/typescript-estree; never bundled into runtime image"
     }
   },
   "cli_python": {

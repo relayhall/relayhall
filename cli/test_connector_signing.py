@@ -808,3 +808,245 @@ def test_connector_update_same_source_digest_refreshes_version_and_manifest(tmp_
     assert meta["installedVersion"] == "1.0.0-beta.278"
     assert meta["previousVersion"] == "1.0.0-beta.277"
     assert meta["installHistory"][-1]["version"] == "1.0.0-beta.277"
+
+
+def test_rh22_instance_trust_client_without_publisher_key_upgrades_via_compat_sig_and_served_set_key(tmp_path):
+    pub_kp = _ed25519_keypair(bytes(range(1, 33)))
+    inst_kp = _ed25519_keypair(bytes(range(33, 65)))
+    b_pub = _build_signed_bundle(
+        tmp_path, version="1.0.0-beta.287", name_tag="v287",
+        sign_seed=pub_kp[0], sign_pub=pub_kp[1], signer_kind="publisher",
+    )
+    inst_compat_sig = signing_module.canonical_manifest_bytes(b_pub["manifest"])
+    inst_sig_raw = json.dumps({
+        "schemaVersion": signing_module.MANIFEST_SIG_SCHEMA,
+        "signerKind": "instance",
+        "keyId": f"instance-{signing_module.key_fingerprint(inst_kp[1])[:16]}",
+        "algorithm": "Ed25519",
+        "publicKeyFingerprint": signing_module.key_fingerprint(inst_kp[1]),
+        "signatureBase64": base64.b64encode(_ed25519_sign(inst_kp[0], inst_compat_sig)).decode("ascii"),
+    }).encode("utf-8")
+
+    # Install legacy client with trust_root="instance" and publicKeyBase64: null
+    with _StubClientDistServer(b"{}", {}) as srv:
+        client_root, board_dir, _, _ = _install_initial_board(
+            tmp_path / "compat", srv.origin,
+            pub_pub_key=pub_kp, inst_pub_key=inst_kp,
+            version="1.0.0-beta.284", trust_root="instance", seed_tag="b284",
+        )
+        null_pub_file = tmp_path / "null-pub-key.json"
+        null_pub_file.write_text(json.dumps({
+            "schemaVersion": "rh.connector-publisher-key/1",
+            "keyId": "null",
+            "algorithm": "Ed25519",
+            "publicKeyBase64": None,
+        }), encoding="utf-8")
+
+        # 1. Upgrade via companion .instance.sig advertised in served-set
+        inst_sig_name = f"{b_pub['archiveName']}.manifest.json.instance.sig"
+        stmt_bytes, routes = _serve_bundle_payload(srv.origin, b_pub, inst_kp[0], inst_kp[1], sequence=50)
+        stmt_obj = json.loads(stmt_bytes.decode("utf-8"))
+        stmt_obj["platforms"]["windows-x64"]["instanceSigFilename"] = inst_sig_name
+        stmt_obj["publisherKeyFingerprint"] = signing_module.key_fingerprint(pub_kp[1])
+        stmt_obj["publisherPublicKeyBase64"] = base64.b64encode(pub_kp[1]).decode("ascii")
+        signed_stmt = _sign_served_set(inst_kp[0], inst_kp[1], {k: v for k, v in stmt_obj.items() if k != "signature"})
+        routes[f"/connectors/client/windows-x64/{inst_sig_name}"] = inst_sig_raw
+        srv.statement_bytes = json.dumps(signed_stmt).encode("utf-8")
+        srv.routes = routes
+
+        (tmp_path / "compat-rt").mkdir(parents=True, exist_ok=True)
+        rt_compat = _make_update_runtime(tmp_path / "compat-rt", client_root, null_pub_file)
+        assert run_verb(rt_compat, ["update", "--board", srv.origin, "--yes"]) == 0, output(rt_compat)
+        assert (board_dir / "current").resolve() == (board_dir / "apps" / b_pub["summary"]["sourceDigest"]).resolve()
+
+        # 2. Without .instance.sig, instance-trust client still verifies publisher sig via instance-signed served-set publisherKeyFingerprint + key
+        client_root_2, board_dir_2, _, _ = _install_initial_board(
+            tmp_path / "stmtkey", srv.origin,
+            pub_pub_key=pub_kp, inst_pub_key=inst_kp,
+            version="1.0.0-beta.284", trust_root="instance", seed_tag="b284-2",
+        )
+        stmt_bytes2, routes2 = _serve_bundle_payload(srv.origin, b_pub, inst_kp[0], inst_kp[1], sequence=60)
+        stmt_obj2 = json.loads(stmt_bytes2.decode("utf-8"))
+        stmt_obj2["publisherKeyFingerprint"] = signing_module.key_fingerprint(pub_kp[1])
+        stmt_obj2["publisherPublicKeyBase64"] = base64.b64encode(pub_kp[1]).decode("ascii")
+        signed_stmt2 = _sign_served_set(inst_kp[0], inst_kp[1], {k: v for k, v in stmt_obj2.items() if k != "signature"})
+        srv.statement_bytes = json.dumps(signed_stmt2).encode("utf-8")
+        srv.routes = routes2
+
+        (tmp_path / "stmt-rt").mkdir(parents=True, exist_ok=True)
+        rt_stmt = _make_update_runtime(tmp_path / "stmt-rt", client_root_2, null_pub_file)
+        assert run_verb(rt_stmt, ["update", "--board", srv.origin, "--yes"]) == 0, output(rt_stmt)
+        assert (board_dir_2 / "current").resolve() == (board_dir_2 / "apps" / b_pub["summary"]["sourceDigest"]).resolve()
+
+        # 3. Mismatched publisherPublicKeyBase64 vs publisherKeyFingerprint fails closed
+        stmt_obj2["publisherKeyFingerprint"] = "0" * 64
+        signed_bad = _sign_served_set(inst_kp[0], inst_kp[1], {k: v for k, v in stmt_obj2.items() if k != "signature"})
+        srv.statement_bytes = json.dumps(signed_bad).encode("utf-8")
+        client_root_3, _, _, _ = _install_initial_board(
+            tmp_path / "badfp", srv.origin,
+            pub_pub_key=pub_kp, inst_pub_key=inst_kp,
+            version="1.0.0-beta.284", trust_root="instance", seed_tag="b284-3",
+        )
+        (tmp_path / "badfp-rt").mkdir(parents=True, exist_ok=True)
+        rt_bad = _make_update_runtime(tmp_path / "badfp-rt", client_root_3, null_pub_file)
+        assert run_verb(rt_bad, ["update", "--board", srv.origin, "--yes"]) == connector.EXIT_FAILED
+        assert "publisherKeyFingerprint" in output(rt_bad)
+
+
+def test_rh23_cmd_update_restarts_service_or_warns_gracefully(tmp_path):
+    import types
+    pub_kp = _ed25519_keypair(bytes(range(1, 33)))
+    inst_kp = _ed25519_keypair(bytes(range(33, 65)))
+    b2 = _build_signed_bundle(tmp_path, version="1.0.0-beta.287", name_tag="rh23", sign_seed=pub_kp[0], sign_pub=pub_kp[1])
+
+    with _StubClientDistServer(b"{}", {}) as srv:
+        for plat_case, task_rec, expected_cmd in (
+            ("linux", {"kind": "systemd-user", "name": "relayhall-connector-c1.service"}, ["systemctl", "--user", "restart", "relayhall-connector-c1.service"]),
+            ("darwin", {"kind": "launchd", "name": "com.relayhall.connector.c1"}, ["launchctl", "kickstart", "-k"]),
+            ("win32", {"name": "RelayHallConnector-c1"}, ["schtasks", "/Run", "/TN", "RelayHallConnector-c1"]),
+        ):
+            case_dir = tmp_path / plat_case
+            client_root, board_dir, pub_file, b1 = _install_initial_board(
+                case_dir, srv.origin, pub_pub_key=pub_kp, inst_pub_key=inst_kp, version="1.0.0-beta.285", seed_tag=f"s1-{plat_case}",
+            )
+            stmt_bytes, routes = _serve_bundle_payload(srv.origin, b2, inst_kp[0], inst_kp[1], sequence=100)
+            srv.statement_bytes = stmt_bytes
+            srv.routes = routes
+
+            (case_dir / "rt").mkdir(parents=True, exist_ok=True)
+            rt = _make_update_runtime(case_dir / "rt", client_root, pub_file)
+            rt.platform = plat_case
+            calls = []
+
+            def fake_run(argv, _c=calls, _plat=plat_case):
+                _c.append(argv)
+                if len(argv) >= 2 and argv[0] == "schtasks" and "/XML" in argv:
+                    return types.SimpleNamespace(returncode=0, stdout="<Command>connector run --name c1</Command>", stderr="")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            rt.run = fake_run
+            # Write synthetic plist/unit when testing posix task_is_ours
+            if plat_case == "linux":
+                upath = case_dir / "unit.service"
+                upath.write_text("ExecStart=python relayhall.pyz connector run --name c1\n", encoding="utf-8")
+                task_rec["unitPath"] = str(upath)
+            elif plat_case == "darwin":
+                ppath = case_dir / "agent.plist"
+                ppath.write_text("<string>connector</string><string>run</string><string>c1</string>", encoding="utf-8")
+                task_rec["plistPath"] = str(ppath)
+
+            connector.save_manifest(rt, {
+                "name": "c1",
+                "board": srv.origin,
+                "harness": "codex",
+                "instanceKeyFingerprint": signing_module.key_fingerprint(inst_kp[1]),
+                "task": task_rec,
+                "bundleLayout": {
+                    "boardDir": str(board_dir),
+                    "currentDir": str(board_dir / "current"),
+                    "sourceDigest": b1["summary"]["sourceDigest"],
+                },
+            })
+            # Bypass platform guard in cmd_update when simulating non-linux host test
+            orig_ours = connector.task_is_ours
+            connector.task_is_ours = lambda _rt, _rec, _nm: True
+            try:
+                assert run_verb(rt, ["update", "--name", "c1", "--platform", "windows-x64", "--yes"]) == 0, output(rt)
+            finally:
+                connector.task_is_ours = orig_ours
+            assert any(all(part in argv for part in expected_cmd) for argv in calls), f"{plat_case} calls: {calls}"
+            assert "service" in output(rt).lower()
+
+        # Non-service-managed connector emits graceful warning instead of failing
+        ns_dir = tmp_path / "nosvc"
+        client_root_ns, board_dir_ns, pub_file_ns, b1_ns = _install_initial_board(
+            ns_dir, srv.origin, pub_pub_key=pub_kp, inst_pub_key=inst_kp, version="1.0.0-beta.285", seed_tag="s1-ns",
+        )
+        stmt_bytes_ns, routes_ns = _serve_bundle_payload(srv.origin, b2, inst_kp[0], inst_kp[1], sequence=110)
+        srv.statement_bytes = stmt_bytes_ns
+        srv.routes = routes_ns
+        (ns_dir / "rt").mkdir(parents=True, exist_ok=True)
+        rt_ns = _make_update_runtime(ns_dir / "rt", client_root_ns, pub_file_ns)
+        connector.save_manifest(rt_ns, {
+            "name": "c-nosvc",
+            "board": srv.origin,
+            "harness": "codex",
+            "instanceKeyFingerprint": signing_module.key_fingerprint(inst_kp[1]),
+            "bundleLayout": {"boardDir": str(board_dir_ns), "currentDir": str(board_dir_ns / "current"), "sourceDigest": b1_ns["summary"]["sourceDigest"]},
+        })
+        assert run_verb(rt_ns, ["update", "--name", "c-nosvc", "--platform", "windows-x64", "--yes"]) == 0, output(rt_ns)
+        assert "not service-managed" in output(rt_ns)
+
+
+def test_rh23_settings_watch_detects_client_update_and_check_warns_on_version_skew(tmp_path):
+    import os
+    import threading
+    import time
+    rt = make_runtime(tmp_path)
+    rt.settings_poll_seconds = 0.05
+    bdir = tmp_path / "board-x"
+    cur_v1 = bdir / "apps" / ("a" * 64)
+    cur_v2 = bdir / "apps" / ("b" * 64)
+    cur_v1.mkdir(parents=True)
+    cur_v2.mkdir(parents=True)
+    (bdir / "board.json").write_text(json.dumps({"installedVersion": "1.0.0-beta.285", "sourceDigest": "a" * 64}), encoding="utf-8")
+    connector.save_manifest(rt, {
+        "name": "c-watch",
+        "board": "https://board.example",
+        "harness": "codex",
+        "clientVersion": "1.0.0-beta.285",
+        "bundleLayout": {"boardDir": str(bdir), "currentDir": str(bdir / "current"), "sourceDigest": "a" * 64},
+    })
+
+    # 1. SettingsWatch triggers clean stop when on-disk board.json updates while daemon runs
+    started = connector.daemon_settings_shape(None, None)
+    watch = connector.SettingsWatch(rt, "c-watch", started)
+    stopped = threading.Event()
+    watch.follow(stopped.set, idle=lambda: True)
+    try:
+        assert not stopped.wait(0.1)
+        (bdir / "board.json").write_text(json.dumps({"installedVersion": "1.0.0-beta.287", "sourceDigest": "b" * 64}), encoding="utf-8")
+        assert stopped.wait(2.0)
+        assert watch.client_changed.is_set()
+        assert "client updated" in watch.note()
+    finally:
+        watch.close()
+
+    # 1b. SettingsWatch also detects external `current` target swap without modifying board.json
+    if hasattr(os, "symlink"):
+        cur_link = bdir / "current"
+        cur_link.symlink_to(cur_v1)
+        started_link = connector.daemon_client_state(rt, "c-watch")
+        watch_link = connector.SettingsWatch(rt, "c-watch", started, started_client=started_link)
+        stopped_link = threading.Event()
+        watch_link.follow(stopped_link.set, idle=lambda: True)
+        try:
+            assert not stopped_link.wait(0.1)
+            tmp_link = bdir / ".current.next"
+            tmp_link.symlink_to(cur_v2)
+            os.replace(tmp_link, cur_link)
+            assert stopped_link.wait(2.0)
+            assert watch_link.client_changed.is_set()
+            assert "client updated" in watch_link.note()
+        finally:
+            watch_link.close()
+
+    # 2. Live daemon version skew emits clear WARN in detect_live_daemon_skew & cmd_check
+    rt_path = connector.daemon_runtime_path(rt, "c-watch")
+    rt_path.parent.mkdir(parents=True, exist_ok=True)
+    rt_path.write_text(json.dumps({
+        "pid": os.getpid(),
+        "version": "1.0.0-beta.285",
+        "sourceDigest": "a" * 64,
+        "startedAt": "2026-12-16T00:00:00Z",
+    }), encoding="utf-8")
+    skew = connector.detect_live_daemon_skew(rt, "c-watch", connector.load_manifest(rt, "c-watch"))
+    assert skew is not None and "1.0.0-beta.285" in skew and "1.0.0-beta.287" in skew
+
+    import types
+    rt.stdout.truncate(0)
+    rt.stdout.seek(0)
+    connector.cmd_check(types.SimpleNamespace(name="c-watch"), rt)
+    check_out = output(rt)
+    assert "WARN  version skew:" in check_out and "1.0.0-beta.285" in check_out and "1.0.0-beta.287" in check_out
+    time.sleep(0.01)

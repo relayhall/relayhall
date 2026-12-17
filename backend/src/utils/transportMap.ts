@@ -37,6 +37,8 @@
 // (T28). Narrowing a dual-served family here is a security-significant review
 // event AND a truthfulness question — do both before changing a row.
 
+import { normalizePathForScope } from './scopeMap';
+
 export type TransportClass = 'any' | 'mcp' | 'api';
 
 const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClass }> = [
@@ -67,6 +69,7 @@ const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClas
   { pattern: /^\/connectors(\/|$)/, transport: 'any' },
   { pattern: /^\/metrics$/, transport: 'any' },
   { pattern: /^\/notification-endpoints(\/|$)/, transport: 'any' },
+  { pattern: /^\/forge-security-alerts(\/|$)/, transport: 'any' },
   // RH-P5.SSO.W2 — the Identity provider owner-plane surface (A23.1, SS-3).
   { pattern: /^\/identity-providers(\/|$)/, transport: 'any' },
   // RH-P5.SSO.W4 — the inbound SCIM 2.0 surface. 'any', like every family
@@ -177,7 +180,7 @@ const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClas
 /** Declared class for a mounted path; undefined = UNCLASSIFIED (which
  * rejects every non-'any' credential pin — T26). */
 export function routeTransportClassFor(mountedPath: string): TransportClass | undefined {
-  const path = (mountedPath || '/').split('?')[0].replace(/\/{2,}/g, '/').toLowerCase().replace(/\/+$/, '') || '/';
+  const path = normalizePathForScope(mountedPath);
   for (const rule of ROUTE_TRANSPORT_CLASSES) {
     if (rule.pattern.test(path)) return rule.transport;
   }

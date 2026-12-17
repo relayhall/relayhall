@@ -40,6 +40,10 @@ export interface TelemetryScheduleDependencies {
   otlpExportIntervalMs?: number;
   /** RH-TW1d: true only when RELAYHALL_TELEMETRY_EXPORT_ENABLED=true + valid URL. */
   otlpExportActive?: boolean;
+  /** Wave 18: bounded incremental backfill of historical session_events into usage attributions. */
+  backfillUsageAttributions?: () => Promise<number>;
+  /** Wave 18: usage attribution backfill cadence (ms). */
+  usageAttributionBackfillIntervalMs?: number;
 }
 
 /** TS-9 bounds are measured in days; a failed pass simply retries. */
@@ -47,6 +51,9 @@ export const TELEMETRY_RETENTION_SWEEP_MS = 3_600_000;
 
 /** A flooding connector should be visible long before the hourly sweep. */
 export const TELEMETRY_ALARM_SWEEP_MS = 300_000;
+
+/** Historical session-event attribution catch-up interval (15s batches). */
+export const USAGE_ATTRIBUTION_BACKFILL_SWEEP_MS = 15_000;
 
 /**
  * The one line an alarm transition produces.
@@ -93,6 +100,14 @@ export function telemetrySchedules(deps: TelemetryScheduleDependencies): Telemet
       label: 'telemetry otlp export',
       intervalMs: deps.otlpExportIntervalMs ?? exportCfg.intervalMs,
       run: async () => { await flushOtlpExport(); },
+    });
+  }
+  if (deps.backfillUsageAttributions) {
+    const backfillUsageAttributions = deps.backfillUsageAttributions;
+    schedules.push({
+      label: 'usage attribution backfill',
+      intervalMs: deps.usageAttributionBackfillIntervalMs ?? USAGE_ATTRIBUTION_BACKFILL_SWEEP_MS,
+      run: async () => { await backfillUsageAttributions(); },
     });
   }
   return schedules;

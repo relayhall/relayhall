@@ -71,10 +71,10 @@ CONTROLS = [
     (
         'drop claim re-check in decideClaim (wake suppression alone must fail T9)',
         'backend/src/services/TaskManagerDB.ts',
-        """        const invalidClaim = await connectorSelectabilityService.invalidRolesForTask(client, taskId, ['implementer']);
-        if (invalidClaim.length > 0) {""",
-        """        const invalidClaim: Array<{ role: 'implementer'; serviceId: string }> = [];
-        if (invalidClaim.length > 0) {""",
+        """    const invalidClaim = await connectorSelectabilityService.invalidRolesForTask(client, taskId, ['implementer']);
+    if (invalidClaim.length > 0) {""",
+        """    const invalidClaim: Array<{ role: 'implementer'; serviceId: string }> = [];
+    if (invalidClaim.length > 0) {""",
         {T9},
     ),
     (

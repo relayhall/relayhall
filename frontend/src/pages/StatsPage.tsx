@@ -943,6 +943,11 @@ export const StatsPage: React.FC = () => {
               workData={workData}
               isLoading={workQuery.isPending}
               error={workQuery.error}
+              range={range}
+              selectedAccounts={selectedAccounts}
+              selectedGroups={selectedGroups}
+              connectorFilter={connectorFilter}
+              modelFilter={modelFilter}
             />
           )}
 

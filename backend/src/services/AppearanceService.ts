@@ -13,6 +13,7 @@ import { stepUpService } from './StepUpService';
 import {
   allowedScriptOrigins,
   APPEARANCE_CUSTOM_CSS_STEP_UP_ACTION,
+  APPEARANCE_CUSTOM_CSS_CLEAR_STEP_UP_ACTION,
   APPEARANCE_CUSTOM_JS_STEP_UP_ACTION,
   inspectWoff2Font,
   isCustomJsHostEnabled,
@@ -1019,11 +1020,25 @@ export class AppearanceService {
     kind: 'font-body' | 'font-mono' | 'custom-css' | 'custom-js',
     updatedBy: string | null,
     actor?: AuditActor,
+    stepUp?: { principalId: string; stepUpToken: unknown; authMethod?: string },
   ): Promise<AppearanceView> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       await this.lock(client);
+      let stepUpEvidence: Record<string, unknown> | undefined;
+      if (kind === 'custom-css') {
+        const principalId = stepUp?.principalId ?? updatedBy ?? '';
+        const token = typeof stepUp?.stepUpToken === 'string' ? stepUp.stepUpToken : '';
+        const evidence = await stepUpService.consume(client, {
+          token,
+          principalId,
+          action: APPEARANCE_CUSTOM_CSS_CLEAR_STEP_UP_ACTION,
+          targetId: 'singleton',
+          authMethod: stepUp?.authMethod,
+        });
+        if (evidence) stepUpEvidence = { stepUpTokenId: evidence.tokenId, stepUpMethod: evidence.method };
+      }
       await client.query('UPDATE appearance_assets SET active = FALSE WHERE kind = $1 AND active', [kind]);
       if (kind === 'custom-js') {
         await client.query('UPDATE appearances SET custom_js_on_login = FALSE, updated_by = $1, updated_at = NOW() WHERE singleton = TRUE', [updatedBy]);
@@ -1045,7 +1060,7 @@ export class AppearanceService {
             resourceType: 'appearance',
             resourceId: 'singleton',
             outcome: 'success',
-            metadata: { kind, versionNo: version.versionNo },
+            metadata: { kind, versionNo: version.versionNo, ...(stepUpEvidence ?? {}) },
           },
           client,
         );

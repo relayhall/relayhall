@@ -68,5 +68,39 @@ export class UsageQuotaService {
       accounts:result.rows.slice(0,200).map(r => ({connectorId:r.connector_id,...r.snapshot,
         stale:Date.now()-new Date(r.observed_at).getTime()>900000}))};
   }
+  async readAuthorizedConnectors(accountId: string) {
+    const result = await this.db.query(
+      `SELECT c.id::text AS connector_id,
+              c.handle,
+              c.display_name,
+              s.slug AS service_slug,
+              s.name AS service_name,
+              MAX(q.observed_at) AS last_observed_at,
+              COUNT(q.*) FILTER (WHERE q.snapshot->>'status' <> 'removed')::int AS quota_account_count,
+              ARRAY_REMOVE(ARRAY_AGG(DISTINCT q.snapshot->>'sourceProduct') FILTER (WHERE q.snapshot->>'status' <> 'removed'), NULL) AS source_products
+         FROM principals c
+         LEFT JOIN services s ON s.principal_id = c.id
+         LEFT JOIN usage_quota_snapshots q ON q.connector_id = c.id AND q.account_id = $1::uuid
+        WHERE c.parent_principal_id = $1::uuid
+          AND c.kind = 'service'
+          AND c.status = 'active'
+          AND ${activeConnectorAccountSql('c.id', '$1::uuid')}
+          AND NOT EXISTS (SELECT 1 FROM connector_hold_enrolments e WHERE e.connector_id = c.id)
+        GROUP BY c.id, c.handle, c.display_name, s.slug, s.name
+        ORDER BY COALESCE(s.name, c.display_name, c.handle), c.id
+        LIMIT 200`,
+      [accountId],
+    );
+    return result.rows.map((r: any) => ({
+      connectorId: String(r.connector_id),
+      handle: String(r.handle),
+      displayName: r.display_name ? String(r.display_name) : null,
+      serviceSlug: r.service_slug ? String(r.service_slug) : null,
+      serviceName: r.service_name ? String(r.service_name) : null,
+      sourceProducts: Array.isArray(r.source_products) ? r.source_products.map(String) : [],
+      quotaAccountCount: Number(r.quota_account_count ?? 0),
+      lastObservedAt: r.last_observed_at ? new Date(r.last_observed_at).toISOString() : null,
+    }));
+  }
 }
 export const usageQuotaService = new UsageQuotaService();

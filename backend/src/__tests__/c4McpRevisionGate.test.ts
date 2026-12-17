@@ -569,8 +569,14 @@ describe('the MCP revision gate (S-A6 / de73f9f8 §1.2)', () => {
       const real = facts();
       expect(revisionViolations({
         ...real,
-        core: { ...real.core, committed: { ...real.core.committed, resolved: 'https://registry.npmjs.org/@modelcontextprotocol/core/-/core-2.0.0-rc.1.tgz' } },
-      }).join('\n')).toContain('which is not the core-2.0.0.tgz artifact');
+        core: {
+          ...real.core,
+          committed: {
+            ...real.core.committed,
+            resolved: `https://registry.npmjs.org/@modelcontextprotocol/core/-/core-${EXPECTED_MCP_SDK_VERSION}-rc.1.tgz`,
+          },
+        },
+      }).join('\n')).toContain(`which is not the core-${EXPECTED_MCP_SDK_VERSION}.tgz artifact`);
     });
 
     it('FAILS rather than skips when the installed tree cannot be read', () => {

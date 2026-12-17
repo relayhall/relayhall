@@ -117,7 +117,7 @@ function resolveTargetPlatformStatus(
 }
 
 function dismissalKey(connectorPrincipalId: string, category: ConnectorIssueCategory): string {
-  return `${connectorPrincipalId}::${category}`;
+  return `${connectorPrincipalId.trim().toLowerCase()}::${category}`;
 }
 
 function storageKey(principalId: string | null | undefined): string {
@@ -270,6 +270,73 @@ export function isApiOnlyConnectorIssueSource(
   return allApiTransport || metricsReadOnly;
 }
 
+const HOSTNAME_PLATFORM_SUFFIX_RE = /\s*\((?:windows|macos|darwin|linux|win32)(?:-(?:x64|arm64))?\)\s*$/i;
+
+export function normalizeHostnameKey(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
+  const lower = cleaned.toLowerCase();
+  if (lower === 'unknown' || lower === 'unknown device') return null;
+  const stripped = cleaned.replace(HOSTNAME_PLATFORM_SUFFIX_RE, '').trim().toLowerCase();
+  return stripped || lower;
+}
+
+export function dedupeNormalizedHostnames(hostnames: ReadonlyArray<string | null | undefined>): string[] {
+  const byKey = new Map<string, string>();
+  for (const h of hostnames) {
+    if (typeof h !== 'string') continue;
+    const display = h.replace(/\s+/g, ' ').trim();
+    const key = normalizeHostnameKey(display);
+    if (!display || !key || byKey.has(key)) continue;
+    byKey.set(key, display);
+  }
+  return [...byKey.values()];
+}
+
+export function isSingleConfirmedDeviceFingerprint(
+  item: Pick<VerifiedDeviceBindingSummary, 'bindingState' | 'deviceFingerprintShort' | 'launchBlockers'> | null | undefined,
+): boolean {
+  if (!item) return false;
+  return (
+    item.bindingState === 'confirmed'
+    && Boolean(item.deviceFingerprintShort)
+    && !(item.launchBlockers ?? []).includes('binding_conflicting')
+  );
+}
+
+/**
+ * Interactive manual-only / notification-only / ring-not-supported harnesses
+ * (such as VS Code) do not run a background wake ring daemon to send
+ * `/device-bindings/contact` heartbeats; `binding_unknown` and `device_unknown`
+ * are non-actionable false alarms unless an explicit binding was revoked/lost/conflicted.
+ */
+export function isManualOrRingUnsupportedConnector(item: VerifiedDeviceBindingSummary): boolean {
+  if (item.wakeRingState === 'not_supported') return true;
+  const blockers = item.launchBlockers ?? [];
+  const manualOnly =
+    item.adapterQualification === 'manual_only'
+    || item.adapterQualification === 'notification_only'
+    || blockers.includes('manual_start_only')
+    || blockers.includes('notification_only');
+  return manualOnly && !item.bindingId && item.bindingState === 'unknown';
+}
+
+export function isMultipleHostnamesCardDismissed(
+  connection: Connection,
+  dismissals: Record<string, ConnectorHealthDismissal>,
+): boolean {
+  const entry = dismissals[dismissalKey(connection.principalId, 'config_error')];
+  if (!entry) return false;
+  if (entry.mode === 'ignored') return true;
+  if (entry.mode !== 'acknowledged') return false;
+  if (!entry.signature.includes('multiple_hostnames')) return false;
+  const normalized = dedupeNormalizedHostnames(connection.reportedHostnames ?? []);
+  const sigHostPart = entry.signature.split(':')[2] ?? '';
+  if (!sigHostPart || normalized.length === 0) return true;
+  return sigHostPart === normalized.join(',');
+}
+
 export function isConnectorIssueHidden(
   issue: ConnectorHealthIssue,
   dismissals: Record<string, ConnectorHealthDismissal>,
@@ -324,8 +391,9 @@ function buildUpdatePrompt(
     `Update and verify my local RelayHall connector "${slug}" against ${boardOrigin}:`,
     `1. Confirm connectivity and current status: \`${bin} connector check --name ${slug}\``,
     `2. Upgrade from ${installedVersion ?? 'current version'} to v${latestVersion}: \`${bin} connector update --name ${slug} --yes\``,
-    `3. Verify the upgraded install and service health: \`${bin} connector doctor --name ${slug} --json\` and \`${bin} connector check --name ${slug}\``,
-    '4. Report the updated client version and check output without printing credentials or tokens.',
+    `3. If \`connector update\` refuses because this older install has neither a publisher key nor a pinned instance key, re-pair/re-install once with \`${bin} connector install --name ${slug} --board ${boardOrigin} --yes\`.`,
+    `4. Verify the upgraded install and service health: \`${bin} connector doctor --name ${slug} --json\` and \`${bin} connector check --name ${slug}\``,
+    '5. Report the updated client version and check output without printing credentials or tokens.',
   ].join('\n');
 }
 
@@ -388,6 +456,7 @@ export function deriveConnectorHealthIssues(input: {
         const updateCmd = `${bin} connector update --name ${slug} --yes`;
         const checkCmd = `${bin} connector check --name ${slug}`;
         const doctorCmd = `${bin} connector doctor --name ${slug} --json`;
+        const reinstallCmd = `${bin} connector install --name ${slug} --board ${boardOrigin} --yes`;
         issues.push({
           id: `${principalId || slug}:version_drift`,
           connectorPrincipalId: principalId,
@@ -405,9 +474,10 @@ export function deriveConnectorHealthIssues(input: {
           platform: item.platform,
           steps: [
             `Run \`${updateCmd}\` on the connector host to download and verify v${targetPlatform.version}.`,
+            `If the local client has neither a publisher key nor a pinned instance key, re-pair cleanly with \`${reinstallCmd}\`.`,
             `Run \`${checkCmd}\` to confirm the daemon restarts cleanly and reports v${targetPlatform.version}.`,
           ],
-          cliCommands: [updateCmd, checkCmd, doctorCmd],
+          cliCommands: [updateCmd, checkCmd, doctorCmd, reinstallCmd],
           agentPrompt: buildUpdatePrompt(slug, boardOrigin, item.clientVersion, targetPlatform.version, item.platform),
           settingsHref,
         });
@@ -416,11 +486,13 @@ export function deriveConnectorHealthIssues(input: {
 
     const blockers = item.launchBlockers ?? [];
     const apiOnly = isApiOnlyConnectorIssueSource(item, conn);
+    const manualOrRingUnsupported = isManualOrRingUnsupportedConnector(item);
+    const suppressUnresolvableDevice = apiOnly || manualOrRingUnsupported;
     const hasExplicitDeviceBinding = Boolean(item.bindingId) && item.bindingState !== 'unknown';
     const bindingBlockers = blockers.filter((b) => (
-      BINDING_BLOCKERS.has(b) && !(apiOnly && !hasExplicitDeviceBinding && b === 'binding_unknown')
+      BINDING_BLOCKERS.has(b) && !(suppressUnresolvableDevice && !hasExplicitDeviceBinding && b === 'binding_unknown')
     ));
-    if (item.isUnboundLiveRegistration && !apiOnly && bindingBlockers.length === 0) {
+    if (item.isUnboundLiveRegistration && !suppressUnresolvableDevice && bindingBlockers.length === 0) {
       bindingBlockers.push(`binding_${item.bindingState}`);
     }
 
@@ -461,7 +533,7 @@ export function deriveConnectorHealthIssues(input: {
 
     // 3. Connectivity / host contact blockers (`device_unknown`, `device_offline`, stale telemetry)
     const connBlockers = blockers.filter((b) => (
-      CONNECTIVITY_BLOCKERS.has(b) && !(apiOnly && !hasExplicitDeviceBinding && b === 'device_unknown')
+      CONNECTIVITY_BLOCKERS.has(b) && !(suppressUnresolvableDevice && !hasExplicitDeviceBinding && b === 'device_unknown')
     ));
     const telemetryStale = Boolean(conn?.staleTelemetry?.state === 'stale' && !conn.staleAlertMuted);
     if (telemetryStale) connBlockers.push('telemetry_stale');
@@ -532,7 +604,15 @@ export function deriveConnectorHealthIssues(input: {
     const cfgBlockers = blockers.filter((b) => (
       CONFIG_BLOCKERS.has(b) && !(apiOnly && b === 'connector_draft')
     ));
-    if (conn?.multipleHostnamesDetected) cfgBlockers.push('multiple_hostnames');
+    const rawHosts = conn?.reportedHostnames ?? item.reportedHostnames ?? [];
+    const normalizedHosts = dedupeNormalizedHostnames(rawHosts);
+    const singleConfirmedDevice = isSingleConfirmedDeviceFingerprint(item)
+      || isSingleConfirmedDeviceFingerprint(conn?.verifiedDevice);
+    const hasDistinctMultiHost = !singleConfirmedDevice && (
+      normalizedHosts.length > 1
+      || (Boolean(conn?.multipleHostnamesDetected) && rawHosts.length === 0)
+    );
+    if (hasDistinctMultiHost) cfgBlockers.push('multiple_hostnames');
     if (cfgBlockers.length > 0) {
       const checkCmd = `${bin} connector check --name ${slug}`;
       const isError = cfgBlockers.some((b) => b === 'no_active_credential' || b === 'principal_inactive');
@@ -548,7 +628,7 @@ export function deriveConnectorHealthIssues(input: {
         summary: cfgBlockers.includes('no_active_credential')
           ? `${name} has no active credential; open Connections to inspect credential status.`
           : `${name} has configuration conditions: ${cfgBlockers.join(', ')}.`,
-        signature: `${cfgBlockers.join(',')}:${item.held ? 'held' : 'open'}`,
+        signature: `${cfgBlockers.join(',')}:${item.held ? 'held' : 'open'}:${normalizedHosts.join(',')}`,
         blockerCodes: cfgBlockers,
         installedVersion: item.clientVersion,
         latestVersion: targetPlatform?.version ?? null,

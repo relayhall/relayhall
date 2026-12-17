@@ -325,3 +325,206 @@ def test_doctor_fix_harness_cli_isolated_auth_mcp_ring_and_live_descriptor_publi
         )
         assert res_missing["installed"] is False
         assert "installHints" in res_missing
+
+
+def test_alternate_origin_zero_hardcoded_hosts_in_skill_and_session_hook(tmp_path):
+    import relayhall_connection_skill as skill_mod
+
+    alt_origin = "https://relaypoint.example.org"
+    with L5Board() as board:
+        rt = make_runtime(tmp_path)
+        rt.environ["RELAYHALL_API_URL"] = f"{alt_origin}/api"
+        home = Path(rt.environ["USERPROFILE"])
+        (home / ".claude.json").write_text('{"oauthAccount":{"accountUuid":"11111111-2222-4333-8444-555555555555"}}', encoding="utf-8")
+        # Install connector against explicit alternate origin (reusing board transport only for HTTP, checking stored origin via session hook + skill)
+        res = skill_mod.manual_instructions("vscode", "relayhall", f"{alt_origin}/api/mcp")
+        assert f"{alt_origin}/api" in res
+        assert "default-board.example.test" not in res
+        assert "localhost:3001" not in res
+
+        hook_ctx = json.loads(
+            __import__("relayhall_connector_setup").session_hook_output(alt_origin)
+        )["hookSpecificOutput"]["additionalContext"]
+        assert f"{alt_origin}/api" in hook_ctx
+        assert "default-board.example.test" not in hook_ctx
+
+        # connection-skill install targeting --board https://relaypoint.example.org writes dynamic MCP origin
+        out_buf = io.StringIO()
+        ns = __import__("types").SimpleNamespace(
+            harness="claude-code",
+            alias="relayhall",
+            origin=None,
+            board=alt_origin,
+            credential_ref="RelayHall keyring",
+            skill_id="11111111-1111-4111-8111-111111111111",
+            skill_version=1,
+            skill_sha256="a" * 64,
+            dry_run=False,
+            yes=True,
+        )
+        rc = skill_mod.install(ns, api=None, api_url="http://localhost:3001", environ=rt.environ, out=out_buf)
+        assert rc == 0
+        skill_path = skill_mod.skills_root("claude-code", rt.environ) / skill_mod.LOCAL_SKILL / "SKILL.md"
+        skill_text = skill_path.read_text(encoding="utf-8")
+        assert f"MCP origin: {alt_origin}/api/mcp" in skill_text
+        assert "default-board.example.test" not in skill_text
+        assert "localhost:3001" not in skill_text
+
+
+@pytest.mark.parametrize("harness,cli_name,models,env_extra", [
+    ("antigravity", "agy", ["gemini-4-neon-high", "gemini-pro-orchestrator"], {}),
+    ("claude-code", "claude", ["claude-opus-4-6", "claude-sonnet-4-6"], {}),
+    ("codex", "codex", ["gpt-5.4", "gpt-5.3-codex"], {}),
+    ("hermes", "hermes", ["hermes-3-70b", "claude-sonnet-4-6"], {}),
+])
+def test_four_fresh_isolated_harness_bootstraps_pair_stdin_doctor_and_descriptor_sync(
+    tmp_path, harness, cli_name, models, env_extra
+):
+    """All 4 harnesses bootstrap cleanly from --pair-stdin, generate valid ring.json,
+    sync live models via /connectors/client-state even without services:write (403 on PUT /services),
+    and pass `connector doctor --json` with isolated=True."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cli_bin = bin_dir / cli_name
+    if harness == "antigravity":
+        script_body = (
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if '--help' in sys.argv:\n"
+            "    print('-p --output-format --settings')\n"
+            f"elif 'models' in sys.argv:\n"
+            f"    print(json.dumps({models!r}))\n"
+        )
+    elif harness == "claude-code":
+        script_body = (
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "print('Usage: claude -p --strict-mcp-config')\n"
+        )
+    elif harness == "codex":
+        script_body = (
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "print('Usage: codex exec -c --config')\n"
+        )
+    else:
+        script_body = (
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if 'chat' in sys.argv and '--help' in sys.argv:\n"
+            "    print('Usage: hermes chat -q --source')\n"
+            f"elif 'models' in sys.argv:\n"
+            f"    print(json.dumps({models!r}))\n"
+        )
+    cli_bin.write_text(script_body, encoding="utf-8")
+    cli_bin.chmod(0o755)
+
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+
+    class ScopedPairingBoard(L5Board):
+        def __init__(self):
+            super().__init__()
+            self.descriptor_version = 1
+            self.descriptor = {"telemetry": {"tier": "full", "products": [harness]}, "options": []}
+            self.put_attempts = 0
+            self.pairing_exchanged = False
+            prev = self.routes
+
+            def scoped_routes(method, path, headers, body):
+                if method == "POST" and path == "/api/connectors/pairing/exchange":
+                    self.pairing_exchanged = True
+                    return (200, {
+                        "success": True,
+                        "status": "issued",
+                        "connectorPrincipalId": PRINCIPAL_ID,
+                        "token": self.token,
+                        "scopes": ["tasks:read", "tasks:write", "services:read", "telemetry:write"],
+                        "transport": "any",
+                    })
+                if method == "POST" and path == "/api/connectors/client-state":
+                    payload = json.loads(body or b"{}")
+                    self.client_state_reports.append(payload)
+                    caps = payload.get("discoveredCapabilities")
+                    extra = {}
+                    if isinstance(caps, dict) and caps.get("models"):
+                        self.descriptor_version += 1
+                        self.descriptor["options"] = [
+                            {"key": "model", "type": "enum", "values": [{"value": m, "label": m} for m in caps["models"]]},
+                            {"key": "effort", "type": "enum", "values": [{"value": e, "label": e} for e in caps.get("efforts", [])]},
+                        ]
+                        extra = {"descriptorSynced": True, "descriptorVersion": self.descriptor_version}
+                    return (200, {
+                        "success": True,
+                        "advisory": True,
+                        "schemaVersion": "rh.connector-client-state/1",
+                        "connectorPrincipalId": PRINCIPAL_ID,
+                        "componentCount": len(payload.get("components") or {}),
+                        "reportedAt": "2026-12-16T22:00:00.000Z",
+                        **extra,
+                    })
+                if path == "/api/services/svc-1" and method == "GET":
+                    return (200, {"service": {"id": "svc-1", "revision": "rev-1", "currentDescriptorVersion": self.descriptor_version}})
+                if path == "/api/services/svc-1/descriptor" and method == "GET":
+                    return (200, {"descriptorVersion": {"version": self.descriptor_version, "descriptor": self.descriptor}})
+                if path == "/api/services/svc-1/descriptor" and method == "PUT":
+                    self.put_attempts += 1
+                    return (403, {"code": "INSUFFICIENT_SCOPE", "message": "requires services:write"})
+                return prev(method, path, headers, body)
+
+            self.routes = scoped_routes
+
+    with ScopedPairingBoard() as board:
+        rt = make_runtime(tmp_path)
+        rt.environ["PATH"] = f"{bin_dir}:{rt.environ.get('PATH', '')}"
+        rt.environ.update(env_extra)
+        rt.stdin = io.StringIO("RH-AAAA-BBBB-CCCC\n")
+        home = Path(rt.environ["USERPROFILE"])
+
+        # Seed clean isolated auth & model discovery config for each harness
+        if harness == "antigravity":
+            (home / ".gemini").mkdir(parents=True, exist_ok=True)
+            (home / ".gemini" / "auth.json").write_text('{"oauth":"isolated"}\n', encoding="utf-8")
+        elif harness == "claude-code":
+            (home / ".claude").mkdir(parents=True, exist_ok=True)
+            (home / ".claude" / ".credentials.json").write_text('{"claudeAiOauth":"isolated"}\n', encoding="utf-8")
+            (home / ".claude" / "settings.json").write_text(json.dumps({"model": models[0], "modelSettings": {m: {} for m in models}}), encoding="utf-8")
+        elif harness == "codex":
+            (home / ".codex").mkdir(parents=True, exist_ok=True)
+            (home / ".codex" / "auth.json").write_text('{"tokens":"isolated"}\n', encoding="utf-8")
+            (home / ".codex" / "models_cache.json").write_text(json.dumps({
+                "models": [{"slug": m, "visibility": "list", "priority": i} for i, m in enumerate(models)]
+            }), encoding="utf-8")
+        else:
+            (home / ".hermes").mkdir(parents=True, exist_ok=True)
+            (home / ".hermes" / "auth.json").write_text('{"token":"isolated"}\n', encoding="utf-8")
+
+        assert run_verb(rt, [
+            "install", "--harness", harness, "--board", board.origin,
+            "--pair-stdin", "--workdir", str(workdir), "--yes",
+        ]) == 0, output(rt)
+        out_install = output(rt)
+        assert board.pairing_exchanged is True
+        assert board.put_attempts == 0
+        assert "descriptor: published v2" in out_install
+        model_vals = [v["value"] for v in next(o for o in board.descriptor["options"] if o["key"] == "model")["values"]]
+        for m in models:
+            assert m in model_vals
+
+        folder = Path(rt.state_root) / HANDLE
+        policy = ring_module.load_policy(folder)
+        assert policy["enabled"] is True and policy["workdirs"][0]["path"] == str(workdir.resolve())
+
+        rt.stdout.truncate(0), rt.stdout.seek(0)
+        assert run_verb(rt, ["doctor", "--name", HANDLE, "--json"]) == 0, output(rt)
+        doc = json.loads(rt.stdout.getvalue())
+        assert doc["ok"] is True
+        rep = doc["connectors"][0]
+        assert rep["mcpEntry"]["ok"] is True
+        assert rep["isolatedAuth"]["ok"] is True
+        assert rep["harnessCli"]["installed"] is True
+        assert rep["harnessCli"]["isolated"] is True
+        assert rep["ring"]["configured"] is True and rep["ring"]["workdirOk"] is True
+        if harness == "antigravity":
+            assert doc["harnessEnvironments"]["antigravity"]["isolated"] is True
+            assert rep["antigravity"]["isolatesCliFlags"] is True

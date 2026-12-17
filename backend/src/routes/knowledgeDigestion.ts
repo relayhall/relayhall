@@ -25,6 +25,7 @@ import {
   isLoginSessionKind,
 } from '../utils/administratorSession';
 import { sendApiError } from '../utils/apiErrors';
+import { readIfMatchHeader } from '../utils/ifMatchHeader';
 import { auditActorFromRequest } from '../utils/auditActor';
 import { refuseHumanAct } from '../utils/humanActs';
 import { ROOT_SCOPE } from '../utils/scopeMap';
@@ -77,7 +78,7 @@ function requireAdminLoginSession(req: AuthRequest): StandingResult {
 }
 
 function ifMatchRevision(req: Request, body: Record<string, unknown>): string | undefined {
-  const hdr = ((req.headers['if-match'] as string | undefined) ?? '').replace(/^"+|"+$/g, '').trim();
+  const hdr = readIfMatchHeader(req);
   if (hdr.length > 0) return hdr;
   if (typeof body.revision === 'string' && body.revision.trim().length > 0) return body.revision.trim();
   return undefined;

@@ -72,6 +72,43 @@ const TASKS_BRANCH: AccessMapBranchDTO = {
   accessSemantic: 'access',
 };
 
+const REPORTS_BRANCH: AccessMapBranchDTO = {
+  key: 'account:seed-1|out|owns|report',
+  direction: 'out',
+  edgeKind: 'owns',
+  targetKind: 'report',
+  label: 'Owned Reports',
+  description: 'Reports owned by Alice Seed',
+  count: 12,
+  truncatedCount: false,
+  accessSemantic: 'access',
+};
+
+const PROJECTS_BRANCH: AccessMapBranchDTO = {
+  key: 'account:seed-1|out|owns|project',
+  direction: 'out',
+  edgeKind: 'owns',
+  targetKind: 'project',
+  label: 'Owned Projects',
+  description: 'Projects owned by Alice Seed',
+  count: 12,
+  truncatedCount: false,
+  accessSemantic: 'access',
+};
+
+function makeBranchNodes(branch: AccessMapBranchDTO, start: number, count: number): { nodes: MapNodeDTO[]; edges: MapEdgeDTO[] } {
+  const nodes: MapNodeDTO[] = [];
+  const edges: MapEdgeDTO[] = [];
+  const targetKind = branch.targetKind ?? 'task';
+  for (let i = 0; i < count; i++) {
+    const idx = start + i;
+    const node = makeNode(`${targetKind}:n-${targetKind}-${idx}`, targetKind, `${targetKind} ${idx}`);
+    nodes.push(node);
+    edges.push(makeEdge(SEED_NODE.id, node.id, branch.edgeKind, idx));
+  }
+  return { nodes, edges };
+}
+
 function makeTaskBatch(start: number, count: number): { nodes: MapNodeDTO[]; edges: MapEdgeDTO[] } {
   const nodes: MapNodeDTO[] = [];
   const edges: MapEdgeDTO[] = [];
@@ -117,9 +154,16 @@ function buildInitialState(initialTaskCount = 0): {
 interface AnchorHarnessProps {
   initialTaskCount?: number;
   asyncDelayMs?: number;
+  categoryDelayMs?: number;
+  extraSeedBranches?: readonly AccessMapBranchDTO[];
 }
 
-const AnchorHarness: React.FC<AnchorHarnessProps> = ({ initialTaskCount = 0, asyncDelayMs = 0 }) => {
+const AnchorHarness: React.FC<AnchorHarnessProps> = ({
+  initialTaskCount = 0,
+  asyncDelayMs = 0,
+  categoryDelayMs = 0,
+  extraSeedBranches = [],
+}) => {
   const init = useRef(buildInitialState(initialTaskCount));
   const [mapState, setMapState] = useState<AccessMapState>(() => init.current.state);
   const branchEdgesRef = useRef<Map<string, Set<string>>>(init.current.branchEdges);
@@ -131,36 +175,79 @@ const AnchorHarness: React.FC<AnchorHarnessProps> = ({ initialTaskCount = 0, asy
     () => init.current.loadedCount,
   );
   const [branchLoading, setBranchLoading] = useState<Map<string, boolean>>(() => new Map());
+  const [branchesByNode, setBranchesByNode] = useState<Map<string, readonly AccessMapBranchDTO[]>>(
+    () => new Map([[SEED_NODE.id, [TASKS_BRANCH, ...extraSeedBranches]]]),
+  );
   const [activePath, setActivePath] = useState<AccessMapPathItem | null>(null);
+  const [pendingConfirmBranch, setPendingConfirmBranch] = useState<AccessMapBranchDTO | null>(null);
 
-  const branchesByNode = new Map<string, readonly AccessMapBranchDTO[]>([
-    [SEED_NODE.id, [TASKS_BRANCH]],
-  ]);
-
-  const applyTasks = useCallback((start: number, count: number, nextCur: string | null, append: boolean) => {
-    const batch = makeTaskBatch(start, count);
+  const applyBranchNodes = useCallback((
+    branch: AccessMapBranchDTO,
+    start: number,
+    count: number,
+    nextCur: string | null,
+    append: boolean,
+  ) => {
+    const batch = branch.key === TASKS_BRANCH.key
+      ? makeTaskBatch(start, count)
+      : makeBranchNodes(branch, start, count);
     setMapState((prev) => {
       const applied = applyBranchBatchToState(
         prev,
         branchEdgesRef.current,
-        TASKS_BRANCH,
+        branch,
         SEED_NODE,
         batch.nodes,
         batch.edges,
         append,
       );
       branchEdgesRef.current = applied.branchEdges;
-      setBranchLoadedCount((cPrev) => new Map(cPrev).set(TASKS_BRANCH.key, applied.loadedCount));
+      setBranchLoadedCount((cPrev) => new Map(cPrev).set(branch.key, applied.loadedCount));
       return applied.state;
     });
-    setOpenBranchKeys((prev) => new Set(prev).add(TASKS_BRANCH.key));
-    setBranchNextCursor((prev) => new Map(prev).set(TASKS_BRANCH.key, nextCur));
+    setOpenBranchKeys((prev) => new Set(prev).add(branch.key));
+    setBranchNextCursor((prev) => new Map(prev).set(branch.key, nextCur));
     setBranchLoading((prev) => {
       const next = new Map(prev);
-      next.delete(TASKS_BRANCH.key);
+      next.delete(branch.key);
       return next;
     });
-  }, []);
+    if (categoryDelayMs > 0) {
+      // Simulate AccessMapPage.lazyLoadNodeCategories arriving asynchronously after branchLoading clears.
+      window.setTimeout(() => {
+        setBranchesByNode((prev) => {
+          const next = new Map(prev);
+          for (const node of batch.nodes) {
+            next.set(node.id, [
+              {
+                key: `${node.id}|in|owns|account`,
+                direction: 'in',
+                edgeKind: 'owns',
+                targetKind: 'account',
+                label: 'Owners',
+                description: 'Owners',
+                count: 1,
+                truncatedCount: false,
+                accessSemantic: 'context',
+              },
+              {
+                key: `${node.id}|out|holds-grant|group`,
+                direction: 'out',
+                edgeKind: 'holds-grant',
+                targetKind: 'group',
+                label: 'Shared groups',
+                description: 'Shared groups',
+                count: 2,
+                truncatedCount: false,
+                accessSemantic: 'access',
+              },
+            ]);
+          }
+          return next;
+        });
+      }, categoryDelayMs);
+    }
+  }, [categoryDelayMs]);
 
   const handleToggleBranch = useCallback((branch: AccessMapBranchDTO) => {
     if (openBranchKeys.has(branch.key)) {
@@ -178,20 +265,24 @@ const AnchorHarness: React.FC<AnchorHarnessProps> = ({ initialTaskCount = 0, asy
     }
     setBranchLoading((prev) => new Map(prev).set(branch.key, true));
     setOpenBranchKeys((prev) => new Set(prev).add(branch.key));
-    window.setTimeout(() => applyTasks(1, 6, 'cursor-1', false), asyncDelayMs);
-  }, [applyTasks, asyncDelayMs, openBranchKeys]);
+    window.setTimeout(() => applyBranchNodes(branch, 1, 8, 'cursor-1', false), asyncDelayMs);
+  }, [applyBranchNodes, asyncDelayMs, openBranchKeys]);
 
   const handleLoadMoreBranch = useCallback((branch: AccessMapBranchDTO) => {
     setBranchLoading((prev) => new Map(prev).set(branch.key, true));
     const current = branchLoadedCount.get(branch.key) ?? 0;
-    window.setTimeout(() => applyTasks(current + 1, 6, 'cursor-2', true), asyncDelayMs);
-  }, [applyTasks, asyncDelayMs, branchLoadedCount]);
+    window.setTimeout(() => applyBranchNodes(branch, current + 1, 6, 'cursor-2', true), asyncDelayMs);
+  }, [applyBranchNodes, asyncDelayMs, branchLoadedCount]);
 
   const handleLoadAllBranch = useCallback((branch: AccessMapBranchDTO) => {
+    if (branch.count >= 500) {
+      setPendingConfirmBranch(branch);
+      return;
+    }
     setBranchLoading((prev) => new Map(prev).set(branch.key, true));
     const current = branchLoadedCount.get(branch.key) ?? 0;
-    window.setTimeout(() => applyTasks(current + 1, 6, null, true), asyncDelayMs);
-  }, [applyTasks, asyncDelayMs, branchLoadedCount]);
+    window.setTimeout(() => applyBranchNodes(branch, current + 1, 6, null, true), asyncDelayMs);
+  }, [applyBranchNodes, asyncDelayMs, branchLoadedCount]);
 
   const switchCentre = () => {
     const res = applyBranchBatchToState(
@@ -219,6 +310,20 @@ const AnchorHarness: React.FC<AnchorHarnessProps> = ({ initialTaskCount = 0, asy
     <div>
       <button type="button" onClick={switchCentre}>Switch centre</button>
       <button type="button" onClick={triggerPath}>Trace path</button>
+      {pendingConfirmBranch && (
+        <button
+          type="button"
+          onClick={() => {
+            const b = pendingConfirmBranch;
+            setPendingConfirmBranch(null);
+            setBranchLoading((prev) => new Map(prev).set(b.key, true));
+            const current = branchLoadedCount.get(b.key) ?? 0;
+            window.setTimeout(() => applyBranchNodes(b, current + 1, 8, null, true), asyncDelayMs);
+          }}
+        >
+          Confirm large branch load
+        </button>
+      )}
       <MemoryRouter>
         <AccessMapCanvas
           mapState={mapState}
@@ -334,5 +439,90 @@ describe('AccessMapCanvas branch viewport anchoring', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Switch centre' }));
     expect(readPlaneTransform(container)).toEqual({ offsetX: 16, offsetY: 16, scale: 0.85 });
     expect(container.querySelector(`.access-map-tile[data-node-id="${OTHER_SEED.id}"]`)).toBeInTheDocument();
+  });
+
+  it('keeps the clicked tile anchored across sequential multi-branch expands and late child category updates (RELAYHAL-103)', async () => {
+    const { container } = render(
+      <AnchorHarness
+        initialTaskCount={0}
+        asyncDelayMs={10}
+        categoryDelayMs={20}
+        extraSeedBranches={[REPORTS_BRANCH, PROJECTS_BRANCH]}
+      />,
+    );
+
+    // Simulate user zooming/panning before expanding branches.
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    const stage = container.querySelector<HTMLElement>('.access-map-stage')!;
+    fireEvent.keyDown(stage, { key: 'ArrowRight' });
+    fireEvent.keyDown(stage, { key: 'ArrowDown' });
+
+    const baselineScreen = readTileScreenPos(container, SEED_NODE.id);
+    const baselineWorld = readTileWorldPos(container, SEED_NODE.id);
+
+    // 1. Expand + Owned Reports and wait for both neighbour batch + late lazyLoadNodeCategories.
+    fireEvent.click(screen.getByRole('button', { name: /Expand Owned Reports/i }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+
+    const afterReportsWorld = readTileWorldPos(container, SEED_NODE.id);
+    const afterReportsScreen = readTileScreenPos(container, SEED_NODE.id);
+    expect(afterReportsWorld.y).not.toBe(baselineWorld.y);
+    expect(afterReportsScreen.scale).toBeCloseTo(baselineScreen.scale, 6);
+    expect(afterReportsScreen.x).toBeCloseTo(baselineScreen.x, 4);
+    expect(afterReportsScreen.y).toBeCloseTo(baselineScreen.y, 4);
+
+    // 2. Sequentially expand + Owned Projects on the same tile and wait for neighbour batch + late child categories.
+    fireEvent.click(screen.getByRole('button', { name: /Expand Owned Projects/i }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+
+    const afterProjectsWorld = readTileWorldPos(container, SEED_NODE.id);
+    const afterProjectsScreen = readTileScreenPos(container, SEED_NODE.id);
+    expect(afterProjectsWorld.y).not.toBe(afterReportsWorld.y);
+    expect(afterProjectsScreen.scale).toBeCloseTo(baselineScreen.scale, 6);
+    expect(afterProjectsScreen.x).toBeCloseTo(baselineScreen.x, 4);
+    expect(afterProjectsScreen.y).toBeCloseTo(baselineScreen.y, 4);
+  });
+
+  it('keeps the clicked tile anchored when Load all is confirmed via modal', async () => {
+    const largeBranch: AccessMapBranchDTO = {
+      ...REPORTS_BRANCH,
+      key: 'account:seed-1|out|owns|grant',
+      targetKind: 'grant',
+      label: 'Large grants',
+      count: 600,
+    };
+    const { container } = render(
+      <AnchorHarness
+        initialTaskCount={2}
+        asyncDelayMs={10}
+        categoryDelayMs={15}
+        extraSeedBranches={[largeBranch]}
+      />,
+    );
+
+    const beforeModalScreen = readTileScreenPos(container, SEED_NODE.id);
+    fireEvent.click(screen.getByRole('button', { name: /Expand Large grants/i }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 45));
+    });
+    const afterFirstScreen = readTileScreenPos(container, SEED_NODE.id);
+    expect(afterFirstScreen.x).toBeCloseTo(beforeModalScreen.x, 4);
+    expect(afterFirstScreen.y).toBeCloseTo(beforeModalScreen.y, 4);
+
+    // Clicking Load all opens a confirmation modal first (intervening render before fetch starts).
+    const loadAllButtons = screen.getAllByRole('button', { name: /Load all/i });
+    fireEvent.click(loadAllButtons[loadAllButtons.length - 1]);
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm large branch load' }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 45));
+    });
+
+    const afterConfirmScreen = readTileScreenPos(container, SEED_NODE.id);
+    expect(afterConfirmScreen.x).toBeCloseTo(beforeModalScreen.x, 4);
+    expect(afterConfirmScreen.y).toBeCloseTo(beforeModalScreen.y, 4);
   });
 });

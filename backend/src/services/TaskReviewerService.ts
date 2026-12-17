@@ -36,13 +36,19 @@ const INLINE_MARKDOWN_PATTERN = /[`*]+|(?<!\w)_+|_+(?!\w)/g;
 const ZERO_NEGATIVE_COUNT_PATTERN = /\b(?:(?:0|no|zero|without)\s+(?:[a-z0-9_-]+\s+){0,2}(?:failed|failing|failures?|errored|timeouts?)|0\s*\/\s*\d+\s+(?:failed|failing|failures?|errored)|(?:failed|failing|failures?|errored|timeouts?)[a-z0-9_]*\s*(?:=|:)\s*(?:(?:0|none|false)\b|\[\s*\]))/gi;
 const BENIGN_NEGATIVE_TOPIC_PATTERN = new RegExp(
   [
-    // UI / regression topic descriptors (e.g. fail-closed, failure-handling, failure alert, timeout fix, failed save/clear/draft)
-    String.raw`\b(?:fail[-_\s]*(?:closed|safe|fast|forward|over)|failure[-_\s]+(?:handling|modes?|cases?|paths?|recovery|injection|scenarios?|states?|messages?|banners?|alerts?|toasts?|notices?|indicators?|warnings?|telemetry)|(?:timeout|timed[- ]out)[-_\s]+(?:fix(?:es)?|handling|regression|guards?|protection|workarounds?|budgets?|configs?|configuration|thresholds?|tests?|specs?)|failed[-_\s]+(?:save|clear|draft|login|sign[- ]?in|auth|validation|requests?|upload|submit|submission|write|mutation)(?:\s*\/\s*(?:save|clear|draft|login|sign[- ]?in|auth|validation|requests?|upload|submit|submission|write|mutation))*)\b`,
+    // UI / regression / classifier topic descriptors (e.g. fail-closed, failure-handling, failure alert,
+    // failure hardening, failure-signal classifier, timeout fix, failed save/clear/draft)
+    String.raw`\b(?:fail[-_\s]*(?:closed|safe|fast|open|forward|over)|failure[-_\s]+(?:handling|modes?|cases?|paths?|recovery|injection|scenarios?|states?|messages?|banners?|alerts?|toasts?|notices?|indicators?|warnings?|telemetry|hardening|classif(?:ier|ication)|match(?:ing|er)|patterns?|clauses?|wording|phrasing|triggers?|rules?|filters?|guards?|detect(?:ion|or)|descriptors?|terminology|regex(?:es)?|prose|false[-_\s]+positives?|signals?[-_\s]+(?:hardening|classif(?:ier|ication)|match(?:ing|er)|patterns?|clauses?|wording|phrasing|triggers?|filters?|guards?|false[-_\s]+positives?))|(?:timeout|timed[- ]out)[-_\s]+(?:fix(?:es)?|handling|regression|guards?|protection|workarounds?|budgets?|configs?|configuration|thresholds?|tests?|specs?)|failed[-_\s]+(?:save|clear|draft|login|sign[- ]?in|auth|validation|requests?|upload|submit|submission|write|mutation)(?:\s*\/\s*(?:save|clear|draft|login|sign[- ]?in|auth|validation|requests?|upload|submit|submission|write|mutation))*)\b`,
+    // Negated / non-failure / zero-failure / false-positive changelog & feature-name descriptors
+    // (e.g. "TaskReviewerService negated-failure hardening", "negated-failure clause",
+    // "false-positive test failures", "zero-failure", "non-failure")
+    String.raw`\b(?:(?:negated|non|benign|false[-_\s]+positive)[-_\s]+|(?:0|no|zero)[-_])(?:(?:test|build|check)[-_\s]+)?fail(?:ed|ing|ure)?s?\b`,
     // Meta-signal taxonomy phrases describing prior evidence-gate findings
     String.raw`\b(?:test(?:\/build)?|build)\s+signals?\s+and\s+(?:an?\s+)?unresolved\s+(?:failing|negative)\s+(?:(?:test(?:\/build)?|build)\s+)?signals?\b`,
     String.raw`\b(?:unresolved|conflicting|ambiguous(?:\/conflicting|\s+or\s+conflicting)?)\s+(?:current\s+)?(?:(?:failing|negative)\s+)?(?:(?:test(?:\/build)?|build)\s+)?signals?\b`,
-    // Explicit negated-finding clauses (e.g. "neither establishes a new Sidebar test failure")
-    String.raw`\b(?:neither\s+establishes|does\s+not\s+(?:establish|report|identify|show)|do\s+not\s+(?:establish|report|identify|show))\s+(?:a\s+|an\s+|any\s+)?(?:new\s+)?(?:[a-z0-9_-]+\s+){0,3}(?:test|build|check)\s+(?:failure|error|timeout)s?\b`,
+    // Explicit negated-finding clauses (e.g. "neither establishes a new Sidebar test failure",
+    // "do not directly establish a notification branding failure")
+    String.raw`\b(?:neither\s+(?:[a-z]+\s+)?establishes|does\s+not\s+(?:[a-z]+\s+)?(?:establish|report|identify|show)|do\s+not\s+(?:[a-z]+\s+)?(?:establish|report|identify|show))\s+(?:a\s+|an\s+|any\s+)?(?:new\s+)?(?:[a-z0-9_-]+\s+){0,4}(?:failure|error|timeout)s?\b`,
   ].join('|'),
   'gi',
 );

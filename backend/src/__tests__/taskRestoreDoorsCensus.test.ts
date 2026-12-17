@@ -427,6 +427,8 @@ describe('RF-5 census: every door out of Archived is a catalogued restore', () =
     const reasons: Record<string, string> = {
       'services/TaskChangeTargets.ts': 'task.archive restore apply: unarchiveTaskWithin as the decider',
       'services/TaskReviewerService.ts': 'internal reviewer verdict on a Review Task',
+      'services/ForgeSecurityAlertService.ts':
+        'Task 3112669b: upstream alert sync auto-closes open tasks (status !== archived) and reopens strictly status === completed tasks as SYSTEM_INTAKE_REVIEWER_ACTOR; never restores archived tasks',
     };
     const calls = nonRouteWriterCalls(WRITERS).filter((call) => call.file !== 'services/TaskManagerDB.ts');
     expect(calls.filter((call) => !reasons[call.file]).map((call) => `${call.file}:${call.line} ${call.writer}`)).toEqual([]);

@@ -1055,7 +1055,7 @@ router.post('/client-state', async (req: AuthRequest, res: Response) => {
       sendApiError(res, 401, 'AUTHENTICATION_REQUIRED', 'Authentication required');
       return;
     }
-    const result = await connectorClientStateService.upsertClientState(req.principal, req.body);
+    const result = await connectorClientStateService.upsertClientState(req.principal, req.body, auditActorFromRequest(req));
     res.json(result);
   } catch (err) {
     if (err instanceof RequestFaultError) {

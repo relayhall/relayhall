@@ -7,8 +7,11 @@ import {
   formatAmount,
   formatCount,
   formatCurrencySummaries,
+  formatCurrencySummariesCompact,
   formatDurationMs,
+  formatUsageCostPartialHistoryNotice,
   seriesStaleTimeMs,
+  usageCostAnalyticsQueryKey,
   type TelemetrySeriesRange,
   type UsageCostGrain,
 } from '../../utils/telemetryProjection';
@@ -49,19 +52,18 @@ export const StatsUsageCostTab: React.FC<StatsUsageCostTabProps> = ({
   const pageSize = 25;
 
   const query = useQuery({
-    queryKey: [
-      'stats-usage-cost',
+    queryKey: usageCostAnalyticsQueryKey({
       range,
       grain,
-      providerFilter,
-      apiFilter,
-      modelFilter,
-      selectedAccounts,
-      selectedGroups[0] ?? null,
-      connectorFilter,
-      projectFilter,
+      provider: providerFilter,
+      api: apiFilter,
+      model: modelFilter,
+      accounts: selectedAccounts,
+      group: selectedGroups[0] ?? null,
+      connector: connectorFilter,
+      project: projectFilter,
       page,
-    ],
+    }),
     queryFn: () =>
       fetchUsageCostAnalytics({
         range,
@@ -86,6 +88,7 @@ export const StatsUsageCostTab: React.FC<StatsUsageCostTabProps> = ({
   });
 
   const data = query.data;
+  const partialHistoryNotice = formatUsageCostPartialHistoryNotice(data);
 
   return (
     <div className="stats-usage-cost-tab">
@@ -186,17 +189,29 @@ export const StatsUsageCostTab: React.FC<StatsUsageCostTabProps> = ({
               {
                 key: 'estimated-cost',
                 label: 'Estimated cost (versioned rates)',
-                value: formatCurrencySummaries(data.totals.estimatedCharges),
+                value: formatCurrencySummariesCompact(data.totals.estimatedCharges),
+                title: data.totals.estimatedCharges.length > 0
+                  ? formatCurrencySummaries(data.totals.estimatedCharges)
+                  : undefined,
               },
               {
                 key: 'actual-cost',
                 label: 'Actual charges (provider-reported)',
                 value: data.totals.actualCharges.length > 0
-                  ? formatCurrencySummaries(data.totals.actualCharges)
+                  ? formatCurrencySummariesCompact(data.totals.actualCharges)
                   : 'None reported',
+                title: data.totals.actualCharges.length > 0
+                  ? formatCurrencySummaries(data.totals.actualCharges)
+                  : undefined,
               },
             ]}
           />
+
+          {partialHistoryNotice && (
+            <p className="telemetry-note" role="status">
+              {partialHistoryNotice}
+            </p>
+          )}
 
           <section className="telemetry-section" aria-label="Methodology and reconciliation">
             <p className="telemetry-note">

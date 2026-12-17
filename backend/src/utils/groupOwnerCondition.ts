@@ -154,3 +154,7 @@ export function groupOwnerCondition(input: GroupOwnerInput): string {
 export function intendedAssigneeGroupMemberCondition(groupExpr: string, account: string): string {
   return `EXISTS (SELECT 1 FROM principals ia_g JOIN group_members ia_gm ON ia_gm.group_id = ia_g.id WHERE ia_g.id = ${groupExpr} AND ia_g.kind = 'group' AND ia_g.status = 'active' AND ia_gm.account_principal_id = ${account})`;
 }
+
+export function roleGroupMemberCondition(groupExpr: string, account: string): string {
+  return `EXISTS (SELECT 1 FROM principals rg_g JOIN group_members rg_gm ON rg_gm.group_id = rg_g.id JOIN principals rg_a ON rg_a.id = rg_gm.account_principal_id WHERE rg_g.id = ${groupExpr} AND rg_g.kind = 'group' AND rg_g.status = 'active' AND rg_a.status = 'active' AND rg_a.parent_principal_id IS NULL AND rg_gm.account_principal_id = ${account})`;
+}

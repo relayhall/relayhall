@@ -103,6 +103,17 @@ def collect_app_inputs(root: Path) -> list[tuple[str, bytes]]:
         elif name in ("relayhall-icon.png", "relayhall-icon.ico"):
             entries.append((name, path.read_bytes()))
 
+    if "relayhall-icon.icns" not in {n for n, _ in entries}:
+        png_pair = next(((n, b) for n, b in entries if n == "relayhall-icon.png"), None)
+        if png_pair is not None:
+            sys.path.insert(0, str(cli_dir))
+            try:
+                import relayhall_connector_notify as _notify_helper
+                entries.append(("relayhall-icon.icns", _notify_helper.build_icns_from_png(png_pair[1])))
+            finally:
+                if str(cli_dir) in sys.path:
+                    sys.path.remove(str(cli_dir))
+
     entries.sort(key=lambda item: item[0])
     return entries
 
@@ -445,7 +456,7 @@ def build_bundle(
     icon_entries = [
         (name, data, False)
         for name, data in app_inputs
-        if name in ("relayhall-icon.png", "relayhall-icon.ico")
+        if name in ("relayhall-icon.png", "relayhall-icon.ico", "relayhall-icon.icns")
     ]
     payload_entries: list[tuple[str, bytes, bool]] = [
         ("relayhall-connector.pyz", pyz_bytes, False),

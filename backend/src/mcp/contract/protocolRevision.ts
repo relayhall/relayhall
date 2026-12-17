@@ -43,7 +43,7 @@
 export const EXPECTED_MCP_PROTOCOL_REVISION = '2025-11-25';
 
 /** The exact SDK release expected to carry it (owner Ruling 2: exactly pinned). */
-export const EXPECTED_MCP_SDK_VERSION = '2.0.0';
+export const EXPECTED_MCP_SDK_VERSION = '2.5.0';
 
 /**
  * A digest of the SDK's INSTALLED FILES — sorted relative paths, each folded
@@ -67,10 +67,10 @@ export const EXPECTED_MCP_SDK_VERSION = '2.0.0';
  * own right rather than an entry to skip.
  */
 export const EXPECTED_MCP_SDK_CONTENT_DIGEST =
-  'sha256-b4f5ab94370f42427ecc0af62cd6a4bd3e2cfd9620427e542a4c49fd14c454ab';
+  'sha256-4ee41cd6ff4030bd873cd408fbcb271faa46fca59b68f6c50a493feacf3d125f';
 
 export const EXPECTED_MCP_CORE_CONTENT_DIGEST =
-  'sha256-f52c2deeb30c85ad355f0c37c47e5c8cd9502768ad6c05bf1e7b323e56b4769a';
+  'sha256-528e0abf96864f955c81b92ee7515bc376a9b4dc34b0f1a9cba67d1dd17e9cf0';
 
 /** The direct dependency the gate resolves in both lockfiles. */
 export const MCP_SDK_PACKAGE = '@modelcontextprotocol/server';

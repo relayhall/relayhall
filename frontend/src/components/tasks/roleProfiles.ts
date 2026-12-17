@@ -39,6 +39,18 @@ export interface StoredRoleProfile {
   personalityId?: string | null;
   personalityName?: string | null;
   warrantId?: string | null;
+  permissionMode?: 'auto' | 'warrant';
+  warrant?: {
+    id: string;
+    name?: string | null;
+    status?: string | null;
+    expiresAt?: string | null;
+    autoManaged?: boolean;
+    ceilingScopes?: string[] | null;
+    ceilingProfileId?: string | null;
+    ceilingRulesCount?: number;
+    anchors?: Array<{ anchorType: string; anchorId: string }>;
+  } | null;
   setByPrincipalId?: string | null;
   updatedByPrincipalId?: string | null;
   updatedAt?: string;

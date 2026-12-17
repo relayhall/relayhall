@@ -1390,14 +1390,35 @@ def test_the_daemon_loop_receives_reconnects_with_back_off_and_stops(setup):
         dropped = FakeSocket()  # a socket the board drops at once (a refusal, a proxy that drops upgrades)
         dropped.end()
         return dropped
-    ring = make_ring(s["rt"], spawn=RecordingSpawn(CLAUDE_STREAM, on_start=in_progress(s["routes"])),
+    wake_claimed = threading.Event()
+    mark_in_progress = in_progress(s["routes"])
+
+    def on_start():
+        mark_in_progress()
+        wake_claimed.set()
+
+    ring = make_ring(s["rt"], spawn=RecordingSpawn(CLAUDE_STREAM, on_start=on_start),
                      run_root=str(s["tmp"]), ws_connect=connect, clock=clock, sleep=sleep)
+    real_reconcile = ring.reconcile
+
+    def reconcile_after_wake():
+        # Wait until the initial wake has claimed the task in-flight so boot reconcile does not steal it
+        # without a wakeId (causing the initial wake to be refused as ALREADY_RUNNING under CI load).
+        if wake_claimed.wait(20):
+            return real_reconcile()
+        return None
+
+    ring.reconcile = reconcile_after_wake
     done = threading.Thread(target=ring.serve, kwargs={"stop_at": clock() + 8}, daemon=True)
     done.start()
-    assert wait_for(lambda: ("finished", None) in outcomes(first), 20), ring.events
-    assert pauses == []  # the live socket never paused, so the 8 s window opens when the board drops it
-    first.end()
-    done.join(20)
+    try:
+        assert wait_for(lambda: ("finished", None) in outcomes(first), 20), ring.events
+        assert pauses == []  # the live socket never paused, so the 8 s window opens when the board drops it
+        first.end()
+        done.join(20)
+    finally:
+        wake_claimed.set()
+        ring.stopping.set()
     assert not done.is_alive()
     assert first.sent[0] == {"type": "wake.ack", "wakeId": WAKE_ID}
     assert 2 <= len(attempts) <= 6, len(attempts)  # back-off: a closed socket never turns into a tight reconnect loop
@@ -1455,17 +1476,18 @@ def test_the_windows_notifier_passes_only_the_toast(tmp_path):
     assert ring_module.Notifier("https://board.example", platform="freebsd13").notify(TASK_ID, "stuck") is False
 
 
-def test_macos_osascript_and_linux_notify_send_notifications():
+def test_macos_osascript_and_linux_notify_send_notifications(tmp_path):
     mac_calls = []
     mac_notifier = ring_module.Notifier(
         "https://board.example",
         platform="darwin",
+        environ={"HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "cache")},
         runner=lambda argv: mac_calls.append(list(argv)) or (0, b""),
         which_fn=lambda cmd: "/usr/bin/osascript" if cmd == "osascript" else None,
     )
     assert mac_notifier.notify(TASK_ID, "verify", "NO_WARRANT") is True
     assert len(mac_calls) == 1
-    assert mac_calls[0][0] == "/usr/bin/osascript"
+    assert mac_calls[0][0].endswith("/RelayHall.app/Contents/MacOS/relayhall-notify")
     assert mac_calls[0][1] == "-e"
     assert mac_calls[0][3] == "RelayHall"
     assert mac_calls[0][4] == "verification is waiting"
@@ -1473,6 +1495,20 @@ def test_macos_osascript_and_linux_notify_send_notifications():
     assert "board.example" in mac_calls[0][5]
     assert f"https://board.example/dashboard/tasks/{TASK_ID}" not in mac_calls[0][5]
     assert TASK_TITLE not in " ".join(mac_calls[0])
+
+    # Unavailable icon/registration falls back cleanly to /usr/bin/osascript.
+    mac_fb_calls = []
+    mac_fallback = ring_module.Notifier(
+        "https://board.example",
+        platform="darwin",
+        environ={"HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "cache")},
+        runner=lambda argv: mac_fb_calls.append(list(argv)) or (0, b""),
+        which_fn=lambda cmd: "/usr/bin/osascript" if cmd == "osascript" else None,
+        icon_resolver=lambda **_: None,
+        macos_app_registrar=lambda *_, **__: None,
+    )
+    assert mac_fallback.notify(TASK_ID, "verify", "NO_WARRANT") is True
+    assert mac_fb_calls[0][0] == "/usr/bin/osascript"
 
     lin_calls = []
     lin_notifier = ring_module.Notifier(
@@ -2668,3 +2704,99 @@ def test_unreachable_mcp_verify_skips_attempted_and_retries_cleanly(tmp_path, bo
     assert ring.state.runs[-1]["code"] is None
     assert notifier.sent == []
     ring.stop()
+
+def test_websocket_wss_enforces_tls_v1_2_minimum(monkeypatch):
+    import base64
+    import hashlib
+    import ssl
+
+    seen = {}
+
+    class FakeTlsSocket:
+        def __init__(self):
+            self.sent = b""
+            self._reply = b""
+            self._offset = 0
+
+        def setsockopt(self, *_args):
+            pass
+
+        def settimeout(self, *_args):
+            pass
+
+        def sendall(self, data):
+            self.sent += data
+            key_line = next(
+                line for line in data.decode("latin-1").split("\r\n")
+                if line.lower().startswith("sec-websocket-key:")
+            )
+            key = key_line.split(":", 1)[1].strip()
+            accept = base64.b64encode(
+                hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+            ).decode("ascii")
+            self._reply = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).encode("latin-1")
+
+        def recv(self, n):
+            if self._offset >= len(self._reply):
+                return b""
+            chunk = self._reply[self._offset:self._offset + n]
+            self._offset += len(chunk)
+            return chunk
+
+        def shutdown(self, *_args):
+            pass
+
+        def close(self):
+            pass
+
+    real_ctx = ssl.create_default_context()
+    real_ctx.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+
+    def fake_create_default_context():
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        seen["default_ctx"] = ctx
+        return ctx
+
+    def fake_wrap(self_ctx, _sock, server_hostname=None):
+        seen["wrapped_min_version"] = self_ctx.minimum_version
+        seen["server_hostname"] = server_hostname
+        return FakeTlsSocket()
+
+    monkeypatch.setattr(ssl, "create_default_context", fake_create_default_context)
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", fake_wrap)
+
+    # 1a) Default context enforces TLSv1_2 minimum and certificate/hostname verification
+    ws1 = WebSocket.connect(
+        "wss://board.example/api/events/ws",
+        connector=lambda _addr, _timeout: FakeTlsSocket(),
+    )
+    ws1.close()
+    assert seen["wrapped_min_version"] >= ssl.TLSVersion.TLSv1_2
+    assert seen["default_ctx"].check_hostname is True
+    assert seen["default_ctx"].verify_mode == ssl.CERT_REQUIRED
+    assert seen["server_hostname"] == "board.example"
+
+    # 1b) Caller-supplied weak SSLContext is clamped up to TLSv1_2
+    ws2 = WebSocket.connect(
+        "wss://board.example/api/events/ws",
+        ssl_context=real_ctx,
+        connector=lambda _addr, _timeout: FakeTlsSocket(),
+    )
+    ws2.close()
+    assert real_ctx.minimum_version >= ssl.TLSVersion.TLSv1_2
+
+    # 1c) Higher caller minimum (TLSv1_3) is preserved without downgrade
+    tls13_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls13_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ws3 = WebSocket.connect(
+        "wss://board.example/api/events/ws",
+        ssl_context=tls13_ctx,
+        connector=lambda _addr, _timeout: FakeTlsSocket(),
+    )
+    ws3.close()
+    assert tls13_ctx.minimum_version == ssl.TLSVersion.TLSv1_3

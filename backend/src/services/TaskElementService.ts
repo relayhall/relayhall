@@ -240,15 +240,111 @@ function summarize(content: string): string {
   return compact.length > 500 ? `${compact.slice(0, 497)}...` : compact;
 }
 
-export function maskUnambiguousSecrets(content: string): { content: string; masked: number } {
+function isAsciiWordCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 95;
+}
+
+function isBase64UrlCode(code: number): boolean {
+  return isAsciiWordCode(code) || code === 45;
+}
+
+function isPemLabel(label: string): boolean {
+  if (label.length === 0) return false;
+  for (let i = 0; i < label.length; i += 1) {
+    const code = label.charCodeAt(i);
+    if (!((code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code === 32)) return false;
+  }
+  return true;
+}
+
+function maskPemPrivateKeys(content: string): { content: string; masked: number } {
+  const beginPrefix = '-----BEGIN ';
+  const beginSuffix = 'PRIVATE KEY-----';
+  let out = '';
+  let cursor = 0;
   let masked = 0;
+  while (cursor < content.length) {
+    const beginIdx = content.indexOf(beginPrefix, cursor);
+    if (beginIdx === -1) break;
+    const headerEnd = content.indexOf(beginSuffix, beginIdx + beginPrefix.length);
+    if (headerEnd === -1) break;
+    const label = content.slice(beginIdx + beginPrefix.length, headerEnd);
+    if (!isPemLabel(label)) {
+      out += content.slice(cursor, beginIdx + beginPrefix.length);
+      cursor = beginIdx + beginPrefix.length;
+      continue;
+    }
+    const endMarker = `-----END ${label}${beginSuffix}`;
+    const bodyStart = headerEnd + beginSuffix.length;
+    const endIdx = content.indexOf(endMarker, bodyStart);
+    if (endIdx === -1) {
+      out += content.slice(cursor, bodyStart);
+      cursor = bodyStart;
+      continue;
+    }
+    out += content.slice(cursor, beginIdx) + '[MASKED PRIVATE KEY]';
+    masked += 1;
+    cursor = endIdx + endMarker.length;
+  }
+  if (masked === 0) return { content, masked: 0 };
+  return { content: out + content.slice(cursor), masked };
+}
+
+function maskJwtTokens(content: string): { content: string; masked: number } {
+  let out = '';
+  let cursor = 0;
+  let masked = 0;
+  let pos = 0;
+  while (pos < content.length) {
+    const start = content.indexOf('eyJ', pos);
+    if (start === -1) break;
+    if (start > 0 && isAsciiWordCode(content.charCodeAt(start - 1))) {
+      pos = start + 3;
+      continue;
+    }
+    let i = start + 3;
+    let p1 = i;
+    while (p1 < content.length && isBase64UrlCode(content.charCodeAt(p1))) p1 += 1;
+    if (p1 === i || p1 >= content.length || content.charCodeAt(p1) !== 46) {
+      pos = p1 > i ? p1 : i;
+      continue;
+    }
+    let p2 = p1 + 1;
+    while (p2 < content.length && isBase64UrlCode(content.charCodeAt(p2))) p2 += 1;
+    if (p2 === p1 + 1 || p2 >= content.length || content.charCodeAt(p2) !== 46) {
+      pos = p2;
+      continue;
+    }
+    let p3 = p2 + 1;
+    while (p3 < content.length && isBase64UrlCode(content.charCodeAt(p3))) p3 += 1;
+    if (p3 === p2 + 1) {
+      pos = p3;
+      continue;
+    }
+    while (p3 > p2 + 1 && !isAsciiWordCode(content.charCodeAt(p3 - 1))) p3 -= 1;
+    if (p3 === p2 + 1 || (p3 < content.length && isAsciiWordCode(content.charCodeAt(p3)))) {
+      pos = p3 + 1;
+      continue;
+    }
+    out += content.slice(cursor, start) + '[MASKED JWT]';
+    masked += 1;
+    cursor = p3;
+    pos = p3;
+  }
+  if (masked === 0) return { content, masked: 0 };
+  return { content: out + content.slice(cursor), masked };
+}
+
+export function maskUnambiguousSecrets(content: string): { content: string; masked: number } {
+  const pem = maskPemPrivateKeys(content);
+  let masked = pem.masked;
+  content = pem.content;
   const replace = (pattern: RegExp, render: (value: string) => string) => {
     content = content.replace(pattern, (value) => {
       masked += 1;
       return render(value);
     });
   };
-  replace(/-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g, () => '[MASKED PRIVATE KEY]');
   replace(/\b(?:rh_(?:live|dev)_|sk-|ghp_)[A-Za-z0-9_-]{8,}\b/g, (value) => {
     const prefix = value.startsWith('rh_live_') ? 'rh_live_'
       : value.startsWith('rh_dev_') ? 'rh_dev_'
@@ -257,8 +353,8 @@ export function maskUnambiguousSecrets(content: string): { content: string; mask
     return `${prefix}[MASKED]`;
   });
   replace(/\bAKIA[A-Z0-9]{12,}\b/g, () => 'AKIA[MASKED]');
-  replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, () => '[MASKED JWT]');
-  return { content, masked };
+  const jwt = maskJwtTokens(content);
+  return { content: jwt.content, masked: masked + jwt.masked };
 }
 
 /**

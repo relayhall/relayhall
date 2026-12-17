@@ -180,7 +180,11 @@ app.use(morgan(NODE_ENV === 'development' ? 'dev' : 'combined'));
 // unparsed and a conforming provisioning client refused (card 127556e1).
 const standardJsonParser = express.json(jsonBodyOptions);
 function standardOrMcpJsonParser(req: Request, res: Response, next: NextFunction): void {
-  if (req.path === MCP_INGRESS_PATH || req.path.startsWith(`${MCP_INGRESS_PATH}/`)) {
+  if (
+    req.path === MCP_INGRESS_PATH
+    || req.path.startsWith(`${MCP_INGRESS_PATH}/`)
+    || req.path.startsWith('/forge-security-alerts/webhook/')
+  ) {
     next();
     return;
   }
@@ -247,6 +251,7 @@ import oauthRoutes, { oauthWellKnownRoutes } from './routes/oauth';
 import appearanceRoutes from './routes/appearance';
 import { telemetryService } from './services/TelemetryService';
 import { telemetryRetentionService } from './services/TelemetryRetentionService';
+import { usageCostAnalyticsService } from './services/UsageCostAnalyticsService';
 import { workMetricRollupService } from './services/WorkMetricRollupService';
 import { connectorHoldEnrolmentService } from './services/ConnectorHoldEnrolmentService';
 import { telemetryQuarantineService } from './services/TelemetryQuarantineService';
@@ -280,6 +285,9 @@ import { telemetryOtlpExporter } from './services/TelemetryOtlpExporter';
 import { OAUTH_ROUTE_PATH, OAUTH_WELL_KNOWN_ROUTE_PATH } from './utils/oauthMetadata';
 import knowledgeJwksRoutes from './routes/knowledgeJwks';
 import connectorsClientPublicRouter from './routes/connectorsClient';
+import { forgeSecurityAlertsWebhookRouter } from './routes/forgeSecurityAlerts';
+import { forgeSecurityAlertService } from './services/ForgeSecurityAlertService';
+import { registerForgeSecurityAlertSchedules } from './utils/forgeSecurityAlertSchedule';
 import { buildOpenApiSpec } from './openapi/spec';
 import { apiErrorHandler } from './utils/apiErrors';
 import { webhookDeliveryWorker } from './services/WebhookDeliveryWorker';
@@ -381,6 +389,7 @@ app.use('/plugins', publicPluginThemeRoutes);
 // LC-L2a (E1324 §5.1, §6.1, E1309): public, rate-limited connector client
 // distribution (signed manifest, served-set, and bundle downloads).
 app.use('/connectors/client', connectorsClientPublicRouter);
+app.use('/forge-security-alerts/webhook', forgeSecurityAlertsWebhookRouter);
 
 // Every protected router, in the ONE order routeRegistry declares. Adding a
 // mount there adds it to BOTH ingresses at once, which is the point: a family
@@ -489,6 +498,13 @@ if (!BOOT_CHECK_MODE) {
     expireActiveLeases: () => taskOrchestrationService.expireActiveLeases(),
     onFailure: (context: string, err: unknown) => { logCaughtWarning(context, err as Error); },
   }, setInterval as never);
+  registerForgeSecurityAlertSchedules({
+    pollDueSources: async () => {
+      const lockResult = await withPgAdvisoryLock('relayhall.sweeper.forgeSecurityAlertPoll', () => forgeSecurityAlertService.pollDueSources());
+      return lockResult.acquired ? lockResult.result : 0;
+    },
+    onFailure: (context: string, err: unknown) => { logCaughtWarning(context, err as Error); },
+  }, setInterval as never);
 }
 
 // Card fb06c930 (design bf8928ee v5 §3.6): retire expired retry records.
@@ -557,6 +573,12 @@ if (!BOOT_CHECK_MODE) {
     flushOtlpExport: () => telemetryOtlpExporter.flush(),
     otlpExportIntervalMs: telemetryExportConfig().intervalMs,
     otlpExportActive: telemetryExportConfig().active,
+    backfillUsageAttributions: async () => {
+      const lockRes = await withPgAdvisoryLock('relayhall.sweeper.usageAttributionBackfill', () =>
+        usageCostAnalyticsService.sweepBackfillBatches(500, 4),
+      );
+      return lockRes.acquired ? lockRes.result : 0;
+    },
   }, setInterval as never);
 }
 

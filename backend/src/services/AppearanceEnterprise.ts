@@ -34,6 +34,7 @@ export type PerThemeTokenOverrides = Partial<Record<BuiltInTheme, ThemeTokenMap>
 export const MAX_FONT_BYTES = 1024 * 1024;
 export const MAX_ADVANCED_CODE_BYTES = 64 * 1024;
 export const APPEARANCE_CUSTOM_CSS_STEP_UP_ACTION = 'appearance.custom_css.save';
+export const APPEARANCE_CUSTOM_CSS_CLEAR_STEP_UP_ACTION = 'appearance.custom_css.clear';
 export const APPEARANCE_CUSTOM_JS_STEP_UP_ACTION = 'appearance.custom_js.save';
 
 export const RADIUS_DENSITY_VALUES: Record<RadiusDensity, { sm: string; md: string; lg: string }> = {
@@ -294,6 +295,81 @@ export function inspectWoff2Font(
   return { bytes: Buffer.from(bytes), mime: 'font/woff2', width: null, height: null };
 }
 
+function extractCssUrlTargets(css: string): string[] {
+  const lower = css.toLowerCase();
+  const targets: string[] = [];
+  let pos = 0;
+  while (pos < lower.length) {
+    const start = lower.indexOf('url(', pos);
+    if (start === -1) break;
+    let i = start + 4;
+    while (i < css.length && /\s/.test(css[i])) i += 1;
+    let quote = '';
+    if (i < css.length && (css[i] === "'" || css[i] === '"')) {
+      quote = css[i];
+      i += 1;
+    }
+    const targetStart = i;
+    let valid = true;
+    while (i < css.length) {
+      const ch = css[i];
+      if (quote) {
+        if (ch === quote) break;
+        if (ch === ')' || ch === "'" || ch === '"') { valid = false; break; }
+      } else if (ch === ')') {
+        break;
+      } else if (ch === "'" || ch === '"') {
+        valid = false;
+        break;
+      }
+      i += 1;
+    }
+    if (i >= css.length) break;
+    if (!valid) {
+      const nested = lower.indexOf('url(', start + 4);
+      pos = nested !== -1 && nested < i ? nested : i + 1;
+      continue;
+    }
+    const targetEnd = i;
+    if (quote) {
+      i += 1;
+      while (i < css.length && /\s/.test(css[i])) i += 1;
+      if (i >= css.length) break;
+      if (css[i] !== ')') {
+        const nested = lower.indexOf('url(', start + 4);
+        pos = nested !== -1 && nested < i ? nested : i + 1;
+        continue;
+      }
+    }
+    targets.push(css.slice(targetStart, targetEnd).trim());
+    pos = i + 1;
+  }
+  return targets;
+}
+
+function stripXmlCommentsLinear(rawSvg: string, ValidationError: AppearanceErrorCtor): string {
+  let out = '';
+  let cursor = 0;
+  while (cursor < rawSvg.length) {
+    const open = rawSvg.indexOf('<!--', cursor);
+    if (open === -1) {
+      out += rawSvg.slice(cursor);
+      break;
+    }
+    out += rawSvg.slice(cursor, open);
+    const close = rawSvg.indexOf('-->', open + 4);
+    if (close === -1) {
+      throw new ValidationError('INVALID_ORB_BRANDING', 'orbBranding.svg contains malformed XML comments');
+    }
+    const nestedOpen = rawSvg.indexOf('<!--', open + 4);
+    if (nestedOpen !== -1 && nestedOpen < close) {
+      throw new ValidationError('INVALID_ORB_BRANDING', 'orbBranding.svg contains malformed XML comments');
+    }
+    cursor = close + 3;
+  }
+  return out.trim();
+}
+
 export function sanitizeCustomCss(
   rawCss: unknown,
   ValidationError: AppearanceErrorCtor,
@@ -330,8 +406,7 @@ export function sanitizeCustomCss(
     }
   }
 
-  for (const match of trimmed.matchAll(/url\(\s*(['"]?)([^)'"]*)\1\s*\)/gi)) {
-    const target = match[2].trim();
+  for (const target of extractCssUrlTargets(trimmed)) {
     if (!target.startsWith('/api/appearance/assets/')) {
       throw new ValidationError(
         'UNSAFE_CUSTOM_CSS',
@@ -520,7 +595,10 @@ function validatePureGeometryOrbSvg(rawSvg: unknown, ValidationError: Appearance
       throw new ValidationError('INVALID_ORB_BRANDING', message);
     }
   }
-  const cleaned = trimmed.replace(/<!--[\s\S]*?-->/g, '').trim();
+  const cleaned = stripXmlCommentsLinear(trimmed, ValidationError);
+  if (cleaned.includes('<!--') || cleaned.includes('-->')) {
+    throw new ValidationError('INVALID_ORB_BRANDING', 'orbBranding.svg contains malformed XML comments');
+  }
   for (const [pattern, message] of FORBIDDEN_ORB_SVG_PATTERNS) {
     if (pattern.test(cleaned)) {
       throw new ValidationError('INVALID_ORB_BRANDING', message);

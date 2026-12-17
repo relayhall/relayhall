@@ -280,7 +280,7 @@ export async function followScopeDefaultVerifierProfile(q: Queryable, scopeType:
     await q.query(
       `UPDATE scope_default_role_profiles
           SET service_id = $3, descriptor_version = $4, unit_ref = $5, options = $6::jsonb, parameters = $7::jsonb,
-              model = $8, effort = $9, updated_by_principal_id = $10, updated_at = NOW()
+              model = $8, effort = $9, warrant_id = NULL, updated_by_principal_id = $10, updated_at = NOW()
         WHERE scope_type = $1 AND scope_id = $2 AND role = 'verifier'`,
       [
         scopeType,
@@ -304,7 +304,7 @@ export async function followScopeDefaultVerifierProfile(q: Queryable, scopeType:
   await q.query(
     `UPDATE scope_default_role_profiles
         SET service_id = $3, descriptor_version = $4, unit_ref = NULL, options = '{}'::jsonb, parameters = '{}'::jsonb,
-            updated_by_principal_id = $5, updated_at = NOW()
+            warrant_id = NULL, updated_by_principal_id = $5, updated_at = NOW()
       WHERE scope_type = $1 AND scope_id = $2 AND role = 'verifier'`,
     [scopeType, scopeId, target?.serviceId ?? null, target?.descriptorVersion ?? null, actorPrincipalId]);
   return followedAnswer(scopeType, String(row.service_id), target);

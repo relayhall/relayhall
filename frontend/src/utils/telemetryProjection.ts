@@ -18,6 +18,7 @@
  */
 import { authenticatedFetch } from './auth';
 import { useDocumentVisible as useSharedDocumentVisible } from './visibilityPolling';
+import { dedupeNormalizedHostnames } from '../components/connections/connectorHealth';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -132,6 +133,8 @@ export interface TelemetryPresenceRow {
   errorCount: number;
   state: TelemetryPresenceState;
   basis: 'envelope';
+  /** True when this Connector's Service or Principal has been retired. */
+  connectorRetired?: boolean;
   connectorFrame: { state: TelemetryPresenceState; receivedAt: string; kind: string } | null;
   /**
    * Telemetry design v3 section 3.3 (TQ4 A): the state of each of the
@@ -246,6 +249,7 @@ export interface TelemetryConnectorTile {
   eventCount: number;
   errorCount: number;
   channels: TelemetryPresenceRow[];
+  connectorRetired: boolean;
   adapterHealth: TelemetryAdapterHealthState[];
   connectorFrame: { state: TelemetryPresenceState; receivedAt: string; kind: string } | null;
   verifiedDevice?: {
@@ -257,6 +261,7 @@ export interface TelemetryConnectorTile {
     launchBlockers: string[];
     visibleDeviceLabel: string | null;
     organizationKey: string;
+    serviceStatus?: string | null;
   } | null;
 }
 
@@ -320,10 +325,12 @@ export function collapsePresenceByConnector(sources: readonly TelemetryPresenceR
     const deviceRow = byRecency.find((r) => formatDeviceLabel(r) !== null);
     const device = deviceRow ? formatDeviceLabel(deviceRow) : null;
     const deviceSource = deviceRow?.deviceSource ?? rows.find((r) => r.deviceSource)?.deviceSource ?? null;
-    const multipleHostnames = rows.some((r) => r.multipleHostnames === true);
-    const reportedHostnames = [...new Set(rows.flatMap((r) => r.reportedHostnames ?? []))];
+    const reportedHostnames = dedupeNormalizedHostnames(rows.flatMap((r) => r.reportedHostnames ?? []));
+    const multipleHostnames = reportedHostnames.length > 1
+      || (rows.some((r) => r.multipleHostnames === true) && rows.every((r) => (r.reportedHostnames ?? []).length === 0));
     const account = rows.find((r) => r.account)?.account ?? null;
     const adapterHealth = rows.find((r) => r.adapterHealth && r.adapterHealth.length > 0)?.adapterHealth ?? [];
+    const connectorRetired = rows.some((r) => r.connectorRetired === true);
     tiles.push({
       connectorId,
       connectorHandle,
@@ -343,6 +350,7 @@ export function collapsePresenceByConnector(sources: readonly TelemetryPresenceR
       eventCount,
       errorCount,
       channels,
+      connectorRetired,
       adapterHealth,
       connectorFrame: bestState === 'active' ? null : connectorFrame,
     });
@@ -1551,6 +1559,31 @@ export interface UsageProjectRollupRow {
   actualCharges: UsageCurrencyAmountSummary[];
 }
 
+export interface UsageConnectorRollupRow {
+  connectorId: string | null;
+  connectorName: string;
+  calls: number;
+  pricedCalls: number;
+  unpricedCalls: number;
+  tokens: UsageTokenSummary;
+  duration: UsageDurationSummary;
+  estimatedCharges: UsageCurrencyAmountSummary[];
+  actualCharges: UsageCurrencyAmountSummary[];
+}
+
+export interface UsageAccountRollupRow {
+  accountId: string | null;
+  accountName: string;
+  accountHandle: string | null;
+  calls: number;
+  pricedCalls: number;
+  unpricedCalls: number;
+  tokens: UsageTokenSummary;
+  duration: UsageDurationSummary;
+  estimatedCharges: UsageCurrencyAmountSummary[];
+  actualCharges: UsageCurrencyAmountSummary[];
+}
+
 export interface UsageTimeBucketRow {
   bucket: string;
   timezone: string;
@@ -1610,6 +1643,8 @@ export interface UsageCostAnalyticsResponse {
   audience: 'estate' | 'own';
   from: string;
   to: string;
+  recordedFrom?: string | null;
+  pendingBackfillCount?: number;
   grain: UsageCostGrain;
   billingTimezone: string;
   fxConversionMode: FxConversionMode;
@@ -1639,16 +1674,24 @@ export interface UsageCostAnalyticsResponse {
     scopeCalls: number;
     groupRollupCallsSum: number;
     projectRollupCallsSum: number;
+    connectorRollupCallsSum?: number;
+    accountRollupCallsSum?: number;
     callsDeltaGroup: number;
     callsDeltaProject: number;
+    callsDeltaConnector?: number;
+    callsDeltaAccount?: number;
     estimatedByCurrency: UsageCurrencyAmountSummary[];
     groupEstimatedDeltaByCurrency: Record<string, string>;
     projectEstimatedDeltaByCurrency: Record<string, string>;
+    connectorEstimatedDeltaByCurrency?: Record<string, string>;
+    accountEstimatedDeltaByCurrency?: Record<string, string>;
     reconciled: boolean;
   };
   modelBreakdown: UsageModelBreakdownRow[];
   groupRollups: UsageGroupRollupRow[];
   projectRollups: UsageProjectRollupRow[];
+  connectorRollups?: UsageConnectorRollupRow[];
+  accountRollups?: UsageAccountRollupRow[];
   timeBuckets: UsageTimeBucketRow[];
   drillDown: {
     page: number;
@@ -1771,6 +1814,33 @@ export interface UsageCostQueryParams {
   targetCurrency?: string | null;
   page?: number;
   pageSize?: number;
+}
+
+export function usageCostAnalyticsQueryKey(opts: {
+  range: TelemetrySeriesRange;
+  grain: UsageCostGrain;
+  provider?: string;
+  api?: string;
+  model: string | null;
+  accounts: readonly string[];
+  group: string | null;
+  connector: string | null;
+  project: string | null;
+  page?: number;
+}) {
+  return [
+    'stats-usage-cost',
+    opts.range,
+    opts.grain,
+    opts.provider ?? '',
+    opts.api ?? '',
+    opts.model,
+    opts.accounts,
+    opts.group,
+    opts.connector,
+    opts.project,
+    opts.page ?? 1,
+  ] as const;
 }
 
 export async function fetchUsageCostAnalytics(
@@ -1909,4 +1979,70 @@ export function formatDurationMs(ms: number | null | undefined): string {
 export function formatCurrencySummaries(rows: readonly UsageCurrencyAmountSummary[]): string {
   if (!rows || rows.length === 0) return 'Unpriced';
   return rows.map((r) => `${r.currency} ${formatAmount(r.amount)}`).join(' + ');
+}
+
+export function formatAmountCompact(amount: string): string {
+  const raw = amount.trim();
+  const match = /^(-)?(\d+)(?:\.(\d+))?$/.exec(raw);
+  if (!match) return formatAmount(amount);
+  const sign = match[1] ? '-' : '';
+  const intPart = match[2];
+  const fracPart = match[3] ?? '';
+  const intBig = BigInt(intPart);
+  const fracIsZero = /^0*$/.test(fracPart);
+  if (intBig === 0n && fracIsZero) return '0.00';
+
+  const firstTwo = fracPart.padEnd(2, '0').slice(0, 2);
+  const isSubCent = intBig === 0n && firstTwo === '00';
+  const decimals = isSubCent ? 4 : 2;
+  const scalePow = 10n ** BigInt(decimals);
+  const paddedFrac = fracPart.padEnd(decimals + 1, '0');
+  const keptFrac = BigInt(paddedFrac.slice(0, decimals));
+  const roundDigit = Number(paddedFrac[decimals]);
+  const totalScaled = intBig * scalePow + keptFrac + (roundDigit >= 5 ? 1n : 0n);
+
+  if (totalScaled === 0n) {
+    return `${sign}<0.0001`;
+  }
+
+  const roundedInt = totalScaled / scalePow;
+  const roundedFrac = (totalScaled % scalePow).toString().padStart(decimals, '0');
+  const groupedInt = roundedInt.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  if (isSubCent) {
+    const trimmedFrac = roundedFrac.replace(/0+$/, '');
+    return trimmedFrac.length > 0 ? `${sign}${groupedInt}.${trimmedFrac}` : `${sign}${groupedInt}`;
+  }
+  return `${sign}${groupedInt}.${roundedFrac}`;
+}
+
+export function formatCurrencySummariesCompact(rows: readonly UsageCurrencyAmountSummary[]): string {
+  if (!rows || rows.length === 0) return 'Unpriced';
+  return rows.map((r) => `${r.currency} ${formatAmountCompact(r.amount)}`).join(' + ');
+}
+
+export function formatUsageCostPartialHistoryNotice(
+  data: Pick<UsageCostAnalyticsResponse, 'from' | 'recordedFrom' | 'pendingBackfillCount'> | undefined,
+): string | null {
+  if (!data) return null;
+  const pending = Math.max(0, Number(data.pendingBackfillCount ?? 0));
+  const rawRecorded = data.recordedFrom ?? null;
+  const fromMs = Date.parse(data.from);
+  const recMs = rawRecorded ? Date.parse(rawRecorded) : Number.NaN;
+  const startsEarlierThanHistory =
+    rawRecorded !== null && !Number.isNaN(fromMs) && !Number.isNaN(recMs) && fromMs < recMs;
+  const recLabel = rawRecorded
+    ? (Number.isNaN(recMs) ? rawRecorded : new Date(recMs).toISOString().slice(0, 10))
+    : null;
+  const fromLabel = !Number.isNaN(fromMs) ? new Date(fromMs).toISOString().slice(0, 10) : data.from;
+
+  if (startsEarlierThanHistory && pending > 0) {
+    return `Partial history: usage and cost attributions recorded from ${recLabel} (selected range starts ${fromLabel}); background backfill in progress (${formatCount(pending)} historical events remaining).`;
+  }
+  if (startsEarlierThanHistory) {
+    return `Partial history: usage and cost attributions in this scope are recorded from ${recLabel} (selected range starts ${fromLabel}).`;
+  }
+  if (pending > 0) {
+    return `Historical attribution backfill in progress (${formatCount(pending)} historical events remaining); older totals may increase as catch-up completes.`;
+  }
+  return null;
 }

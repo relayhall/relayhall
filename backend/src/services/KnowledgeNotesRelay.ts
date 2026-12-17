@@ -33,6 +33,7 @@
 // are named. `not_available_yet` is the source's answer for every note of the
 // read alike, so it says nothing about the start note.
 import { pool } from '../db/connection';
+import { rewriteKnowledgeActionEndpoint } from '../utils/pathNormalization';
 import type { AuthRequest } from '../middleware/auth';
 import { dialKnowledgeSource } from './KnowledgeDialClient';
 import { dialTrustFor, type EndpointTrustRow } from './KnowledgeEndpointTrust';
@@ -79,13 +80,7 @@ interface SourceRow extends KnowledgeSourceArmRow, EndpointTrustRow {
  * path shape is `null`: the core never guesses a note read path.
  */
 export function knowledgeNotesUrl(endpoint: string, read: KnowledgeNotesRead): string | null {
-  let url: URL;
-  try { url = new URL(endpoint); } catch { return null; }
-  const match = /^(.*)\/knowledge\/(get|search)\/?$/.exec(url.pathname);
-  if (!match) return null;
-  url.pathname = `${match[1]}/knowledge/notes/${read}`;
-  url.search = '';
-  return url.toString();
+  return rewriteKnowledgeActionEndpoint(endpoint, `notes/${read}`);
 }
 
 export type KnowledgeNotesRelayResult =

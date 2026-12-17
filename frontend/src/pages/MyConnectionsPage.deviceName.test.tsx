@@ -148,4 +148,160 @@ describe('4.4 MyConnectionsPage device badge, multi-host warning & device settin
 
     expect(await screen.findByText('Connector was not found under this Account')).toBeInTheDocument();
   });
+
+  it('RH-24 suppresses HOST vs HOST (windows) duplicate hostname warnings and hides acknowledged multi-host card banners across remount', async () => {
+    const user = userEvent.setup();
+    const serverDismissals = new Map<string, any>();
+    window.localStorage.clear();
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.endsWith('/principals/me/connectors') && method === 'GET') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            connectors: [
+              {
+                principalId: CONNECTOR_ID,
+                handle: 'connector-workstation-01',
+                displayName: 'Workstation Connector',
+                status: 'active',
+                lastSeenAt: null,
+                purpose: null,
+                connectorOrigin: 'registry',
+                deviceName: null,
+                shareOsHostname: true,
+                effectiveDevice: 'WORKSTATION-01 (windows)',
+                deviceSource: 'reported',
+                reportedHostnames: ['WORKSTATION-01', 'WORKSTATION-01 (windows)'],
+                multipleHostnamesDetected: true,
+                service: { id: 'svc-1', slug: 'workstation-01', name: 'Workstation Connector', description: '', status: 'published' },
+                credentials: [],
+                agents: [],
+              },
+              {
+                principalId: '33333333-3333-4333-8333-333333333333',
+                handle: 'connector-shared',
+                displayName: 'Shared Connector',
+                status: 'active',
+                lastSeenAt: null,
+                purpose: null,
+                connectorOrigin: 'registry',
+                deviceName: null,
+                shareOsHostname: true,
+                effectiveDevice: 'mac-a.local',
+                deviceSource: 'reported',
+                reportedHostnames: ['mac-a.local', 'linux-b.local'],
+                multipleHostnamesDetected: true,
+                service: { id: 'svc-2', slug: 'shared', name: 'Shared Connector', description: '', status: 'published' },
+                credentials: [],
+                agents: [],
+              },
+            ],
+            instructions: {
+              boardEndpoint: 'https://board.example',
+              bootstrapLine: 'line',
+              mcpConfig: {},
+              cliEnv: {},
+              previewPath: '/preview',
+              credentialPlaceholder: '<paste>',
+            },
+          }),
+        };
+      }
+      if (url.includes('/connectors/device-inventory')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            items: [
+              {
+                connectorPrincipalId: '33333333-3333-4333-8333-333333333333',
+                slug: 'shared',
+                providerName: 'Shared Connector',
+                serviceStatus: 'published',
+                principalStatus: 'active',
+                held: false,
+                ownerAccountId: 'owner-1',
+                ownerHandle: 'owner',
+                organizationKey: 'default',
+                bindingId: null,
+                deviceId: null,
+                bindingState: 'confirmed',
+                bindingGeneration: 1,
+                displayAlias: null,
+                visibleDeviceLabel: 'mac-a.local',
+                deviceFingerprintShort: null,
+                workingLocation: null,
+                advisoryDeviceName: null,
+                reportedHostnames: ['mac-a.local', 'linux-b.local'],
+                platform: 'linux-x64',
+                clientVersion: '1.0.0-beta.286',
+                installEpoch: 1,
+                enabledCapabilities: [],
+                adapterQualification: 'qualified',
+                availability: 'online',
+                reportingFreshness: 'fresh',
+                launchReadiness: 'ready',
+                launchBlockers: [],
+                lastContactAt: null,
+                lastReportAt: null,
+                confirmedAt: null,
+                conflictReason: null,
+                staleReason: null,
+                revokedReason: null,
+                isUnboundLiveRegistration: false,
+                isViewerOwner: true,
+              },
+            ],
+          }),
+        };
+      }
+      if (url.includes('/connectors/client/status')) {
+        return { ok: true, status: 200, json: async () => ({ configured: false, platforms: [] }) };
+      }
+      if (url.endsWith('/connectors/health-notices/dismissals') && method === 'GET') {
+        return { ok: true, status: 200, json: async () => ({ success: true, dismissals: [...serverDismissals.values()] }) };
+      }
+      if (url.endsWith('/connectors/health-notices/dismissals') && method === 'PUT') {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        const row = {
+          connectorPrincipalId: body.connectorPrincipalId,
+          category: body.category,
+          mode: body.mode,
+          signature: body.signature,
+          connectorName: body.connectorName ?? '',
+          headline: body.headline ?? '',
+          updatedAt: '2026-12-16T17:00:00.000Z',
+        };
+        serverDismissals.set(`${row.connectorPrincipalId}::${row.category}`, row);
+        return { ok: true, status: 200, json: async () => ({ success: true, dismissal: row }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, scopes: ['tasks:read'], delegableScopes: ['tasks:read'], principals: [], items: [], warrants: [], links: [] }) };
+    });
+
+    render(<MemoryRouter><MyConnectionsPage /></MemoryRouter>);
+
+    // Platform-suffixed same host does NOT render orange warning
+    expect(await screen.findByText('Shared Connector')).toBeInTheDocument();
+    expect(screen.queryByText(/WORKSTATION-01, WORKSTATION-01 \(windows\)/)).toBeNull();
+    // Genuinely distinct hosts render card warning initially
+    expect(screen.getByText(/Multiple OS hostnames reported \(mac-a\.local, linux-b\.local\)/)).toBeInTheDocument();
+
+    // Acknowledge in ConnectorHealthNotice hides BOTH the top notice item AND the card's orange banner immediately and on reload
+    await user.click(screen.getByRole('button', { name: /Fix & agent prompts/i }));
+    await user.click(screen.getByRole('button', { name: /Acknowledge & close/i }));
+    await waitFor(() => {
+      expect(screen.queryByText(/Multiple OS hostnames reported \(mac-a\.local, linux-b\.local\)/)).toBeNull();
+    });
+
+    cleanup();
+    render(<MemoryRouter><MyConnectionsPage /></MemoryRouter>);
+    expect(await screen.findByText('Shared Connector')).toBeInTheDocument();
+    expect(screen.queryByText(/Multiple OS hostnames reported/)).toBeNull();
+  });
 });

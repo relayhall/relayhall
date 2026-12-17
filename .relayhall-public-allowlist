@@ -5,9 +5,12 @@
 .gitea/workflows/ci-drills.yml
 .gitea/workflows/ci-full.yml
 .gitea/workflows/ci.yml
+.gitea/workflows/codeql.yml
+.github/codeql/codeql-config.yml
 .github/workflows/ci-drills.yml
 .github/workflows/ci-full.yml
 .github/workflows/ci.yml
+.github/workflows/codeql.yml
 .gitignore
 .relayhall-public-allowlist
 AGENTS.md
@@ -231,6 +234,8 @@ backend/src/__tests__/boardMetrics.test.ts
 backend/src/__tests__/boardMetricsLive.test.ts
 backend/src/__tests__/boardOwnershipFilters.test.ts
 backend/src/__tests__/boardPublicationAdmission.test.ts
+backend/src/__tests__/boardPublicationEligibilityLive.test.ts
+backend/src/__tests__/boardPublicationProjectsLive.test.ts
 backend/src/__tests__/bootCheckMode.test.ts
 backend/src/__tests__/bootSecretsCheck.test.ts
 backend/src/__tests__/boundAgentClaimLive.test.ts
@@ -329,6 +334,7 @@ backend/src/__tests__/connectorWakeKindsDb.integration.test.ts
 backend/src/__tests__/connectorWakeProcess.integration.test.ts
 backend/src/__tests__/connectorWakeSocket.test.ts
 backend/src/__tests__/contentConsentActsLive.test.ts
+backend/src/__tests__/contentConsentDiscardSafety.test.ts
 backend/src/__tests__/contentConsentDoorsCensus.test.ts
 backend/src/__tests__/contentConsentFeedbackAndVisibilityLive.test.ts
 backend/src/__tests__/contentConsentHoldsLive.test.ts
@@ -468,6 +474,7 @@ backend/src/__tests__/fixtures/telemetry-recordings/claude-code-c3-file-override
 backend/src/__tests__/fixtures/telemetry-recordings/claude-code-c4-file.json
 backend/src/__tests__/fixtures/telemetry-recordings/codex-x1-exec.json
 backend/src/__tests__/fixtures/telemetry-recordings/codex-x2-exec-resume.json
+backend/src/__tests__/forgeSecurityAlertIntake.test.ts
 backend/src/__tests__/gatewayAttributionLive.test.ts
 backend/src/__tests__/gatewayBorderLive.test.ts
 backend/src/__tests__/gatewayBorderSecurity.test.ts
@@ -501,6 +508,7 @@ backend/src/__tests__/identityResolutionMiddleware.test.ts
 backend/src/__tests__/identityReviewRegressions.test.ts
 backend/src/__tests__/identityScopePolicy.test.ts
 backend/src/__tests__/identityTokenCompat.test.ts
+backend/src/__tests__/ifMatchHeader.test.ts
 backend/src/__tests__/imageSafety.test.ts
 backend/src/__tests__/invokerAssertionSigner.test.ts
 backend/src/__tests__/invokerProvenance.test.ts
@@ -680,6 +688,7 @@ backend/src/__tests__/pageBeforeHideKnowledgeLive.test.ts
 backend/src/__tests__/pageBeforeHideReadsLive.test.ts
 backend/src/__tests__/pairingPromptPersonApproves.test.ts
 backend/src/__tests__/parentIdLeaksLive.test.ts
+backend/src/__tests__/pathNormalization.test.ts
 backend/src/__tests__/perfIsolationLive.test.ts
 backend/src/__tests__/personalityAuthorizationContract.test.ts
 backend/src/__tests__/personalityHygiene.test.ts
@@ -705,9 +714,11 @@ backend/src/__tests__/pluginInstallationRoutes.test.ts
 backend/src/__tests__/pluginOwnSessionGate.test.ts
 backend/src/__tests__/pluginProxyAuthorization.test.ts
 backend/src/__tests__/pluginSettingsSchema.test.ts
+backend/src/__tests__/pluginTelemetryStats.test.ts
 backend/src/__tests__/pluginThemeContract.test.ts
 backend/src/__tests__/pluginThemeRoute.test.ts
 backend/src/__tests__/pluginUiRouteShells.test.ts
+backend/src/__tests__/pluginUsagePreferences.test.ts
 backend/src/__tests__/pluginViewDefault.test.ts
 backend/src/__tests__/pollCache.test.ts
 backend/src/__tests__/poolMetricsAndTimeouts.test.ts
@@ -907,6 +918,7 @@ backend/src/__tests__/taskAgentWritesLive.test.ts
 backend/src/__tests__/taskAnalyzerRetired.test.ts
 backend/src/__tests__/taskAnswerCensus.test.ts
 backend/src/__tests__/taskAuthorizationRolesMigration.test.ts
+backend/src/__tests__/taskAutoClaim.test.ts
 backend/src/__tests__/taskAutomationRole.test.ts
 backend/src/__tests__/taskBulkArchiveRetryLive.test.ts
 backend/src/__tests__/taskColumnRetirementLive.test.ts
@@ -1303,6 +1315,12 @@ backend/src/migrations/254_auto_task_role_warrants.sql
 backend/src/migrations/255_default_worker_role.sql
 backend/src/migrations/256_connector_health_notice_dismissals.sql
 backend/src/migrations/257_auto_warrant_task_delete_fix.sql
+backend/src/migrations/258_plugin_usage_preferences.sql
+backend/src/migrations/259_forge_security_alert_intake.sql
+backend/src/migrations/260_board_publication_projects.sql
+backend/src/migrations/261_forge_alert_min_severity.sql
+backend/src/migrations/262_session_events_usage_attribution_backfill_index.sql
+backend/src/migrations/263_unified_role_groups_and_default_warrants.sql
 backend/src/migrations/BASELINE
 backend/src/migrations/README.md
 backend/src/migrations/RESERVED
@@ -1339,6 +1357,7 @@ backend/src/routes/directoryGroupReferences.ts
 backend/src/routes/drift.ts
 backend/src/routes/driftRemap.ts
 backend/src/routes/events.ts
+backend/src/routes/forgeSecurityAlerts.ts
 backend/src/routes/gateway.ts
 backend/src/routes/grants.ts
 backend/src/routes/groups.ts
@@ -1466,6 +1485,7 @@ backend/src/services/ExecutionDriftService.ts
 backend/src/services/ExplicitTaskActionCaps.ts
 backend/src/services/FeedEventService.ts
 backend/src/services/FirstRunService.ts
+backend/src/services/ForgeSecurityAlertService.ts
 backend/src/services/GatewayChangeTargets.ts
 backend/src/services/GrantBulkRevokeService.ts
 backend/src/services/GrantEffectService.ts
@@ -1567,6 +1587,7 @@ backend/src/services/PluginLoader.ts
 backend/src/services/PluginMetricsService.ts
 backend/src/services/PluginSettingsSchema.ts
 backend/src/services/PluginSettingsService.ts
+backend/src/services/PluginUsagePreferences.ts
 backend/src/services/PrincipalPreferencesService.ts
 backend/src/services/PrincipalRoleService.ts
 backend/src/services/PrincipalService.ts
@@ -1750,6 +1771,7 @@ backend/src/utils/executionOptionsPolicy.ts
 backend/src/utils/executionProfile.ts
 backend/src/utils/failureClassification.ts
 backend/src/utils/featureFlags.ts
+backend/src/utils/forgeSecurityAlertSchedule.ts
 backend/src/utils/functionalProbe.ts
 backend/src/utils/gatewayOboContext.ts
 backend/src/utils/groupOwnerCondition.ts
@@ -1757,6 +1779,7 @@ backend/src/utils/handoffOrigin.ts
 backend/src/utils/httpErrors.ts
 backend/src/utils/humanActs.ts
 backend/src/utils/identityScopes.ts
+backend/src/utils/ifMatchHeader.ts
 backend/src/utils/imageSafety.ts
 backend/src/utils/ipv4CarrierForms.ts
 backend/src/utils/jcs.ts
@@ -1780,6 +1803,7 @@ backend/src/utils/otlp/otlpHttp.ts
 backend/src/utils/outboundAddressPolicy.ts
 backend/src/utils/outboundHttp.ts
 backend/src/utils/ownerFacts.ts
+backend/src/utils/pathNormalization.ts
 backend/src/utils/personalityVersion.ts
 backend/src/utils/promptTemplate.ts
 backend/src/utils/quotaViewer.ts
@@ -1982,17 +2006,17 @@ cli/test_telemetry_reads.py
 cli/test_usage_quotas.py
 cli/test_verifier_profile_follow.py
 cli/test_version_flag.py
-client-signatures/08d3393641babc44b4e81b50bfe16b342d749ee7b90a024e6183e926614662b7/linux-x64.manifest.json
-client-signatures/08d3393641babc44b4e81b50bfe16b342d749ee7b90a024e6183e926614662b7/linux-x64.manifest.json.sig
-client-signatures/29fd9d186e186b2a062a582f5a52ca88e934bbb3f4aa6c55d5596bf92bab220d/linux-arm64.manifest.json
-client-signatures/29fd9d186e186b2a062a582f5a52ca88e934bbb3f4aa6c55d5596bf92bab220d/linux-arm64.manifest.json.sig
-client-signatures/4b510b2a0d0df23741529d324c8387b261a570a7f43fa727d905b65ac3acfcdc/darwin-arm64.manifest.json
-client-signatures/4b510b2a0d0df23741529d324c8387b261a570a7f43fa727d905b65ac3acfcdc/darwin-arm64.manifest.json.sig
-client-signatures/78b75f8c6e1c54e04fbd5dba23f9e4611b53d22cb4d7ea705402de34f38f073f/darwin-x64.manifest.json
-client-signatures/78b75f8c6e1c54e04fbd5dba23f9e4611b53d22cb4d7ea705402de34f38f073f/darwin-x64.manifest.json.sig
-client-signatures/78bafc6f304116cc44d3b15624f49dd2843562258227a0189f3703feeb6a4099/windows-x64.manifest.json
-client-signatures/78bafc6f304116cc44d3b15624f49dd2843562258227a0189f3703feeb6a4099/windows-x64.manifest.json.sig
+client-signatures/1a7a7a3457edae4542754f8f66a333379cf792a6fe47b86d2bdcdc4c471c3fdd/windows-x64.manifest.json
+client-signatures/1a7a7a3457edae4542754f8f66a333379cf792a6fe47b86d2bdcdc4c471c3fdd/windows-x64.manifest.json.sig
+client-signatures/303baa21ae1178165964886c801af4e9e33da10796afb6360de475294fb316c3/linux-arm64.manifest.json
+client-signatures/303baa21ae1178165964886c801af4e9e33da10796afb6360de475294fb316c3/linux-arm64.manifest.json.sig
+client-signatures/378ef973cd40ecbe6cb2662eafcc7f7bbc630e028ea7904a3a172f21f5f0fac7/linux-x64.manifest.json
+client-signatures/378ef973cd40ecbe6cb2662eafcc7f7bbc630e028ea7904a3a172f21f5f0fac7/linux-x64.manifest.json.sig
+client-signatures/780b6f53a644028cbc2d513f90457ba7acc05849712ac4ff07c9de97d5284694/darwin-x64.manifest.json
+client-signatures/780b6f53a644028cbc2d513f90457ba7acc05849712ac4ff07c9de97d5284694/darwin-x64.manifest.json.sig
 client-signatures/README.md
+client-signatures/d9a81529673bae7f7017f033f080955143602bb635ed924eeaa6ab140652a892/darwin-arm64.manifest.json
+client-signatures/d9a81529673bae7f7017f033f080955143602bb635ed924eeaa6ab140652a892/darwin-arm64.manifest.json.sig
 database/README.md
 database/backup.sh
 database/init.sql
@@ -2416,6 +2440,8 @@ frontend/src/components/charts/StatsSubjectBar.tsx
 frontend/src/components/charts/StatsUsageCostAndPricing.test.tsx
 frontend/src/components/charts/StatsUsageCostTab.tsx
 frontend/src/components/charts/StatsWorkTab.tsx
+frontend/src/components/charts/StatsWorkUsageCostSection.test.tsx
+frontend/src/components/charts/StatsWorkUsageCostSection.tsx
 frontend/src/components/charts/charts.css
 frontend/src/components/cliHandoff/CliHandoffTarget.css
 frontend/src/components/cliHandoff/CliHandoffTarget.tsx
@@ -2701,6 +2727,8 @@ frontend/src/components/plugins/PluginAdministrationPanel.tsx
 frontend/src/components/plugins/PluginSettingsForm.tsx
 frontend/src/components/plugins/PluginSettingsPanels.css
 frontend/src/components/plugins/PluginSettingsPanels.test.tsx
+frontend/src/components/plugins/UsageLimitsSettings.test.tsx
+frontend/src/components/plugins/UsageLimitsSettingsSection.tsx
 frontend/src/components/principals/IdentityPicker.css
 frontend/src/components/principals/IdentityPicker.test.tsx
 frontend/src/components/principals/IdentityPicker.tsx
@@ -3021,6 +3049,7 @@ frontend/src/pages/AccessMapPage.test.tsx
 frontend/src/pages/AccessMapPage.tsx
 frontend/src/pages/AccessReviewPage.tsx
 frontend/src/pages/AdminAccessSplitS3.test.tsx
+frontend/src/pages/AdminForgePage.test.tsx
 frontend/src/pages/AdminForgePage.tsx
 frontend/src/pages/AdminMovedPages.test.tsx
 frontend/src/pages/AdminMovedPagesS2.test.tsx

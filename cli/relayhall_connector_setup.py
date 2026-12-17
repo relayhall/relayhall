@@ -378,9 +378,31 @@ def apply_wake_setup(manifest, *, folder, desired_wake, ring_module, save_manife
     return notes
 
 
+def build_discovered_capabilities(models, harness=None):
+    """Build validated discoveredCapabilities payload for /connectors/client-state."""
+    clean_models = []
+    seen = set()
+    for m in models or ():
+        if isinstance(m, str):
+            trimmed = m.strip()
+            if trimmed and DESCRIPTOR_MODEL_RE.fullmatch(trimmed) and trimmed not in seen:
+                seen.add(trimmed)
+                clean_models.append(trimmed)
+    if not clean_models:
+        return None
+    payload = {"models": clean_models}
+    if harness in HARNESS_DEFAULT_EFFORTS:
+        efforts = [e for e in HARNESS_DEFAULT_EFFORTS[harness] if e in BOARD_EFFORT_LEVELS]
+        if efforts:
+            payload["efforts"] = efforts
+    if isinstance(harness, str) and harness.strip():
+        payload["harness"] = harness.strip()
+    return payload
+
+
 def build_state_payload(rt, name, manifest, *, folder, home, config_state_fn, settings_path_fn,
                         load_settings_fn, identity_module, collector_module, ring_module,
-                        board_setup=None):
+                        board_setup=None, discovered_capabilities=None):
     skill_info = manifest.get("skill") if isinstance(manifest.get("skill"), dict) else {}
     skill_digest = skill_info.get("digest") or skill_info.get("sha256")
     skill_version = skill_info.get("version")
@@ -419,12 +441,14 @@ def build_state_payload(rt, name, manifest, *, folder, home, config_state_fn, se
         policy_reporting_off=policy_off,
         choice_reporting_off=choice_off,
     )
+    if isinstance(discovered_capabilities, dict) and discovered_capabilities.get("models"):
+        report["discoveredCapabilities"] = discovered_capabilities
     return report
 
 
 def send_client_state_report(rt, name, manifest, token, *, folder, home, board_json_fn, config_state_fn,
                              settings_path_fn, load_settings_fn, identity_module, collector_module,
-                             ring_module, board_setup=None, force=True, wall=time.time):
+                             ring_module, board_setup=None, discovered_capabilities=None, force=True, wall=time.time):
     record_path = Path(folder) / CLIENT_STATE_RECORD
     now_epoch = float(wall())
     if not force:
@@ -438,6 +462,7 @@ def send_client_state_report(rt, name, manifest, token, *, folder, home, board_j
         config_state_fn=config_state_fn, settings_path_fn=settings_path_fn,
         load_settings_fn=load_settings_fn, identity_module=identity_module,
         collector_module=collector_module, ring_module=ring_module, board_setup=board_setup,
+        discovered_capabilities=discovered_capabilities,
     )
     try:
         status, parsed = board_json_fn(rt, manifest["board"], "POST", "/connectors/client-state", token, payload=report)
@@ -454,7 +479,15 @@ def send_client_state_report(rt, name, manifest, token, *, folder, home, board_j
         "componentCount": len(report.get("components") or {}),
     }
     _write_json_atomic(record_path, state_entry)
-    return {"ok": ok, "status": status, "reportedAt": reported_at, "report": report}
+    return {
+        "ok": ok,
+        "status": status,
+        "reportedAt": reported_at,
+        "report": report,
+        "descriptorSynced": bool(isinstance(parsed, dict) and parsed.get("descriptorSynced") is True),
+        "descriptorUnchanged": bool(isinstance(parsed, dict) and parsed.get("descriptorUnchanged") is True),
+        "descriptorVersion": parsed.get("descriptorVersion") if isinstance(parsed, dict) else None,
+    }
 
 
 def format_readiness_lines(rt, name, manifest, report, *, folder, task_state_fn, ring_module):
@@ -513,10 +546,11 @@ DESCRIPTOR_MODEL_RE = re.compile(r"^[A-Za-z0-9._:+\-/]{1,80}$")
 BOARD_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 HARNESS_DEFAULT_EFFORTS = {
     "antigravity": ("low", "medium", "high", "xhigh", "max"),
-    "claude-code": ("low", "medium", "high", "max"),
-    "codex": ("low", "medium", "high", "xhigh"),
+    "claude-code": ("low", "medium", "high", "xhigh", "max"),
+    "codex": ("low", "medium", "high", "xhigh", "max"),
     "hermes": ("low", "medium", "high"),
 }
+CLAUDE_DEFAULT_ALIASES = ("opus", "fable", "sonnet", "haiku")
 
 
 def _find_cli_binary(binary_name, extra_candidates=(), environ=None):
@@ -807,14 +841,112 @@ def build_valid_ring_policy(
     return payload
 
 
+def _resolve_home_dir(environ):
+    raw = str(environ.get("USERPROFILE") or environ.get("HOME") or "").strip()
+    if raw:
+        return Path(raw)
+    return Path.home()
+
+
+def _append_valid_model(found, seen, candidate):
+    if not isinstance(candidate, str):
+        return
+    clean = candidate.strip()
+    if clean and DESCRIPTOR_MODEL_RE.fullmatch(clean) and clean not in seen:
+        seen.add(clean)
+        found.append(clean)
+
+
+def _read_codex_config_model(config_path):
+    try:
+        text = Path(config_path).read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    try:
+        import tomllib
+        parsed = tomllib.loads(text)
+        model = parsed.get("model") if isinstance(parsed, dict) else None
+        if isinstance(model, str) and DESCRIPTOR_MODEL_RE.fullmatch(model.strip()):
+            return model.strip()
+    except ImportError:
+        match = re.search(r'(?m)^\s*model\s*=\s*"([^"]+)"', text)
+        if match and DESCRIPTOR_MODEL_RE.fullmatch(match.group(1).strip()):
+            return match.group(1).strip()
+    except Exception:
+        return None
+    return None
+
+
+def _discover_codex_models(env):
+    home = _resolve_home_dir(env)
+    codex_home_raw = str(env.get("CODEX_HOME") or "").strip()
+    codex_dir = Path(codex_home_raw) if codex_home_raw else (home / ".codex")
+    cache_override = str(env.get("CODEX_MODELS_CACHE") or "").strip()
+    cache_path = Path(cache_override) if cache_override else (codex_dir / "models_cache.json")
+    found = []
+    seen = set()
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict) and isinstance(data.get("models"), list):
+        listed = []
+        for idx, entry in enumerate(data["models"]):
+            if not isinstance(entry, dict) or entry.get("visibility") != "list":
+                continue
+            slug = entry.get("slug") or entry.get("id") or entry.get("name") or entry.get("model")
+            if not isinstance(slug, str) or not DESCRIPTOR_MODEL_RE.fullmatch(slug.strip()):
+                continue
+            prio = entry.get("priority")
+            has_prio = isinstance(prio, (int, float)) and not isinstance(prio, bool)
+            sort_key = (0 if has_prio else 1, float(prio) if has_prio else 0.0, idx)
+            listed.append((sort_key, slug.strip()))
+        listed.sort(key=lambda item: item[0])
+        for _, slug in listed:
+            _append_valid_model(found, seen, slug)
+    if found:
+        return found
+    cfg_override = str(env.get("CODEX_CONFIG_PATH") or "").strip()
+    cfg_path = Path(cfg_override) if cfg_override else (codex_dir / "config.toml")
+    fallback_model = _read_codex_config_model(cfg_path)
+    _append_valid_model(found, seen, fallback_model)
+    return found
+
+
+def _discover_claude_models(env):
+    home = _resolve_home_dir(env)
+    claude_dir_raw = str(env.get("CLAUDE_CONFIG_DIR") or "").strip()
+    claude_dir = Path(claude_dir_raw) if claude_dir_raw else (home / ".claude")
+    settings_override = str(env.get("CLAUDE_SETTINGS_PATH") or "").strip()
+    settings_path = Path(settings_override) if settings_override else (claude_dir / "settings.json")
+    found = []
+    seen = set()
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        _append_valid_model(found, seen, data.get("model"))
+    for alias in CLAUDE_DEFAULT_ALIASES:
+        _append_valid_model(found, seen, alias)
+    if isinstance(data, dict) and isinstance(data.get("modelSettings"), dict):
+        for model_key in data["modelSettings"].keys():
+            _append_valid_model(found, seen, model_key)
+    return found
+
+
 def discover_live_models(harness, environ=None, *, binary_override=None, runner=None):
-    """Discover live model ids from the installed harness CLI (`agy models`, etc.)."""
+    """Discover live model ids from the installed harness CLI (`agy models`, caches, settings, etc.)."""
     env = os.environ if environ is None else environ
     if harness == "antigravity":
         import relayhall_connector_antigravity as agy_mod
         return agy_mod.discover_agy_models(
             env, binary_override=binary_override, runner=runner, include_enum_fallback=True,
         )
+    if harness == "codex":
+        return _discover_codex_models(env)
+    if harness == "claude-code":
+        return _discover_claude_models(env)
     if harness == "hermes":
         import relayhall_connector_hermes as hermes_mod
         active_runner = runner
@@ -850,7 +982,6 @@ def merge_live_models_into_descriptor(existing_descriptor, models, harness=None)
     base = dict(existing_descriptor) if isinstance(existing_descriptor, dict) else {}
     existing_options = [dict(opt) for opt in (base.get("options") or []) if isinstance(opt, dict)]
 
-    non_model = [opt for opt in existing_options if opt.get("key") != "model"]
     prev_model = next((opt for opt in existing_options if opt.get("key") == "model"), {})
     prev_default = prev_model.get("default")
     model_option = {
@@ -858,12 +989,48 @@ def merge_live_models_into_descriptor(existing_descriptor, models, harness=None)
         "type": "enum",
         "label": prev_model.get("label") or "Model",
         "values": [{"value": m, "label": m} for m in clean_models],
-        "default": prev_default if prev_default in seen else clean_models[0],
     }
+    if prev_default in seen:
+        model_option["default"] = prev_default
+    elif clean_models:
+        model_option["default"] = clean_models[0]
 
-    has_effort = any(opt.get("key") == "effort" for opt in non_model)
+    has_effort = any(opt.get("key") == "effort" for opt in existing_options)
+    non_model = []
+    upgraded_effort = False
+    for opt in existing_options:
+        key = opt.get("key")
+        if key == "model":
+            continue
+        if key == "reasoningEffort":
+            if has_effort or upgraded_effort:
+                continue
+            upgraded_effort = True
+            eff_opt = dict(opt)
+            eff_opt["key"] = "effort"
+            if not eff_opt.get("label"):
+                eff_opt["label"] = "Effort"
+            if not eff_opt.get("type"):
+                eff_opt["type"] = "enum"
+            raw_vals = [v.get("value") if isinstance(v, dict) else v for v in (eff_opt.get("values") or [])]
+            valid_vals = []
+            for v in raw_vals:
+                if isinstance(v, str) and v in BOARD_EFFORT_LEVELS and v not in valid_vals:
+                    valid_vals.append(v)
+            if harness in HARNESS_DEFAULT_EFFORTS:
+                for e in HARNESS_DEFAULT_EFFORTS[harness]:
+                    if e in BOARD_EFFORT_LEVELS and e not in valid_vals:
+                        valid_vals.append(e)
+            if valid_vals:
+                eff_opt["values"] = [{"value": e, "label": e} for e in valid_vals]
+                if eff_opt.get("default") not in valid_vals:
+                    eff_opt["default"] = "high" if "high" in valid_vals else valid_vals[-1]
+            non_model.append(eff_opt)
+            continue
+        non_model.append(opt)
+
     next_options = [model_option, *non_model]
-    if not has_effort and harness in HARNESS_DEFAULT_EFFORTS:
+    if not has_effort and not upgraded_effort and harness in HARNESS_DEFAULT_EFFORTS:
         efforts = [e for e in HARNESS_DEFAULT_EFFORTS[harness] if e in BOARD_EFFORT_LEVELS]
         if efforts:
             next_options.append({
@@ -880,6 +1047,7 @@ def merge_live_models_into_descriptor(existing_descriptor, models, harness=None)
 
 def publish_connector_descriptor(
     rt, name, manifest, token, *, board_json_fn, board_setup=None, policy=None, runner=None,
+    client_state_res=None, fallback_sync_fn=None,
 ):
     """Best-effort publish of live harness models into the Connector's Service capability descriptor."""
     board = manifest.get("board")
@@ -899,6 +1067,18 @@ def publish_connector_descriptor(
     models = discover_live_models(harness, rt.environ, binary_override=binary_override, runner=runner)
     if not models:
         return {"ok": False, "skipped": True, "reason": "NO_LIVE_MODELS"}
+
+    if isinstance(client_state_res, dict):
+        if client_state_res.get("descriptorSynced"):
+            return {
+                "ok": True, "published": True, "via": "client-state",
+                "serviceId": service_id, "version": client_state_res.get("descriptorVersion"), "models": models,
+            }
+        if client_state_res.get("descriptorUnchanged"):
+            return {
+                "ok": True, "unchanged": True, "via": "client-state",
+                "serviceId": service_id, "version": client_state_res.get("descriptorVersion"), "models": models,
+            }
 
     svc_status, svc_body = board_json_fn(rt, board, "GET", f"/services/{service_id}", token)
     if svc_status != 200 or not isinstance(svc_body, dict) or not isinstance(svc_body.get("service"), dict):
@@ -928,4 +1108,19 @@ def publish_connector_descriptor(
         return {"ok": True, "published": True, "serviceId": service_id, "version": ver, "models": models}
     if put_status == 409 and isinstance(put_body, dict) and put_body.get("code") == "DESCRIPTOR_UNCHANGED":
         return {"ok": True, "unchanged": True, "serviceId": service_id, "models": models}
+    if put_status == 403 and callable(fallback_sync_fn):
+        caps = build_discovered_capabilities(models, harness=harness)
+        if caps:
+            fb_res = fallback_sync_fn(caps)
+            if isinstance(fb_res, dict):
+                if fb_res.get("descriptorSynced"):
+                    return {
+                        "ok": True, "published": True, "via": "client-state",
+                        "serviceId": service_id, "version": fb_res.get("descriptorVersion"), "models": models,
+                    }
+                if fb_res.get("descriptorUnchanged"):
+                    return {
+                        "ok": True, "unchanged": True, "via": "client-state",
+                        "serviceId": service_id, "version": fb_res.get("descriptorVersion"), "models": models,
+                    }
     return {"ok": False, "status": put_status, "serviceId": service_id, "reason": "PUBLISH_REFUSED", "models": models}

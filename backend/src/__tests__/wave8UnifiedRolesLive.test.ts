@@ -496,12 +496,18 @@ describe('Wave 8 Track 8A — Unified 3-Role Tiles & Searchable Warrants (Live P
     });
     expect(deniedWorker.status).toBe(403);
 
-    // Group refusal on Shepherd/Verifier stays strictly 422 TASK_ROLE_GROUP_PRINCIPAL
+    // Subtask 2087776: Active Groups are now admitted on Shepherd & Verifier across defaults and Tasks,
+    // while Verifier != Worker separation remains strictly enforced!
     const grpShep = await rest(rootOwner.cookieHeader, 'PATCH', `/tasks/${taskId}/roles`, {
       shepherdPrincipalId: teamGroupId,
     });
-    expect(grpShep.status).toBe(422);
-    expect(grpShep.body.code).toBe('TASK_ROLE_GROUP_PRINCIPAL');
+    expect(grpShep.status).toBe(200);
+    expect(grpShep.body.task.shepherdPrincipalId).toBe(teamGroupId);
+    // Restore human Shepherd for the rest of this test block
+    const restoreShep = await rest(rootOwner.cookieHeader, 'PATCH', `/tasks/${taskId}/roles`, {
+      shepherdPrincipalId: shepherdHuman.id,
+    });
+    expect(restoreShep.status).toBe(200);
 
     // Group on Worker (`teamGroupId`) succeeds and Group member (`groupMemberUser`) can read & claim!
     const swGroup = await rest(rootOwner.cookieHeader, 'PATCH', `/tasks/${taskId}/roles`, {
@@ -976,5 +982,312 @@ describe('Wave 8 Track 8A — Unified 3-Role Tiles & Searchable Warrants (Live P
     });
     expect(unassignedWidRes.status).toBe(422);
     expect(unassignedWidRes.body.code).toBe('WARRANT_WITHOUT_ASSIGNMENT');
+  });
+
+  test('6. Wave 19 Track A: Groups across Shepherd & Verifier (with Verifier != Worker separation) and default-scope Warrants + inheritance', async () => {
+    // Part A: Active Group candidates & defaults for Shepherd and Verifier
+    const shepCands = await rest(rootOwner.cookieHeader, 'GET', `/projects/${projectId}/default-shepherd/candidates`);
+    expect(shepCands.status).toBe(200);
+    expect((shepCands.body.candidates as Array<{ id: string }>).map((c) => c.id)).toContain(teamGroupId);
+
+    const verCands = await rest(rootOwner.cookieHeader, 'GET', `/projects/${projectId}/default-verifier/candidates`);
+    expect(verCands.status).toBe(200);
+    expect((verCands.body.candidates as Array<{ id: string }>).map((c) => c.id)).toContain(teamGroupId);
+
+    // Add a second human member to teamGroupId and grant project read so non-claimant member separation can be proven
+    const groupMember2 = await makeHuman('user', 'grp-member-2');
+    await pool.query(
+      `INSERT INTO group_members (group_id, account_principal_id, added_by_principal_id)
+       VALUES ($1, $2, $3)`,
+      [teamGroupId, groupMember2.id, rootOwner.id],
+    );
+    await pool.query(
+      `INSERT INTO grants (grantee_type, grantee_id, resource_type, resource_id, verb, granted_by_principal_id)
+       VALUES ('principal', $1, 'project', $2, 'read', $3)
+       ON CONFLICT DO NOTHING`,
+      [groupMember2.id, projectId, rootOwner.id],
+    );
+
+    // Create a clean Phase for Wave 19 defaults testing
+    const w19PhRes = await pool.query(
+      `INSERT INTO phases (project_id, name) VALUES ($1, $2) RETURNING id`,
+      [projectId, `W19 Phase ${tag()}`],
+    );
+    const w19PhaseId = String(w19PhRes.rows[0].id);
+
+    // Set Project Default Shepherd = teamGroupId and Phase Default Verifier = teamGroupId
+    const pRev0 = await projectRevision(projectId);
+    const setProjShepGrp = await fetch(`${origin}/projects/${projectId}/default-shepherd`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'If-Match': `"${pRev0}"`,
+        'Idempotency-Key': idemKey(),
+        ...rootOwner.cookieHeader,
+      },
+      body: JSON.stringify({ principalId: teamGroupId }),
+    });
+    expect(setProjShepGrp.status).toBe(200);
+    expect(((await setProjShepGrp.json()) as any).project.defaultShepherdPrincipalId).toBe(teamGroupId);
+
+    const w19Rev0 = await phaseRevision(w19PhaseId);
+    const setPhVerGrp = await fetch(`${origin}/phases/${w19PhaseId}/default-verifier`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'If-Match': `"${w19Rev0}"`,
+        'Idempotency-Key': idemKey(),
+        ...rootOwner.cookieHeader,
+      },
+      body: JSON.stringify({ principalId: teamGroupId }),
+    });
+    expect(setPhVerGrp.status).toBe(200);
+    expect(((await setPhVerGrp.json()) as any).phase.defaultVerifierPrincipalId).toBe(teamGroupId);
+
+    // Setting BOTH Worker and Verifier to the same Group is refused on create (`VERIFIER_ASSIGNMENT_UNAVAILABLE`) and on PATCH /roles (`CLAIMANT_VERIFIER_CONFLICT`)
+    const sameGroupConflict = await rest(rootOwner.cookieHeader, 'POST', '/tasks', {
+      title: `W19 Same Group Conflict ${tag()}`,
+      project: projectId,
+      phaseId: w19PhaseId,
+      implementerPrincipalId: teamGroupId,
+      verifierPrincipalId: teamGroupId,
+    });
+    expect(sameGroupConflict.status).toBe(409);
+    expect(sameGroupConflict.body.code).toBe('VERIFIER_ASSIGNMENT_UNAVAILABLE');
+
+    // Create Task inheriting Group Shepherd (from Project) + Group Verifier (from Phase), with Human Worker bobUser
+    const grpTaskRes = await rest(rootOwner.cookieHeader, 'POST', '/tasks', {
+      title: `W19 Group Shepherd & Verifier ${tag()}`,
+      project: projectId,
+      phaseId: w19PhaseId,
+      implementerPrincipalId: bobUser.id,
+      status: 'in-progress',
+    });
+    expect({ status: grpTaskRes.status, body: grpTaskRes.body }).toMatchObject({ status: 201 });
+    const grpTaskId = String(grpTaskRes.body.task.id);
+    expect(grpTaskRes.body.task.shepherdPrincipalId).toBe(teamGroupId);
+    expect(grpTaskRes.body.task.verifierPrincipalId).toBe(teamGroupId);
+
+    const sameGroupPatchConflict = await rest(rootOwner.cookieHeader, 'PATCH', `/tasks/${grpTaskId}/roles`, {
+      implementerPrincipalId: teamGroupId,
+    });
+    expect(sameGroupPatchConflict.status).toBe(409);
+    expect(sameGroupPatchConflict.body.code).toBe('CLAIMANT_VERIFIER_CONFLICT');
+
+    // Group Shepherd member (`groupMemberUser`) can act as Shepherd on PATCH /tasks/:id/roles
+    const shepEdit = await rest(groupMemberUser.cookieHeader, 'PATCH', `/tasks/${grpTaskId}/roles`, {
+      implementerPrincipalId: bobUser.id,
+    });
+    expect(shepEdit.status).toBe(200);
+
+    // Claimant (`groupMemberUser`) has write access on a second Task while `teamGroupId` is Verifier; claims and moves to review
+    const sepTaskRes = await rest(rootOwner.cookieHeader, 'POST', '/tasks', {
+      title: `W19 Group Verifier Separation ${tag()}`,
+      project: projectId,
+      phaseId: w19PhaseId,
+      verifierPrincipalId: teamGroupId,
+    });
+    expect(sepTaskRes.status).toBe(201);
+    const sepTaskId = String(sepTaskRes.body.task.id);
+
+    await pool.query(
+      `INSERT INTO grants (grantee_type, grantee_id, resource_type, resource_id, verb, granted_by_principal_id)
+       VALUES ('principal', $1, 'task', $2, 'write', $3)
+       ON CONFLICT DO NOTHING`,
+      [groupMemberUser.id, sepTaskId, rootOwner.id],
+    );
+
+    const claimByGrpMember = await rest(groupMemberUser.cookieHeader, 'POST', `/tasks/${sepTaskId}/claim`, {});
+    expect(claimByGrpMember.status).toBe(200);
+
+    const toReview = await rest(groupMemberUser.cookieHeader, 'PATCH', `/tasks/${sepTaskId}`, { status: 'review' });
+    expect(toReview.status).toBe(200);
+
+    // Claimant member (`groupMemberUser`) CANNOT verify/complete the Task it worked on!
+    const selfComplete = await rest(groupMemberUser.cookieHeader, 'PATCH', `/tasks/${sepTaskId}`, { status: 'completed' });
+    expect([403, 409]).toContain(selfComplete.status);
+
+    // Another member of the same Verifier Group (`groupMember2`), NOT the worker/claimant, CAN verify & complete!
+    const peerComplete = await rest(groupMember2.cookieHeader, 'PATCH', `/tasks/${sepTaskId}`, { status: 'completed' });
+    expect({ status: peerComplete.status, body: peerComplete.body }).toMatchObject({ status: 200 });
+    expect(peerComplete.body.task.status).toBe('completed');
+
+    // Part B: Default-scope Warrants across Project & Phase defaults + inheritance + fallback
+    const wImp = await createWarrant({
+      name: `W19 Default Impl Warrant ${tag()}`,
+      holderPrincipalId: serviceAcctId,
+      ceilingScopes: ['tasks:read', 'tasks:write'],
+      anchorType: 'project',
+      anchorId: projectId,
+    });
+    const wShep = await createWarrant({
+      name: `W19 Default Shep Warrant ${tag()}`,
+      holderPrincipalId: shepConn.principalId,
+      ceilingScopes: ['tasks:read', 'tasks:shepherd'],
+      anchorType: 'project',
+      anchorId: projectId,
+    });
+    const wVerPhase = await createWarrant({
+      name: `W19 Default Ver Phase Warrant ${tag()}`,
+      holderPrincipalId: verConn.principalId,
+      ceilingScopes: ['tasks:read', 'tasks:verify'],
+      anchorType: 'phase',
+      anchorId: w19PhaseId,
+    });
+    const wOtherPhase = await createWarrant({
+      name: `W19 Wrong Phase Warrant ${tag()}`,
+      holderPrincipalId: verConn.principalId,
+      ceilingScopes: ['tasks:read', 'tasks:verify'],
+      anchorType: 'phase',
+      anchorId: phaseGroupOverrideId,
+    });
+
+    // Set Project defaults: Worker=implConnA, Shepherd=shepConn; and Phase w19PhaseId Verifier=verConn
+    for (const [seg, pid] of [
+      ['default-worker', implConnA.principalId],
+      ['default-shepherd', shepConn.principalId],
+    ] as const) {
+      const r = await projectRevision(projectId);
+      const putId = await fetch(`${origin}/projects/${projectId}/${seg}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'If-Match': `"${r}"`,
+          'Idempotency-Key': idemKey(),
+          ...rootOwner.cookieHeader,
+        },
+        body: JSON.stringify({ principalId: pid }),
+      });
+      expect(putId.status).toBe(200);
+    }
+
+    const w19Rev1 = await phaseRevision(w19PhaseId);
+    const putVerConn = await fetch(`${origin}/phases/${w19PhaseId}/default-verifier`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'If-Match': `"${w19Rev1}"`,
+        'Idempotency-Key': idemKey(),
+        ...rootOwner.cookieHeader,
+      },
+      body: JSON.stringify({ principalId: verConn.principalId }),
+    });
+    expect(putVerConn.status).toBe(200);
+
+    // Phase Warrant for wrong phase refused with WARRANT_DOES_NOT_CONTAIN_SCOPE
+    const badScopePut = await fetch(`${origin}/phases/${w19PhaseId}/default-role-profiles/verifier`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'If-Match': `"${await phaseRevision(w19PhaseId)}"`,
+        'Idempotency-Key': idemKey(),
+        ...rootOwner.cookieHeader,
+      },
+      body: JSON.stringify({ serviceId: verConn.serviceId, warrantId: wOtherPhase }),
+    });
+    expect(badScopePut.status).toBe(409);
+    expect(((await badScopePut.json()) as any).code).toBe('WARRANT_DOES_NOT_CONTAIN_SCOPE');
+
+    // Save Project default Warrants (implementer + shepherd) and Phase default Warrant (verifier)
+    const putImpProf = await fetch(`${origin}/projects/${projectId}/default-role-profiles/implementer`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'If-Match': `"${await projectRevision(projectId)}"`,
+        'Idempotency-Key': idemKey(),
+        ...rootOwner.cookieHeader,
+      },
+      body: JSON.stringify({ serviceId: implConnA.serviceId, warrantId: wImp }),
+    });
+    expect(putImpProf.status).toBe(200);
+    const putImpJson = (await putImpProf.json()) as any;
+    expect(putImpJson.profile.warrantId).toBe(wImp);
+    expect(putImpJson.profile.permissionMode).toBe('warrant');
+
+    const putShepProf = await fetch(`${origin}/projects/${projectId}/default-role-profiles/shepherd`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'If-Match': `"${await projectRevision(projectId)}"`,
+        'Idempotency-Key': idemKey(),
+        ...rootOwner.cookieHeader,
+      },
+      body: JSON.stringify({ serviceId: shepConn.serviceId, warrantId: wShep }),
+    });
+    expect(putShepProf.status).toBe(200);
+
+    const putVerProf = await fetch(`${origin}/phases/${w19PhaseId}/default-role-profiles/verifier`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'If-Match': `"${await phaseRevision(w19PhaseId)}"`,
+        'Idempotency-Key': idemKey(),
+        ...rootOwner.cookieHeader,
+      },
+      body: JSON.stringify({ serviceId: verConn.serviceId, warrantId: wVerPhase }),
+    });
+    expect(putVerProf.status).toBe(200);
+
+    // Reloading GET default-role-profiles returns permissionMode: 'warrant' + warrant metadata
+    const getProjProfs = await rest(rootOwner.cookieHeader, 'GET', `/projects/${projectId}/default-role-profiles`);
+    expect(getProjProfs.status).toBe(200);
+    expect(getProjProfs.body.profiles.implementer.warrantId).toBe(wImp);
+    expect(getProjProfs.body.profiles.implementer.permissionMode).toBe('warrant');
+    expect(getProjProfs.body.profiles.shepherd.warrantId).toBe(wShep);
+    expect(getProjProfs.body.profiles.shepherd.permissionMode).toBe('warrant');
+
+    const getPhProfs = await rest(rootOwner.cookieHeader, 'GET', `/phases/${w19PhaseId}/default-role-profiles`);
+    expect(getPhProfs.status).toBe(200);
+    expect(getPhProfs.body.profiles.verifier.warrantId).toBe(wVerPhase);
+    expect(getPhProfs.body.profiles.verifier.permissionMode).toBe('warrant');
+
+    // Creating a Task under w19PhaseId inherits all 3 default Warrants onto roleProfiles + rolePermissions
+    const inhAll = await rest(rootOwner.cookieHeader, 'POST', '/tasks', {
+      title: `W19 Inherit 3 Warrants ${tag()}`,
+      project: projectId,
+      phaseId: w19PhaseId,
+    });
+    expect({ status: inhAll.status, body: inhAll.body }).toMatchObject({ status: 201 });
+    expect(inhAll.body.task.roleProfiles.implementer.warrantId).toBe(wImp);
+    expect(inhAll.body.task.rolePermissions.implementer?.mode).toBe('warrant');
+    expect(inhAll.body.task.roleProfiles.shepherd.warrantId).toBe(wShep);
+    expect(inhAll.body.task.rolePermissions.shepherd?.mode).toBe('warrant');
+    expect(inhAll.body.task.roleProfiles.verifier.warrantId).toBe(wVerPhase);
+    expect(inhAll.body.task.rolePermissions.verifier?.mode).toBe('warrant');
+
+    // Revoke wVerPhase -> next created Task succeeds with Auto fallback + DEFAULT_ROLE_PROFILE_WARRANT_UNAVAILABLE warning
+    await pool.query(`UPDATE warrants SET status = 'revoked', revoked_at = NOW() WHERE id = $1`, [wVerPhase]);
+    const inhFallback = await rest(rootOwner.cookieHeader, 'POST', '/tasks', {
+      title: `W19 Revoked Default Warrant Fallback ${tag()}`,
+      project: projectId,
+      phaseId: w19PhaseId,
+    });
+    expect(inhFallback.status).toBe(201);
+    expect(inhFallback.body.task.roleProfiles.verifier.warrantId).toBeNull();
+    expect(inhFallback.body.task.rolePermissions.verifier?.mode).toBe('auto');
+    expect(inhFallback.body.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'DEFAULT_ROLE_PROFILE_WARRANT_UNAVAILABLE', role: 'verifier' }),
+      ]),
+    );
+
+    // Switching default Shepherd to Human clears scope_default_role_profiles (`shepherd`) including warrant_id
+    const swShepHuman = await fetch(`${origin}/projects/${projectId}/default-shepherd`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'If-Match': `"${await projectRevision(projectId)}"`,
+        'Idempotency-Key': idemKey(),
+        ...rootOwner.cookieHeader,
+      },
+      body: JSON.stringify({ principalId: shepherdHuman.id }),
+    });
+    expect(swShepHuman.status).toBe(200);
+    const shepProfAfter = await pool.query(
+      `SELECT warrant_id FROM scope_default_role_profiles WHERE scope_type = 'project' AND scope_id = $1 AND role = 'shepherd'`,
+      [projectId],
+    );
+    expect(shepProfAfter.rows).toHaveLength(1);
+    expect(shepProfAfter.rows[0].warrant_id).toBeNull();
   });
 });

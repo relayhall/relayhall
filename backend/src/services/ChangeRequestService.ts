@@ -2956,9 +2956,7 @@ export class ChangeRequestService {
     const named = [spec.shepherdPrincipalId, spec.verifierPrincipalId].filter((v): v is string => typeof v === 'string');
     for (const id of named) {
       const row = (await q.query('SELECT id, kind, status, legacy_identity, bound_task_id FROM principals WHERE id = $1', [id])).rows[0];
-      if (row?.kind === 'group') {
-        return { status: 422, code: 'TASK_ROLE_GROUP_PRINCIPAL', message: 'A Group principal never acts (AZ-A12 clause 3c): it cannot be a Task Shepherd or Verifier' };
-      }
+      // Subtask 2087776: active Group principals are valid Shepherd/Verifier holders.
       if (!row || row.status !== 'active') return { status: 422, code: 'TASK_ROLE_PRINCIPAL_UNAVAILABLE', message: 'Every assigned Task role must resolve to an active Principal' };
       if (row.kind === 'agent' && !row.legacy_identity && row.bound_task_id && lower(String(row.bound_task_id)) !== lower(taskId)) {
         return { status: 422, code: 'CROSS_BOUND_ROLE', message: 'An Agent identity is task-bounded: it can hold roles only on its bound Task' };

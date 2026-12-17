@@ -91,7 +91,13 @@ class WebSocket:
             raise WebSocketError("WS_UNREACHABLE") from None
         try:
             if parsed.scheme == "wss":
-                context = ssl_context or ssl.create_default_context()
+                if ssl_context is None:
+                    context = ssl.create_default_context()
+                    context.minimum_version = ssl.TLSVersion.TLSv1_2
+                else:
+                    context = ssl_context
+                    if isinstance(context, ssl.SSLContext) and context.minimum_version < ssl.TLSVersion.TLSv1_2:
+                        context.minimum_version = ssl.TLSVersion.TLSv1_2
                 raw = context.wrap_socket(raw, server_hostname=parsed.hostname)
             raw.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             key = base64.b64encode(os.urandom(16)).decode("ascii")

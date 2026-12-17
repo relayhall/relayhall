@@ -165,6 +165,7 @@ async function call(method: string, path: string, body?: unknown, headers: Recor
   return {
     status: response.status,
     contentType: response.headers.get('content-type'),
+    xContentTypeOptions: response.headers.get('x-content-type-options'),
     body: text ? JSON.parse(text) : null,
   };
 }
@@ -548,5 +549,14 @@ describe('protocol surface', () => {
     expect(response.status).toBe(201);
     expect(response.body.meta.location).toBeUndefined();
     expect(JSON.stringify(response.body)).not.toContain('attacker');
+  });
+});
+
+describe('SCIM response hardening', () => {
+  it('sets X-Content-Type-Options: nosniff on SCIM responses', async () => {
+    const response = await call('GET', '/scim/v2/ServiceProviderConfig');
+    expect(response.status).toBe(200);
+    expect(response.contentType).toContain('application/scim+json');
+    expect(response.xContentTypeOptions).toBe('nosniff');
   });
 });

@@ -1038,6 +1038,8 @@ export function TaskForm({
               holderHandle: w.holderHandle,
             }))}
             warrantSuggestionsLoading={options.warrantSuggestionsLoading}
+            scopeProjectId={currentProject?.id ?? null}
+            scopePhaseId={value.phaseId || null}
           />
         );
       })(),
@@ -1084,7 +1086,7 @@ export function TaskForm({
             principals={principals}
             connectors={connectors}
             viewerPrincipal={options.viewerPrincipal ?? null}
-            allowGroups={false}
+            allowGroups
             leadingOptions={[{ value: '', label: 'Default (inherit Phase/Project or none)' }]}
             executorDisabled={isLocked('shepherdPrincipalId')}
             draft={shepherdDraft}
@@ -1110,6 +1112,8 @@ export function TaskForm({
                 },
               });
             }}
+            scopeProjectId={currentProject?.id ?? null}
+            scopePhaseId={value.phaseId || null}
           />
         );
       })(),
@@ -1169,7 +1173,7 @@ export function TaskForm({
             connectors={connectors}
             viewerPrincipal={options.viewerPrincipal ?? null}
             candidates={taskDefaultVerifierCandidates}
-            allowGroups={false}
+            allowGroups
             leadingOptions={[{ value: '', label: inheritedDefaultLabel }]}
             trailingOptions={[{ value: VERIFICATION_NONE_SENTINEL, label: 'No verification (finish completes Task)' }]}
             labelFor={principal => taskDefaultVerifierLabels.get(principal.id) ?? (principal.displayName || principal.handle)}
@@ -1197,6 +1201,8 @@ export function TaskForm({
                 },
               });
             }}
+            scopeProjectId={currentProject?.id ?? null}
+            scopePhaseId={value.phaseId || null}
           />
         );
       })(),

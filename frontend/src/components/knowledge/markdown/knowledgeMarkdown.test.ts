@@ -515,3 +515,12 @@ describe('link browsing: the wikilink rewrite (S2)', () => {
     expect(unavailable.textContent).toBe('Aga Persistent WireGuard Access Implementation');
   });
 });
+
+describe('heading plain text sanitization', () => {
+  test('strips renderer markup cleanly when heading contains angle brackets', () => {
+    const out = renderKnowledgeMarkdown('# <sc<script>ript>alert(1)</sc</script>ript> [Link](https://example.com)');
+    expect(out.headings).toHaveLength(1);
+    expect(out.headings[0].text).toBe('ript>alert(1)ript> Link');
+    expect(out.headings[0].text).not.toMatch(/<[^>]*>/);
+  });
+});

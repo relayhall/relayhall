@@ -38,6 +38,8 @@ export const PUBLIC_ROUTE_MOUNTS = [
   '/connectors/client',
   // LC-L3 (E1324 §3.2): single public unauthenticated pairing-code exchange endpoint.
   '/connectors/pairing/exchange',
+  // Optional HMAC-SHA256 inbound Forge alert webhook (disabled by default; fails closed unless configured with encrypted secret).
+  '/forge-security-alerts/webhook',
 ] as const;
 
 /**
@@ -93,6 +95,7 @@ export const PROTECTED_ROUTE_MOUNTS = [
   // the same live object predicates, not a separately grantable metrics row.
   '/metrics',
   '/notification-endpoints',
+  '/forge-security-alerts',
   '/assertions',
   '/gateway',
   '/identity-links',

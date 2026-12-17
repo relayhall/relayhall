@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import plistlib
+import stat
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
@@ -58,6 +60,9 @@ def test_bundled_icon_assets_match_frontend_brand_and_resolve_from_cli():
     ico = CLI_DIR / "relayhall-icon.ico"
     assert png.is_file() and png.read_bytes() == (ROOT_DIR / "frontend" / "public" / "apple-touch-icon.png").read_bytes()
     assert ico.is_file() and ico.read_bytes() == (ROOT_DIR / "frontend" / "public" / "favicon.ico").read_bytes()
+
+    icns_bytes = notify_module.build_icns_from_png(png.read_bytes())
+    assert icns_bytes[:4] == b"icns" and b"ic07" in icns_bytes and b"ic08" in icns_bytes
 
     resolved_png = notify_module.resolve_icon_path()
     resolved_ico = notify_module.resolve_icon_path(prefer_ico=True)
@@ -199,3 +204,120 @@ def test_linux_notify_send_fallback_when_icon_unavailable():
         "RelayHall: verification is waiting",
         f"Task {TASK_ID[:8]} (MISSING) - relayhall.example",
     ]]
+
+
+def test_macos_app_bundle_staging_info_plist_icon_and_fallbacks(tmp_path):
+    cache_dir = tmp_path / "icon-cache"
+    resolved_icns = notify_module.resolve_icon_path(prefer_icns=True, cache_dir=cache_dir)
+    assert resolved_icns and Path(resolved_icns).name == "relayhall-icon.icns"
+    icns = Path(resolved_icns)
+    assert icns.read_bytes()[:4] == b"icns"
+    lsreg_calls = []
+    app_path = notify_module.ensure_macos_app_bundle(
+        icns,
+        platform="darwin",
+        environ={"HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "cache")},
+        lsregister_fn=lambda path: lsreg_calls.append(path),
+    )
+    assert app_path is not None
+    bundle = Path(app_path)
+    assert bundle.name == "RelayHall.app"
+    plist_data = plistlib.loads((bundle / "Contents" / "Info.plist").read_bytes())
+    assert plist_data["CFBundleIdentifier"] == "com.relayhall.connector.notifier"
+    assert plist_data["CFBundleName"] == "RelayHall"
+    assert plist_data["CFBundleDisplayName"] == "RelayHall"
+    assert plist_data["CFBundleExecutable"] == "relayhall-notify"
+    assert plist_data["CFBundleIconFile"] == "relayhall-icon.icns"
+    assert plist_data["CFBundlePackageType"] == "APPL"
+    assert plist_data["LSUIElement"] is True
+    assert (bundle / "Contents" / "Resources" / "relayhall-icon.icns").read_bytes() == icns.read_bytes()
+    runner = bundle / "Contents" / "MacOS" / "relayhall-notify"
+    assert runner.is_file() and bool(runner.stat().st_mode & stat.S_IXUSR)
+    assert "#!/bin/sh" in runner.read_text(encoding="utf-8")
+    assert lsreg_calls == [str(bundle)]
+
+    # Second run is idempotent and does not re-register unchanged bundle.
+    assert notify_module.ensure_macos_app_bundle(
+        icns,
+        platform="darwin",
+        environ={"HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "cache")},
+        lsregister_fn=lambda path: lsreg_calls.append(path),
+    ) == str(bundle)
+    assert len(lsreg_calls) == 1
+
+    # Non-darwin, missing icon, or unwritable bundle location return None cleanly.
+    assert notify_module.ensure_macos_app_bundle(icns, platform="linux", environ={"HOME": str(tmp_path)}) is None
+    assert notify_module.ensure_macos_app_bundle(None, platform="darwin", environ={"HOME": str(tmp_path)}) is None
+    assert notify_module.ensure_macos_app_bundle(tmp_path / "missing.icns", platform="darwin", environ={"HOME": str(tmp_path)}) is None
+    blocked = tmp_path / "blocked"
+    blocked.write_text("file", encoding="utf-8")
+    assert notify_module.ensure_macos_app_bundle(icns, platform="darwin", app_dir=blocked / "RelayHall.app") is None
+
+
+def test_macos_notifier_branding_app_bundle_terminal_notifier_and_fallbacks(tmp_path):
+    # 1. Normal stock macOS path stages RelayHall.app and runs through its bundled executable.
+    calls = []
+    notifier = ring_module.Notifier(
+        "https://relayhall.example",
+        platform="darwin",
+        environ={"HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "cache")},
+        runner=lambda argv: calls.append(list(argv)) or (0, b""),
+        which_fn=lambda cmd: "/usr/bin/osascript" if cmd == "osascript" else None,
+    )
+    assert notifier.notify(TASK_ID, "verify", "REVIEW_READY") is True
+    assert len(calls) == 1
+    assert calls[0][0].endswith("/RelayHall.app/Contents/MacOS/relayhall-notify")
+    assert calls[0][1] == "-e"
+    assert calls[0][3] == "RelayHall"
+    assert calls[0][4] == "verification is waiting"
+    assert f"Task {TASK_ID[:8]} (REVIEW_READY) - relayhall.example" == calls[0][5]
+
+    # 2. terminal-notifier path carries -sender + -appIcon when available.
+    tn_calls = []
+    tn_notifier = ring_module.Notifier(
+        "https://relayhall.example",
+        platform="darwin",
+        environ={"HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "cache")},
+        runner=lambda argv: tn_calls.append(list(argv)) or (0, b""),
+        which_fn=lambda cmd: "/opt/homebrew/bin/terminal-notifier" if cmd == "terminal-notifier" else "/usr/bin/osascript",
+    )
+    assert tn_notifier.notify(TASK_ID, "implement") is True
+    assert tn_calls[0][0] == "/opt/homebrew/bin/terminal-notifier"
+    assert "-sender" in tn_calls[0] and "com.relayhall.connector.notifier" in tn_calls[0]
+    icon_idx = tn_calls[0].index("-appIcon")
+    assert tn_calls[0][icon_idx + 1].endswith("relayhall-icon.icns")
+
+    # 3. Missing icon asset / registration failure gracefully falls back to plain osascript.
+    fb_calls = []
+    fb_notifier = ring_module.Notifier(
+        "https://relayhall.example",
+        platform="darwin",
+        environ={"HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "cache")},
+        runner=lambda argv: fb_calls.append(list(argv)) or (0, b""),
+        which_fn=lambda cmd: "/usr/bin/osascript" if cmd == "osascript" else None,
+        icon_resolver=lambda **_: None,
+        macos_app_registrar=lambda *_, **__: None,
+    )
+    assert fb_notifier.notify(TASK_ID, "stuck") is True
+    assert fb_calls[0][0] == "/usr/bin/osascript"
+    assert fb_calls[0][3] == "RelayHall"
+
+    # 4. Runtime failure of staged runner retries plain osascript once cleanly.
+    retry_calls = []
+    def flaky_runner(argv):
+        retry_calls.append(list(argv))
+        if argv[0] != "/usr/bin/osascript":
+            return (1, b"bundle launch blocked")
+        return (0, b"")
+
+    retry_notifier = ring_module.Notifier(
+        "https://relayhall.example",
+        platform="darwin",
+        environ={"HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "cache")},
+        runner=flaky_runner,
+        which_fn=lambda cmd: "/usr/bin/osascript" if cmd == "osascript" else None,
+    )
+    assert retry_notifier.notify(TASK_ID, "verify") is True
+    assert len(retry_calls) == 2
+    assert retry_calls[0][0].endswith("/RelayHall.app/Contents/MacOS/relayhall-notify")
+    assert retry_calls[1][0] == "/usr/bin/osascript"

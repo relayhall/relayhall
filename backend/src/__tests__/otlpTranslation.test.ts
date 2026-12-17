@@ -299,6 +299,54 @@ describe('GitHub Copilot (VS Code) GenAI chat spans', () => {
     expect(productIsDeclared(policy(['claude-code']), product!)).toBe(false);
     expect(productIsDeclared(policy(null), product!)).toBe(false);
   });
+
+  it('translates DELTA gen_ai.client.token.usage histograms and refuses CUMULATIVE or unspecified temporality (B7)', () => {
+    const makeMetric = (temporality: number | undefined, tokenType: 'input' | 'output', sum: number) =>
+      decodeOtlpJson('metrics', {
+        resourceMetrics: [{
+          resource: { attributes: [{ key: 'service.name', value: { stringValue: 'copilot-chat' } }] },
+          scopeMetrics: [{
+            scope: { name: 'github.copilot' },
+            metrics: [{
+              name: 'gen_ai.client.token.usage',
+              histogram: {
+                aggregationTemporality: temporality,
+                dataPoints: [{
+                  timeUnixNano: '1796937821000000000',
+                  count: '1',
+                  sum,
+                  attributes: [
+                    { key: 'gen_ai.token.type', value: { stringValue: tokenType } },
+                    { key: 'gen_ai.request.model', value: { stringValue: 'example-model' } },
+                  ],
+                }],
+              },
+            }],
+          }],
+        }],
+      }).items[0] as OtlpItem;
+
+    const deltaIn = store(makeMetric(1, 'input', 420));
+    expect(deltaIn.ok && deltaIn.record).toMatchObject({
+      kind: 'usage',
+      source: { product: 'vscode', adapter: 'otlp.genai' },
+      usage: { input_tokens: 420 },
+    });
+
+    const deltaOut = store(makeMetric(1, 'output', 65));
+    expect(deltaOut.ok && deltaOut.record).toMatchObject({
+      kind: 'usage',
+      source: { product: 'vscode', adapter: 'otlp.genai' },
+      usage: { output_tokens: 65 },
+    });
+
+    expect(store(makeMetric(2, 'input', 420))).toEqual({
+      ok: false, refused: 'OTLP_TEMPORALITY_NOT_TRANSLATED', translation: 'otlp.genai',
+    });
+    expect(store(makeMetric(0, 'output', 65))).toEqual({
+      ok: false, refused: 'OTLP_TEMPORALITY_NOT_TRANSLATED', translation: 'otlp.genai',
+    });
+  });
 });
 
 describe('closed vocabularies', () => {

@@ -598,6 +598,10 @@ export function parsePrincipalKey(token: string): PrincipalKeyParts | null {
   return { env: match[1] as 'live' | 'dev', keyId: match[2], secret: match[3] };
 }
 
+/**
+ * SHA-256 lookup digest for high-entropy CSPRNG bearer credentials (`rh_live_*`/`rh_dev_*`),
+ * legacy env secrets, and canonical `rhot_` digests. Never used for user passwords (which use bcrypt).
+ */
 export function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
 }

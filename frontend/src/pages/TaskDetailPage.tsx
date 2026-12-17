@@ -861,7 +861,7 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
             principals={activePrincipals}
             connectors={connectors}
             viewerPrincipal={viewerPrincipal as DirectoryPrincipal | null}
-            allowGroups={false}
+            allowGroups
             leadingOptions={[{ value: '', label: 'Unassigned' }]}
             trailingOptions={legacyAgentTrailingOption(task.shepherdPrincipalId)}
           />
@@ -923,7 +923,7 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
                 principals={activePrincipals}
                 connectors={connectors}
                 viewerPrincipal={viewerPrincipal as DirectoryPrincipal | null}
-                allowGroups={false}
+                allowGroups
                 leadingOptions={[
                   ...(canClearVerifier || !task.verifierPrincipalId ? [{ value: '', label: 'Unassigned' }] : []),
                   { value: '__none__', label: 'No verification' },

@@ -753,4 +753,157 @@ describe('Fix B2: AccessMapService.path bidirectional BFS & pre-filtering', () =
     expect(res.paths[0].edges.map((e) => e.id)).toEqual([`owns:account:${ACC_OWNER}->task:${TSK_DIRECT}`]);
     expect(loadSpy.mock.calls.length + confirmSqlSpy.mock.calls.length).toBeLessThan(5);
   });
+
+  test('W16: mode=relation finds multi-hop group->grant->project->phase->task without admitting 300 noisy contains/report-of siblings', async () => {
+    const ACC = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11';
+    const GRP = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb11';
+    const GRT = 'cccccccc-cccc-4ccc-8ccc-cccccccccc11';
+    const PRJ = 'dddddddd-dddd-4ddd-8ddd-dddddddddd11';
+    const PHS = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee11';
+    const TSK = 'ffffffff-ffff-4fff-8fff-ffffffffff11';
+
+    const nodes = new Map<string, MapNodeDTO>([
+      [`account:${ACC}`, makeNode('account', ACC, 'Alice')],
+      [`group:${GRP}`, makeNode('group', GRP, 'Team Group')],
+      [`grant:${GRT}`, makeNode('grant', GRT, 'Project Read Grant')],
+      [`project:${PRJ}`, makeNode('project', PRJ, 'Busy Project')],
+      [`phase:${PHS}`, makeNode('phase', PHS, 'Phase 1')],
+      [`task:${TSK}`, makeNode('task', TSK, 'Target Task')],
+    ]);
+
+    const busyProjEdges: Array<{ edge: MapEdgeDTO; peerKind: MapNodeKind; peerRawId: string }> = [];
+    for (let i = 0; i < 200; i += 1) {
+      const siblingTaskId = `91000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+      nodes.set(`task:${siblingTaskId}`, makeNode('task', siblingTaskId, `Sibling Task ${i}`));
+      busyProjEdges.push({
+        edge: { id: `contains:project:${PRJ}->task:${siblingTaskId}`, kind: 'contains', from: `project:${PRJ}`, to: `task:${siblingTaskId}`, attrs: {} },
+        peerKind: 'task',
+        peerRawId: siblingTaskId,
+      });
+    }
+    for (let i = 0; i < 100; i += 1) {
+      const siblingReportId = `92000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+      nodes.set(`report:${siblingReportId}`, makeNode('report', siblingReportId, `Sibling Report ${i}`));
+      busyProjEdges.push({
+        edge: { id: `report-of:project:${PRJ}->report:${siblingReportId}`, kind: 'report-of', from: `project:${PRJ}`, to: `report:${siblingReportId}`, attrs: {} },
+        peerKind: 'report',
+        peerRawId: siblingReportId,
+      });
+    }
+    busyProjEdges.push(
+      { edge: { id: `holds-grant:grant:${GRT}->project:${PRJ}`, kind: 'holds-grant', from: `grant:${GRT}`, to: `project:${PRJ}`, attrs: { verb: 'read' } }, peerKind: 'grant', peerRawId: GRT },
+      { edge: { id: `contains:project:${PRJ}->phase:${PHS}`, kind: 'contains', from: `project:${PRJ}`, to: `phase:${PHS}`, attrs: {} }, peerKind: 'phase', peerRawId: PHS },
+    );
+
+    const graphEdges = new Map<string, Array<{ edge: MapEdgeDTO; peerKind: MapNodeKind; peerRawId: string }>>([
+      [`task:${TSK}`, [
+        { edge: { id: `contains:phase:${PHS}->task:${TSK}`, kind: 'contains', from: `phase:${PHS}`, to: `task:${TSK}`, attrs: {} }, peerKind: 'phase', peerRawId: PHS },
+      ]],
+      [`phase:${PHS}`, [
+        { edge: { id: `contains:project:${PRJ}->phase:${PHS}`, kind: 'contains', from: `project:${PRJ}`, to: `phase:${PHS}`, attrs: {} }, peerKind: 'project', peerRawId: PRJ },
+        { edge: { id: `contains:phase:${PHS}->task:${TSK}`, kind: 'contains', from: `phase:${PHS}`, to: `task:${TSK}`, attrs: {} }, peerKind: 'task', peerRawId: TSK },
+      ]],
+      [`project:${PRJ}`, busyProjEdges],
+      [`grant:${GRT}`, [
+        { edge: { id: `holds-grant:grant:${GRT}->project:${PRJ}`, kind: 'holds-grant', from: `grant:${GRT}`, to: `project:${PRJ}`, attrs: { verb: 'read' } }, peerKind: 'project', peerRawId: PRJ },
+        { edge: { id: `holds-grant:group:${GRP}->grant:${GRT}`, kind: 'holds-grant', from: `group:${GRP}`, to: `grant:${GRT}`, attrs: { verb: 'read' } }, peerKind: 'group', peerRawId: GRP },
+      ]],
+      [`group:${GRP}`, [
+        { edge: { id: `holds-grant:group:${GRP}->grant:${GRT}`, kind: 'holds-grant', from: `group:${GRP}`, to: `grant:${GRT}`, attrs: { verb: 'read' } }, peerKind: 'grant', peerRawId: GRT },
+        { edge: { id: `member-of:account:${ACC}->group:${GRP}`, kind: 'member-of', from: `account:${ACC}`, to: `group:${GRP}`, attrs: {} }, peerKind: 'account', peerRawId: ACC },
+      ]],
+    ]);
+
+    const loadSpy = jest.spyOn(accessMapService as any, 'loadAdmittedNode').mockImplementation(
+      async (...args: unknown[]) => nodes.get(`${String(args[1])}:${String(args[2])}`) ?? null,
+    );
+    const confirmSqlSpy = jest.spyOn(accessMapService as any, 'confirmAndLoadSqlAdmittedObject').mockImplementation(
+      async (...args: unknown[]) => nodes.get(`${String(args[1])}:${String(args[2])}`) ?? null,
+    );
+    jest.spyOn(accessMapService as any, 'collectDownwardInheritsForPath').mockResolvedValue(undefined);
+    jest.spyOn(accessMapService as any, 'collectNeighbours').mockImplementation(
+      async (...args: unknown[]) => {
+        const seed = args[1] as { nodeId: string };
+        const pushWithEndpoint = args[4] as (edge: MapEdgeDTO, pk: MapNodeKind, pid: string, sqlAdmitted?: boolean) => Promise<void>;
+        for (const item of graphEdges.get(seed.nodeId) ?? []) {
+          await pushWithEndpoint(item.edge, item.peerKind, item.peerRawId, item.peerKind === 'task' || item.peerKind === 'report' || item.peerKind === 'phase' || item.peerKind === 'project');
+        }
+      },
+    );
+
+    const res = await accessMapService.path(rootViewerCtx, {
+      from: `account:${ACC}`,
+      to: `task:${TSK}`,
+      mode: 'relation',
+      limit: 3,
+    });
+    expect(res.paths).toHaveLength(1);
+    expect(res.paths[0].nodes.map((n) => n.id)).toEqual([
+      `account:${ACC}`,
+      `group:${GRP}`,
+      `grant:${GRT}`,
+      `project:${PRJ}`,
+      `phase:${PHS}`,
+      `task:${TSK}`,
+    ]);
+    expect(loadSpy.mock.calls.some((call) => call[1] === 'report')).toBe(false);
+    expect(confirmSqlSpy.mock.calls.some((call) => call[1] === 'report')).toBe(false);
+    expect(loadSpy.mock.calls.length + confirmSqlSpy.mock.calls.length).toBeLessThan(12);
+  });
+
+  test('W16: mode=relation falls back to deferred sibling report-of edge when Pass 1 finds no structural grant path', async () => {
+    const ACC = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa22';
+    const RPT = '93000000-0000-4000-8000-000000000022';
+    const PRJ = 'dddddddd-dddd-4ddd-8ddd-dddddddddd22';
+    const TSK = 'ffffffff-ffff-4fff-8fff-ffffffffff22';
+
+    const nodes = new Map<string, MapNodeDTO>([
+      [`account:${ACC}`, makeNode('account', ACC, 'Alice')],
+      [`report:${RPT}`, makeNode('report', RPT, 'Bridge Report')],
+      [`project:${PRJ}`, makeNode('project', PRJ, 'Project')],
+      [`task:${TSK}`, makeNode('task', TSK, 'Task')],
+    ]);
+
+    const graphEdges = new Map<string, Array<{ edge: MapEdgeDTO; peerKind: MapNodeKind; peerRawId: string }>>([
+      [`task:${TSK}`, [
+        { edge: { id: `contains:project:${PRJ}->task:${TSK}`, kind: 'contains', from: `project:${PRJ}`, to: `task:${TSK}`, attrs: {} }, peerKind: 'project', peerRawId: PRJ },
+      ]],
+      [`project:${PRJ}`, [
+        { edge: { id: `contains:project:${PRJ}->task:${TSK}`, kind: 'contains', from: `project:${PRJ}`, to: `task:${TSK}`, attrs: {} }, peerKind: 'task', peerRawId: TSK },
+        { edge: { id: `report-of:project:${PRJ}->report:${RPT}`, kind: 'report-of', from: `project:${PRJ}`, to: `report:${RPT}`, attrs: {} }, peerKind: 'report', peerRawId: RPT },
+      ]],
+      [`report:${RPT}`, [
+        { edge: { id: `owns:account:${ACC}->report:${RPT}`, kind: 'owns', from: `account:${ACC}`, to: `report:${RPT}`, attrs: {} }, peerKind: 'account', peerRawId: ACC },
+        { edge: { id: `report-of:project:${PRJ}->report:${RPT}`, kind: 'report-of', from: `project:${PRJ}`, to: `report:${RPT}`, attrs: {} }, peerKind: 'project', peerRawId: PRJ },
+      ]],
+    ]);
+
+    jest.spyOn(accessMapService as any, 'loadAdmittedNode').mockImplementation(
+      async (...args: unknown[]) => nodes.get(`${String(args[1])}:${String(args[2])}`) ?? null,
+    );
+    jest.spyOn(accessMapService as any, 'collectDownwardInheritsForPath').mockResolvedValue(undefined);
+    jest.spyOn(accessMapService as any, 'collectNeighbours').mockImplementation(
+      async (...args: unknown[]) => {
+        const seed = args[1] as { nodeId: string };
+        const pushWithEndpoint = args[4] as (edge: MapEdgeDTO, pk: MapNodeKind, pid: string) => Promise<void>;
+        for (const item of graphEdges.get(seed.nodeId) ?? []) {
+          await pushWithEndpoint(item.edge, item.peerKind, item.peerRawId);
+        }
+      },
+    );
+
+    const res = await accessMapService.path(rootViewerCtx, {
+      from: `account:${ACC}`,
+      to: `task:${TSK}`,
+      mode: 'relation',
+      limit: 3,
+    });
+    expect(res.paths).toHaveLength(1);
+    expect(res.paths[0].nodes.map((n) => n.id)).toEqual([
+      `account:${ACC}`,
+      `report:${RPT}`,
+      `project:${PRJ}`,
+      `task:${TSK}`,
+    ]);
+  });
 });

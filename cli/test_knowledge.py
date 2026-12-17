@@ -1084,6 +1084,63 @@ def test_knowledge_digestion_read_only_and_badges(monkeypatch, capsys):
     assert "not transcribed (off)" in out
 
 
+def test_knowledge_digestion_redacts_secret_ref_value(monkeypatch, capsys):
+    import json, pytest
+    cli = load()
+
+    def fake_resource_api(method, path, data=None, headers=None):
+        return 200, json.dumps({
+            "success": True,
+            "sources": [
+                {
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "name": "ExternalEmbed",
+                    "slug": "ext",
+                    "badges": ["sent to Gemini"],
+                    "settings": {
+                        "embeddings": {
+                            "mode": "text",
+                            "provider": "external",
+                            "providerName": "gemini-embedding-2",
+                            "egressRule": "explicit-allow",
+                            "secretRef": "secret-ref:prod/gemini-api-key",
+                        },
+                        "ocr": {"enabled": True, "languages": ["eng"]},
+                        "transcription": {"enabled": False, "provider": "off"},
+                    },
+                },
+                {
+                    "id": "22222222-2222-4222-8222-222222222222",
+                    "name": "ExternalUnconfigured",
+                    "slug": "ext-none",
+                    "badges": ["sent to OpenAI"],
+                    "settings": {
+                        "embeddings": {
+                            "mode": "text",
+                            "provider": "external",
+                            "providerName": "openai",
+                            "egressRule": "explicit-allow",
+                            "secretRef": None,
+                        },
+                        "ocr": {"enabled": False, "languages": []},
+                        "transcription": {"enabled": False, "provider": "off"},
+                    },
+                },
+            ],
+        })
+
+    monkeypatch.setattr(cli, "resource_api", fake_resource_api)
+    monkeypatch.setattr(sys, "argv", ["relayhall", "knowledge-digestion"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0
+    captured = capsys.readouterr()
+    assert "egress=explicit-allow, secret=configured" in captured.out
+    assert "egress=explicit-allow, secret=none" in captured.out
+    assert "secret-ref:prod/gemini-api-key" not in captured.out
+    assert "secret-ref:prod/gemini-api-key" not in captured.err
+
+
 def test_att_b8_upload_routes_large_media_only_for_audio_video(monkeypatch, tmp_path, capsys):
     import json, pytest
     cli = load()

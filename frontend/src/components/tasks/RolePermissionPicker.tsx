@@ -13,6 +13,67 @@ export interface RoleWarrantOption {
   expiresAt?: string | null;
   autoManaged?: boolean;
   holderHandle?: string | null;
+  ceilingScopes?: string[] | null;
+  ceilingProfileId?: string | null;
+  ceilingRulesCount?: number;
+  anchors?: Array<{ anchorType: string; anchorId: string }>;
+}
+
+const NEEDED_SCOPES_BY_ROLE: Record<ProfileRole, ReadonlySet<string>> = {
+  implementer: new Set(['tasks:read', 'tasks:write', 'reports:read', 'reports:write']),
+  shepherd: new Set(['tasks:read', 'tasks:shepherd', 'reports:read']),
+  verifier: new Set(['tasks:read', 'tasks:verify', 'reports:read', 'reports:write']),
+};
+
+export function warrantBreadthWarning(
+  warrant: RoleWarrantOption | null | undefined,
+  opts: {
+    role?: ProfileRole;
+    roleLabel?: string;
+    scopeProjectId?: string | null;
+    scopePhaseId?: string | null;
+  },
+): string | null {
+  if (!warrant) return null;
+  const reasons: string[] = [];
+  const hasExplicitCeiling =
+    warrant.ceilingScopes !== undefined
+    || warrant.ceilingProfileId !== undefined
+    || warrant.ceilingRulesCount !== undefined;
+  if (hasExplicitCeiling) {
+    const hasProfileOrRules = Boolean(warrant.ceilingProfileId) || Boolean(warrant.ceilingRulesCount && warrant.ceilingRulesCount > 0);
+    if (warrant.ceilingScopes === null && !hasProfileOrRules) {
+      reasons.push('an unbounded scope ceiling');
+    } else if (Array.isArray(warrant.ceilingScopes) && opts.role) {
+      const needed = NEEDED_SCOPES_BY_ROLE[opts.role];
+      const extra = warrant.ceilingScopes.filter((s) => !needed.has(s));
+      if (extra.length > 0) {
+        reasons.push(`extra scopes (${extra.join(', ')})`);
+      }
+    }
+  }
+  if (Array.isArray(warrant.anchors) && warrant.anchors.length > 0) {
+    if (opts.scopePhaseId) {
+      const targetPhase = opts.scopePhaseId.toLowerCase();
+      const broaderAnchor = warrant.anchors.some(
+        (a) => a.anchorType === 'project' || (a.anchorType === 'phase' && a.anchorId.toLowerCase() !== targetPhase),
+      );
+      if (broaderAnchor || warrant.anchors.length > 1) {
+        reasons.push('anchors broader than this Phase');
+      }
+    } else if (opts.scopeProjectId) {
+      const targetProj = opts.scopeProjectId.toLowerCase();
+      const broaderAnchor = warrant.anchors.some(
+        (a) => a.anchorType === 'project' && a.anchorId.toLowerCase() !== targetProj,
+      );
+      if (broaderAnchor || warrant.anchors.length > 1) {
+        reasons.push('anchors spanning multiple scopes');
+      }
+    }
+  }
+  if (reasons.length === 0) return null;
+  const label = opts.roleLabel || 'this role';
+  return `Upper-bound warning: this Warrant carries ${reasons.join(' and ')}, which is broader than needed for ${label}.`;
 }
 
 export interface UseConnectorAccountWarrantsParams {
@@ -20,6 +81,8 @@ export interface UseConnectorAccountWarrantsParams {
   accountPrincipalId?: string | null;
   role?: ProfileRole;
   taskId?: string | null;
+  projectId?: string | null;
+  phaseId?: string | null;
   enabled?: boolean;
 }
 
@@ -36,6 +99,8 @@ export function useConnectorAccountWarrants({
   accountPrincipalId,
   role,
   taskId,
+  projectId,
+  phaseId,
   enabled = true,
 }: UseConnectorAccountWarrantsParams): {
   warrants: RoleWarrantOption[];
@@ -77,6 +142,8 @@ export function useConnectorAccountWarrants({
     }
     if (role) params.set('role', role);
     if (taskId) params.set('taskId', taskId);
+    else if (phaseId) params.set('phaseId', phaseId);
+    else if (projectId) params.set('projectId', projectId);
 
     authenticatedFetch(`${API_BASE_URL}/warrants?${params.toString()}`)
       .then(async (response) => {
@@ -97,6 +164,18 @@ export function useConnectorAccountWarrants({
               expiresAt: typeof item.expiresAt === 'string' ? item.expiresAt : null,
               autoManaged: Boolean(item.autoManaged),
               holderHandle: typeof item.holderHandle === 'string' ? item.holderHandle : null,
+              ceilingScopes: item.ceilingScopes === null
+                ? null
+                : Array.isArray(item.ceilingScopes)
+                  ? item.ceilingScopes.map((s) => String(s))
+                  : undefined,
+              ceilingProfileId: typeof item.ceilingProfileId === 'string' ? item.ceilingProfileId : null,
+              ceilingRulesCount: Array.isArray(item.ceilingRules) ? item.ceilingRules.length : 0,
+              anchors: Array.isArray(item.anchors)
+                ? item.anchors
+                    .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+                    .map((a) => ({ anchorType: String(a.anchorType), anchorId: String(a.anchorId) }))
+                : undefined,
             })),
         );
       })
@@ -113,7 +192,7 @@ export function useConnectorAccountWarrants({
     return () => {
       active = false;
     };
-  }, [enabled, scopeKey, accountPrincipalId, connectorPrincipalId, role, taskId]);
+  }, [enabled, scopeKey, accountPrincipalId, connectorPrincipalId, role, taskId, projectId, phaseId]);
 
   return { warrants, loading, unavailable };
 }
@@ -132,8 +211,11 @@ export interface RolePermissionPickerProps {
   warrantOptions: readonly RoleWarrantOption[];
   warrantsLoading?: boolean;
   /** Pre-formatted permission summary from `task.rolePermissions[role]` when present. */
+  role?: ProfileRole;
+  scopeProjectId?: string | null;
+  scopePhaseId?: string | null;
   stateSummary?: string | null;
-  activeWarrant?: {
+  activeWarrant?: RoleWarrantOption | {
     id: string;
     name?: string | null;
     status?: string | null;
@@ -161,6 +243,9 @@ export function RolePermissionPicker({
   onWarrantChange,
   warrantOptions,
   warrantsLoading = false,
+  role,
+  scopeProjectId,
+  scopePhaseId,
   stateSummary,
   activeWarrant = null,
   editable,
@@ -173,16 +258,37 @@ export function RolePermissionPicker({
     const list = [...warrantOptions];
     if (activeWarrant?.id && !list.some((w) => w.id === activeWarrant.id)) {
       const inactive = activeWarrant.status && activeWarrant.status !== 'active';
+      const activeExtra = activeWarrant as Partial<RoleWarrantOption>;
       list.unshift({
         id: activeWarrant.id,
         name: inactive
           ? `${activeWarrant.name || activeWarrant.id} (${activeWarrant.status})`
           : activeWarrant.name || activeWarrant.id,
         status: activeWarrant.status ?? null,
+        ...(activeExtra.expiresAt !== undefined ? { expiresAt: activeExtra.expiresAt } : {}),
+        ...(activeExtra.ceilingScopes !== undefined ? { ceilingScopes: activeExtra.ceilingScopes } : {}),
+        ...(activeExtra.ceilingProfileId !== undefined ? { ceilingProfileId: activeExtra.ceilingProfileId } : {}),
+        ...(activeExtra.ceilingRulesCount !== undefined ? { ceilingRulesCount: activeExtra.ceilingRulesCount } : {}),
+        ...(activeExtra.anchors !== undefined ? { anchors: activeExtra.anchors } : {}),
       });
     }
     return list;
   }, [warrantOptions, activeWarrant]);
+
+  const selectedWarrant = useMemo(() => {
+    const targetId = warrantId || activeWarrant?.id || null;
+    if (!targetId) return null;
+    return mergedOptions.find((w) => w.id === targetId) ?? null;
+  }, [mergedOptions, warrantId, activeWarrant]);
+
+  const breadthWarning = mode === 'warrant'
+    ? warrantBreadthWarning(selectedWarrant, {
+        role,
+        roleLabel,
+        scopeProjectId,
+        scopePhaseId,
+      })
+    : null;
 
   const selectOptions = useMemo<SearchableSelectOption[]>(
     () =>
@@ -305,6 +411,11 @@ export function RolePermissionPicker({
             )
           ) : null}
         </fieldset>
+      ) : null}
+      {breadthWarning ? (
+        <p className="task-role-permission-warning" role="note">
+          {breadthWarning}
+        </p>
       ) : null}
     </div>
   );

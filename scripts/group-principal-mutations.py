@@ -90,11 +90,11 @@ GRANT = "grants: granteeType 'principal' naming a Group is refused GROUP_PRINCIP
 PROFILE = "profiles: assigneeType 'principal' naming a Group is refused GROUP_PRINCIPAL_NOT_A_GRANTEE; assigneeType 'group' and a person still work"
 WARRANT = 'a Group is never a warrant holder: the unchanged holder rule refuses it INVALID_HOLDER_SHAPE'
 COLUMN = {c: f'tasks.{c} refuses a Group principal; a person is admitted'
-          for c in ('owner_principal_id', 'shepherd_principal_id', 'verifier_principal_id', 'creator_principal_id')}
+          for c in ('owner_principal_id', 'creator_principal_id')}
 AUTHOR = 'reports.author_principal_id refuses a Group principal; a person is admitted'
 ORDER = 'the tasks backstop fires after trg_tasks_role_invariants (BEFORE triggers fire in name order)'
 NO_WRITE = 'the Group backstop functions write nothing: they read NEW and raise or return it'
-ROLES = 'PATCH /tasks/:id/roles refuses a Group Shepherd or Verifier by name; a person is assigned'
+# Subtask 2087776 (migration 263): active Groups are admitted as Task Shepherd and Verifier.
 ROUTE_NAMES = ['PUT /principals/:id/home-group', 'PATCH /principals/:id', 'POST /principals/:id/role',
                'POST /principals/:id/credentials', 'PUT /principals/:id/password', 'DELETE /principals/:id/password',
                'POST /principals/:id/terminate']
@@ -164,14 +164,7 @@ CONTROLS = [
      "BEFORE INSERT OR UPDATE OF owner_principal_id, shepherd_principal_id, verifier_principal_id, creator_principal_id ON tasks\n  FOR EACH ROW EXECUTE FUNCTION refuse_group_principal_actor(\n    'owner_principal_id', 'shepherd_principal_id',",
      "BEFORE INSERT OR UPDATE OF shepherd_principal_id, verifier_principal_id, creator_principal_id ON tasks\n  FOR EACH ROW EXECUTE FUNCTION refuse_group_principal_actor(\n    'shepherd_principal_id',",
      {COLUMN['owner_principal_id']}, None),
-    ('T9', 'the backstop drops the shepherd column', MIGRATION,
-     "BEFORE INSERT OR UPDATE OF owner_principal_id, shepherd_principal_id, verifier_principal_id, creator_principal_id ON tasks\n  FOR EACH ROW EXECUTE FUNCTION refuse_group_principal_actor(\n    'owner_principal_id', 'shepherd_principal_id',",
-     "BEFORE INSERT OR UPDATE OF owner_principal_id, verifier_principal_id, creator_principal_id ON tasks\n  FOR EACH ROW EXECUTE FUNCTION refuse_group_principal_actor(\n    'owner_principal_id',",
-     {COLUMN['shepherd_principal_id']}, None),
-    ('T10', 'the backstop drops the verifier column', MIGRATION,
-     "shepherd_principal_id, verifier_principal_id, creator_principal_id ON tasks\n  FOR EACH ROW EXECUTE FUNCTION refuse_group_principal_actor(\n    'owner_principal_id', 'shepherd_principal_id', 'verifier_principal_id', 'creator_principal_id');",
-     "shepherd_principal_id, creator_principal_id ON tasks\n  FOR EACH ROW EXECUTE FUNCTION refuse_group_principal_actor(\n    'owner_principal_id', 'shepherd_principal_id', 'creator_principal_id');",
-     {COLUMN['verifier_principal_id']}, None),
+    # T9/T10 (shepherd_principal_id, verifier_principal_id) superseded by migration 263 (Subtask 2087776).
     ('T11', 'the backstop drops the creator column', MIGRATION,
      "verifier_principal_id, creator_principal_id ON tasks\n  FOR EACH ROW EXECUTE FUNCTION refuse_group_principal_actor(\n    'owner_principal_id', 'shepherd_principal_id', 'verifier_principal_id', 'creator_principal_id');",
      "verifier_principal_id ON tasks\n  FOR EACH ROW EXECUTE FUNCTION refuse_group_principal_actor(\n    'owner_principal_id', 'shepherd_principal_id', 'verifier_principal_id');",
@@ -244,8 +237,7 @@ CONTROLS = [
     ('S4', 'Connector registration admits a Group owner (only the chain trigger stops it, as a 500)', REGISTRY,
      "          throw err(422, 'CONNECTOR_NEEDS_ACCOUNT', 'A Connector parent must be an Account; a Group principal is never a parent (AZ-A12 clause 3b)');",
      "          void err;", {CONNECTOR}, None),
-    ('S5', 'PATCH /tasks/:id/roles admits a Group Shepherd or Verifier (only the backstop stops it, as a 500)', TASK_ROUTES,
-     "    if (groupRole) {\n", "    if (groupRole && roleIds.length < 0) {\n", {ROLES}, None),
+    # S5 (PATCH /tasks/:id/roles Group Shepherd/Verifier refusal) superseded by Subtask 2087776.
     ('S6', 'POST /principals no longer names the reserved group: prefix', HANDLES,
      "  if (value.toLowerCase().startsWith('group:')) {\n", "  if (value.toLowerCase().startsWith('group:') && value.length < 0) {\n",
      {POST_PRINCIPALS}, None),

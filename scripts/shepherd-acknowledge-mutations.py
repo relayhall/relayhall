@@ -29,14 +29,14 @@ MUTANTS = [
     {
         'id': 'M2-drop-claim-check',
         'file': 'backend/src/services/TaskManagerDB.ts',
-        'old': """        if (claimedRow && previousOwner !== principalId) {
-          await shepherdAcknowledgeService.enforceInTransaction(client, locked, actor, {
-            act: 'claim',
-            category: 'claim',
-            assignedConnectorPrincipalId: locked.assigned_principal ?? null,
-          });
-        }""",
-        'new': """        /* MUTANT M2: drop claim enforcement */""",
+        'old': """    if (!options?.skipShepherdAck && previousOwner !== principalId) {
+      await shepherdAcknowledgeService.enforceInTransaction(client, locked, actor, {
+        act: 'claim',
+        category: 'claim',
+        assignedConnectorPrincipalId: locked.assigned_principal ?? null,
+      });
+    }""",
+        'new': """    /* MUTANT M2: drop claim enforcement */""",
         'suite': 'live',
     },
     {

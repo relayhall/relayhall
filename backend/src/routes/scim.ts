@@ -131,7 +131,11 @@ const MAX_PAGE_COUNT = 200;
 const DEFAULT_PAGE_COUNT = 100;
 
 function sendScim(res: Response, status: number, body: unknown): void {
-  res.status(status).type(SCIM_CONTENT_TYPE).send(JSON.stringify(body));
+  res
+    .status(status)
+    .type(SCIM_CONTENT_TYPE)
+    .set('X-Content-Type-Options', 'nosniff')
+    .json(body);
 }
 
 /** RFC 7644 §3.12. `status` is a STRING in the SCIM error object. */

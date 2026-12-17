@@ -795,16 +795,17 @@ describe('(F) the default write: session-only, owner/administrator, person or Co
     expect(admin.status).toBe(200);
   });
 
-  it('route-gate values: a Group and an Agent are refused by name, an unusable principal names its arm', async () => {
+  it('route-gate values: an active Group is admitted, a Task-bound Agent is refused by name, and an unusable principal names its arm', async () => {
     const group = await putDefault(OWNER, 'projects', PLAIN.id, GROUP);
-    expect([group.status, group.json?.code]).toEqual([422, 'DEFAULT_VERIFIER_GROUP_PRINCIPAL']);
+    expect(group.status).toBe(200);
+    const clearedGroup = await putDefault(OWNER, 'projects', PLAIN.id, null, group.json?.project?.revision);
+    expect(clearedGroup.status).toBe(200);
     const agent = await putDefault(OWNER, 'projects', PLAIN.id, AGENT);
     expect([agent.status, agent.json?.code]).toEqual([422, 'DEFAULT_VERIFIER_AGENT_PRINCIPAL']);
     const unusable = await putDefault(OWNER, 'phases', PHASE_WITHOUT, READ_ONLY_C);
     expect([unusable.status, unusable.json?.code, unusable.json?.details?.failedArm])
       .toEqual([422, 'DEFAULT_VERIFIER_UNUSABLE', 'scope']);
-    // The trigger is the backstop under the route.
-    await expect(setDefaultDirect('projects', PLAIN.id, GROUP)).rejects.toThrow(/Group principal never acts/);
+    // The trigger remains the backstop against Task-bound Agents under the route.
     await expect(setDefaultDirect('phases', PHASE_WITHOUT, AGENT)).rejects.toThrow(/Agent is bound to one Task/);
   });
 
@@ -828,12 +829,12 @@ describe('(F) the default write: session-only, owner/administrator, person or Co
 // ═════════════════════ the picker's candidates ═════════════════════
 
 describe('the default-Verifier picker lists exactly the principals the predicate accepts', () => {
-  it('candidates: usable people and Connectors, never a Group, an Agent or an unusable principal', async () => {
+  it('candidates: usable people, active Groups, and Connectors, never an Agent or an unusable principal', async () => {
     const listed = await call(OWNER, 'GET', `/projects/${PROJECT.id}/default-verifier/candidates`);
     expect(listed.status).toBe(200);
     const ids = new Set<string>(listed.json.candidates.map((candidate: any) => String(candidate.id)));
-    for (const usable of [PERSON_V, PERSON_V2, CONNECTOR_V]) expect(ids.has(usable)).toBe(true);
-    for (const excluded of [GROUP, AGENT, READ_ONLY_C, REVOKED_C, DISABLED_P]) expect(ids.has(excluded)).toBe(false);
+    for (const usable of [PERSON_V, PERSON_V2, CONNECTOR_V, GROUP]) expect(ids.has(usable)).toBe(true);
+    for (const excluded of [AGENT, READ_ONLY_C, REVOKED_C, DISABLED_P]) expect(ids.has(excluded)).toBe(false);
     for (const candidate of listed.json.candidates) {
       expect((await verifierModule.principalVerifierUsability(pool, String(candidate.id))).usable).toBe(true);
     }

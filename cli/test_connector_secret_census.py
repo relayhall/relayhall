@@ -423,3 +423,11 @@ def test_the_ring_leaks_neither_credential_anywhere(tmp_path, harness):
                                                                 "/api/telemetry/events"}
     assert [t["body"]["kind"] for t in routes.telemetry] == ["session", "usage"]
     assert all(b"echo" not in t["raw"] for t in routes.telemetry)
+
+
+def test_say_redacts_token_shape_before_stdout(tmp_path):
+    rt = make_runtime(tmp_path)
+    connector.say(rt, f"unexpected token {TOKEN} in diagnostic")
+    out = output(rt)
+    assert TOKEN not in out
+    assert "[redacted]" in out

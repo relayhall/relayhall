@@ -128,6 +128,13 @@ describe('portable Blueprint documents', () => {
   test.each(['^(a+)+$', '^a|b$', '^a+$', '^(a)\\1$', '^[a-z]{2,}$', '.*', '^a{9,2}$'])('refuses non-bounded pattern %s', pattern => { expect(() => compileBlueprintPattern(pattern)).toThrow(BlueprintError); });
   test('bounded pattern matches accepted language at boundaries', () => { const match = compileBlueprintPattern('^INC-[0-9]{1,6}$'); expect(match('INC-1')).toBe(true); expect(match('INC-123456')).toBe(true); expect(match('INC-')).toBe(false); expect(match('INC-1234567')).toBe(false); expect(match('xINC-1')).toBe(false); });
   test('bounded pattern agrees with the trusted finite fixture language', () => { const match = compileBlueprintPattern('^A[0-3]{0,4}B?$'); for (let n = 0; n < 500; n++) { const value = 'A' + String(n) + (n % 2 ? 'B' : ''); expect(match(value)).toBe(/^A[0-3]{0,4}B?$/.test(value)); } });
+  test('enforces pattern length, repetition bounds, and non-string guards without unbounded loops', () => {
+    expect(() => compileBlueprintPattern('^' + 'a'.repeat(199) + '$')).toThrow(BlueprintError);
+    const match = compileBlueprintPattern('^[a-z]{1,8192}$');
+    expect(match('a'.repeat(8192))).toBe(true);
+    expect(match('a'.repeat(8193))).toBe(false);
+    expect(match({ length: 10000 } as any)).toBe(false);
+  });
 });
 
 

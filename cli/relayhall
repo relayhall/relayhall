@@ -2965,6 +2965,7 @@ def cmd_key_issue(args):
     result = api("POST", f"/principals/{principal_id}/credentials", body)
     print(f"✅ Issued key {result.get('keyId')} scopes={','.join(result.get('scopes', []))}")
     print()
+    # Intentional one-time operator handoff on stdout (never logged or written to stderr).
     print(result.get("secretOnce", ""))
     print()
     print("⚠️  This is the only time the full key is shown. Store it now.")
@@ -3439,6 +3440,7 @@ def cmd_key_rotate(args):
     print(f"✅ Rotated {result.get('previousKeyId')} → {result.get('keyId')} "
           f"(old key valid for up to {result.get('graceHours')}h more)")
     print()
+    # Intentional one-time operator handoff on stdout (never logged or written to stderr).
     print(result.get("secretOnce", ""))
     print()
     print("⚠️  This is the only time the full key is shown. Store it now.")
@@ -7760,6 +7762,7 @@ def cmd_connectors_create(args):
         sys.exit(7)
     print(f"   Board:        {inert_error(str(onboarding.get('boardEndpoint') or ''))}")
     print()
+    # Intentional one-time operator handoff on stdout (never logged or written to stderr).
     print(secret)
     print()
     print("⚠️  This is the only time the full key is shown. Store it now (for the CLI: RELAYHALL_TOKEN).")
@@ -7914,6 +7917,7 @@ def cmd_holds_enrol(args):
         credential = envelope.get("credential") or {}
         print(f"✅ Enrolled: hold Connector {(envelope.get('enrolment') or {}).get('connectorId')} ({', '.join(credential.get('scopes') or [])}, REST only).")
         print("   Its credential is shown ONCE. Store it in the Budgets plugin's secret store, never in a file or a chat:")
+        # Intentional one-time operator handoff on stdout (never logged or written to stderr).
         print(f"   {credential.get('secretOnce')}")
 
     finish_resource_call(status, text, getattr(args, "json", False), render)
@@ -9681,7 +9685,7 @@ def _render_knowledge_digestion(envelope):
         print(f"  {name}  {row.get('id')}  [{badges}]")
         print(f"    embeddings={emb.get('mode') or 'text'} ({emb.get('provider') or 'local'}"
               + (f" {emb.get('providerName')}" if emb.get("providerName") else "")
-              + (f", egress={emb.get('egressRule')}, secretRef={emb.get('secretRef')}" if emb.get("provider") == "external" else "")
+              + (f", egress={emb.get('egressRule')}, secret={'configured' if emb.get('secretRef') else 'none'}" if emb.get("provider") == "external" else "")
               + f")  ocr={'on' if ocr.get('enabled', True) else 'off'} ({','.join(ocr.get('languages') or [])})"
               + f"  transcription={tr.get('provider') or 'off'}")
 

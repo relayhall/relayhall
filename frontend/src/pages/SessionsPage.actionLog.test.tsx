@@ -20,7 +20,7 @@
 import axe from 'axe-core';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
-import { render, screen, cleanup, within } from '@testing-library/react';
+import { render, screen, cleanup, within, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
@@ -529,5 +529,122 @@ describe('SessionsPage — the MCP action log (ab8f78e9)', () => {
       'claude-sonnet-4-6',
       'claude-opus-4-6',
     ]);
+  });
+
+  test('<768px inline first row open -> Expand table keeps selected row clear of sticky dialog header across event scroll and Escape', async () => {
+    const mobileSession: TelemetrySessionRow = {
+      ...CC_SESSION,
+      models: ['claude-sonnet-4-6'],
+      efforts: ['high'],
+      reportedUsage: {
+        inputTokens: 1200, outputTokens: 400, cachedReadTokens: 100, cachedWriteTokens: null,
+        reasoningTokens: 80, toolTokens: null, totalTokens: 1600, allTokens: 1600,
+        allTokensUnknownConvention: 0, allTokensUnknownConventionEvents: 0,
+        modelCallDurationMs: 2400, tokenEvents: 2, completeBaseTokenEvents: 2, observedEvents: 2,
+        models: ['claude-sonnet-4-6'], requestedModels: ['claude-sonnet-4-6'],
+      },
+    };
+    const mobileEvents = [
+      { ...EVENT, eventId: 'ev-1', kind: 'model_call', modelResolved: 'claude-sonnet-4-6', durationMs: 1200, inputTokens: 600, outputTokens: 200, totalTokens: 800, allTokens: 800 },
+      { ...EVENT, eventId: 'ev-2', kind: 'model_call', modelResolved: 'claude-sonnet-4-6', durationMs: 1200, inputTokens: 600, outputTokens: 200, totalTokens: 800, allTokens: 800 },
+    ];
+    wire(
+      () => ({ session: mobileSession, events: mobileEvents, truncated: false, actions: [], actionsTruncated: false }),
+      [mobileSession, MCP_SESSION],
+      [{ ...SOURCE, sourceProduct: 'claude-code', sessionCount: 2 }],
+    );
+
+    const originalInnerWidth = window.innerWidth;
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: (query: string) => ({
+        matches: query.includes('max-width: 620px'),
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    });
+
+    const realGetComputedStyle = window.getComputedStyle.bind(window);
+    const spies: Array<{ mockRestore: () => void }> = [];
+
+    try {
+      const user = userEvent.setup();
+      renderPage();
+
+      const inlineRegion = await screen.findByRole('region', { name: 'Reported agent sessions (table)' });
+      const sessionsTable = inlineRegion.querySelector<HTMLTableElement>('table.telemetry-table--sessions')!;
+      const outerHead = sessionsTable.tHead!;
+      const outerTh = outerHead.querySelector('th')!;
+      const firstSessionRow = sessionsTable.tBodies[0].rows[0];
+
+      spies.push(vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+        if (el === outerTh) {
+          const inDialog = Boolean(el.closest('.table-expand-dialog-body'));
+          return {
+            position: inDialog ? 'sticky' : 'static',
+            top: inDialog ? '0px' : 'auto',
+            left: '0px',
+          } as CSSStyleDeclaration;
+        }
+        return realGetComputedStyle(el, pseudo);
+      }));
+      spies.push(vi.spyOn(outerHead, 'getBoundingClientRect').mockImplementation(
+        () => ({ top: 62, bottom: 94, left: 0, right: 390, width: 390, height: 32, x: 0, y: 62, toJSON: () => ({}) }) as DOMRect,
+      ));
+      spies.push(vi.spyOn(outerTh, 'getBoundingClientRect').mockImplementation(
+        () => ({ top: 62, bottom: 94, left: 0, right: 120, width: 120, height: 32, x: 0, y: 62, toJSON: () => ({}) }) as DOMRect,
+      ));
+      spies.push(vi.spyOn(firstSessionRow, 'getBoundingClientRect').mockImplementation(() => {
+        const scroller = firstSessionRow.closest<HTMLElement>('.scroll-table-viewport, .table-expand-dialog-body');
+        const top = 94 - (scroller?.scrollTop ?? 0);
+        return { top, bottom: top + 61, left: 0, right: 390, width: 390, height: 61, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+      }));
+
+      const firstDisclosure = within(firstSessionRow).getByRole('button', { expanded: false });
+      await user.click(firstDisclosure);
+      const eventRegion = await within(inlineRegion).findByRole('region', { name: 'Session event timeline' });
+      expect(within(inlineRegion).getByText('Reported usage · Retained session')).toBeInTheDocument();
+
+      // Simulate a 32 px inline scroll offset below 768 px and synthetic event scroll before expanding.
+      inlineRegion.scrollTop = 32;
+      eventRegion.scrollTop = 140;
+      eventRegion.scrollLeft = 44;
+      fireEvent.scroll(eventRegion);
+
+      const expandBtn = screen.getByRole('button', { name: 'Expand table' });
+      await user.click(expandBtn);
+
+      const dialog = await screen.findByRole('dialog', { name: 'Reported agent sessions' });
+      const dialogBody = dialog.querySelector<HTMLElement>('.table-expand-dialog-body')!;
+      expect(dialogBody.scrollTop).toBe(0);
+      expect(firstSessionRow.getBoundingClientRect().top).toBeGreaterThanOrEqual(outerTh.getBoundingClientRect().bottom);
+      expect(within(dialog).getByText('Reported usage · Retained session')).toBeInTheDocument();
+      const dialogEvents = within(dialog).getByRole('region', { name: 'Session event timeline' });
+      expect(within(dialogEvents).getByRole('columnheader', { name: 'Observed' })).toBeInTheDocument();
+      expect(within(dialogEvents).getByRole('columnheader', { name: 'Event duration' })).toBeInTheDocument();
+      expect([dialogEvents.scrollTop, dialogEvents.scrollLeft]).toEqual([140, 44]);
+
+      // Synthetic event scroll inside dialog keeps outer row clear of the sticky dialog header.
+      dialogEvents.scrollTop = 260;
+      fireEvent.scroll(dialogEvents);
+      expect(dialogEvents.scrollTop).toBe(260);
+      expect(firstSessionRow.getBoundingClientRect().top).toBeGreaterThanOrEqual(outerTh.getBoundingClientRect().bottom);
+
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(expandBtn).toHaveFocus();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth });
+      Object.defineProperty(window, 'matchMedia', { configurable: true, value: originalMatchMedia });
+    }
   });
 });
