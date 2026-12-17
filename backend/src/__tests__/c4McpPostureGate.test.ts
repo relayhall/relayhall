@@ -1919,7 +1919,12 @@ const REVIEW_CONTROLS_1F225C9F_TOOLS = new Set([
   'relayhall_task_resume',
 ]);
 const PRE_REVIEW_CONTROLS_1F225C9F_MODEL_FACING_TEXT_DIGEST = 'sha256-89c85282f4d6138330317bd2f26b26a93b51a11330015f1d79314d92c976d19b';
-const MODEL_FACING_TEXT_DIGEST = 'sha256-a6d0dd4acba2b788518989df87591e01dd0f05e62206a6cc4c9523f000552a56';
+// Wave 18 Task 9d54c103 (Option A auto-claim): relayhall_task_create & relayhall_task_move gain auto-claim guidance
+// while recommending explicit relayhall_task_claim first. Undoing those two sentences digests back to 1F225C9F HEAD (a6d0dd4a).
+const AUTO_CLAIM_TASK_CREATE_SENTENCE = ' Prefer creating Tasks as todo and calling relayhall_task_claim first before starting work; if an authenticated agent or service principal creates a Task directly in in-progress without a conflicting intendedAssigneePrincipalId, the board auto-claims it for the caller while preserving role-conflict guards.';
+const AUTO_CLAIM_TASK_MOVE_SENTENCE = ' When starting work, call relayhall_task_claim first before moving to in-progress; if an authenticated agent or service principal moves an unassigned, unleased Task to in-progress without a conflicting intendedAssigneePrincipalId, the board auto-claims it for the caller while preserving existing claims, active leases, and Shepherd/Verifier separation-of-duties.';
+const PRE_WAVE18_AUTOCLAIM_MODEL_FACING_TEXT_DIGEST = 'sha256-a6d0dd4acba2b788518989df87591e01dd0f05e62206a6cc4c9523f000552a56';
+const MODEL_FACING_TEXT_DIGEST = 'sha256-443f1a7a2d5a0ca7b58dd8652a80714b25476221b6ffe39e5be98e827ceb3f30';
 /** V-80 L3 (2087401): pins every recursive inputSchema description string across all registered MCP tools. */
 const MODEL_FACING_INPUT_SCHEMA_DESCRIPTION_DIGEST = 'sha256-0c1b9c838b5844257f5bdde0a6787aacf4c561e76c07c9ad21874054c9cada71';
 /** relayhall_principal_list as it read before card 419b1909 moved its paging to the board; the back-digests
@@ -2322,7 +2327,22 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
           : tool
       ));
       expect(schemaDigestOf(mutatedTools)).not.toBe(MODEL_FACING_INPUT_SCHEMA_DESCRIPTION_DIGEST);
-      const undoReviewControls1f225c9f = (list: Array<{ name: string; description: string }>) => list
+      const undoWave18Autoclaim = (list: Array<{ name: string; description: string }>) => list.map((tool) => {
+        if (tool.name === 'relayhall_task_create' && tool.description.endsWith(AUTO_CLAIM_TASK_CREATE_SENTENCE)) {
+          return { ...tool, description: tool.description.slice(0, -AUTO_CLAIM_TASK_CREATE_SENTENCE.length) };
+        }
+        if (tool.name === 'relayhall_task_move' && tool.description.includes(AUTO_CLAIM_TASK_MOVE_SENTENCE)) {
+          return { ...tool, description: tool.description.replace(AUTO_CLAIM_TASK_MOVE_SENTENCE, '') };
+        }
+        return tool;
+      });
+      const preWave18AutoclaimManifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...undoWave18Autoclaim(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preWave18AutoclaimManifest, 'utf8').digest('hex')}`).toBe(PRE_WAVE18_AUTOCLAIM_MODEL_FACING_TEXT_DIGEST);
+      const undoReviewControls1f225c9f = (list: Array<{ name: string; description: string }>) => undoWave18Autoclaim(list)
         .filter((tool) => !REVIEW_CONTROLS_1F225C9F_TOOLS.has(tool.name));
       const preReviewControlsManifest = [
         `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,

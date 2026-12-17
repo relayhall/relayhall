@@ -32,7 +32,7 @@ import {
   type RoleNamingBasis,
 } from './ConnectorSelectabilityService';
 import { toolRegistryService, ToolRegistryError } from './ToolRegistryService';
-import { rolePermissionService, type WarrantCallerContext } from './RolePermissionService';
+import { rolePermissionService, type ScopeDefaultWarrantSummary, type WarrantCallerContext } from './RolePermissionService';
 
 export interface DefaultRoleProfileUnitWarning {
   code: 'DEFAULT_ROLE_PROFILE_UNIT_UNAVAILABLE';
@@ -119,6 +119,9 @@ export interface ScopeDefaultRoleProfileRecord {
   model: string | null;
   effort: ReasoningEffort | null;
   personalityId: string | null;
+  warrantId: string | null;
+  permissionMode?: 'auto' | 'warrant';
+  warrant?: ScopeDefaultWarrantSummary | null;
   updatedByPrincipalId: string | null;
   updatedAt: string;
 }
@@ -211,9 +214,7 @@ export async function validateRoleProfileInput(
     if (SERVER_WRITTEN_CONSENT_KEYS.has(key)) {
       throw fault(400, 'SERVER_WRITTEN_FIELD', `Field '${key}' is server-written and cannot be supplied by a caller`, `${fieldPrefix}.${key}`);
     }
-    if (key === 'warrantId' && fieldPrefix.startsWith('defaultRoleProfiles.')) {
-      throw fault(400, 'UNKNOWN_FIELD', 'Scope default role profiles carry no Warrant choice; a new Task starts on Auto (§8.3)', `${fieldPrefix}.warrantId`);
-    }
+    // Subtask 2087778: scope default role profiles accept optional warrantId (UUID or null).
     if (!ALLOWED_PROFILE_KEYS.has(key)) {
       throw fault(400, 'UNKNOWN_FIELD', `Unknown field '${key}' on ${fieldPrefix}`, `${fieldPrefix}.${key}`);
     }
@@ -393,6 +394,8 @@ function mapScopeDefaultRow(row: any): ScopeDefaultRoleProfileRecord {
     model: row.model ? String(row.model) : null,
     effort: row.effort ? (String(row.effort) as ReasoningEffort) : null,
     personalityId: row.personality_id ? String(row.personality_id) : null,
+    warrantId: row.warrant_id ? String(row.warrant_id).toLowerCase() : null,
+    permissionMode: row.warrant_id ? 'warrant' : 'auto',
     updatedByPrincipalId: row.updated_by_principal_id ? String(row.updated_by_principal_id) : null,
     updatedAt: new Date(row.updated_at).toISOString(),
   };
@@ -1345,14 +1348,28 @@ export class TaskRoleProfileService {
     scopeType: 'project' | 'phase',
     scopeId: string,
     queryable: Queryable = this.pool,
+    caller?: WarrantCallerContext,
   ): Promise<Partial<Record<DefaultScopeProfileRole, ScopeDefaultRoleProfileRecord>>> {
     const res = await queryable.query(
       'SELECT * FROM scope_default_role_profiles WHERE scope_type = $1 AND scope_id = $2',
       [scopeType, scopeId],
     );
+    const records = res.rows.map((row) => mapScopeDefaultRow(row));
+    const warrantIds = records.map((r) => r.warrantId).filter((id): id is string => Boolean(id));
+    const summaries = caller && warrantIds.length > 0
+      ? await rolePermissionService.summarizeScopeDefaultWarrants(queryable, warrantIds, caller)
+      : null;
     const out: Partial<Record<DefaultScopeProfileRole, ScopeDefaultRoleProfileRecord>> = {};
-    for (const row of res.rows) {
-      const rec = mapScopeDefaultRow(row);
+    for (const rec of records) {
+      if (rec.warrantId && summaries) {
+        const entry = summaries.get(rec.warrantId);
+        if (!entry || !entry.visible) {
+          out[rec.role] = { ...rec, warrantId: null, permissionMode: 'warrant', warrant: null };
+          continue;
+        }
+        out[rec.role] = { ...rec, permissionMode: 'warrant', warrant: entry.warrant ?? null };
+        continue;
+      }
       out[rec.role] = rec;
     }
     return out;
@@ -1370,6 +1387,7 @@ export class TaskRoleProfileService {
       approvalId?: string | null;
       namedByPrincipalId?: string | null;
       auditActor?: AuditActor;
+      warrantCaller?: WarrantCallerContext;
       receipt?: { warnings: ExecutionOptionWarning[] };
     },
   ): Promise<ScopeDefaultRoleProfileRecord | null> {
@@ -1407,7 +1425,11 @@ export class TaskRoleProfileService {
     let resolvedParameters = profile.parameters ?? null;
     let effectiveSvcId = profile.serviceId;
     let effectiveDescVer = profile.descriptorVersion;
-    if (!effectiveSvcId) {
+    let effectiveConnectorPrincipalId: string | null = null;
+    if (effectiveSvcId) {
+      const svcPrin = (await client.query('SELECT principal_id::text AS p FROM services WHERE id = $1', [effectiveSvcId])).rows[0];
+      effectiveConnectorPrincipalId = svcPrin?.p ? String(svcPrin.p).toLowerCase() : null;
+    } else {
       const col = role === 'implementer'
         ? 'default_worker_principal_id'
         : role === 'shepherd'
@@ -1419,11 +1441,25 @@ export class TaskRoleProfileService {
           `SELECT COALESCE(ph.${col}, p.${col})::text AS p FROM phases ph JOIN projects p ON p.id = ph.project_id WHERE ph.id = $1`,
           [scopeId],
         );
-      const holderConn = await resolveHolderConnector(client, holderRes.rows[0]?.p ? String(holderRes.rows[0].p) : null);
+      const holderPid = holderRes.rows[0]?.p ? String(holderRes.rows[0].p).toLowerCase() : null;
+      const holderConn = await resolveHolderConnector(client, holderPid);
       if (holderConn) {
         effectiveSvcId = holderConn.serviceId;
         effectiveDescVer = holderConn.descriptorVersion;
+        effectiveConnectorPrincipalId = holderPid;
       }
+    }
+    let validatedWarrantId: string | null = null;
+    if (profile.warrantId) {
+      validatedWarrantId = await rolePermissionService.validateScopeDefaultWarrantSelection(client, {
+        scopeType,
+        scopeId,
+        role,
+        warrantId: profile.warrantId,
+        roleConnectorPrincipalId: effectiveConnectorPrincipalId,
+        caller: namingInfo?.warrantCaller ?? { principalId: updatedByPrincipalId },
+        fieldPrefix: `defaultRoleProfiles.${role}.warrantId`,
+      });
     }
     const effectiveDesc = await loadPinnedDescriptor(client, effectiveSvcId, effectiveDescVer);
     if (!profile.serviceId) {
@@ -1492,8 +1528,8 @@ export class TaskRoleProfileService {
     const res = await client.query(
       `INSERT INTO scope_default_role_profiles (
          scope_type, scope_id, role, service_id, descriptor_version, unit_ref, unit_inputs, options, parameters,
-         model, effort, personality_id, updated_by_principal_id, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11, $12, $13, NOW())
+         model, effort, personality_id, warrant_id, updated_by_principal_id, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11, $12, $13, $14, NOW())
        ON CONFLICT (scope_type, scope_id, role) DO UPDATE SET
          service_id = EXCLUDED.service_id,
          descriptor_version = EXCLUDED.descriptor_version,
@@ -1504,6 +1540,7 @@ export class TaskRoleProfileService {
          model = EXCLUDED.model,
          effort = EXCLUDED.effort,
          personality_id = EXCLUDED.personality_id,
+         warrant_id = EXCLUDED.warrant_id,
          updated_by_principal_id = EXCLUDED.updated_by_principal_id,
          updated_at = NOW()
        RETURNING *`,
@@ -1520,6 +1557,7 @@ export class TaskRoleProfileService {
         resolvedModel,
         resolvedEffort,
         profile.personalityId,
+        validatedWarrantId,
         updatedByPrincipalId,
       ],
     );
@@ -1538,7 +1576,19 @@ export class TaskRoleProfileService {
       await connectorSelectabilityService.clearNaming(client, scopeType, scopeId, role);
       await connectorSelectabilityService.supersedePendingProposals(client, { targetType: scopeType, targetId: scopeId, role });
     }
-    return mapScopeDefaultRow(res.rows[0]);
+    const mapped = mapScopeDefaultRow(res.rows[0]);
+    if (mapped.warrantId && namingInfo?.warrantCaller) {
+      const summaries = await rolePermissionService.summarizeScopeDefaultWarrants(client, [mapped.warrantId], namingInfo.warrantCaller);
+      const entry = summaries.get(mapped.warrantId);
+      if (entry?.visible) {
+        mapped.warrant = entry.warrant ?? null;
+      } else if (entry && !entry.visible) {
+        mapped.warrantId = null;
+        mapped.permissionMode = 'warrant';
+        mapped.warrant = null;
+      }
+    }
+    return mapped;
   }
 
   async applyInheritedTaskRoleDefaults(
@@ -1556,6 +1606,7 @@ export class TaskRoleProfileService {
       skipVerifierConnector?: boolean;
       actor?: AuthorizationActor | null;
       auditActor?: AuditActor;
+      warrantCaller?: WarrantCallerContext;
       warnings?: Array<DefaultVerifierProfileWarning | DefaultRoleProfileUnitWarning | ExecutionOptionWarning | { code: string; [key: string]: unknown }>;
       cleared?: ClearedExecutionItem[];
     } = {},
@@ -1716,11 +1767,37 @@ export class TaskRoleProfileService {
         }
       }
 
+      let inheritedWarrantId: string | null = null;
+      if (row.warrant_id && (targetSvcId || row.service_id)) {
+        let holderConnectorPid: string | null = holderPrincipalId ? String(holderPrincipalId).toLowerCase() : null;
+        if (!holderConnectorPid && targetSvcId) {
+          const sp = (await client.query('SELECT principal_id::text AS p FROM services WHERE id = $1', [targetSvcId])).rows[0];
+          holderConnectorPid = sp?.p ? String(sp.p).toLowerCase() : null;
+        }
+        try {
+          inheritedWarrantId = await rolePermissionService.validateRoleWarrantSelection(client, {
+            taskId,
+            role,
+            warrantId: String(row.warrant_id),
+            roleConnectorPrincipalId: holderConnectorPid,
+            caller: options.warrantCaller ?? { principalId: actorPrincipalId },
+            fieldPrefix: `roleProfiles.${role}.warrantId`,
+          });
+        } catch {
+          inheritedWarrantId = null;
+          options.warnings?.push({
+            code: 'DEFAULT_ROLE_PROFILE_WARRANT_UNAVAILABLE',
+            role,
+            source,
+            message: `The ${source === 'inherited-phase' ? 'Phase' : 'Project'} default ${role} Warrant could not be applied to this Task and fell back to Auto.`,
+          });
+        }
+      }
       await client.query(
         `INSERT INTO task_role_profiles (
            task_id, role, service_id, descriptor_version, unit_ref, options, parameters,
-           model, effort, personality_id, set_by_principal_id, unit_inputs, revision, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12::jsonb, gen_random_uuid(), NOW())
+           model, effort, personality_id, warrant_id, set_by_principal_id, unit_inputs, revision, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12, $13::jsonb, gen_random_uuid(), NOW())
          ON CONFLICT (task_id, role) DO NOTHING`,
         [
           taskId,
@@ -1733,6 +1810,7 @@ export class TaskRoleProfileService {
           row.model ?? null,
           row.effort ?? null,
           row.personality_id ?? null,
+          inheritedWarrantId,
           actorPrincipalId,
           row.unit_inputs ? JSON.stringify(row.unit_inputs) : '{}',
         ],
@@ -1874,7 +1952,7 @@ export class TaskRoleProfileService {
           `UPDATE scope_default_role_profiles
               SET service_id = NULL, descriptor_version = NULL, unit_ref = NULL, unit_inputs = '{}'::jsonb,
                   options = '{}'::jsonb, parameters = '{}'::jsonb, model = NULL, effort = NULL,
-                  updated_by_principal_id = $3, updated_at = NOW()
+                  warrant_id = NULL, updated_by_principal_id = $3, updated_at = NOW()
             WHERE scope_type = $1 AND scope_id = $2 AND role = 'implementer'`,
           [scopeType, scopeId, updatedByPrincipalId],
         );
@@ -1911,6 +1989,7 @@ export class TaskRoleProfileService {
       `UPDATE scope_default_role_profiles
           SET service_id = $3, descriptor_version = $4, unit_ref = $5, unit_inputs = $6::jsonb,
               options = $7::jsonb, parameters = $8::jsonb, model = $9, effort = $10,
+              warrant_id = CASE WHEN service_id IS DISTINCT FROM $3 THEN NULL ELSE warrant_id END,
               updated_by_principal_id = $11, updated_at = NOW()
         WHERE scope_type = $1 AND scope_id = $2 AND role = 'implementer'`,
       [
@@ -1926,6 +2005,21 @@ export class TaskRoleProfileService {
         rec.effort,
         updatedByPrincipalId,
       ],
+    );
+  }
+
+  async clearDefaultRoleProfileWarrant(
+    client: PoolClient,
+    scopeType: 'project' | 'phase',
+    scopeId: string,
+    role: DefaultScopeProfileRole,
+    actorPrincipalId: string | null,
+  ): Promise<void> {
+    await client.query(
+      `UPDATE scope_default_role_profiles
+          SET warrant_id = NULL, updated_by_principal_id = $3, updated_at = NOW()
+        WHERE scope_type = $1 AND scope_id = $2 AND role = $4 AND warrant_id IS NOT NULL`,
+      [scopeType, scopeId, actorPrincipalId, role],
     );
   }
 }

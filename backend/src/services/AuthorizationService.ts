@@ -4,11 +4,11 @@ import { isShepherdRouteAct, isVerifierRouteAct, type RouteAct } from '../utils/
 import { accessProfileService, renderAuthoritySeam, type SelectorForm } from './AccessProfileService';
 import { grantService } from './GrantService';
 import type { GrantResourceType, GrantVerb } from './GrantService';
-import { GROUP_OWNABLE_TYPES, groupOwnerCondition, groupOwnerCteGroupIdsSql, groupOwnerTierFor, intendedAssigneeGroupMemberCondition } from '../utils/groupOwnerCondition';
+import { GROUP_OWNABLE_TYPES, groupOwnerCondition, groupOwnerCteGroupIdsSql, groupOwnerTierFor, intendedAssigneeGroupMemberCondition, roleGroupMemberCondition } from '../utils/groupOwnerCondition';
 import type { AssumedGroupMembership } from '../utils/liveStewardCondition';
 import type { SimulationAssumption } from '../utils/simulationAssumption';
 import { activeHumanPrincipalSql, activeObjectRoleCondition, activeObjectRoleObjectIdsSql, activeObjectRoleTargetsCondition, allowedRolesForAction, inheritedRolesForAction, isObjectAccessType, isObjectRoleSharingEnabled } from '../utils/objectRoleCondition';
-import { boundTaskSelectionArmSql, exactVerifierGuardedSql, roleGrantSelectionGateSql, selectionArmSqlByExpr, shepherdAgentArmSql, verifierAgentArmSql } from '../utils/verificationGuardSql';
+import { boundTaskSelectionArmSql, currentRoundReviewMoversSql, exactVerifierGuardedSql, guardedPrincipalsSql, roleGrantSelectionGateSql, selectionArmSqlByExpr, shepherdAgentArmSql, verifierAgentArmSql } from '../utils/verificationGuardSql';
 /** E1252: the existing Account-subtree resolver, loaded when first used. A
  * module-level import would make this file load DelegationService (through
  * KnowledgeOwnAudience) while DelegationService is itself being loaded by
@@ -1103,6 +1103,9 @@ export class AuthorizationService {
         if (resource.shepherd) {
           const shepherd = equality(resource.shepherd, principalParam()!);
           if (shepherd) addArm('shepherd', shepherdSelGuard ? `(${shepherd} AND ${shepherdSelGuard})` : shepherd);
+          if (!chain && !actor.delegation?.links?.[0]?.parentPrincipalId) {
+            addArm('shepherd', roleGroupMemberCondition(resource.shepherd, principalParam()!));
+          }
         }
         // TRM Shepherd execution delta v2 section 3.3: the `shepherd-agent`
         // arm, on the ACTING shepherd-bound Agent alone, decided once per
@@ -1129,6 +1132,19 @@ export class AuthorizationService {
           else if (verifier && resource.verificationNone) {
             const baseVerifier = `(${verifier} AND NOT ${exactVerifierGuardedSql(resource.id)})`;
             addArm('verifier', verifierSelGuard ? `(${baseVerifier} AND ${verifierSelGuard})` : baseVerifier);
+          }
+          if (!chain && !actor.delegation?.links?.[0]?.parentPrincipalId) {
+            const groupVerifier = roleGroupMemberCondition(resource.verifier, principalParam()!);
+            if (action === 'read') {
+              addArm('verifier', groupVerifier);
+            } else if (action === 'verify' && resource.verificationNone) {
+              const notClaimant = resource.owner ? `(${resource.owner} IS NULL OR ${resource.owner} <> ${principalParam()!})` : 'TRUE';
+              const notIntended = resource.intendedAssignee ? `(${resource.intendedAssignee} IS NULL OR ${resource.intendedAssignee} <> ${principalParam()!})` : 'TRUE';
+              addArm(
+                'verifier',
+                `(${groupVerifier} AND ${notClaimant} AND ${notIntended} AND NOT (${principalParam()!}::uuid IN ${guardedPrincipalsSql(resource.id)}) AND NOT (${principalParam()!}::uuid IN ${currentRoundReviewMoversSql(resource.id)}))`,
+              );
+            }
           }
         }
         // Section 6.8: the `verifier-agent` arm, on the ACTING Agent alone,

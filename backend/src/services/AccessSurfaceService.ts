@@ -303,6 +303,41 @@ export const UNGOVERNED_ROOT_FAMILIES: ReadonlyArray<{ family: string; reason: s
     reason:
       'E1534 Enterprise Appearance v2: clearing deployment custom JavaScript is paired with PUT /appearance/custom-js and stays strictly root-login-session-only outside settings.appearance Access bundles.',
   },
+  {
+    family: 'GET /forge-security-alerts/sources',
+    reason:
+      'Task 3112669b: listing configured Forge security alert intake sources is an owner-plane root sentinel outside Access bundles.',
+  },
+  {
+    family: 'GET /forge-security-alerts/sources/:id',
+    reason:
+      'Task 3112669b: inspecting a Forge security alert intake source configuration is an owner-plane root sentinel outside Access bundles.',
+  },
+  {
+    family: 'POST /forge-security-alerts/sources',
+    reason:
+      'Task 3112669b: binding a Forge alert source with encrypted read-only token custody is an owner-plane root sentinel; declared ungoverned so no Access bundle can manage intake credentials.',
+  },
+  {
+    family: 'PATCH /forge-security-alerts/sources/:id',
+    reason:
+      'Task 3112669b: updating a Forge alert source or rotating its encrypted token/webhook secret is an owner-plane root sentinel outside Access bundles.',
+  },
+  {
+    family: 'DELETE /forge-security-alerts/sources/:id',
+    reason:
+      'Task 3112669b: removing a Forge security alert intake source is an owner-plane root sentinel outside Access bundles.',
+  },
+  {
+    family: 'POST /forge-security-alerts/sources/:id/poll',
+    reason:
+      'Task 3112669b: triggering an SSRF-checked manual poll on a Forge alert intake source is an owner-plane root sentinel outside Access bundles.',
+  },
+  {
+    family: 'GET /forge-security-alerts/alerts',
+    reason:
+      'Task 3112669b: listing tracked upstream Forge security alerts across intake sources is an owner-plane root sentinel outside Access bundles.',
+  },
 ];
 
 interface SurfaceRow {

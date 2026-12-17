@@ -97,6 +97,8 @@ export interface ServedPlatformEntry {
   manifestBytes: Buffer;
   sigFilename: string | null;
   sigBytes: Buffer | null;
+  instanceSigFilename: string | null;
+  instanceSigBytes: Buffer | null;
   shaFilename: string | null;
   shaBytes: Buffer | null;
   pyzFilename: string;
@@ -217,7 +219,7 @@ function signDigestWithDistributionKey(rawInput: string | undefined, payload: Bu
   return crypto.sign(null, payload, keyObj).toString('base64');
 }
 
-function parseEd25519PublicKey(rawB64: string): { keyObject: crypto.KeyObject; fingerprint: string } | null {
+function parseEd25519PublicKey(rawB64: string): { keyObject: crypto.KeyObject; fingerprint: string; spkiBase64: string } | null {
   try {
     const decoded = Buffer.from(rawB64.trim(), 'base64');
     if (decoded.length === 32) {
@@ -225,6 +227,7 @@ function parseEd25519PublicKey(rawB64: string): { keyObject: crypto.KeyObject; f
       return {
         keyObject: crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' }),
         fingerprint: sha256Hex(decoded),
+        spkiBase64: spki.toString('base64'),
       };
     }
     if (decoded.length === 44 && decoded.subarray(0, 12).equals(SPKI_ED25519_PREFIX)) {
@@ -232,6 +235,7 @@ function parseEd25519PublicKey(rawB64: string): { keyObject: crypto.KeyObject; f
       return {
         keyObject: crypto.createPublicKey({ key: decoded, format: 'der', type: 'spki' }),
         fingerprint: sha256Hex(rawPub),
+        spkiBase64: decoded.toString('base64'),
       };
     }
     return null;
@@ -296,19 +300,29 @@ export class ConnectorClientDistributionService {
     return this.overrides.nowMs ? this.overrides.nowMs() : Date.now();
   }
 
-  private readPublisherPublicKey(): { configured: boolean; keyObject: crypto.KeyObject | null; fingerprint: string | null } {
+  private readPublisherPublicKey(): {
+    configured: boolean;
+    keyObject: crypto.KeyObject | null;
+    fingerprint: string | null;
+    publicKeySpkiBase64: string | null;
+  } {
     const file = this.publisherKeyFile();
-    if (!fs.existsSync(file)) return { configured: false, keyObject: null, fingerprint: null };
+    if (!fs.existsSync(file)) return { configured: false, keyObject: null, fingerprint: null, publicKeySpkiBase64: null };
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { publicKeyBase64?: unknown };
       if (typeof parsed.publicKeyBase64 !== 'string' || !parsed.publicKeyBase64.trim()) {
-        return { configured: false, keyObject: null, fingerprint: null };
+        return { configured: false, keyObject: null, fingerprint: null, publicKeySpkiBase64: null };
       }
       const loaded = parseEd25519PublicKey(parsed.publicKeyBase64);
-      if (!loaded) return { configured: false, keyObject: null, fingerprint: null };
-      return { configured: true, keyObject: loaded.keyObject, fingerprint: loaded.fingerprint };
+      if (!loaded) return { configured: false, keyObject: null, fingerprint: null, publicKeySpkiBase64: null };
+      return {
+        configured: true,
+        keyObject: loaded.keyObject,
+        fingerprint: loaded.fingerprint,
+        publicKeySpkiBase64: loaded.spkiBase64,
+      };
     } catch {
-      return { configured: false, keyObject: null, fingerprint: null };
+      return { configured: false, keyObject: null, fingerprint: null, publicKeySpkiBase64: null };
     }
   }
 
@@ -405,9 +419,12 @@ export class ConnectorClientDistributionService {
     const committedSigPath = path.join(committedDir, `${platform}.manifest.json.sig`);
     const localSigPath = path.join(platDir, `${manifestName}.sig`);
 
+    let effectiveManifest: Record<string, unknown> = manifest;
     let effectiveManifestBytes = rawManifestBytes;
     let sigBytes: Buffer | null = null;
     let sigFilename: string | null = `${manifestName}.sig`;
+    let instanceSigFilename: string | null = null;
+    let instanceSigBytes: Buffer | null = null;
     let signerKind: 'publisher' | 'instance' | 'unsigned' = 'unsigned';
     let verified = false;
     let verificationNote = 'no signed manifest available';
@@ -425,6 +442,7 @@ export class ConnectorClientDistributionService {
         signerKind = 'publisher';
         verificationNote = 'committed publisher manifest is not valid JSON';
       } else {
+      effectiveManifest = committedManifest;
       const committedFiles = JSON.stringify((committedManifest.files ?? []));
       const localFiles = JSON.stringify((manifest.files ?? []));
       if (committedFiles !== localFiles) {
@@ -456,6 +474,27 @@ export class ConnectorClientDistributionService {
       verificationNote = sidecarFailure;
     }
 
+    // Companion instance compatibility signature (RH-22) beside the primary publisher signature
+    // so pre-publisher instance-trust clients can cryptographically verify and upgrade cleanly.
+    if (verified && signerKind === 'publisher' && keyState.configured && keyState.fingerprint) {
+      try {
+        const compatPayload = canonicalManifestBytes(effectiveManifest);
+        const compatSig = signDigestWithDistributionKey(this.signingEnv(), compatPayload);
+        instanceSigFilename = `${archiveFilename}.manifest.json.instance.sig`;
+        instanceSigBytes = Buffer.from(JSON.stringify({
+          schemaVersion: MANIFEST_SIG_SCHEMA,
+          signerKind: 'instance',
+          keyId: `instance-${keyState.fingerprint.slice(0, 16)}`,
+          algorithm: 'Ed25519',
+          publicKeyFingerprint: keyState.fingerprint,
+          signatureBase64: compatSig,
+        }, null, 2) + '\n', 'utf8');
+      } catch {
+        instanceSigFilename = null;
+        instanceSigBytes = null;
+      }
+    }
+
     return {
       platform,
       version,
@@ -468,6 +507,8 @@ export class ConnectorClientDistributionService {
       manifestBytes: effectiveManifestBytes,
       sigFilename: sigBytes ? sigFilename : null,
       sigBytes,
+      instanceSigFilename,
+      instanceSigBytes,
       shaFilename: shaName,
       shaBytes,
       pyzFilename,
@@ -563,6 +604,7 @@ export class ConnectorClientDistributionService {
       manifestSha256: string;
       pyzSha256: string;
       signerKind: string;
+      instanceSigFilename?: string;
     }> = {};
 
     for (const plat of SUPPORTED_CLIENT_PLATFORMS) {
@@ -576,6 +618,7 @@ export class ConnectorClientDistributionService {
           manifestSha256: discovered.manifestSha256,
           pyzSha256: discovered.pyzSha256,
           signerKind: discovered.signerKind,
+          ...(discovered.instanceSigFilename ? { instanceSigFilename: discovered.instanceSigFilename } : {}),
         };
       }
     }
@@ -588,6 +631,8 @@ export class ConnectorClientDistributionService {
       board: boardOrigin.replace(/\/+$/, ''),
       instanceKeyFingerprint: keyState.fingerprint!,
       instancePublicKeyBase64: keyState.publicKeySpkiBase64!,
+      ...(pubInfo.fingerprint ? { publisherKeyFingerprint: pubInfo.fingerprint } : {}),
+      ...(pubInfo.publicKeySpkiBase64 ? { publisherPublicKeyBase64: pubInfo.publicKeySpkiBase64 } : {}),
       sequence: this.lastSequence,
       issuedAt: new Date(nowMs).toISOString(),
       expiresAt: new Date(nowMs + ttlMs).toISOString(),
@@ -655,6 +700,9 @@ export class ConnectorClientDistributionService {
     }
     if (entry.sigBytes && (rawFilename === entry.sigFilename || rawFilename === 'manifest.json.sig')) {
       return { kind: 'buffer', contentType: 'application/json; charset=utf-8', bytes: entry.sigBytes, downloadName: rawFilename, isDownload: false };
+    }
+    if (entry.instanceSigBytes && entry.instanceSigFilename && rawFilename === entry.instanceSigFilename) {
+      return { kind: 'buffer', contentType: 'application/json; charset=utf-8', bytes: entry.instanceSigBytes, downloadName: rawFilename, isDownload: false };
     }
     if (entry.shaBytes && rawFilename === entry.shaFilename) {
       return { kind: 'buffer', contentType: 'text/plain; charset=utf-8', bytes: entry.shaBytes, downloadName: rawFilename, isDownload: false };

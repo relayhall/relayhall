@@ -301,7 +301,7 @@ describe('UnifiedApprovalReviewCard (5.5)', () => {
       },
       fieldDiff: [{ field: 'scopes', before: beforeScopes, after: requestedScopes }],
       relationships: {
-        summary: 'connector-pc-turbo-antigravity gains knowledge-documents:write, loses legacy-unused:read',
+        summary: 'connector-workstation-01-antigravity gains knowledge-documents:write, loses legacy-unused:read',
         edges: [
           { principal: { type: 'principal', id: CONNECTOR_ID }, object: 'scope:scope.group01:read', action: 'scope', before: true, after: true, via: 'credential', state: 'kept' },
           { principal: { type: 'principal', id: CONNECTOR_ID }, object: 'scope:legacy-unused:read', action: 'scope', before: true, after: false, via: 'credential', state: 'removed' },

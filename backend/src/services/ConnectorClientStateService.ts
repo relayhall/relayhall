@@ -14,6 +14,15 @@ import { pool } from '../db/connection';
 import { RequestFaultError } from '../utils/httpErrors';
 import { feedEventService } from './FeedEventService';
 import { resolveConnectorHumanOwnerRoot } from './InvokerDisclosureChangeTargets';
+import type { AuditActor } from './AuditService';
+import {
+  CONVENTION_EFFORT_KEY,
+  CONVENTION_MODEL_KEY,
+  DESCRIPTOR_MODEL_NAME_RE,
+  SEVEN_EFFORT_LEVELS,
+  type DescriptorOption,
+  type ServiceDescriptor,
+} from '../utils/serviceDescriptor';
 
 export const CLIENT_STATE_SCHEMA = 'rh.connector-client-state/1';
 export const CONNECTOR_SETUP_SCHEMA = 'rh.connector-setup/1';
@@ -54,7 +63,12 @@ const TOP_LEVEL_FIELDS = new Set([
   'platform',
   'architecture',
   'components',
+  'discoveredCapabilities',
 ]);
+
+const CAPABILITY_FIELDS = new Set(['models', 'efforts', 'harness']);
+const MAX_DISCOVERED_MODELS = 200;
+const EFFORT_LEVEL_SET = new Set<string>(SEVEN_EFFORT_LEVELS);
 
 const COMPONENT_FIELDS = new Set([
   'installedVersion',
@@ -166,6 +180,203 @@ export interface ConnectorSetupRow {
   descriptor: Record<string, unknown> | null;
 }
 
+interface ParsedDiscoveredCapabilities {
+  models: string[];
+  efforts: string[];
+  harness: string | null;
+}
+
+function parseDiscoveredCapabilities(raw: unknown): ParsedDiscoveredCapabilities | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new RequestFaultError(400, 'INVALID_CLIENT_STATE', 'discoveredCapabilities must be a JSON object');
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!CAPABILITY_FIELDS.has(key)) {
+      throw new RequestFaultError(400, 'UNKNOWN_FIELD', `Unknown discoveredCapabilities field '${key}'`);
+    }
+  }
+  if (!Array.isArray(obj.models)) {
+    throw new RequestFaultError(400, 'INVALID_CLIENT_STATE', 'discoveredCapabilities.models must be an array');
+  }
+  if (obj.models.length > MAX_DISCOVERED_MODELS) {
+    throw new RequestFaultError(400, 'INVALID_CLIENT_STATE', `discoveredCapabilities.models exceeds ${MAX_DISCOVERED_MODELS} entries`);
+  }
+  const models: string[] = [];
+  const seenModels = new Set<string>();
+  for (const entry of obj.models) {
+    const clean = reqBoundedString(entry, 'discoveredCapabilities.models[]', 80);
+    if (!DESCRIPTOR_MODEL_NAME_RE.test(clean)) {
+      throw new RequestFaultError(400, 'INVALID_CLIENT_STATE', `Invalid discovered model identifier '${clean}'`);
+    }
+    if (!seenModels.has(clean)) {
+      seenModels.add(clean);
+      models.push(clean);
+    }
+  }
+  const efforts: string[] = [];
+  const seenEfforts = new Set<string>();
+  if (obj.efforts !== undefined && obj.efforts !== null) {
+    if (!Array.isArray(obj.efforts)) {
+      throw new RequestFaultError(400, 'INVALID_CLIENT_STATE', 'discoveredCapabilities.efforts must be an array');
+    }
+    for (const entry of obj.efforts) {
+      const clean = reqBoundedString(entry, 'discoveredCapabilities.efforts[]', 32);
+      if (!EFFORT_LEVEL_SET.has(clean)) {
+        throw new RequestFaultError(400, 'INVALID_CLIENT_STATE', `Invalid discovered effort level '${clean}'`);
+      }
+      if (!seenEfforts.has(clean)) {
+        seenEfforts.add(clean);
+        efforts.push(clean);
+      }
+    }
+  }
+  const harness = optBoundedString(obj.harness, 'discoveredCapabilities.harness', 64);
+  if (models.length === 0) return null;
+  return { models, efforts, harness };
+}
+
+function mergeDiscoveredCapabilitiesIntoDescriptor(
+  existing: ServiceDescriptor | null,
+  capabilities: ParsedDiscoveredCapabilities,
+): ServiceDescriptor {
+  const base: ServiceDescriptor = existing && typeof existing === 'object'
+    ? { ...existing, options: Array.isArray(existing.options) ? existing.options.map((o) => ({ ...o })) : [] }
+    : { options: [] };
+  const existingOptions = base.options;
+  const prevModel = existingOptions.find((o) => o.key === CONVENTION_MODEL_KEY);
+  const modelSet = new Set(capabilities.models);
+  const prevDefault = typeof prevModel?.default === 'string' && modelSet.has(prevModel.default)
+    ? prevModel.default
+    : capabilities.models[0];
+  const modelOption: DescriptorOption = {
+    key: CONVENTION_MODEL_KEY,
+    type: 'enum',
+    label: prevModel?.label || 'Model',
+    values: capabilities.models.map((m) => ({ value: m, label: m })),
+    ...(prevDefault ? { default: prevDefault } : {}),
+  };
+
+  const nonModel: DescriptorOption[] = [];
+  let hasEffort = false;
+  for (const opt of existingOptions) {
+    if (opt.key === CONVENTION_MODEL_KEY) continue;
+    if (opt.key === CONVENTION_EFFORT_KEY || opt.key === 'reasoningEffort') {
+      if (hasEffort) continue;
+      hasEffort = true;
+      const mergedEfforts: string[] = [];
+      const seen = new Set<string>();
+      for (const v of opt.values ?? []) {
+        if (typeof v?.value === 'string' && EFFORT_LEVEL_SET.has(v.value) && !seen.has(v.value)) {
+          seen.add(v.value);
+          mergedEfforts.push(v.value);
+        }
+      }
+      for (const e of capabilities.efforts) {
+        if (!seen.has(e)) {
+          seen.add(e);
+          mergedEfforts.push(e);
+        }
+      }
+      const nextEffort: DescriptorOption = {
+        ...opt,
+        key: CONVENTION_EFFORT_KEY,
+        type: 'enum',
+        label: opt.label || 'Effort',
+      };
+      if (mergedEfforts.length > 0) {
+        nextEffort.values = mergedEfforts.map((e) => ({ value: e, label: e }));
+        if (typeof nextEffort.default !== 'string' || !seen.has(nextEffort.default)) {
+          nextEffort.default = seen.has('high') ? 'high' : mergedEfforts[mergedEfforts.length - 1];
+        }
+      }
+      nonModel.push(nextEffort);
+      continue;
+    }
+    nonModel.push(opt);
+  }
+
+  const nextOptions: DescriptorOption[] = [modelOption, ...nonModel];
+  if (!hasEffort && capabilities.efforts.length > 0) {
+    const defEffort = capabilities.efforts.includes('high')
+      ? 'high'
+      : capabilities.efforts[capabilities.efforts.length - 1];
+    nextOptions.push({
+      key: CONVENTION_EFFORT_KEY,
+      type: 'enum',
+      label: 'Effort',
+      values: capabilities.efforts.map((e) => ({ value: e, label: e })),
+      default: defEffort,
+    });
+  }
+  return { ...base, options: nextOptions };
+}
+
+async function syncConnectorCapabilitiesDescriptor(
+  principalId: string,
+  capabilities: ParsedDiscoveredCapabilities,
+  auditActor?: AuditActor | null,
+): Promise<{ synced?: boolean; unchanged?: boolean; version?: number | null }> {
+  const svcRes = await pool.query<{
+    id: string;
+    revision: string;
+    current_descriptor_version: number | null;
+    knowledge_query_endpoint: string | null;
+    knowledge_write_endpoint: string | null;
+  }>(
+    `SELECT id::text AS id, revision::text AS revision, current_descriptor_version,
+            knowledge_query_endpoint, knowledge_write_endpoint
+       FROM services
+      WHERE principal_id = $1 AND kind = 'connector' AND retired_at IS NULL
+      ORDER BY created_at DESC
+      LIMIT 1`,
+    [principalId],
+  );
+  const svc = svcRes?.rows?.[0];
+  if (!svc || svc.knowledge_query_endpoint || svc.knowledge_write_endpoint) {
+    return {};
+  }
+  let existingDescriptor: ServiceDescriptor | null = null;
+  if (svc.current_descriptor_version !== null && svc.current_descriptor_version !== undefined) {
+    const descRes = await pool.query<{ descriptor: ServiceDescriptor }>(
+      `SELECT descriptor FROM service_descriptor_versions WHERE service_id = $1 AND version = $2 LIMIT 1`,
+      [svc.id, svc.current_descriptor_version],
+    );
+    existingDescriptor = descRes?.rows?.[0]?.descriptor ?? null;
+  }
+  const merged = mergeDiscoveredCapabilitiesIntoDescriptor(existingDescriptor, capabilities);
+  try {
+    const { serviceRegistry } = await import('./ServiceRegistry');
+    const published = await serviceRegistry.publishDescriptor(
+      svc.id,
+      merged,
+      svc.revision,
+      principalId,
+      {
+        auditActor: auditActor ?? {
+          principalId,
+          handle: principalId,
+          authMethod: 'principal_api_key',
+        },
+      },
+    );
+    return {
+      synced: true,
+      version: published.descriptorVersion.version,
+    };
+  } catch (err: unknown) {
+    const code = (err as { code?: string; status?: number } | null)?.code;
+    if (code === 'DESCRIPTOR_UNCHANGED') {
+      return {
+        unchanged: true,
+        version: svc.current_descriptor_version,
+      };
+    }
+    return {};
+  }
+}
+
 const CONNECTOR_SETUP_QUERY = `SELECT s.id, s.status, s.telemetry_tier, s.decision_wake_enabled, d.descriptor
    FROM services s
    LEFT JOIN service_descriptor_versions d
@@ -228,6 +439,7 @@ export class ConnectorClientStateService {
   async upsertClientState(
     principal: { id: string; kind: string },
     rawPayload: unknown,
+    auditActor?: AuditActor | null,
   ): Promise<{
     success: true;
     advisory: true;
@@ -235,6 +447,9 @@ export class ConnectorClientStateService {
     connectorPrincipalId: string;
     componentCount: number;
     reportedAt: string;
+    descriptorSynced?: boolean;
+    descriptorUnchanged?: boolean;
+    descriptorVersion?: number | null;
   }> {
     if (principal.kind !== 'service') {
       throw new RequestFaultError(403, 'CONNECTOR_PRINCIPAL_REQUIRED', 'Only a connector principal may report client state');
@@ -265,6 +480,7 @@ export class ConnectorClientStateService {
     const topRuntimeDigest = optSha256(payload.runtimeDigest, 'runtimeDigest');
     const topPlatform = reqBoundedString(payload.platform, 'platform', 64);
     const topArchitecture = reqBoundedString(payload.architecture, 'architecture', 64);
+    const discoveredCapabilities = parseDiscoveredCapabilities(payload.discoveredCapabilities);
 
     if (!payload.components || typeof payload.components !== 'object' || Array.isArray(payload.components)) {
       throw new RequestFaultError(400, 'INVALID_CLIENT_STATE', 'components must be an object');
@@ -456,6 +672,10 @@ export class ConnectorClientStateService {
       client.release();
     }
 
+    const syncResult = discoveredCapabilities
+      ? await syncConnectorCapabilitiesDescriptor(principal.id, discoveredCapabilities, auditActor)
+      : {};
+
     return {
       success: true,
       advisory: true,
@@ -463,6 +683,8 @@ export class ConnectorClientStateService {
       connectorPrincipalId: principal.id,
       componentCount: rows.length,
       reportedAt,
+      ...(syncResult.synced ? { descriptorSynced: true, descriptorVersion: syncResult.version ?? null } : {}),
+      ...(syncResult.unchanged ? { descriptorUnchanged: true, descriptorVersion: syncResult.version ?? null } : {}),
     };
   }
 

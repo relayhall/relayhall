@@ -1,4 +1,4 @@
-/* Plugin availability and host-rendered plugin settings (card bedf50cc). */
+/* Plugin availability and host-rendered plugin settings (card bedf50cc + wave15d). */
 .plugin-host-settings { min-width: 0; margin-bottom: var(--space-4); }
 .plugin-host-settings-list { display: flex; flex-direction: column; gap: var(--space-2); padding: 0; margin: 0; list-style: none; }
 .plugin-host-settings-item { min-width: 0; padding: var(--space-3); background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-control); }
@@ -6,8 +6,41 @@
 .plugin-host-settings-label { color: var(--text-primary); font-size: var(--text-sm); font-weight: var(--font-medium); }
 .plugin-host-settings-value { color: var(--text-primary); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .plugin-host-settings-note { color: var(--text-secondary); font-size: var(--text-xs); }
-.plugin-host-settings-help { color: var(--text-tertiary); font-size: var(--text-xs); }
-.plugin-host-settings-detail { min-width: 0; margin-top: var(--space-3); display: flex; flex-direction: column; gap: var(--space-3); }
+.plugin-host-settings-help { color: var(--text-tertiary); font-size: var(--text-xs); line-height: 1.4; }
+.plugin-host-settings-detail { min-width: 0; margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: var(--space-3); }
 .plugin-host-settings-form { min-width: 0; display: flex; flex-direction: column; gap: var(--space-3); }
-.plugin-host-settings-choices { min-width: 0; display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; padding: var(--space-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-control); }
+.plugin-host-settings-field { display: flex; flex-direction: column; gap: var(--space-1); max-width: 44rem; }
+.plugin-host-settings-toggle-field { display: flex; flex-direction: column; gap: var(--space-1); }
+.plugin-host-settings-toggle-label { font-weight: var(--font-medium); cursor: pointer; }
+.plugin-host-settings-choices { min-width: 0; display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-3); margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-control); }
 .plugin-host-settings-choice { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-primary); font-size: var(--text-sm); }
+.plugin-host-feedback { margin: 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-control); font-size: var(--text-sm); border: 1px solid var(--border-subtle); }
+.plugin-host-feedback-status { background: var(--bg-elevated, var(--bg-surface)); color: var(--text-success, var(--text-primary)); }
+.plugin-host-feedback-alert { background: var(--bg-elevated, var(--bg-surface)); color: var(--text-error, var(--text-primary)); border-color: var(--danger-color, var(--border-strong)); }
+
+.ul-settings-section { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.ul-settings-card { margin: 0; padding: var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-control); display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.ul-settings-empty, .ul-settings-notice { margin: 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-control); border: 1px solid var(--border-subtle); font-size: var(--text-sm); color: var(--text-secondary); }
+.ul-mode-group { display: grid; gap: var(--space-2); grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); }
+.ul-mode-option { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-control); cursor: pointer; font-size: var(--text-sm); }
+.ul-mode-option span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ul-mode-option small { color: var(--text-secondary); font-size: var(--text-xs); }
+.ul-account-picker { display: flex; flex-direction: column; gap: var(--space-2); }
+.ul-picker-summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); font-size: var(--text-xs); color: var(--text-secondary); }
+.ul-picker-actions { display: inline-flex; gap: var(--space-2); }
+.ul-account-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
+.ul-account-row { border: 1px solid var(--border-subtle); border-radius: var(--radius-control); padding: var(--space-2); }
+.ul-account-check { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); cursor: pointer; min-width: 0; }
+.ul-account-meta { display: flex; flex-direction: column; flex: 1 1 12rem; min-width: 0; font-size: var(--text-sm); }
+.ul-account-sub { font-size: var(--text-xs); color: var(--text-secondary); overflow-wrap: anywhere; }
+.ul-status-pill { font-size: var(--text-xs); padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border-subtle); color: var(--text-secondary); white-space: nowrap; }
+.ul-status-ok { color: var(--text-success, var(--text-primary)); }
+.ul-status-warn { color: var(--text-warning, var(--text-primary)); }
+.ul-status-error { color: var(--text-error, var(--text-primary)); }
+.ul-dedup-block, .ul-dedup-manual { display: flex; flex-direction: column; gap: var(--space-2); }
+.ul-dedup-heading { margin: 4px 0 0; font-size: var(--text-xs); text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); }
+.ul-dedup-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-control); }
+.ul-dedup-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 14rem; font-size: var(--text-sm); }
+.ul-dedup-actions { display: inline-flex; flex-wrap: wrap; gap: var(--space-2); }
+.ul-dedup-manual-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-2); }
+.ul-manual-field { display: flex; flex-direction: column; gap: 4px; font-size: var(--text-xs); color: var(--text-secondary); flex: 1 1 10rem; min-width: 0; }

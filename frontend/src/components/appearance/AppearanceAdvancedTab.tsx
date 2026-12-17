@@ -71,7 +71,7 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
   onStatus,
 }) => {
   const [includeLogin, setIncludeLogin] = useState(Boolean(appearance.effective.customJsOnLogin));
-  const [pendingStepUp, setPendingStepUp] = useState<'css' | 'js' | null>(null);
+  const [pendingStepUp, setPendingStepUp] = useState<'css-save' | 'css-clear' | 'js-save' | null>(null);
   const [busy, setBusy] = useState(false);
 
   const customCssAsset = appearance.assets['custom-css'];
@@ -85,36 +85,41 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
   const submitWithStepUp = async (token: string) => {
     const kind = pendingStepUp;
     setPendingStepUp(null);
-    if (!kind || (kind === 'css' ? cssDisabled : jsDisabled)) return;
+    if (!kind || busy) return;
+    if ((kind === 'css-save' && cssDisabled) || (kind === 'js-save' && jsDisabled)) return;
     setBusy(true);
     onError(null);
     try {
-      if (kind === 'css') {
+      if (kind === 'css-save') {
         await saveCustomCss({ cssText: css.text, stepUpToken: token });
         onStatus('Saved sanitized Custom CSS as a new version.');
+      } else if (kind === 'css-clear') {
+        await clearCustomCss({ stepUpToken: token });
+        onStatus('Cleared Custom CSS.');
       } else {
         await saveCustomJs({ jsText: js.text, includeLogin, stepUpToken: token });
         onStatus('Saved Custom JS as a new version.');
       }
       await onUpdated();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Could not save advanced asset');
+      onError(
+        err instanceof Error
+          ? err.message
+          : kind === 'css-clear'
+            ? 'Could not clear Custom CSS'
+            : 'Could not save advanced asset',
+      );
     } finally {
       setBusy(false);
     }
   };
 
-  const handleClear = async (kind: 'css' | 'js') => {
+  const handleClearJs = async () => {
     setBusy(true);
     onError(null);
     try {
-      if (kind === 'css') {
-        await clearCustomCss();
-        onStatus('Cleared Custom CSS.');
-      } else {
-        await clearCustomJs();
-        onStatus('Disabled Custom JS.');
-      }
+      await clearCustomJs();
+      onStatus('Disabled Custom JS.');
       await onUpdated();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Could not clear advanced asset');
@@ -166,7 +171,7 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
             <input type="file" disabled={cssDisabled} accept=".css,text/css" onChange={(e) => { void css.loadFile(e.target.files?.[0]); e.currentTarget.value = ''; }} />
           </label>
           {customCssAsset && (
-            <button type="button" className="appearance-button appearance-button--secondary" disabled={busy} onClick={() => { void handleClear('css'); }}>
+            <button type="button" className="appearance-button appearance-button--secondary" disabled={busy} onClick={() => setPendingStepUp('css-clear')}>
               Clear Custom CSS
             </button>
           )}
@@ -174,7 +179,7 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
             type="button"
             className="appearance-button appearance-button--primary"
             disabled={cssDisabled || !css.text.trim()}
-            onClick={() => setPendingStepUp('css')}
+            onClick={() => setPendingStepUp('css-save')}
           >
             Save Custom CSS (Step-Up Required)
           </button>
@@ -235,7 +240,7 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
                 <input type="file" disabled={jsDisabled} accept=".js,application/javascript" onChange={(e) => { void js.loadFile(e.target.files?.[0]); e.currentTarget.value = ''; }} />
               </label>
               {customJsAsset && (
-                <button type="button" className="appearance-button appearance-button--secondary" disabled={busy} onClick={() => { void handleClear('js'); }}>
+                <button type="button" className="appearance-button appearance-button--secondary" disabled={busy} onClick={() => { void handleClearJs(); }}>
                   Disable Custom JS
                 </button>
               )}
@@ -243,7 +248,7 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
                 type="button"
                 className="appearance-button appearance-button--primary"
                 disabled={jsDisabled || !js.text.trim()}
-                onClick={() => setPendingStepUp('js')}
+                onClick={() => setPendingStepUp('js-save')}
               >
                 Save Custom JS (Step-Up Required)
               </button>
@@ -254,12 +259,20 @@ export const AppearanceAdvancedTab: React.FC<AppearanceAdvancedTabProps> = ({
 
       {pendingStepUp && (
         <StepUpDialog
-          action={pendingStepUp === 'css' ? 'appearance.custom_css.save' : 'appearance.custom_js.save'}
+          action={
+            pendingStepUp === 'css-save'
+              ? 'appearance.custom_css.save'
+              : pendingStepUp === 'css-clear'
+                ? 'appearance.custom_css.clear'
+                : 'appearance.custom_js.save'
+          }
           targetId="singleton"
           description={
-            pendingStepUp === 'css'
+            pendingStepUp === 'css-save'
               ? 'Save sanitized Custom CSS for this deployment.'
-              : 'Activate Custom JS execution in the RelayHall dashboard.'
+              : pendingStepUp === 'css-clear'
+                ? 'Clear active Custom CSS for this deployment.'
+                : 'Activate Custom JS execution in the RelayHall dashboard.'
           }
           onToken={(token) => { void submitWithStepUp(token); }}
           onCancel={() => setPendingStepUp(null)}

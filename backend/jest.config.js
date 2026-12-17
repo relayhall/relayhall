@@ -898,6 +898,10 @@ module.exports = {
     '<rootDir>/src/__tests__/connectorDeviceInventoryLive.test.ts',
     // Track 10B: live PG16 verification for Task Report link recompute & AssignmentAccessError mapping.
     '<rootDir>/src/__tests__/reportLinkRoleRecomputeLive.test.ts',
+    // RH-20: live PG16 schema & subquery verification for BoardPublicationEligibility and BoardPublicationService.
+    '<rootDir>/src/__tests__/boardPublicationEligibilityLive.test.ts',
+    // RB-12: live PG16 verification for relayhall-project Board publication eligibility & Charter/Phase triggers.
+    '<rootDir>/src/__tests__/boardPublicationProjectsLive.test.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   // No module mapping for the MCP SDK: `@modelcontextprotocol/server` (v2,

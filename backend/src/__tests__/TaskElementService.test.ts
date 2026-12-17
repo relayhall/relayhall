@@ -33,6 +33,17 @@ describe('Task element operating contract', () => {
     expect(result.content).toContain('ghp_[MASKED]');
     expect(result.content).toContain('[MASKED JWT]');
     expect(result.content).toContain(sha);
+
+    const pemBegin = ['-----BEGIN ', 'RSA PRIVATE KEY-----'].join('');
+    const pemEnd = ['-----END ', 'RSA PRIVATE KEY-----'].join('');
+    const pem = maskUnambiguousSecrets(`before ${pemBegin}\nABC\n${pemEnd} after`);
+    expect(pem).toEqual({ content: 'before [MASKED PRIVATE KEY] after', masked: 1 });
+
+    const started = Date.now();
+    const evilPem = pemBegin.repeat(2000);
+    const evilJwt = 'eyJaaaa'.repeat(5000);
+    expect(maskUnambiguousSecrets(`${evilPem}\n${evilJwt}`).masked).toBe(0);
+    expect(Date.now() - started).toBeLessThan(200);
   });
 
   test('dry-run validates append without touching storage', async () => {

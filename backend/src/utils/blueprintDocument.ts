@@ -151,21 +151,28 @@ function slug(value: any, field: string, min = 1) { text(value, field, 64, min);
  * classes and bounded repetition. No groups, alternation, backreferences or
  * unbounded repetitions. Matching visits a bounded set of input positions per
  * token; it never invokes JavaScript's backtracking regular-expression engine. */
+const MAX_PATTERN_LENGTH = 200;
+const MAX_CHAR_CLASS_SPAN = 128;
+const MAX_PATTERN_REPETITION = 8192;
+
 interface PatternToken { accepts: (character: string) => boolean; min: number; max: number }
 export function compileBlueprintPattern(pattern: string): (value: string) => boolean {
-  if (typeof pattern !== 'string' || pattern.length > 200 || !pattern.startsWith('^') || !pattern.endsWith('$')) fail('pattern', 'Pattern must be anchored and at most 200 characters');
+  if (typeof pattern !== 'string' || pattern.length > MAX_PATTERN_LENGTH || !pattern.startsWith('^') || !pattern.endsWith('$')) fail('pattern', 'Pattern must be anchored and at most 200 characters');
   const source = pattern.slice(1, -1); const tokens: PatternToken[] = [];
-  for (let i = 0; i < source.length;) {
+  const sourceLength = Math.min(source.length, MAX_PATTERN_LENGTH);
+  for (let i = 0; i < sourceLength;) {
     let accepts: (character: string) => boolean;
     if (source[i] === '[') {
       const end = source.indexOf(']', i + 1); if (end < 0) fail('pattern', 'Unclosed character class');
       const body = source.slice(i + 1, end); if (!body || /[^A-Za-z0-9 _-]/.test(body)) fail('pattern', 'Unsupported character class');
       const allowed = new Set<string>();
-      for (let k = 0; k < body.length; k++) {
-        if (k + 2 < body.length && body[k + 1] === '-') {
+      const bodyLength = Math.min(body.length, MAX_PATTERN_LENGTH);
+      for (let k = 0; k < bodyLength; k++) {
+        if (k + 2 < bodyLength && body[k + 1] === '-') {
           const start = body.charCodeAt(k), stop = body.charCodeAt(k + 2);
-          if (stop < start || stop - start > 128) fail('pattern', 'Invalid character range');
-          for (let n = start; n <= stop; n++) allowed.add(String.fromCharCode(n)); k += 2;
+          if (stop < start || stop - start > MAX_CHAR_CLASS_SPAN) fail('pattern', 'Invalid character range');
+          const span = stop - start;
+          for (let n = 0; n <= span && n <= MAX_CHAR_CLASS_SPAN; n++) allowed.add(String.fromCharCode(start + n)); k += 2;
         } else allowed.add(body[k]);
       }
       accepts = c => allowed.has(c); i = end + 1;
@@ -180,26 +187,27 @@ export function compileBlueprintPattern(pattern: string): (value: string) => boo
       const end = source.indexOf('}', i); const bounds = /^\{([0-9]{1,4})(?:,([0-9]{1,4}))?\}$/.exec(source.slice(i, end + 1));
       if (!bounds) fail('pattern', 'Repetition needs explicit bounds');
       min = Number(bounds![1]); max = Number(bounds![2] ?? bounds![1]);
-      if (min > max || max > 8192) fail('pattern', 'Invalid repetition bounds'); i = end + 1;
+      if (min > max || max > MAX_PATTERN_REPETITION) fail('pattern', 'Invalid repetition bounds'); i = end + 1;
     } else if (source[i] === '?') { min = 0; i++; }
     tokens.push({ accepts, min, max });
   }
   return value => {
-    if (value.length > 8192) return false;
+    if (typeof value !== 'string' || value.length > MAX_PATTERN_REPETITION) return false;
+    const valueLength = Math.min(value.length, MAX_PATTERN_REPETITION);
     let positions = new Set([0]);
     for (const token of tokens) {
       const next = new Set<number>();
       // Prefix counts make each bounded-repeat transition O(input length).
-      let runStart = 0; const reachable = new Int32Array(value.length + 2);
-      for (let i = 0; i <= value.length; i++) reachable[i + 1] = reachable[i] + Number(positions.has(i));
-      for (let end = 0; end <= value.length; end++) {
+      let runStart = 0; const reachable = new Int32Array(valueLength + 2);
+      for (let i = 0; i <= valueLength; i++) reachable[i + 1] = reachable[i] + Number(positions.has(i));
+      for (let end = 0; end <= valueLength; end++) {
         if (end > 0 && !token.accepts(value[end - 1])) runStart = end;
         const low = Math.max(runStart, end - token.max), high = end - token.min;
         if (high >= low && reachable[high + 1] > reachable[low]) next.add(end);
       }
       positions = next;
     }
-    return positions.has(value.length);
+    return positions.has(valueLength);
   };
 }
 

@@ -48,6 +48,7 @@
  */
 import crypto from 'crypto';
 import type { PoolClient } from 'pg';
+import { stripTrailingSlashes } from '../utils/pathNormalization';
 
 import { pool } from '../db/connection';
 import { auditService, type AuditActor } from './AuditService';
@@ -376,8 +377,7 @@ export class OAuthAuthorizationService {
   assertResourceServed(resource: string | null, boardEndpoint: string): void {
     if (resource === null) return;
     const served = oauthResourceIdentifier(boardEndpoint);
-    const normalize = (value: string): string => value.replace(/\/+$/, '');
-    if (normalize(resource) !== normalize(served)) {
+    if (stripTrailingSlashes(resource) !== stripTrailingSlashes(served)) {
       fail(400, 'INVALID_REQUEST', 'invalid_target',
         `this authorization server issues tokens for ${served} only`, true);
     }

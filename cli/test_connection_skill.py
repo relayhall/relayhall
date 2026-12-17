@@ -383,3 +383,14 @@ def test_manual_instructions_carry_dynamic_board_api_flag():
     msg = installer.manual_instructions("custom-client", "relayhall", "https://relaypoint.example.org/api/mcp")
     assert "https://relaypoint.example.org/api/mcp" in msg
     assert "relayhall --api https://relaypoint.example.org/api whoami" in msg
+
+
+def test_guidance_recommends_claim_before_in_progress_and_notes_auto_claim():
+    block = installer.render_block("relayhall", "https://board.example/api/mcp", "RELAYHALL_TOKEN", {
+        "id": SKILL_ID,
+        "version": 1,
+        "sha256": SHA,
+    })
+    assert "relayhall_task_claim" in block
+    assert "relayhall task-claim <id>" in block
+    assert "auto-claim" in block

@@ -19,12 +19,14 @@ vi.mock('../../utils/auth', () => ({
   authenticatedFetch: (...args: unknown[]) => authenticatedFetch(...args),
 }));
 
+const mockMyPrincipal = vi.fn(() => ({
+  me: { id: 'account-1', handle: 'owner' } as { id: string; handle: string } | null,
+  scopes: ['services:read', 'services:write'],
+  loading: false,
+}));
+
 vi.mock('../../hooks/usePrincipals', () => ({
-  useMyPrincipal: () => ({
-    me: { id: 'account-1', handle: 'owner' },
-    scopes: ['services:read', 'services:write'],
-    loading: false,
-  }),
+  useMyPrincipal: () => mockMyPrincipal(),
 }));
 
 const CID_1 = 'ee530001-0000-4000-8000-000000000001';
@@ -113,6 +115,11 @@ const CLIENT_STATUS: ClientDistributionStatus = {
 
 beforeEach(() => {
   window.localStorage.clear();
+  mockMyPrincipal.mockReturnValue({
+    me: { id: 'account-1', handle: 'owner' },
+    scopes: ['services:read', 'services:write'],
+    loading: false,
+  });
   authenticatedFetch.mockReset();
 });
 
@@ -158,7 +165,10 @@ describe('connectorHealth derivation and version comparison', () => {
     const drift = issues.find((i) => i.category === 'version_drift');
     expect(drift).toBeDefined();
     expect(drift?.cliCommands).toContain('relayhall.cmd connector update --name workstation-codex --yes');
+    expect(drift?.cliCommands).toContain('relayhall.cmd connector install --name workstation-codex --board https://relayhall.example.test --yes');
+    expect(drift?.steps.some((s) => /neither a publisher key nor a pinned instance key/i.test(s))).toBe(true);
     expect(drift?.agentPrompt).toContain('relayhall.cmd connector update --name workstation-codex --yes');
+    expect(drift?.agentPrompt).toContain('relayhall.cmd connector install --name workstation-codex --board https://relayhall.example.test --yes');
     expect(drift?.agentPrompt).toContain('https://relayhall.example.test');
 
     expect(issues.some((i) => i.category === 'binding_blocker' && i.blockerCodes.includes('binding_unknown'))).toBe(true);
@@ -503,5 +513,193 @@ describe('ConnectorHealthNotice component', () => {
     fireEvent.click(collapseButton);
     expect(within(notice).getByRole('button', { name: /Fix & agent prompts/i })).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByTestId(`connector-health-item-${CID_2}:manual_mode`)).toBeNull();
+  });
+
+  it('RH-21 suppresses false binding_unknown/device_unknown on manual_only (wakeRing not_supported / VS Code) harnesses and renders info-only note without issues-need-attention alert', async () => {
+    const vscodeItem = makeInventoryItem({
+      connectorPrincipalId: CID_1,
+      slug: 'vscode-copilot',
+      providerName: 'VS Code',
+      bindingId: null,
+      deviceId: null,
+      bindingState: 'unknown',
+      availability: 'unknown',
+      reportingFreshness: 'fresh',
+      adapterQualification: 'manual_only',
+      wakeRingState: 'not_supported',
+      launchReadiness: 'manual_only',
+      launchBlockers: ['binding_unknown', 'device_unknown', 'manual_start_only'],
+      isUnboundLiveRegistration: true,
+      clientVersion: '1.0.0-beta.274',
+    });
+
+    const issues = deriveConnectorHealthIssues({
+      inventory: [vscodeItem],
+      clientStatus: CLIENT_STATUS,
+    });
+    expect(issues.map((i) => i.category)).toEqual(['manual_mode']);
+    expect(issues[0].severity).toBe('info');
+
+    authenticatedFetch.mockImplementation(async (url: string) => {
+      if (url.includes('/connectors/device-inventory')) {
+        return { ok: true, json: async () => ({ success: true, items: [vscodeItem] }) };
+      }
+      if (url.includes('/connectors/client/status')) {
+        return { ok: true, json: async () => CLIENT_STATUS };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    render(<MemoryRouter><ConnectorHealthNotice variant="connections" /></MemoryRouter>);
+    const notice = await screen.findByTestId('connector-health-notice');
+    expect(notice).toHaveClass('connector-health-notice--info');
+    expect(notice).not.toHaveClass('connector-health-notice--error');
+    expect(notice).toHaveTextContent('1 manual or notify-only connector note across 1 connector');
+    expect(notice).not.toHaveTextContent(/issues? needs? attention/i);
+  });
+
+  it('RH-24 suppresses false multiple_hostnames for platform suffix variations (HOST vs HOST (windows)) and single confirmed device fingerprints', () => {
+    const suffixedItem = makeInventoryItem({
+      connectorPrincipalId: CID_1,
+      slug: 'workstation-codex',
+      providerName: 'Workstation Codex',
+      reportedHostnames: ['WORKSTATION-01', 'WORKSTATION-01 (windows)'],
+    });
+    const suffixedConn = {
+      principalId: CID_1,
+      handle: 'connector-workstation-codex',
+      displayName: 'Workstation Codex',
+      status: 'active',
+      lastSeenAt: null,
+      purpose: null,
+      reportedHostnames: ['WORKSTATION-01', 'WORKSTATION-01 (windows)'],
+      multipleHostnamesDetected: true,
+      service: { id: 'svc-1', slug: 'workstation-codex', name: 'Workstation Codex', description: '', status: 'published', runtimeMode: 'direct', createdAt: null },
+      credentials: [],
+      agents: [],
+    } as unknown as Connection;
+
+    const confirmedFpItem = makeInventoryItem({
+      connectorPrincipalId: CID_2,
+      slug: 'confirmed-fp',
+      providerName: 'Confirmed FP',
+      bindingState: 'confirmed',
+      deviceFingerprintShort: 'abcdef123456',
+      reportedHostnames: ['old-alias', 'new-alias'],
+      clientVersion: '1.0.0-beta.274',
+    });
+    const confirmedFpConn = {
+      principalId: CID_2,
+      handle: 'connector-confirmed-fp',
+      displayName: 'Confirmed FP',
+      status: 'active',
+      lastSeenAt: null,
+      purpose: null,
+      reportedHostnames: ['old-alias', 'new-alias'],
+      multipleHostnamesDetected: true,
+      verifiedDevice: confirmedFpItem,
+      service: { id: 'svc-2', slug: 'confirmed-fp', name: 'Confirmed FP', description: '', status: 'published', runtimeMode: 'direct', createdAt: null },
+      credentials: [],
+      agents: [],
+    } as unknown as Connection;
+
+    expect(
+      deriveConnectorHealthIssues({
+        inventory: [suffixedItem, confirmedFpItem],
+        connections: [suffixedConn, confirmedFpConn],
+        clientStatus: CLIENT_STATUS,
+      }),
+    ).toEqual([]);
+  });
+
+  it('preserves server-persisted Acknowledge & close dismissals across async principalId resolution and uppercase UUIDs', async () => {
+    mockMyPrincipal.mockReturnValue({ me: null, scopes: [], loading: true });
+
+    const issueItem = makeInventoryItem({
+      connectorPrincipalId: CID_1.toUpperCase(),
+      slug: 'claude-reload',
+      providerName: 'Claude Reload',
+      bindingState: 'pending_confirmation',
+      launchReadiness: 'not_ready',
+      launchBlockers: ['pending_confirmation'],
+    });
+
+    const savedRecord = {
+      connectorPrincipalId: CID_1.toLowerCase(),
+      category: 'pending_confirmation' as const,
+      mode: 'acknowledged' as const,
+      signature: JSON.stringify({
+        category: 'pending_confirmation',
+        bindingState: 'pending_confirmation',
+        launchBlockers: ['pending_confirmation'],
+        launchReadiness: 'not_ready',
+        multipleHostnamesDetected: false,
+        reportedHostnames: ['DEVBOX'],
+        clientVersion: '1.0.0-beta.270',
+      }),
+      updatedAt: '2026-12-16T22:00:00.000Z',
+    };
+
+    authenticatedFetch.mockImplementation(async (url: string) => {
+      if (url.includes('/connectors/device-inventory')) {
+        return { ok: true, json: async () => ({ success: true, items: [issueItem] }) };
+      }
+      if (url.includes('/connectors/client/status')) {
+        return { ok: true, json: async () => CLIENT_STATUS };
+      }
+      if (url.includes('/connectors/health-notices/dismissals')) {
+        return { ok: true, json: async () => ({ success: true, dismissals: [savedRecord] }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    const view = render(<MemoryRouter><ConnectorHealthNotice variant="connections" /></MemoryRouter>);
+    await waitFor(() => {
+      expect(authenticatedFetch).toHaveBeenCalledWith(expect.stringContaining('/connectors/health-notices/dismissals'));
+    });
+
+    // Principal finishes resolving asynchronously (null -> human-1); server dismissal must NOT be clobbered!
+    mockMyPrincipal.mockReturnValue({ me: { id: 'human-1', handle: 'ada' }, scopes: ['services:read', 'services:write'], loading: false });
+    view.rerender(<MemoryRouter><ConnectorHealthNotice variant="connections" /></MemoryRouter>);
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /Acknowledge & close/i })).not.toBeInTheDocument();
+      expect(screen.queryByText(/needs attention/i)).not.toBeInTheDocument();
+    });
+  });
+
+  it('suppresses false manual_start_only, device_unknown, binding_unknown, and connector_draft warnings for API-only / metrics:read connectors', () => {
+    const apiOnlyItem = makeInventoryItem({
+      connectorPrincipalId: CID_1,
+      slug: 'metrics-scraper',
+      providerName: 'Metrics Scraper',
+      bindingId: null,
+      deviceId: null,
+      bindingState: 'unknown',
+      availability: 'unknown',
+      reportingFreshness: 'never_contacted',
+      launchReadiness: 'manual_only',
+      launchBlockers: ['binding_unknown', 'device_unknown', 'manual_start_only'],
+      enabledCapabilities: ['metrics:read'],
+      isApiOnly: true,
+    });
+    const apiOnlyConn = {
+      principalId: CID_1,
+      handle: 'connector-metrics-scraper',
+      displayName: 'Metrics Scraper',
+      status: 'active',
+      lastSeenAt: null,
+      purpose: null,
+      service: { id: 'svc-m', slug: 'metrics-scraper', name: 'Metrics Scraper', description: '', status: 'draft', runtimeMode: 'direct', createdAt: null },
+      credentials: [{ id: 'cred-1', keyId: 'k1', label: 'scrape', scopes: ['metrics:read'], transport: 'api' }],
+      agents: [],
+    } as unknown as Connection;
+
+    const issues = deriveConnectorHealthIssues({
+      inventory: [apiOnlyItem],
+      connections: [apiOnlyConn],
+      clientStatus: CLIENT_STATUS,
+    });
+    expect(issues).toEqual([]);
   });
 });

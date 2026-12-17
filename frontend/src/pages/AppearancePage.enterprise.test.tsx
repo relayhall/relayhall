@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { AppearancePage } from './AppearancePage';
 import { AppearanceAdvancedTab } from '../components/appearance/AppearanceAdvancedTab';
+import { validatePureGeometrySvgClient } from '../components/appearance/AppearanceOrbCard';
 import type { AppearanceView } from '../services/appearance';
 import { applyAppearanceRuntime, canBypassCustomAssets } from '../utils/appearanceRuntime';
 
@@ -310,7 +311,9 @@ describe('AppearancePage Enterprise v2 (56a1a803 / E1534)', () => {
     await waitFor(() => expect(screen.getByLabelText(/Custom CSS rules/i)).toHaveValue('.live { color: red; }'));
 
     fireEvent.click(screen.getByRole('button', { name: 'Clear Custom CSS' }));
-    await waitFor(() => expect(clearCustomCss).toHaveBeenCalledTimes(1));
+    expect(clearCustomCss).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm appearance.custom_css.clear singleton' }));
+    await waitFor(() => expect(clearCustomCss).toHaveBeenCalledWith({ stepUpToken: 'su_appearance_tok' }));
     expect(await screen.findByText('Version 2')).toBeInTheDocument();
     expect(screen.getByText(/safe-disable/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Clear Custom CSS' })).not.toBeInTheDocument();
@@ -321,15 +324,28 @@ describe('AppearancePage Enterprise v2 (56a1a803 / E1534)', () => {
     listAppearanceVersions.mockResolvedValueOnce([
       { id: 'v-1', versionNo: 1, reason: 'advanced-save', createdAt: '2026-12-13T00:00:00.000Z', createdBy: 'root' },
     ]);
-    clearCustomCss.mockRejectedValueOnce(new Error('Network clear refused'));
+    clearCustomCss.mockRejectedValueOnce(new Error('Step-up authentication failed'));
 
     render(<AppearancePage />);
     fireEvent.click(await screen.findByRole('tab', { name: 'Advanced (Custom CSS & JS)' }));
     await waitFor(() => expect(screen.getByLabelText(/Custom CSS rules/i)).toHaveValue('.live { color: red; }'));
 
     fireEvent.click(screen.getByRole('button', { name: 'Clear Custom CSS' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Network clear refused');
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm appearance.custom_css.clear singleton' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Step-up authentication failed');
     expect(screen.getByRole('button', { name: 'Clear Custom CSS' })).toBeInTheDocument();
     expect(screen.getByText(`Active sha256:${sha.slice(0, 12)}`)).toBeInTheDocument();
+  });
+});
+
+describe('AppearanceOrbCard client SVG comment sanitization', () => {
+  test('rejects nested and unclosed multi-char XML comment smuggling', () => {
+    for (const payload of [
+      '<svg viewBox="0 0 24 24"><!--<!---->--><script>alert(1)</script><circle cx="12" cy="12" r="8"/></svg>',
+      '<svg viewBox="0 0 24 24"><!-- unclosed comment<circle cx="12" cy="12" r="8"/></svg>',
+      '<svg viewBox="0 0 24 24">trailing --><circle cx="12" cy="12" r="8"/></svg>',
+    ]) {
+      expect(validatePureGeometrySvgClient(payload).ok).toBe(false);
+    }
   });
 });

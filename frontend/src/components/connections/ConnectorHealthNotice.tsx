@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  AlertTriangle, Check, ChevronDown, ChevronRight, Copy, EyeOff, RefreshCw, RotateCcw, Sparkles, Terminal, X,
+  AlertTriangle, Check, ChevronDown, ChevronRight, Copy, EyeOff, Info, RefreshCw, RotateCcw, Sparkles, Terminal, X,
 } from 'lucide-react';
 import { authenticatedFetch } from '../../utils/auth';
 import { useMyPrincipal } from '../../hooks/usePrincipals';
@@ -71,6 +71,7 @@ export interface ConnectorHealthNoticeProps {
   variant?: ConnectorHealthNoticeVariant;
   connections?: Connection[];
   onRefresh?: () => void;
+  onDismissalsChange?: (dismissals: Record<string, ConnectorHealthDismissal>) => void;
 }
 
 /**
@@ -83,6 +84,7 @@ export const ConnectorHealthNotice: React.FC<ConnectorHealthNoticeProps> = ({
   variant = 'dashboard',
   connections,
   onRefresh,
+  onDismissalsChange,
 }) => {
   const { me } = useMyPrincipal();
   const principalId = me?.id ?? null;
@@ -95,13 +97,26 @@ export const ConnectorHealthNotice: React.FC<ConnectorHealthNoticeProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [serverPersistence, setServerPersistence] = useState(false);
   const [persistError, setPersistError] = useState<string | null>(null);
+  const principalIdRef = useRef<string | null>(principalId);
+  principalIdRef.current = principalId;
+  const serverPersistenceRef = useRef(false);
   const [dismissals, setDismissals] = useState<Record<string, ConnectorHealthDismissal>>(() => (
     loadConnectorHealthDismissals(principalId)
   ));
 
   useEffect(() => {
-    setDismissals(loadConnectorHealthDismissals(principalId));
+    if (serverPersistenceRef.current) {
+      // Never let async principal resolution clobber server-authoritative dismissals with stale localStorage.
+      setDismissals((current) => cacheConnectorHealthDismissals(principalId, current));
+      return;
+    }
+    const cached = loadConnectorHealthDismissals(principalId);
+    setDismissals((current) => ({ ...cached, ...current }));
   }, [principalId]);
+
+  useEffect(() => {
+    onDismissalsChange?.(dismissals);
+  }, [dismissals, onDismissalsChange]);
 
   const loadHealth = useCallback(async () => {
     try {
@@ -126,8 +141,10 @@ export const ConnectorHealthNotice: React.FC<ConnectorHealthNoticeProps> = ({
         const dismissJson = (await dismissalsRes.json()) as DismissalsPayload;
         if (Array.isArray(dismissJson?.dismissals)) {
           const serverMap = dismissalMapFromList(dismissJson.dismissals);
+          serverPersistenceRef.current = true;
           setServerPersistence(true);
-          setDismissals(cacheConnectorHealthDismissals(principalId, serverMap));
+          const cached = cacheConnectorHealthDismissals(principalIdRef.current, serverMap);
+          setDismissals(cached);
         }
       }
     } catch {
@@ -193,7 +210,8 @@ export const ConnectorHealthNotice: React.FC<ConnectorHealthNoticeProps> = ({
       });
       if (!res?.ok) {
         if (serverPersistence) {
-          setDismissals(cacheConnectorHealthDismissals(principalId, prevDismissals));
+          const restored = cacheConnectorHealthDismissals(principalId, prevDismissals);
+          setDismissals(restored);
           setPersistError('Could not save connector notice preference to the board.');
         }
         return;
@@ -211,7 +229,8 @@ export const ConnectorHealthNotice: React.FC<ConnectorHealthNoticeProps> = ({
       }
     } catch {
       if (serverPersistence) {
-        setDismissals(cacheConnectorHealthDismissals(principalId, prevDismissals));
+        const restored = cacheConnectorHealthDismissals(principalId, prevDismissals);
+        setDismissals(restored);
         setPersistError('Could not reach the board to save connector notice preference.');
       }
     }
@@ -219,19 +238,22 @@ export const ConnectorHealthNotice: React.FC<ConnectorHealthNoticeProps> = ({
 
   const handleAcknowledge = (issue: ConnectorHealthIssue) => {
     const prev = dismissals;
-    setDismissals(acknowledgeConnectorIssue(principalId, issue));
+    const next = acknowledgeConnectorIssue(principalId, issue);
+    setDismissals(next);
     void saveRemoteDismissal(issue, 'acknowledged', prev);
   };
 
   const handleIgnore = (issue: ConnectorHealthIssue) => {
     const prev = dismissals;
-    setDismissals(ignoreConnectorIssueCategory(principalId, issue));
+    const next = ignoreConnectorIssueCategory(principalId, issue);
+    setDismissals(next);
     void saveRemoteDismissal(issue, 'ignored', prev);
   };
 
   const handleRestore = (connectorPrincipalId: string, category: ConnectorHealthIssue['category']) => {
     const prev = dismissals;
-    setDismissals(restoreConnectorIssue(principalId, connectorPrincipalId, category));
+    const next = restoreConnectorIssue(principalId, connectorPrincipalId, category);
+    setDismissals(next);
     if (!UUID_RE.test(connectorPrincipalId)) return;
     setPersistError(null);
     void (async () => {
@@ -241,12 +263,14 @@ export const ConnectorHealthNotice: React.FC<ConnectorHealthNoticeProps> = ({
           { method: 'DELETE' },
         );
         if (!res?.ok && serverPersistence) {
-          setDismissals(cacheConnectorHealthDismissals(principalId, prev));
+          const restored = cacheConnectorHealthDismissals(principalId, prev);
+          setDismissals(restored);
           setPersistError('Could not restore connector notice on the board.');
         }
       } catch {
         if (serverPersistence) {
-          setDismissals(cacheConnectorHealthDismissals(principalId, prev));
+          const restored = cacheConnectorHealthDismissals(principalId, prev);
+          setDismissals(restored);
           setPersistError('Could not reach the board to restore connector notice.');
         }
       }
@@ -324,13 +348,26 @@ export const ConnectorHealthNotice: React.FC<ConnectorHealthNoticeProps> = ({
       data-testid="connector-health-notice"
     >
       <div className="connector-health-summary">
-        <AlertTriangle size={20} className="connector-health-icon" aria-hidden="true" />
+        {hasError || hasWarning
+          ? <AlertTriangle size={20} className="connector-health-icon" aria-hidden="true" />
+          : <Info size={20} className="connector-health-icon" aria-hidden="true" />}
         <div className="connector-health-summary-body">
           <p className="connector-health-headline">
-            <strong>
-              {visibleIssues.length} connector {visibleIssues.length === 1 ? 'issue needs' : 'issues need'} attention
-            </strong>
-            {' '}across {affectedConnectors} {affectedConnectors === 1 ? 'connector' : 'connectors'}
+            {hasError || hasWarning ? (
+              <>
+                <strong>
+                  {visibleIssues.length} connector {visibleIssues.length === 1 ? 'issue needs' : 'issues need'} attention
+                </strong>
+                {' '}across {affectedConnectors} {affectedConnectors === 1 ? 'connector' : 'connectors'}
+              </>
+            ) : (
+              <>
+                <strong>
+                  {visibleIssues.length} manual or notify-only {visibleIssues.length === 1 ? 'connector note' : 'connector notes'}
+                </strong>
+                {' '}across {affectedConnectors} {affectedConnectors === 1 ? 'connector' : 'connectors'}
+              </>
+            )}
           </p>
           <ul className="connector-health-facts">
             {[...categoryCounts.entries()].map(([label, count]) => (

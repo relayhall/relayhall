@@ -33,6 +33,7 @@
  */
 import { pool } from '../db/connection';
 import type { AuthRequest } from '../middleware/auth';
+import { rewriteKnowledgeActionEndpoint } from '../utils/pathNormalization';
 import { dialKnowledgeSource } from './KnowledgeDialClient';
 import { dialTrustFor, type EndpointTrustRow } from './KnowledgeEndpointTrust';
 import { evaluateKnowledgeArms, isBoardSource, type KnowledgeSourceArmRow } from './KnowledgeArmEvaluator';
@@ -1341,13 +1342,7 @@ export function validateOwnStatsResponse(
  * -> `/knowledge/stats`). Any other path shape is `null`.
  */
 export function knowledgeStatsUrl(endpoint: string): string | null {
-  let url: URL;
-  try { url = new URL(endpoint); } catch { return null; }
-  const match = /^(.*)\/knowledge\/(get|search)\/?$/.exec(url.pathname);
-  if (!match) return null;
-  url.pathname = `${match[1]}/knowledge/stats`;
-  url.search = '';
-  return url.toString();
+  return rewriteKnowledgeActionEndpoint(endpoint, 'stats');
 }
 
 const AUTHOR_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

@@ -327,4 +327,77 @@ describe('VerifyDispatchPanel & Action Center owner triage buckets', () => {
     expect(await screen.findByText(/approve_subtask/)).toBeInTheDocument();
     expect(urls.some((u) => u.includes('scopeKind=subtask&subtaskId=42'))).toBe(true);
   });
+
+  test('fab56dff: VerifyDispatchPanel separates compact scalar meta-strip from full-width prose-stack blocks', async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          ...makeInspection({
+            dispatches: [
+              {
+                id: 'disp-ux-1',
+                taskId: TASK_ID,
+                subtaskId: null,
+                scopeKind: 'task',
+                scopeKey: 'task',
+                occurrenceKey: 'occ-ux-1',
+                evidenceRevision: 'task:1111@2026-12-16T18:30:00.000Z#cafebabe1234',
+                evidenceDigest: 'cafebabe'.repeat(8),
+                permittedActions: ['inspect', 'approve', 'reject', 'escalate'],
+                parentState: makeInspection().scope.parentState,
+                verifierPrincipalId: '33333333-3333-4333-8333-333333333333',
+                serviceId: '55555555-5555-4555-8555-555555555555',
+                dispatchChannel: 'connector',
+                runId: 'verify-ux-1',
+                codexRunId: 'verify-ux-1',
+                targetHarness: 'antigravity',
+                state: 'completed',
+                queueBucket: 'resolved',
+                humanRequiredReason: null,
+                ackCount: 1,
+                ackedAt: '2026-12-16T18:31:00.000Z',
+                startedAt: '2026-12-16T18:31:02.000Z',
+                finishedAt: '2026-12-16T18:35:00.000Z',
+                verdict: { decision: 'reject', summary: 'Long verdict explanation across full width.' },
+                reworkFeedback: 'Full-width rework instructions.',
+                reconciliationReason: 'Evidence revision matched.',
+                createdAt: '2026-12-16T18:30:30.000Z',
+              },
+            ],
+          }),
+        }),
+        { status: 200 },
+      ),
+    );
+
+    renderPanel();
+    await screen.findByText('Eligible · Antigravity Verifier');
+    const panel = screen.getByTestId('verify-dispatch-panel');
+    const dtTerms = (el: Element | null) => Array.from(el?.querySelectorAll('dt') ?? []).map(node => node.textContent);
+
+    expect(dtTerms(panel.querySelector(':scope > [data-layout="meta-strip"]'))).toEqual([
+      'Action bucket',
+      'Success criteria',
+      'Parent state',
+    ]);
+    expect(dtTerms(panel.querySelector(':scope > [data-layout="prose-stack"]'))).toEqual([
+      'Verifier / target',
+      'Evidence revision',
+      'Permitted actions',
+      'Service Verifier',
+      'Native review link',
+    ]);
+
+    const historyItem = panel.querySelector('.verify-dispatch-item');
+    expect(dtTerms(historyItem?.querySelector('[data-layout="meta-strip"]') ?? null)).toEqual([
+      'Channel / run',
+      'Acknowledgements',
+    ]);
+    expect(dtTerms(historyItem?.querySelector('[data-layout="prose-stack"]') ?? null)).toEqual([
+      'Reconciliation',
+      'Verdict',
+      'Rework feedback',
+    ]);
+  });
 });

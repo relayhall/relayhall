@@ -701,6 +701,7 @@ export interface VerifiedDeviceBindingSummary {
   installEpoch: number | null;
   enabledCapabilities: string[];
   adapterQualification: 'qualified' | 'manual_only' | 'notification_only' | 'unsupported';
+  wakeRingState?: 'on' | 'off' | 'not_supported' | null;
   availability: 'online' | 'offline' | 'unknown';
   reportingFreshness: 'fresh' | 'stale' | 'never_contacted';
   launchReadiness: 'ready' | 'not_ready' | 'manual_only' | 'disabled';

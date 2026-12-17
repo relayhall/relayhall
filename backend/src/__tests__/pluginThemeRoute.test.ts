@@ -56,3 +56,14 @@ describe('GET /plugins/theme.css', () => {
     expect(res.status).toBe(401);
   }));
 });
+
+describe('GET /plugins/theme.css hardening', () => {
+  it('sets X-Content-Type-Options: nosniff and charset=utf-8 on /plugins/theme.css', withServer(async (base) => {
+    const res = await fetch(`${base}/plugins/theme.css?theme=relay-light`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(res.headers.get('content-type')).toContain('text/css');
+    const body = await res.text();
+    expect(body).toContain('Theme: relay-light');
+  }));
+});

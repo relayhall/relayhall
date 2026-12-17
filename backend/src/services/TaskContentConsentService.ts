@@ -1568,7 +1568,11 @@ export class TaskContentConsentService {
     if (input.role !== undefined && !CONSENT_ROLES.includes(input.role)) {
       throw new InvalidRequestFault(`Invalid role '${input.role}'`, 'INVALID_CONSENT_ROLE');
     }
-    if (input.field !== undefined && !SEALED_FIELD_KEYS.includes(input.field)) {
+    const targetField =
+      input.field === undefined
+        ? undefined
+        : SEALED_FIELD_KEYS.find((k) => k === input.field);
+    if (input.field !== undefined && !targetField) {
       throw new InvalidRequestFault(`Invalid sealed field '${input.field}'`, 'INVALID_SEALED_FIELD');
     }
 
@@ -1606,21 +1610,31 @@ export class TaskContentConsentService {
 
       for (const row of permittedRows) {
         if (!row.consentedFields) continue;
-        const keys = input.field ? [input.field] : [...SEALED_FIELD_KEYS];
+        const fieldsMap = new Map<string, Record<string, unknown>>(
+          Object.entries(row.consentedFields).filter(
+            ([k]) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype',
+          ),
+        );
+        const keys = targetField ? [targetField] : SEALED_FIELD_KEYS;
         let changed = false;
         for (const key of keys) {
-          const entry = row.consentedFields[key];
-          if (!entry || typeof entry !== 'object') continue;
+          const entry = fieldsMap.get(key);
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
           if (entry.value !== null || !entry.keptTextCleared) {
-            entry.value = null;
-            entry.keptTextCleared = true;
-            entry.keptTextClearedAt = nowIso;
-            entry.keptTextClearedReason = 'discard';
+            fieldsMap.set(key, {
+              ...entry,
+              value: null,
+              keptTextCleared: true,
+              keptTextClearedAt: nowIso,
+              keptTextClearedReason: 'discard',
+            });
             changed = true;
             discardedFields += 1;
           }
         }
         if (changed) {
+          const nextConsentedFields = Object.fromEntries(fieldsMap);
+          row.consentedFields = nextConsentedFields;
           updatedRoles.push(row.role);
           await client.query(
             `UPDATE task_role_namings
@@ -1629,7 +1643,7 @@ export class TaskContentConsentService {
                 AND target_id = $1::uuid
                 AND role = $2
                 AND service_id = $3::uuid`,
-            [taskId, row.role, row.serviceId, JSON.stringify(row.consentedFields)],
+            [taskId, row.role, row.serviceId, JSON.stringify(nextConsentedFields)],
           );
         }
       }

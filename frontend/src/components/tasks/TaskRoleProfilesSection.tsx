@@ -203,9 +203,12 @@ function TaskRolePermissionSlot({
     <>
       <RolePermissionPicker
         id={`task-detail-role-${role}-warrant`}
+        role={role}
         roleLabel={label}
         radioGroupName={`task-role-perm-mode-${role}`}
         executorKind={executorKind}
+        scopeProjectId={task.project ?? null}
+        scopePhaseId={task.phaseId ?? null}
         mode={selectMode ? 'warrant' : 'auto'}
         onModeChange={(nextMode) => {
           if (nextMode === 'auto') {

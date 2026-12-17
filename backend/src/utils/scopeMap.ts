@@ -27,6 +27,8 @@
  *   the presence/telemetry INGEST verb, minted at slice AZ-S6.
  */
 
+import { stripTrailingSlashes } from './pathNormalization';
+
 export type Scope =
   // work plane (§5.2)
   | 'tasks:read' | 'tasks:write' | 'tasks:verify' | 'tasks:shepherd' | 'tasks:admin'
@@ -258,11 +260,24 @@ export interface ScopeRule {
  * immunity is kept so the requirement stays uniform across spellings.
  */
 export function normalizePathForScope(mountedPath: string): string {
-  const collapsed = (mountedPath || '/')
-    .split('?')[0]
-    .replace(/\/{2,}/g, '/')
-    .toLowerCase();
-  const trimmed = collapsed.replace(/\/+$/, '');
+  const raw = mountedPath || '/';
+  const qIdx = raw.indexOf('?');
+  const pathOnly = qIdx === -1 ? raw : raw.slice(0, qIdx);
+  let collapsed = '';
+  let prevSlash = false;
+  for (let i = 0; i < pathOnly.length; i += 1) {
+    const ch = pathOnly[i];
+    if (ch === '/') {
+      if (!prevSlash) {
+        collapsed += '/';
+        prevSlash = true;
+      }
+    } else {
+      collapsed += ch;
+      prevSlash = false;
+    }
+  }
+  const trimmed = stripTrailingSlashes(collapsed.toLowerCase());
   return trimmed === '' ? '/' : trimmed;
 }
 
@@ -968,6 +983,7 @@ export const RULES: ScopeRule[] = [
   // board-originated beacon (the §2.6.4 argument applied to humans). The
   // whole family, reads included, stays behind the root sentinel.
   { pattern: /^\/notification-endpoints(\/|$)/, scope: 'root' },
+  { pattern: /^\/forge-security-alerts(\/|$)/, scope: 'root' },
 
   // RH-P5.SSO.W2 — the Identity provider (vocabulary A23.1, design d95136d7
   // SS-3). OWNER-PLANE configuration of an external OIDC issuer: it decides

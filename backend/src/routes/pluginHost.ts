@@ -25,6 +25,7 @@ import { verifyIssuedPluginAssertion } from '../services/PluginAssertion';
 import { pool } from '../db/connection';
 import { bearerLayerFor, ACCOUNT_BEARER_LAYER } from '../utils/bearerLayers';
 import { createAccountTtlCache } from '../utils/accountTtlCache';
+import { readIfMatchHeader } from '../utils/ifMatchHeader';
 import {
   PluginNotFoundError, PluginRevisionError, availabilityUserControlled, pluginSettingsSchemaOf, pluginSettingsService,
   PLUGIN_AUDIT_RESOURCE_TYPE,
@@ -32,6 +33,9 @@ import {
 import {
   PluginSettingsError, publicSchema, resolveEffectiveSettings, settingDelivery, staleSettingKeys,
 } from '../services/PluginSettingsSchema';
+import {
+  getUsagePreferences, saveUsagePreferences, validateUsagePreferences, type UsagePreferences,
+} from '../services/PluginUsagePreferences';
 const router = Router();
 let loader: PluginLoader | null = null;
 export function setPluginHostLoader(value: PluginLoader) { loader = value; }
@@ -47,8 +51,7 @@ export function sendPluginNotFound(res: Response): void { res.status(404).json({
  * `If-Match: 0`.
  */
 export function ifMatchRevision(req: Request): number {
-  const raw = req.headers['if-match'];
-  const value = (typeof raw === 'string' ? raw : '').replace(/^"+|"+$/g, '').trim();
+  const value = readIfMatchHeader(req);
   if (!/^(0|[1-9][0-9]{0,9})$/.test(value)) {
     throw new PluginRevisionError(400, 'REVISION_REQUIRED', 'Send If-Match with the revision you last read (0 for a setting never written)');
   }
@@ -96,6 +99,98 @@ async function visiblePlugin(req: Request): Promise<{ plugin: LoadedPlugin; acco
 
 /** The bridge's `telemetryStats` member: bounded, versioned on its own, one Account. */
 const PLUGIN_TELEMETRY_STATS_WINDOW_DAYS = 7;
+const PLUGIN_STATS_MAX_TEXT_LEN = 200;
+const PLUGIN_STATS_MAX_COST_INT_DIGITS = 15;
+const PLUGIN_STATS_MAX_COST_FRAC_DIGITS = 12;
+const PLUGIN_STATS_MAX_ROWS = 1_000;
+const PLUGIN_STATS_MAX_EFFORTS = 16;
+const PLUGIN_STATS_MAX_REASON_CODES = 64;
+
+/** Return non-empty string truncated to `maxLen`, or `null` when absent/blank. */
+function boundedPluginText(value: unknown, maxLen: number = PLUGIN_STATS_MAX_TEXT_LEN): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, maxLen) : null;
+}
+
+/** Return non-empty string truncated to `maxLen`, falling back when blank/absent. */
+function requiredPluginText(value: unknown, fallback: string, maxLen: number = PLUGIN_STATS_MAX_TEXT_LEN): string {
+  return boundedPluginText(value, maxLen) ?? fallback;
+}
+
+/** Clamp numeric telemetry counts to finite non-negative numbers. */
+function nonNegativePluginCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+/**
+ * Format/round a non-negative decimal amount string to `<= 12` fractional digits
+ * and `<= 15` integer digits without scientific notation or trailing fractional zeroes,
+ * matching the Usage Limits plugin `validCost` contract (`/^\d{1,15}(\.\d{1,12})?$/`).
+ */
+export function formatPluginCostAmount(raw: unknown): string {
+  let rawStr: string;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return '0';
+    rawStr = raw.toString();
+  } else if (typeof raw === 'string') {
+    rawStr = raw.trim();
+    if (!rawStr) return '0';
+  } else {
+    return '0';
+  }
+  const match = /^([+-])?(?:(\d+(?:\.\d*)?)|(\.\d+))(?:[eE]([+-]?\d+))?$/.exec(rawStr);
+  if (!match || match[1] === '-') return '0';
+  const body = match[2] ?? match[3];
+  const exp = match[4] ? Number.parseInt(match[4], 10) : 0;
+  if (!Number.isFinite(exp)) return '0';
+  const [rawInt = '0', rawFrac = ''] = body.split('.');
+  const allDigits = rawInt + rawFrac;
+  const firstNz = allDigits.search(/[1-9]/);
+  if (firstNz === -1) return '0';
+
+  const sigDigits = allDigits.slice(firstNz);
+  const intDigitsCount = rawInt.length + exp - firstNz;
+  if (intDigitsCount < -PLUGIN_STATS_MAX_COST_FRAC_DIGITS) return '0';
+  const maxIntCeiling = '9'.repeat(PLUGIN_STATS_MAX_COST_INT_DIGITS);
+  if (intDigitsCount > PLUGIN_STATS_MAX_COST_INT_DIGITS) return maxIntCeiling;
+
+  let intPart: string;
+  let fracPart: string;
+  if (intDigitsCount <= 0) {
+    intPart = '0';
+    fracPart = '0'.repeat(-intDigitsCount) + sigDigits;
+  } else if (intDigitsCount >= sigDigits.length) {
+    intPart = sigDigits + '0'.repeat(intDigitsCount - sigDigits.length);
+    fracPart = '';
+  } else {
+    intPart = sigDigits.slice(0, intDigitsCount);
+    fracPart = sigDigits.slice(intDigitsCount);
+  }
+
+  const keptFrac = fracPart.slice(0, PLUGIN_STATS_MAX_COST_FRAC_DIGITS).split('');
+  const intChars = intPart.split('');
+  if (fracPart[PLUGIN_STATS_MAX_COST_FRAC_DIGITS] !== undefined && fracPart[PLUGIN_STATS_MAX_COST_FRAC_DIGITS] >= '5') {
+    let carry = 1;
+    for (let i = keptFrac.length - 1; i >= 0 && carry; i--) {
+      const sum = Number(keptFrac[i]) + carry;
+      keptFrac[i] = String(sum % 10);
+      carry = Math.floor(sum / 10);
+    }
+    for (let i = intChars.length - 1; i >= 0 && carry; i--) {
+      const sum = Number(intChars[i]) + carry;
+      intChars[i] = String(sum % 10);
+      carry = Math.floor(sum / 10);
+    }
+    if (carry) intChars.unshift('1');
+  }
+
+  const intOut = intChars.join('');
+  if (intOut.length > PLUGIN_STATS_MAX_COST_INT_DIGITS) return maxIntCeiling;
+  const fracOut = keptFrac.join('').replace(/0+$/, '');
+  return fracOut ? `${intOut}.${fracOut}` : intOut;
+}
+
 /**
  * Card 38dc2510 (V-50): `telemetryStats` is a seven-day aggregate polled by
  * every open Usage Limits page and activity orb, so one Account's answer is
@@ -119,7 +214,7 @@ const pluginTelemetryStatsCache = createAccountTtlCache<Record<string, unknown>>
 function cachedTelemetryStatsForPlugin(accountId: string): Promise<Record<string, unknown>> {
   return pluginTelemetryStatsCache.get(accountId, () => telemetryStatsForPlugin(accountId));
 }
-async function telemetryStatsForPlugin(accountId: string): Promise<Record<string, unknown>> {
+export async function telemetryStatsForPlugin(accountId: string): Promise<Record<string, unknown>> {
   const scope = { kind: 'account' as const, accountId };
   const now = new Date();
   // The plugin page reads ONE Account's own figures: its aggregate scope is that Account (card 529a9c61).
@@ -128,27 +223,75 @@ async function telemetryStatsForPlugin(accountId: string): Promise<Record<string
     from: new Date(now.getTime() - PLUGIN_TELEMETRY_STATS_WINDOW_DAYS * 86_400_000), to: now, limit: 1_000,
   });
   const health = await telemetryAdapterHealthService.healthForConnectors(scope, { now });
+  const rawTotals = stats.totals ?? ({} as Record<string, unknown>);
   return {
     schemaVersion: 'rh.plugin.telemetry-stats/1',
     observedAt: now.toISOString(),
     windowDays: PLUGIN_TELEMETRY_STATS_WINDOW_DAYS,
-    totals: stats.totals,
-    modelMix: stats.modelMix,
-    effortMix: stats.effortMix,
-    cost: stats.cost,
-    byConnectorProductModel: rollup.byConnectorProductModel,
+    totals: {
+      ...rawTotals,
+      events: nonNegativePluginCount(rawTotals.events),
+      sessions: nonNegativePluginCount(rawTotals.sessions),
+      requests: nonNegativePluginCount(rawTotals.requests),
+      inputTokens: nonNegativePluginCount(rawTotals.inputTokens),
+      outputTokens: nonNegativePluginCount(rawTotals.outputTokens),
+      cachedReadTokens: nonNegativePluginCount(rawTotals.cachedReadTokens),
+      reasoningTokens: nonNegativePluginCount(rawTotals.reasoningTokens),
+      totalTokens: nonNegativePluginCount(rawTotals.totalTokens),
+      allTokens: nonNegativePluginCount(rawTotals.allTokens),
+      allTokensUnknownConvention: nonNegativePluginCount(rawTotals.allTokensUnknownConvention),
+    },
+    modelMix: (stats.modelMix ?? []).slice(0, PLUGIN_STATS_MAX_ROWS).map((row) => ({
+      ...row,
+      provider: boundedPluginText(row.provider),
+      model: boundedPluginText(row.model),
+      events: nonNegativePluginCount(row.events),
+      allTokens: nonNegativePluginCount(row.allTokens),
+    })),
+    effortMix: (stats.effortMix ?? []).slice(0, PLUGIN_STATS_MAX_ROWS).map((row) => ({
+      ...row,
+      effort: boundedPluginText(row.effort),
+      sessions: nonNegativePluginCount(row.sessions),
+    })),
+    cost: (stats.cost ?? []).slice(0, PLUGIN_STATS_MAX_ROWS).map((row) => ({
+      currency: boundedPluginText(row.currency),
+      basis: requiredPluginText(row.basis, 'unknown'),
+      amount: formatPluginCostAmount(row.amount),
+      events: nonNegativePluginCount(row.events),
+    })),
+    byConnectorProductModel: (
+      Array.isArray(rollup.byConnectorProductModel)
+        ? rollup.byConnectorProductModel as Array<Record<string, unknown>>
+        : []
+    ).slice(0, PLUGIN_STATS_MAX_ROWS).map((row) => ({
+      ...row,
+      connectorId: requiredPluginText(row.connectorId, 'unknown'),
+      sourceProduct: requiredPluginText(row.sourceProduct, 'unknown'),
+      provider: boundedPluginText(row.provider),
+      model: boundedPluginText(row.model),
+      efforts: (Array.isArray(row.efforts) ? row.efforts : [])
+        .map((e: unknown) => boundedPluginText(e))
+        .filter((e: string | null): e is string => e !== null)
+        .slice(0, PLUGIN_STATS_MAX_EFFORTS),
+      sessions: nonNegativePluginCount(row.sessions),
+      events: nonNegativePluginCount(row.events),
+      allTokens: nonNegativePluginCount(row.allTokens),
+      durationMs: nonNegativePluginCount(row.durationMs),
+    })),
     byAgent: rollup.byAgent,
-    breakdownTruncated: rollup.breakdownTruncated,
-    adapterHealth: health.map((h) => ({
-      connectorId: h.connectorId,
-      status: h.status,
+    breakdownTruncated: Boolean(rollup.breakdownTruncated),
+    adapterHealth: health.slice(0, PLUGIN_STATS_MAX_ROWS).map((h) => ({
+      connectorId: requiredPluginText(h.connectorId, 'unknown'),
+      status: requiredPluginText(h.status, 'unknown'),
       // Card 802d42a3 (E1216), additive: whether plan quota windows are read for
       // this Connector, so a Usage Limits page can say so beside telemetry usage.
       quotaCollection: h.quotaCollection,
       reasonCodes: [...new Set([
         ...h.adapters.map((a) => a.reasonCode),
         ...h.quotas.map((q) => q.errorCode),
-      ].filter((code): code is string => typeof code === 'string'))].sort(),
+      ].map((code) => boundedPluginText(code)).filter((code): code is string => code !== null))]
+        .sort()
+        .slice(0, PLUGIN_STATS_MAX_REASON_CODES),
     })),
   };
 }
@@ -242,6 +385,10 @@ router.get('/:name/bridge', pollReadCache('plugin-bridge', { ttlMs: 5_000 }), as
     }
     if (capabilities.includes('usage.quotas')) {
       payload.quotas = await usageQuotaService.read(account!);
+      payload.connectors = typeof usageQuotaService.readAuthorizedConnectors === 'function'
+        ? await usageQuotaService.readAuthorizedConnectors(account!)
+        : [];
+      payload.usagePreferences = await getUsagePreferences(plugin.name, account!);
       // Card 6f981219 (design C3, K-B), ADDITIVE under the SAME capability (no third capability, C7): every
       // plugin declaring usage.quotas now receives `holds`.
       payload.holds = await pluginHolds(account!, accountTaskReach);
@@ -361,6 +508,16 @@ router.get('/:name/settings', async (req: Request, res: Response) => {
     const effective = resolveEffectiveSettings(schema, layers, { includeBackend: true });
     const values = Object.fromEntries(Object.entries(effective.values).filter(([key]) =>
       settingDelivery(schema.find(entry => entry.key === key)!) !== 'backend'));
+    const hasUsageQuotas = Boolean(plugin.manifest?.relayhall?.capabilities?.includes('usage.quotas'));
+    const [authorizedConnectors, quotasRead, usagePreferences] = hasUsageQuotas
+      ? await Promise.all([
+          typeof usageQuotaService.readAuthorizedConnectors === 'function'
+            ? usageQuotaService.readAuthorizedConnectors(account)
+            : Promise.resolve([]),
+          usageQuotaService.read(account),
+          getUsagePreferences(plugin.name, account),
+        ])
+      : [undefined, undefined, undefined];
     res.json({
       schemaVersion: 'rh.plugin.settings/1', name: plugin.name, label: pluginLabel(plugin),
       revision: layers.account?.revision ?? 0,
@@ -368,6 +525,11 @@ router.get('/:name/settings', async (req: Request, res: Response) => {
         userControlled: availabilityUserControlled(availability.state), revision: availability.choiceRevision },
       schema: publicSchema(schema), values, sources: effective.sources,
       stale: staleSettingKeys(schema, 'account', layers.account?.values ?? {}),
+      ...(hasUsageQuotas ? {
+        authorizedConnectors,
+        availableAccounts: quotasRead?.accounts ?? [],
+        usagePreferences,
+      } : {}),
     });
   } catch (err) {
     const errorId = logCaughtFailure('[Plugin host] settings read failed', err);
@@ -386,12 +548,38 @@ router.put('/:name/settings/account', idempotent('plugin.settings.account.put'),
     if (!visible || visible.account !== account) { sendPluginNotFound(res); return; }
     const expected = ifMatchRevision(req);
     const body = (req.body ?? {}) as Record<string, unknown>;
-    if (Object.keys(body).some(key => key !== 'values')) {
+    const hasUsageQuotas = Boolean(visible.plugin.manifest?.relayhall?.capabilities?.includes('usage.quotas'));
+    const hasValues = Object.prototype.hasOwnProperty.call(body, 'values');
+    const hasPrefs = Object.prototype.hasOwnProperty.call(body, 'usagePreferences');
+    if (Object.keys(body).some(key => key !== 'values' && (!hasUsageQuotas || key !== 'usagePreferences'))) {
       throw new PluginSettingsError(400, 'PLUGIN_SETTINGS_INVALID', 'The only field is values');
     }
-    const result = await pluginSettingsService.putAccountValues({ plugin: visible.plugin, accountId: account,
-      values: body.values ?? {}, expected, actor: auditActorFromRequest(authReq) });
-    res.json({ success: true, ...result });
+    let validatedPrefs: UsagePreferences | undefined;
+    if (hasPrefs) {
+      validatedPrefs = validateUsagePreferences(body.usagePreferences);
+    }
+    let result: { name: string; revision: number; changedKeys: string[] };
+    if (hasValues || !validatedPrefs) {
+      result = await pluginSettingsService.putAccountValues({ plugin: visible.plugin, accountId: account,
+        values: body.values ?? {}, expected, actor: auditActorFromRequest(authReq) });
+    } else {
+      const currentLayers = await pluginSettingsService.layers(visible.plugin.name, account);
+      const currentRevision = currentLayers.account?.revision ?? 0;
+      if (expected !== currentRevision) {
+        throw new PluginRevisionError(412, 'REVISION_MISMATCH', 'The revision you sent is not the current one', currentRevision);
+      }
+      result = { name: visible.plugin.name, revision: currentRevision, changedKeys: [] };
+    }
+    let savedPrefs: UsagePreferences | undefined;
+    if (validatedPrefs) {
+      savedPrefs = await saveUsagePreferences({
+        pluginName: visible.plugin.name,
+        accountId: account,
+        preferences: validatedPrefs,
+        actor: auditActorFromRequest(authReq),
+      });
+    }
+    res.json({ success: true, ...result, ...(savedPrefs ? { usagePreferences: savedPrefs } : {}) });
   } catch (err) {
     if (sendPluginSettingsError(res, err)) return;
     const errorId = logCaughtFailure('[Plugin host] settings write failed', err);

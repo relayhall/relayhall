@@ -122,7 +122,7 @@ describe('OL-2 run-path census: the drift check sits beside every selection chec
   it('finds the known run-start paths (the census is not vacuous)', () => {
     const keys = new Set(sites.map((s) => s.key));
     const expected = [
-      'services/TaskManagerDB.ts#decideClaim',
+      'services/TaskManagerDB.ts#executeClaimInTx',
       'services/TaskManagerDB.ts#createTask',
       'services/TaskManagerDB.ts#updateTask',
       'services/TaskManagerDB.ts#rearmTask',

@@ -591,4 +591,62 @@ describe('TaskReviewControlsPanel', () => {
       detail: { origin: 'assignee_blocker', blockerCategory: 'device_offline', question: 'Turn runner on?' },
     })).toBe('Direct Stuck [device_offline]: Turn runner on?');
   });
+
+  test('fab56dff: Stuck, Shepherd recovery, and Stuck escalations separate compact meta-strip scalars from full-width prose-stack blocks', async () => {
+    mockApi(controls({
+      status: 'stuck',
+      stuck: {
+        origin: 'assignee_blocker',
+        originLabel: 'Direct Stuck by the worker',
+        since: '2026-12-16T18:30:00Z',
+        latestBlocker: 'Long multi-sentence blocker explanation with commit ddeb2f0a187fc8a1d802583477744577837e2be3.',
+        owner: human,
+        decisionNeeded: 'Confirm whether to provision staging access or run ephemeral PG16 fixtures.',
+        howToResume: 'Answer the escalation and click Resume to To Do.',
+        reviewConsumed: false,
+      },
+      shepherdRecovery: {
+        maxAttempts: 3, attemptsUsed: 1, attemptsRemaining: 2,
+        condition: 'true_stuck', conditionLabel: 'True Stuck status requiring resolution',
+        eligibleForAttempt: false, inCooldown: false, cooldownUntil: null,
+        remainingBlocker: 'Staging runner win11-builder-02 offline pending restart.',
+        nextEligibleAction: 'Human decision required', lastAckAt: null,
+        preflight: {
+          condition: 'true_stuck', conditionLabel: 'True Stuck status requiring resolution',
+          livenessState: 'stale', activeLease: null, activeSession: null,
+          openDependencies: [], pendingHumanQuestions: 1, openRefusal: null,
+          assignedShepherd: { principalId: '55555555-5555-4555-8555-555555555555', handle: 'claude-shepherd', status: 'active', harness: 'claude-code', isClaudeCode: true, claudeCodeEvidence: [] },
+          currentAuthority: { narrowestScopes: ['tasks:read'], callerIsAssignedShepherd: false, callerRoleConflict: null, canInspect: true, canAcknowledge: true, canAttemptRecovery: false, unclaimedTodoRearmEligible: false, reasonsBlocked: [] },
+        },
+        attempts: [
+          {
+            id: 'att-ux', episodeId: 'ep-ux', attemptNo: 1, actionKind: 'diagnostic_nudge', outcome: 'no_progress',
+            summary: 'Checked worker telemetry and confirmed missing staging credentials.',
+            question: 'Can we switch this smoke suite to local fixtures?',
+            remainingBlocker: 'TLS certificate mismatch on staging-db.internal',
+            nextEligibleAction: 'Escalate to owner',
+            evidenceRefs: [], actorPrincipalId: '55555555-5555-4555-8555-555555555555', actorHandle: 'claude-shepherd', actorHarness: 'claude-code', createdAt: '2026-12-16T18:20:00Z',
+          },
+        ],
+      },
+      escalations: [{ ...escalation, blockerCategory: 'access_missing', requiredAuthorityHint: 'staging-db-read warrant' }],
+    }));
+
+    renderPanel();
+    const dtTerms = (el: Element | null) => Array.from(el?.querySelectorAll('dt') ?? []).map(node => node.textContent);
+
+    const stuckCard = await screen.findByRole('region', { name: 'Why this Task is Stuck' });
+    expect(dtTerms(stuckCard.querySelector('[data-layout="meta-strip"]'))).toEqual(['Stuck since', 'Decision owner', 'Review attempt used']);
+    expect(dtTerms(stuckCard.querySelector('[data-layout="prose-stack"]'))).toEqual(['Decision needed', 'Latest blocker', 'How to resume']);
+    expect(stuckCard.querySelector('.task-review-controls-prose-block--emphasis')).toBeInTheDocument();
+    expect(stuckCard.querySelector('.task-review-controls-prose-block--calm')).toBeInTheDocument();
+
+    const shepherdCard = screen.getByTestId('shepherd-recovery-section');
+    expect(dtTerms(shepherdCard.querySelector(':scope > [data-layout="meta-strip"]'))).toEqual(['Work condition', 'Liveness', 'Assigned Shepherd']);
+    expect(dtTerms(shepherdCard.querySelector(':scope > [data-layout="prose-stack"]'))).toEqual(['Remaining blocker', 'Next eligible action']);
+
+    const escRegion = screen.getByRole('region', { name: 'Stuck escalations' });
+    expect(dtTerms(escRegion.querySelector('[data-layout="meta-strip"]'))).toEqual(['Blocker category', 'Raised']);
+    expect(dtTerms(escRegion.querySelector('[data-layout="prose-stack"]'))).toEqual(['Question', 'Reason', 'Evidence', 'Safe next step', 'Required authority / device', 'Owner response']);
+  });
 });

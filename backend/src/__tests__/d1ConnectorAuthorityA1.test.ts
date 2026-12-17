@@ -796,6 +796,12 @@ describe('D1 Option A1 (E744) -- Condition (6): GrantEffectService bypasses raw 
       '255_default_worker_role.sql',
       '256_connector_health_notice_dismissals.sql',
       '257_auto_warrant_task_delete_fix.sql',
+      '258_plugin_usage_preferences.sql',
+      '259_forge_security_alert_intake.sql',
+      '260_board_publication_projects.sql',
+      '261_forge_alert_min_severity.sql',
+      '262_session_events_usage_attribution_backfill_index.sql',
+      '263_unified_role_groups_and_default_warrants.sql',
     ]);
     expect(above196.filter((file) => namesGrantsMutation(file, fs.readFileSync(path.join(migrationsDir, file), 'utf8')))).toEqual([]);
   });

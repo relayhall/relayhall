@@ -18,6 +18,7 @@
 // the MCP endpoint alone — the composer is never handed the credential — so
 // no arm of this file can put a token into text a person pastes into a chat.
 import type { Request } from 'express';
+import { stripTrailingSlashes } from './pathNormalization';
 import type { ProfileRule } from '../services/AccessProfileService';
 
 /**
@@ -116,7 +117,7 @@ export interface OnboardingPack {
 
 export function boardEndpointFor(req: Request): string {
   const declared = process.env.RELAYHALL_PUBLIC_API_URL;
-  if (declared) return declared.replace(/\/+$/, '');
+  if (declared) return stripTrailingSlashes(declared);
   const proto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0] || req.protocol || 'http';
   const host = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0] || req.get('host') || 'localhost';
   return `${proto}://${host}/api`;
@@ -216,7 +217,7 @@ export function composeBrowserDownloadGuide(input: {
   archiveFilename: string;
   archiveSha256: string;
 }): BrowserDownloadGuideSection {
-  const origin = input.origin.replace(/\/+$/, '');
+  const origin = stripTrailingSlashes(input.origin);
   const downloadUrl = `${origin}/connectors/client/${input.platform}/${input.archiveFilename}`;
   const isWindows = input.platform.startsWith('windows');
   const isMac = input.platform.startsWith('darwin');
@@ -254,7 +255,7 @@ const VALID_BOARD_HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(
 const VALID_IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 
 export function assertValidBoardOrigin(origin: string): string {
-  const trimmed = String(origin || '').trim().replace(/\/+$/, '');
+  const trimmed = stripTrailingSlashes(String(origin || '').trim());
   let parsed: URL;
   try {
     parsed = new URL(trimmed);

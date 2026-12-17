@@ -55,13 +55,33 @@ describe('RB3 (§8.3, §8.2, §18 rows 16-17): role Warrant resolution, defaults
     }
   });
 
-  test('§8.3 line 678: scope defaults refuse warrantId while roleProfiles accept valid UUID or null', async () => {
+  test('Subtask 2087778: scope defaults and roleProfiles accept valid warrantId UUID or null and refuse malformed UUIDs', async () => {
     const client = { query: jest.fn(async () => ({ rows: [] })) } as any;
     const actor = { principalId: 'u1', handle: 'alice', role: 'user', scopes: ['tasks:write'], authenticated: true } as any;
 
+    const defaultValid = await validateRoleProfileInput(
+      client,
+      'shepherd',
+      { warrantId: W_1.toUpperCase() },
+      actor,
+      'defaultRoleProfiles.shepherd',
+    );
+    expect(defaultValid.warrantId).toBe(W_1);
+    expect(defaultValid.presentFields?.has('warrantId')).toBe(true);
+
+    const defaultCleared = await validateRoleProfileInput(
+      client,
+      'implementer',
+      { warrantId: null },
+      actor,
+      'defaultRoleProfiles.implementer',
+    );
+    expect(defaultCleared.warrantId).toBeNull();
+    expect(defaultCleared.presentFields?.has('warrantId')).toBe(true);
+
     await expect(
-      validateRoleProfileInput(client, 'shepherd', { warrantId: W_1 }, actor, 'defaultRoleProfiles.shepherd'),
-    ).rejects.toMatchObject({ status: 400, code: 'UNKNOWN_FIELD' });
+      validateRoleProfileInput(client, 'shepherd', { warrantId: 'not-a-uuid' }, actor, 'defaultRoleProfiles.shepherd'),
+    ).rejects.toMatchObject({ status: 422, code: 'INVALID_WARRANT_ID' });
 
     await expect(
       validateRoleProfileInput(client, 'shepherd', { warrantId: 'not-a-uuid' }, actor, 'roleProfiles.shepherd'),

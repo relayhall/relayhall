@@ -68,6 +68,7 @@ jest.setTimeout(150_000);
 
 const REPO = path.resolve(__dirname, '..', '..', '..');
 const MIG_229_PATH = path.join(REPO, 'backend', 'src', 'migrations', '229_role_profile_warrants.sql');
+const MIG_263_PATH = path.join(REPO, 'backend', 'src', 'migrations', '263_unified_role_groups_and_default_warrants.sql');
 
 let server: http.Server;
 let origin = '';
@@ -292,8 +293,9 @@ afterAll(async () => {
 });
 
 describe('Execution Options v3.8 RB3 — Live PostgreSQL 16 Suite (§8.3, §8.2, §18 rows 16-17)', () => {
-  test('1. Migration 229 adds task_role_profiles.warrant_id, replays 3x idempotently, and Defaults/Blueprints carry NO Warrant choice', async () => {
+  test('1. Migrations 229+263 replay idempotently, and Project/Phase defaults persist Warrants, enforce holder/scope/anchor/concealment, and inherit to new Tasks', async () => {
     const sql229 = fs.readFileSync(MIG_229_PATH, 'utf8');
+    const sql263 = fs.readFileSync(MIG_263_PATH, 'utf8');
     const colRes = await pool.query(
       `SELECT column_name FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'task_role_profiles' AND column_name = 'warrant_id'`,
@@ -303,62 +305,112 @@ describe('Execution Options v3.8 RB3 — Live PostgreSQL 16 Suite (§8.3, §8.2,
       `SELECT column_name FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'scope_default_role_profiles' AND column_name = 'warrant_id'`,
     );
-    expect(scopeColRes.rows).toHaveLength(0);
+    expect(scopeColRes.rows).toHaveLength(1);
 
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
       await client.query(sql229);
-      await client.query(sql229);
-      await client.query(sql229);
+      await client.query(sql263);
+      await client.query(sql263);
       await client.query('ROLLBACK');
     } finally {
       client.release();
     }
 
     const wShep = await createWarrant({
-      name: 'Shep Warrant',
+      name: 'Shep Default Warrant',
       holderPrincipalId: shepConnA.principalId,
       ceilingScopes: ['tasks:read', 'tasks:shepherd'],
     });
-    const projRev = String((await pool.query('SELECT revision FROM projects WHERE id = $1', [projectId])).rows[0].revision);
-    const badDefault = await rest(
+    const wWrongRole = await createWarrant({
+      name: 'Worker Only Warrant',
+      holderPrincipalId: shepConnA.principalId,
+      ceilingScopes: ['tasks:read', 'tasks:write'],
+    });
+    const wImpl = await createWarrant({
+      name: 'Impl Phase Warrant',
+      holderPrincipalId: implConnA.principalId,
+      ceilingScopes: ['tasks:read', 'tasks:write'],
+      anchorType: 'phase',
+      anchorId: phaseId,
+    });
+
+    let projRev = String((await pool.query('SELECT revision FROM projects WHERE id = $1', [projectId])).rows[0].revision);
+    const setDefaultShep = await rest(
+      { ...rootOwner.cookieHeader, 'If-Match': projRev },
+      'PUT',
+      `/projects/${projectId}/default-shepherd`,
+      { principalId: shepConnA.principalId },
+    );
+    expect(setDefaultShep.status).toBe(200);
+    projRev = String(setDefaultShep.body.project.revision);
+
+    // Wrong-scope warrant for Shepherd is refused 403
+    const badScope = await rest(
+      { ...rootOwner.cookieHeader, 'If-Match': projRev },
+      'PUT',
+      `/projects/${projectId}/default-role-profiles/shepherd`,
+      { serviceId: shepConnA.serviceId, warrantId: wWrongRole },
+    );
+    expect(badScope.status).toBe(403);
+    expect(badScope.body?.code).toBe('SHEPHERD_WARRANT_SCOPE_REQUIRED');
+
+    // Valid Shepherd Warrant on Project default persists & reloads with metadata
+    const okProjDefault = await rest(
       { ...rootOwner.cookieHeader, 'If-Match': projRev },
       'PUT',
       `/projects/${projectId}/default-role-profiles/shepherd`,
       { serviceId: shepConnA.serviceId, warrantId: wShep },
     );
-    expect(badDefault.status).toBe(400);
-    expect(badDefault.body?.code).toBe('UNKNOWN_FIELD');
+    expect(okProjDefault.status).toBe(200);
+    expect(okProjDefault.body.profile?.warrantId).toBe(wShep);
+    expect(okProjDefault.body.profile?.warrant?.name).toBe('Shep Default Warrant');
 
-    // New Task inherits default profile without any Warrant (starts on Auto).
-    const okDefault = await rest(
-      { ...rootOwner.cookieHeader, 'If-Match': projRev },
+    // Phase Default Worker Connector + Phase-anchored Warrant
+    let phaseRev = String((await pool.query('SELECT revision FROM phases WHERE id = $1', [phaseId])).rows[0].revision);
+    const setPhaseWorker = await rest(
+      { ...rootOwner.cookieHeader, 'If-Match': phaseRev },
       'PUT',
-      `/projects/${projectId}/default-role-profiles/shepherd`,
-      { serviceId: shepConnA.serviceId },
+      `/phases/${phaseId}/default-worker`,
+      { principalId: implConnA.principalId },
     );
-    expect(okDefault.status).toBe(200);
-    const projRev2 = String((await pool.query('SELECT revision FROM projects WHERE id = $1', [projectId])).rows[0].revision);
-    const patchProj = await rest(
-      { ...rootOwner.cookieHeader, 'If-Match': projRev2 },
+    expect(setPhaseWorker.status).toBe(200);
+    phaseRev = String(setPhaseWorker.body.phase.revision);
+
+    const okPhaseDefault = await rest(
+      { ...rootOwner.cookieHeader, 'If-Match': phaseRev },
       'PUT',
-      `/projects/${projectId}/default-shepherd`,
-      { principalId: shepConnA.principalId },
+      `/phases/${phaseId}/default-role-profiles/implementer`,
+      { serviceId: implConnA.serviceId, warrantId: wImpl },
     );
-    expect(patchProj.status).toBe(200);
+    expect(okPhaseDefault.status).toBe(200);
+    expect(okPhaseDefault.body.profile?.warrantId).toBe(wImpl);
+
+    const readProjDefaults = await rest(rootOwner.cookieHeader, 'GET', `/projects/${projectId}/default-role-profiles`);
+    expect(readProjDefaults.status).toBe(200);
+    expect(readProjDefaults.body.profiles?.shepherd?.warrantId).toBe(wShep);
+    const readPhaseDefaults = await rest(rootOwner.cookieHeader, 'GET', `/phases/${phaseId}/default-role-profiles`);
+    expect(readPhaseDefaults.status).toBe(200);
+    expect(readPhaseDefaults.body.profiles?.implementer?.warrantId).toBe(wImpl);
+
+    // New Task created in Phase inherits BOTH the Phase Worker Warrant and Project Shepherd Warrant
     const created = await rest(rootOwner.cookieHeader, 'POST', '/tasks', {
-      title: `RB3 Inherit Auto ${tag()}`,
+      title: `RB3 Inherit Warrants ${tag()}`,
       project: projectId,
       phaseId,
     });
     expect(created.status).toBe(201);
-    expect(created.body.task.rolePermissions?.shepherd?.mode).toBe('auto');
-    expect(created.body.task.roleProfiles?.shepherd?.warrantId ?? null).toBeNull();
+    expect(created.body.task.rolePermissions?.implementer?.mode).toBe('warrant');
+    expect(created.body.task.rolePermissions?.implementer?.warrant?.id).toBe(wImpl);
+    expect(created.body.task.rolePermissions?.shepherd?.mode).toBe('warrant');
+    expect(created.body.task.rolePermissions?.shepherd?.warrant?.id).toBe(wShep);
+    expect(created.body.task.roleProfiles?.shepherd?.warrantId).toBe(wShep);
 
-    // Clean up Test 1 project defaults so subsequent tests start with a clean Project.
-    await pool.query(`DELETE FROM scope_default_role_profiles WHERE scope_type = 'project' AND scope_id = $1`, [projectId]);
+    // Clean up Test 1 defaults so subsequent tests start with a clean Project/Phase.
+    await pool.query(`DELETE FROM scope_default_role_profiles WHERE (scope_type = 'project' AND scope_id = $1) OR (scope_type = 'phase' AND scope_id = $2)`, [projectId, phaseId]);
     await pool.query(`UPDATE projects SET default_shepherd_principal_id = NULL WHERE id = $1`, [projectId]);
+    await pool.query(`UPDATE phases SET default_worker_principal_id = NULL WHERE id = $1`, [phaseId]);
   });
 
   test('2. Strict Shepherd & Verifier Warrant filtering, concealment (404), and role-warrants endpoint', async () => {

@@ -63,8 +63,10 @@ const CREDENTIAL_PREFIX = /^(rh_|sk-|sk_live_|ghp_|gho_|ghs_|github_pat_|glpat-|
 /** Named by the patterns above but not secrets, each with its reason.
  * `reviewToken`: `rhot_` + the sha256 of the reviewed payload (PrincipalService,
  * buildOauthTransitionReview), recomputable by anyone who can read the review;
- * the POST compares it to detect a changed review, it grants nothing. */
-const NOT_SECRET = new Set(['reviewToken']);
+ * the POST compares it to detect a changed review, it grants nothing.
+ * `hasToken`: boolean presence indicator `Boolean(row.token_ciphertext)` in
+ * ForgeSecurityAlertService.mapSourceRow (Task 3112669b); never returns token bytes. */
+const NOT_SECRET = new Set(['reviewToken', 'hasToken']);
 const ROUTE_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'all']);
 /** Reads of what the CALLER sent are not secrets this answer reveals. */
 const CALLER_INPUT = /^(req|request)\b|\.(body|query|params|headers)\b/;

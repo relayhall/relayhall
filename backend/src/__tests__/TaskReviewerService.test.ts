@@ -789,6 +789,7 @@ describe('TaskReviewerService', () => {
           'The automated gate cited conflicting current test/build signals and an unresolved negative signal.',
           'The linked verification output neither establishes a new Sidebar test failure nor shows any regression.',
           'Static analysis does not establish a new build error and does not identify any test timeout.',
+          'Criterion 4 — Supported by reported notify/ring/bundle contract suites: R1 267 passed with 2 live codex-cli environment skips and 13/13 gates; combined integration 271 passed with the same 2 skips and 21/21 gates, CI 10415 8/8. The skipped live codex-cli tests are disclosed and do not directly establish a notification branding failure.',
           'vitest: 44 passed (`0` failed).',
         ].join('\n'),
       },
@@ -804,6 +805,7 @@ describe('TaskReviewerService', () => {
       'Clear Custom CSS UI + failure alert regression tests: jest: 1 failed',
       'The automated review cited ambiguous or conflicting current test/build signals and an unresolved failing test/build signal — tests failed in CI',
       'neither establishes a new Sidebar test failure, however build failed',
+      'do not directly establish a notification branding failure, however build failed',
       'tests failed',
       'build failed',
     ];
@@ -815,6 +817,62 @@ describe('TaskReviewerService', () => {
         {
           id: `report-14f-bad-${idx}`,
           title: 'Mixed or genuinely failing run',
+          summary: 'Verification run',
+          content: [
+            'vitest: 10 passed (`0` failed).',
+            badLine,
+          ].join('\n'),
+        },
+      ]);
+
+      const badOutcome = await new TaskReviewerService(badDeps).runReview(badTask.id, { dryRun: true });
+      expect(badOutcome.decision).toBe('reject');
+      expect(badOutcome.evidence.reports[0]?.disposition).toBe('conflicting');
+      expect(
+        badOutcome.findings.some(
+          (f) => f.severity === 'error' && (f.message.includes('unresolved failing') || f.message.includes('ambiguous or conflicting')),
+        ),
+      ).toBe(true);
+    }
+  });
+
+  test('ignores changelog/feature-name prose (negated-failure hardening, failure classifier, false-positive descriptions) while still catching mixed/real failures', async () => {
+    const cleanTask = makeTask({
+      successCriteria: ['All Verifier tests pass'],
+    });
+    const cleanDeps = createDeps(cleanTask, [
+      {
+        id: 'report-changelog-prose-clean',
+        title: 'Release report with changelog scope bullets',
+        summary: 'All CI suites passed cleanly (`0` failed)',
+        content: [
+          '- Item 3 (f79ec3e7): RH-23 current-symlink SettingsWatch test and `TaskReviewerService` negated-failure hardening (391 passed, 0 failed).',
+          '- Added test-output classifier refinement for `TaskReviewerService` negated-failure clause and watcher tests.',
+          '- Improved failure-signal classifier, failure-pattern matching, failure wording, and false-positive test failure suppression across unit tests.',
+          '- Verified zero-failure, non-failure, benign failure descriptors, and fail-open fallback tests in build and lint checks (266 passed).',
+        ].join('\n'),
+      },
+    ]);
+
+    const cleanOutcome = await new TaskReviewerService(cleanDeps).runReview(cleanTask.id, { dryRun: true });
+    expect(cleanOutcome.decision).toBe('pass');
+    expect(cleanOutcome.findings).toEqual([]);
+    expect(cleanOutcome.evidence.reports[0]?.disposition).toBe('current_pass');
+
+    const badMixedLines = [
+      'Watcher tests & TaskReviewerService negated-failure hardening — jest: 2 failed',
+      'TaskReviewerService failure-classifier hardening: pytest failed with 1 failed test',
+      'false-positive test failure check ok, however build failed',
+      'zero-failure check — unit tests timed out',
+    ];
+    for (const [idx, badLine] of badMixedLines.entries()) {
+      const badTask = makeTask({
+        successCriteria: ['All Verifier tests pass'],
+      });
+      const badDeps = createDeps(badTask, [
+        {
+          id: `report-changelog-prose-bad-${idx}`,
+          title: 'Mixed changelog prose plus real failure',
           summary: 'Verification run',
           content: [
             'vitest: 10 passed (`0` failed).',

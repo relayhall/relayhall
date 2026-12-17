@@ -24,6 +24,7 @@
   flex-wrap: nowrap;
   gap: var(--space-1);
   min-inline-size: 0;
+  max-inline-size: 100%;
   margin: var(--space-0);
   padding: var(--space-0);
   overflow: hidden;
@@ -37,8 +38,16 @@
 
 .overflow-list-item {
   display: flex;
+  flex: 0 1 auto;
   min-inline-size: 0;
   max-inline-size: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.overflow-list[data-expanded='true'] .overflow-list-item {
+  flex: 0 0 auto;
+  overflow: visible;
 }
 
 .overflow-list-toggle {

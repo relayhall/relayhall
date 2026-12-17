@@ -196,6 +196,7 @@ router.patch('/batch', idempotent('task.batch.patch'), validateBody(batchSchema)
 
   const actor = {
     principalId: authReq.principal?.id ?? null,
+    principalKind: authReq.principal?.kind ?? null,
     handle: authReq.userId || 'user',
     role: resolveTaskLifecycleRole({
       handle: authReq.userId || '',

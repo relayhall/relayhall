@@ -26,6 +26,13 @@ import { AffectedAssignmentsPanel } from '../components/connections/AffectedAssi
 import { DescriptorOptionsHistoryPanel } from '../components/connections/DescriptorOptionsHistoryPanel';
 import { InvokerDisclosurePanel } from '../components/connections/InvokerDisclosurePanel';
 import { ConnectorHealthNotice } from '../components/connections/ConnectorHealthNotice';
+import {
+  dedupeNormalizedHostnames,
+  isMultipleHostnamesCardDismissed,
+  isSingleConfirmedDeviceFingerprint,
+  loadConnectorHealthDismissals,
+  type ConnectorHealthDismissal,
+} from '../components/connections/connectorHealth';
 import { PairComputerPanel } from '../components/connections/PairComputerPanel';
 import { ConnectionSetupPane } from '../components/connections/PairingSetupPane';
 import { DeviceBindingPanel } from '../components/connections/DeviceBindingPanel';
@@ -447,6 +454,13 @@ export const MyConnectionsPage: React.FC = () => {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [toastSeq, setToastSeq] = useState(0);
+  const [healthDismissals, setHealthDismissals] = useState<Record<string, ConnectorHealthDismissal>>(() => (
+    loadConnectorHealthDismissals(me?.id)
+  ));
+
+  useEffect(() => {
+    setHealthDismissals(loadConnectorHealthDismissals(me?.id));
+  }, [me?.id]);
 
   useEffect(() => {
     if (!notice) return undefined;
@@ -521,7 +535,12 @@ export const MyConnectionsPage: React.FC = () => {
           </button>
         </div>
       )}
-      <ConnectorHealthNotice variant="connections" connections={connections} onRefresh={reload} />
+      <ConnectorHealthNotice
+        variant="connections"
+        connections={connections}
+        onRefresh={reload}
+        onDismissalsChange={setHealthDismissals}
+      />
       {failed && (
         <div className="conn-error" role="alert">
           Could not read your connections.{' '}
@@ -566,6 +585,7 @@ export const MyConnectionsPage: React.FC = () => {
             delegableScopes={delegableScopes}
             mayLoosenCredentialTransport={mayLoosenCredentialTransport}
             accountId={me?.id ?? null}
+            healthDismissals={healthDismissals}
             initialAffected={affected !== null && connection.service.id.toLowerCase() === affected}
             initialAlertFocus={focusedConnectorId !== null && connection.principalId.toLowerCase() === focusedConnectorId}
             onChanged={reload}
@@ -674,13 +694,14 @@ const ConnectionRow: React.FC<{
   delegableScopes: string[] | null | undefined;
   mayLoosenCredentialTransport: boolean;
   accountId: string | null;
+  healthDismissals?: Record<string, ConnectorHealthDismissal>;
   /** Card e8abb985 OL-3: open this row's Affected assignments on arrival (`?affected=`). */
   initialAffected?: boolean;
   /** F6 Alerts (card 125fbef7): open this row's Advanced alert settings on arrival (`?connector=`). */
   initialAlertFocus?: boolean;
   onChanged: () => void;
   surface: (kind: 'notice' | 'error', message: string) => void;
-}> = ({ connection, instructions, isRoot, accountScopes, delegableScopes, mayLoosenCredentialTransport, accountId, initialAffected = false, initialAlertFocus = false, onChanged, surface }) => {
+}> = ({ connection, instructions, isRoot, accountScopes, delegableScopes, mayLoosenCredentialTransport, accountId, healthDismissals = {}, initialAffected = false, initialAlertFocus = false, onChanged, surface }) => {
   const [open, setOpen] = useState<'none' | 'setup' | 'advanced' | 'pair'>(() => (
     initialAffected || initialAlertFocus ? 'advanced' : 'none'
   ));
@@ -1300,11 +1321,21 @@ const ConnectionRow: React.FC<{
             </span>
           )}
         </div>
-        {connection.multipleHostnamesDetected && (
-          <p className="conn-warn" role="status">
-            Multiple OS hostnames reported ({(connection.reportedHostnames ?? []).join(', ')}). Credentials shared across machines can cause conflicting presence; consider creating a separate Connector per machine.
-          </p>
-        )}
+        {(() => {
+          const normalizedHosts = dedupeNormalizedHostnames(connection.reportedHostnames ?? []);
+          const rawMultiFlag = Boolean(connection.multipleHostnamesDetected);
+          const hasMulti = rawMultiFlag
+            && !isSingleConfirmedDeviceFingerprint(connection.verifiedDevice)
+            && !isMultipleHostnamesCardDismissed(connection, healthDismissals)
+            && (normalizedHosts.length > 1 || (connection.reportedHostnames?.length ?? 0) === 0);
+          if (!hasMulti) return null;
+          const displayHosts = normalizedHosts.length > 0 ? normalizedHosts : (connection.reportedHostnames ?? []);
+          return (
+            <p className="conn-warn" role="status">
+              Multiple OS hostnames reported ({displayHosts.join(', ')}). Credentials shared across machines can cause conflicting presence; consider creating a separate Connector per machine.
+            </p>
+          );
+        })()}
         {expiryAlert && (
           <p className="conn-warn" role="status">
             A credential on this connection {expiryAlert.state === 'expired' ? 'expired' : 'expires soon'} ({expiryAlert.expiresAt.slice(0, 10)}). Review, replace, or revoke it in Advanced.

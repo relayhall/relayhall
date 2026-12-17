@@ -18,6 +18,7 @@ export interface TaskHistoryEvent {
 /** Request actor threaded from routes into task writers (spec b48bb799 §2.5). */
 export interface TaskActor {
   principalId: string | null;
+  principalKind?: string | null;
   handle: string;
   role?: string;
   authMethod?: import('./AuditService').AuditAuthMethod;

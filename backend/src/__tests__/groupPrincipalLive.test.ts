@@ -86,6 +86,7 @@ const { accessProfileService } = require('../services/AccessProfileService');
 const { directoryCarriageService } = require('../services/DirectoryCarriageService');
 const { accessSurfaceService, UNGOVERNED_ROOT_FAMILIES } = require('../services/AccessSurfaceService');
 const { insertGroupRow } = require('./support/groupRows');
+const { replayInRolledBackTransaction } = require('./support/migrationReplay');
 const mcpRoutes = require('../mcp/httpRoute').default;
 const { MCP_ROUTE_PATH } = require('../mcp/httpRoute');
 
@@ -341,12 +342,14 @@ afterAll(async () => {
 // ═════════════════════ (M) migration 146 ═════════════════════
 
 describe('(M) migration 146 - additive, idempotent, fresh-replay safe', () => {
-  it('migration 146 re-applies cleanly on the migrated database', async () => {
-    await pool.query(migrationSql());
-    const catalog = await pool.query(
+  it('migration 146 re-applies cleanly inside a rolled-back transaction (trigger updated in 263)', async () => {
+    const catalog = await replayInRolledBackTransaction(pool, 'groupPrincipalLive 146', async (client: any) => {
+      await client.query(migrationSql());
+      return client.query(
       `SELECT conname FROM pg_constraint
         WHERE conname IN ('principals_kind_check', 'principals_group_shape', 'principals_group_handle', 'groups_id_principal_fkey')
         ORDER BY conname`);
+    });
     expect(catalog.rows.map((row: any) => row.conname)).toEqual(expect.arrayContaining(['principals_kind_check']));
   });
 
@@ -642,7 +645,7 @@ describe('(5) drill 5 - clause 3, both directions', () => {
     expect([refused.status, refused.json?.code]).toEqual([422, 'INVALID_HOLDER_SHAPE']);
   });
 
-  for (const column of ['owner_principal_id', 'shepherd_principal_id', 'verifier_principal_id', 'creator_principal_id']) {
+  for (const column of ['owner_principal_id', 'creator_principal_id']) {
     it(`tasks.${column} refuses a Group principal; a person is admitted`, async () => {
       // Migration 214 makes creator_principal_id immutable once recorded on UPDATE,
       // so probe creator_principal_id via INSERT (rolled back) to exercise the Group backstop.
@@ -656,6 +659,13 @@ describe('(5) drill 5 - clause 3, both directions', () => {
       expect(refused.admitted).toBe(false);
       expect(refused.message).toMatch(new RegExp(`tasks\\.${column} cannot name one`));
       expect((await runProbe(PERSON.principalId)).admitted).toBe(true);
+    });
+  }
+
+  for (const column of ['shepherd_principal_id', 'verifier_principal_id']) {
+    it(`tasks.${column} admits an active Group principal under migration 263 (Subtask 2087776)`, async () => {
+      const res = await probe(`UPDATE tasks SET ${column} = $1 WHERE id = $2`, [G_REFUSALS, TASK_ID]);
+      expect(res.admitted).toBe(true);
     });
   }
 
@@ -691,14 +701,13 @@ describe('(5) drill 5 - clause 3, both directions', () => {
     }
   });
 
-  it('PATCH /tasks/:id/roles refuses a Group Shepherd or Verifier by name; a person is assigned', async () => {
-    for (const field of ['shepherdPrincipalId', 'verifierPrincipalId']) {
-      const refused = await call(ROOT, 'PATCH', `/tasks/${TASK_ID}/roles`, { [field]: G_REFUSALS });
-      expect({ field, status: refused.status, code: refused.json?.code })
-        .toEqual({ field, status: 422, code: 'TASK_ROLE_GROUP_PRINCIPAL' });
-    }
-    const assigned = await call(ROOT, 'PATCH', `/tasks/${TASK_ID}/roles`, { verifierPrincipalId: MEMBER.principalId });
-    expect(assigned.status).toBe(200);
+  it('PATCH /tasks/:id/roles admits active Group Shepherd and Verifier holders while keeping Verifier != Worker separation', async () => {
+    const shepAssigned = await call(ROOT, 'PATCH', `/tasks/${TASK_ID}/roles`, { shepherdPrincipalId: G_REFUSALS });
+    expect(shepAssigned.status).toBe(200);
+    const verAssigned = await call(ROOT, 'PATCH', `/tasks/${TASK_ID}/roles`, { verifierPrincipalId: G_OTHER });
+    expect(verAssigned.status).toBe(200);
+    const restored = await call(ROOT, 'PATCH', `/tasks/${TASK_ID}/roles`, { verifierPrincipalId: MEMBER.principalId });
+    expect(restored.status).toBe(200);
   });
 
   // ── the seven /principals/:id mutations (clause 2, R61-R67) ──

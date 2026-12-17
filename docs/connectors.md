@@ -94,6 +94,26 @@ python3 scripts/setup-connector-distribution.py check-server \
   --url https://relayhall.example.com
 ```
 
+## Connector setup defaults (`GET /connectors/setup`)
+
+A Connector reads `GET /api/connectors/setup` with its own bearer (`services:read`)
+during `install` and `configure` to determine its reporting and wake defaults
+from its active service descriptor:
+
+| Descriptor `telemetry.tier` | `reporting.mode` | `reporting.allowed` | `reporting.defaultOn` |
+| --- | --- | --- | --- |
+| `none` | `disabled_by_policy` | `false` | `false` |
+| `presence` | `off_by_default` | `true` | `false` |
+| `full` | `on_by_default` | `true` | `true` |
+
+When the Connector is published with `reporting.allowed: true` and declares
+product `vscode`, `GET /api/connectors/setup` also emits `telemetrySetup`
+(`transport: "loopback"`, `signal: "metrics"`, `temporality: "delta"`,
+`requiresConsent: true`, `command: "relayhall connector telemetry on"`). See
+[cli.md](cli.md#connector-reporting-defaults) and
+[observability.md](observability.md#otlphttp-ingest--post-apitelemetryotlpv1traceslogsmetrics)
+for local loopback relay setup and delta metric requirements.
+
 ## Hermes CLI (`--harness hermes`)
 
 Hermes connects through `relayhall connector install --harness hermes`:

@@ -14,6 +14,7 @@ import {
   getChangeTargetDefinition,
 } from './changeTargets';
 import { isLoginSessionKind } from './administratorSession';
+import { stripTrailingSlashes } from './pathNormalization';
 
 export const BEARER_ACT_REQUIRES_SESSION = 'BEARER_ACT_REQUIRES_SESSION' as const;
 
@@ -2913,8 +2914,7 @@ interface CompiledRouteEntry {
 
 function compileRouteTemplate(template: string): { regex: RegExp; paramNames: string[] } {
   const paramNames: string[] = [];
-  const pattern = template
-    .replace(/\/+$/, '')
+  const pattern = stripTrailingSlashes(template)
     .replace(/:([A-Za-z0-9_]+)/g, (_, name: string) => {
       paramNames.push(name);
       return '([^/]+)';
@@ -2933,7 +2933,7 @@ const COMPILED_ROUTES: CompiledRouteEntry[] = HUMAN_ACT_CATALOGUE.map((entry) =>
 function normalizeRequestPath(rawPath: string): string {
   const withoutQuery = rawPath.split('?')[0] || '/';
   const stripped = withoutQuery.replace(/^\/api(?=\/|$)/i, '') || '/';
-  return stripped.length > 1 ? stripped.replace(/\/+$/, '') : stripped;
+  return stripped.length > 1 ? stripTrailingSlashes(stripped) : stripped;
 }
 
 /**

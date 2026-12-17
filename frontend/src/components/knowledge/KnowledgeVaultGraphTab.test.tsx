@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import axe from 'axe-core';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -4448,5 +4449,112 @@ describe('RELAYHAL-55 Knowledge Graph "Reset view" returns to the initial Stage 
 
     const results = await axe.run(container, { rules: { 'color-contrast': { enabled: false } } });
     expect(results.violations).toEqual([]);
+  });
+
+  it.each([
+    { label: 'Enter', key: '{Enter}' },
+    { label: 'Space', key: ' ' },
+  ])('supports keyboard activation ($label) from Stage 2 drill-down, resetting layer filters, pan, selection while keeping chosen source & reader visibility', async ({ key }) => {
+    const user = userEvent.setup();
+    const SRC_ALT = '00000000-0000-4000-8000-00000000c602';
+    const COMP_A = '44444444-4444-4444-8444-444444444444';
+    const COMP_B = '55555555-5555-4555-8555-555555555555';
+    const ALT_SOURCE: KnowledgeSource = { ...V6_GRAPH_SOURCE, id: SRC_ALT, name: 'Vault Secondary' };
+    const overviewSourcesSeen: string[] = [];
+
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://board.invalid');
+      const requestedSource = url.searchParams.get('sourceId') ?? '';
+      if (url.pathname.endsWith('/knowledge-notes')) {
+        const grp = url.searchParams.get('group');
+        if (grp) {
+          overviewSourcesSeen.push(requestedSource);
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: requestedSource,
+            clusters: requestedSource === SRC_ALT
+              ? [
+                  { clusterId: `cluster:compartment:${COMP_A}`, kind: 'compartment', label: 'Secondary Alpha', category: null, compartment: COMP_A, noteCount: 18, compartmentKind: 'project' },
+                  { clusterId: `cluster:compartment:${COMP_B}`, kind: 'compartment', label: 'Secondary Beta', category: null, compartment: COMP_B, noteCount: 9, compartmentKind: 'project' },
+                ]
+              : [{ clusterId: `cluster:compartment:${COMP_A}`, kind: 'compartment', label: 'Primary Alpha', category: null, compartment: COMP_A, noteCount: 12, compartmentKind: 'project' }],
+            truncatedClusters: false,
+            notes: [],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        return respond(200, {
+          success: true,
+          protocol_version: 2,
+          status: 'list',
+          sourceId: requestedSource,
+          notes: [{ handle: 'kh.kbd.1', noteId: 'nid-kbd-1', title: 'Keyboard Note', contentKind: 'docs', category: 'relaybrain:note', compartment: { id: COMP_A, label: 'Secondary Alpha' } }],
+          truncated: false,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      if (url.pathname.endsWith('/knowledge-contents/edges')) {
+        return respond(200, { sourceId: requestedSource, edges: [], retrieval: { status: 'complete', reasons: [] } });
+      }
+      throw new Error(`Unexpected URL: ${url.pathname}${url.search}`);
+    });
+
+    const { container } = render(
+      <MemoryRouter>
+        <KnowledgeVaultGraphTab
+          sources={[V6_GRAPH_SOURCE, ALT_SOURCE]}
+          initialSourceId={SRC_ALT}
+          createWorker={makeTestWorker}
+        />
+      </MemoryRouter>,
+    );
+
+    await screen.findByRole('button', { name: 'Secondary Alpha (Compartment, 18 notes)' });
+
+    // Drill into Stage 2, select note, toggle a layer filter, pan and zoom the SVG stage.
+    await user.click(screen.getByRole('button', { name: 'Secondary Alpha (Compartment, 18 notes)' }));
+    await user.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Open project graph' }));
+    await screen.findByTestId('kv-galaxy-focus-breadcrumb');
+    await user.click(await screen.findByRole('button', { name: 'Keyboard Note (Note)' }));
+    expect(within(screen.getByLabelText('Galaxy inspector')).getByRole('heading', { name: 'Keyboard Note' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Filters: all layers/i }));
+    await user.click(screen.getByLabelText('Documents'));
+    expect(screen.getByRole('button', { name: /Filters: 8 of 9/i })).toBeInTheDocument();
+
+    const svg = container.querySelector('svg.knowledge-vault-graph-svg')!;
+    const cameraGroup = svg.querySelector('g[transform]')!;
+    const initialTransform = cameraGroup.getAttribute('transform');
+    dispatchPointer(svg, 'pointerdown', { pointerId: 11, clientX: 200, clientY: 200 });
+    dispatchPointer(svg, 'pointermove', { pointerId: 11, clientX: 290, clientY: 260 });
+    dispatchPointer(svg, 'pointerup', { pointerId: 11, clientX: 290, clientY: 260 });
+    await user.click(screen.getByRole('button', { name: 'Zoom in' }));
+    expect(cameraGroup.getAttribute('transform')).not.toBe(initialTransform);
+
+    // Keyboard activation (Enter or Space) on Reset view restores Stage 1 overview.
+    const resetButton = screen.getByRole('button', { name: 'Reset view' });
+    resetButton.focus();
+    expect(document.activeElement).toBe(resetButton);
+    await user.keyboard(key);
+
+    await waitFor(() => expect(screen.queryByTestId('kv-galaxy-focus-breadcrumb')).toBeNull());
+    // Selection cleared back to Galaxy overview inspector; layer filters & camera reset.
+    expect(within(screen.getByLabelText('Galaxy inspector')).getByRole('heading', { name: 'Galaxy overview' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Filters: all layers/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Keyboard Note (Note)' })).toBeNull();
+    // Chosen Knowledge Source & reader compartment boundary stay preserved (never leaks primary source or hidden hubs).
+    expect(screen.getByLabelText('Source')).toHaveValue(SRC_ALT);
+    expect(overviewSourcesSeen.every((id) => id === SRC_ALT)).toBe(true);
+    await screen.findByRole('button', { name: 'Secondary Beta (Compartment, 9 notes)' });
+    expect(screen.queryByRole('button', { name: 'Primary Alpha (Compartment, 12 notes)' })).toBeNull();
+    expect(document.activeElement).toBe(resetButton);
+    await waitFor(() =>
+      expect(screen.getByTestId('kv-galaxy-reset-view-status')).toHaveTextContent(
+        'Graph view reset to the hub overview with default zoom and filters.',
+      ),
+    );
   });
 });

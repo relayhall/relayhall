@@ -347,6 +347,29 @@ describe('E1324 §3.4 pairing bootstrap prompt and E1317 browser guide (LC-L4)',
     expect(details.instanceKeyFingerprint).toBe(FP);
   });
 
+  it('builds VS Code pairing prompt with /connectors/client download, Ed25519 served-set verification, CLI install, and safe loopback telemetry (B2/B4)', () => {
+    const prompt = composePairingBootstrapPrompt({
+      origin: 'https://board.example',
+      harness: 'vscode',
+      harnessLabel: 'VS Code',
+      platform: 'windows-x64',
+      archiveFilename: 'relayhall-connector-1.9.0-windows-x64.zip',
+      archiveSha256: SHA,
+      sourceDigest: SHA,
+      instanceKeyFingerprint: FP,
+      pairingCode: 'RH-AB12-CD34-EF56',
+      connectorName: 'work-vscode',
+    });
+    expect(prompt).toContain('https://board.example/connectors/client/windows-x64/relayhall-connector-1.9.0-windows-x64.zip');
+    expect(prompt).toContain('https://board.example/connectors/client/served-set');
+    expect(prompt).toContain('Verify the Ed25519 signature (signature.signatureBase64)');
+    expect(prompt).toContain('connector install --harness vscode --board https://board.example --pair-stdin');
+    expect(prompt).toContain('GET https://board.example/api/connectors/setup');
+    expect(prompt).toContain('Never put a bearer in OTEL_EXPORTER_OTLP_HEADERS');
+    expect(prompt).toContain('OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta');
+    expect(prompt).not.toMatch(TOKEN);
+  });
+
   it('frontend prompt/guide builders stay in lockstep with backend outputs (anti-drift pin)', () => {
     const feConnectionsPath = path.join(REPO_ROOT, 'frontend', 'src', 'types', 'connections.ts');
     const feSource = fs.readFileSync(feConnectionsPath, 'utf8');

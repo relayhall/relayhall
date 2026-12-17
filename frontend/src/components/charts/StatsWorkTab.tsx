@@ -12,9 +12,11 @@ import {
   WORK_STATS_BY_ESTATE,
   WORK_STATS_BY_OWN,
   type TelemetrySeriesGrain,
+  type TelemetrySeriesRange,
   type WorkStatsBy,
   type WorkStatsResponse,
 } from '../../utils/telemetryProjection';
+import { StatsWorkUsageCostSection } from './StatsWorkUsageCostSection';
 import type { KnowledgeSource } from '../knowledge/knowledgeModel';
 import { loadContentStatistics, type OverviewLoadResult } from '../knowledge/knowledgeOverview';
 import { KpiGrid } from '../ui/KpiGrid';
@@ -37,6 +39,11 @@ export interface StatsWorkTabProps {
   workData?: WorkStatsResponse;
   isLoading: boolean;
   error: unknown;
+  range?: TelemetrySeriesRange;
+  selectedAccounts?: string[];
+  selectedGroups?: string[];
+  connectorFilter?: string | null;
+  modelFilter?: string | null;
 }
 
 interface KnowledgeEstateItem {
@@ -112,6 +119,11 @@ export const StatsWorkTab: React.FC<StatsWorkTabProps> = ({
   workData,
   isLoading,
   error,
+  range = '30d',
+  selectedAccounts = [],
+  selectedGroups = [],
+  connectorFilter = null,
+  modelFilter = null,
 }) => {
   const baseId = useId();
   const [isolatedKey, setIsolatedKey] = useState<string | null>(null);
@@ -552,6 +564,17 @@ export const StatsWorkTab: React.FC<StatsWorkTabProps> = ({
         </>
         );
       })()}
+
+      <StatsWorkUsageCostSection
+        workBy={workBy}
+        isEstate={isEstate}
+        range={range}
+        selectedAccounts={selectedAccounts}
+        selectedGroups={selectedGroups}
+        connectorFilter={connectorFilter}
+        modelFilter={modelFilter}
+        projectFilter={projectFilter}
+      />
     </section>
   );
 };

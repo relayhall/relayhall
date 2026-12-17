@@ -6,7 +6,7 @@ import {StrictMode} from 'react';
 import {act, cleanup, fireEvent, render} from '@testing-library/react';
 import {afterEach, expect, test, vi} from 'vitest';
 import type {PluginInfo} from '../types/plugin';
-import {PluginSidebarWidget, SIDEBAR_WIDGET_GROW_CEILING} from './PluginSidebarWidget';
+import {PluginSidebarWidget, readFrameColorScheme, SIDEBAR_WIDGET_GROW_CEILING} from './PluginSidebarWidget';
 import {PLUGIN_OPEN_TARGETS} from '../utils/pluginBridge';
 const bridge = vi.hoisted(() => ({attach: vi.fn(() => vi.fn())}));
 vi.mock('../utils/pluginBridge', async importOriginal => ({
@@ -279,4 +279,24 @@ test('V-204 route parity: every PLUGIN_OPEN_TARGETS entry resolves to a mounted 
   const fixture = JSON.parse(fixtureRaw) as Record<string, any>;
   expect(fixture.agents?.schemaVersion).toBe('rh.plugin.agents/1');
   expect(fixture.holds?.schemaVersion).toBe('rh.plugin.holds/1');
+});
+
+test('readFrameColorScheme normalizes valid schemes and rejects ReDoS-shaped inputs in linear time (c5234fbb)', () => {
+  const mkFrame = (content: string) => {
+    const {container} = render(<PluginSidebarWidget plugin={sectioned()} title="Usage limits" section />);
+    const frame = container.querySelector('iframe')!;
+    const doc = frame.contentDocument!;
+    const root = doc.documentElement ?? doc.appendChild(doc.createElement('html'));
+    const meta = doc.createElement('meta');
+    meta.setAttribute('name', 'color-scheme');
+    meta.setAttribute('content', content);
+    root.appendChild(meta);
+    return frame;
+  };
+
+  expect(readFrameColorScheme(mkFrame('only dark'))).toBe('only dark');
+  expect(readFrameColorScheme(mkFrame('  light   dark  '))).toBe('light dark');
+  expect(readFrameColorScheme(mkFrame('only'))).toBe('normal');
+  expect(readFrameColorScheme(mkFrame(`${'a'.repeat(50_000)}!`))).toBe('normal');
+  expect(readFrameColorScheme(mkFrame(`only ${'dark '.repeat(30)}`))).toBe('normal');
 });

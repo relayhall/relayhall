@@ -54,6 +54,39 @@ export interface OutboundDeliveryResult {
   errorCode: string | null;
   error: string | null;
   bodyText?: string;
+  headers?: Record<string, string>;
+}
+
+const OMITTED_RESPONSE_HEADERS = new Set([
+  'set-cookie',
+  'set-cookie2',
+  'www-authenticate',
+  'proxy-authenticate',
+  'authorization',
+  'proxy-authorization',
+]);
+const MAX_RESPONSE_HEADER_COUNT = 64;
+const MAX_RESPONSE_HEADER_VALUE_CHARS = 8_192;
+
+function sanitizeResponseHeaders(raw: http.IncomingHttpHeaders): Record<string, string> {
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [key, value] of Object.entries(raw)) {
+    const lower = key.toLowerCase();
+    if (OMITTED_RESPONSE_HEADERS.has(lower)) continue;
+    const joined = typeof value === 'string'
+      ? value
+      : Array.isArray(value)
+        ? value.filter((item): item is string => typeof item === 'string').join(', ')
+        : '';
+    if (!joined) continue;
+    if (count >= MAX_RESPONSE_HEADER_COUNT && lower !== 'link') continue;
+    out[lower] = joined.length > MAX_RESPONSE_HEADER_VALUE_CHARS
+      ? joined.slice(0, MAX_RESPONSE_HEADER_VALUE_CHARS)
+      : joined;
+    count += 1;
+  }
+  return out;
 }
 
 function stripIpv6Brackets(hostname: string): string {
@@ -305,19 +338,21 @@ export async function deliverOutboundWithSsrfPolicy(
       });
       response.on('end', () => {
         const bodyText = Buffer.concat(chunks).toString('utf8');
+        const responseHeaders = sanitizeResponseHeaders(response.headers);
         if (status >= 200 && status < 300) {
-          finish({ ok: true, status, errorCode: null, error: null, bodyText });
+          finish({ ok: true, status, errorCode: null, error: null, bodyText, headers: responseHeaders });
         } else {
-          finish({ ok: false, status, errorCode: `HTTP_${status}`, error: `HTTP ${status}`, bodyText });
+          finish({ ok: false, status, errorCode: `HTTP_${status}`, error: `HTTP ${status}`, bodyText, headers: responseHeaders });
         }
       });
       response.on('close', () => {
         if (truncated) {
           const bodyText = Buffer.concat(chunks).toString('utf8');
+          const responseHeaders = sanitizeResponseHeaders(response.headers);
           if (status >= 200 && status < 300) {
-            finish({ ok: true, status, errorCode: null, error: null, bodyText });
+            finish({ ok: true, status, errorCode: null, error: null, bodyText, headers: responseHeaders });
           } else {
-            finish({ ok: false, status, errorCode: `HTTP_${status}`, error: `HTTP ${status}`, bodyText });
+            finish({ ok: false, status, errorCode: `HTTP_${status}`, error: `HTTP ${status}`, bodyText, headers: responseHeaders });
           }
         }
       });

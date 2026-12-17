@@ -758,8 +758,8 @@ export class BoardPublicationService {
 
     const refreshed = new Map<string, ApprovedBoardProjection | null>();
     for (const ref of knownRefs) {
-      if (ref.kind !== 'task' && ref.kind !== 'report') {
-        throw new BoardPublicationError(400, 'INVALID_OBJECT_KIND', 'kind must be task or report');
+      if (ref.kind !== 'task' && ref.kind !== 'report' && ref.kind !== 'project') {
+        throw new BoardPublicationError(400, 'INVALID_OBJECT_KIND', 'kind must be task, report, or project');
       }
       const res = await this.evaluateAndRecordPointDecision({
         deploymentId: config.deploymentId,
@@ -858,7 +858,11 @@ export class BoardPublicationService {
     if (actor.delegation?.links?.some((l) => l.legacyIdentity)) {
       return { ok: false, refused: 'not_authorized' };
     }
-    const requiredObjectScope = input.kind === 'task' ? 'tasks:read' : 'reports:read';
+    const requiredObjectScope = input.kind === 'task'
+      ? 'tasks:read'
+      : input.kind === 'report'
+        ? 'reports:read'
+        : 'projects:read';
     if (
       !scopesSatisfy(actor.scopes ?? null, 'knowledge-contents:read')
       || !scopesSatisfy(actor.scopes ?? null, requiredObjectScope)
@@ -1121,6 +1125,22 @@ export class BoardPublicationService {
         'read',
         [{ id: objectId }],
         (item) => ({ type: 'task', id: item.id }),
+        q,
+      );
+      return authorized.length === 1;
+    }
+
+    if (kind === 'project') {
+      const projRes = await q.query(
+        `SELECT id::text AS id FROM projects WHERE id = $1::uuid AND status = 'active' AND NOT is_hidden`,
+        [objectId],
+      );
+      if (projRes.rows.length === 0) return false;
+      const authorized = await filterAuthorizedResources(
+        req,
+        'read',
+        [{ id: objectId }],
+        (item) => ({ type: 'project', id: item.id }),
         q,
       );
       return authorized.length === 1;

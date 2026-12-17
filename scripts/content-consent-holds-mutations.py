@@ -75,8 +75,8 @@ CONTROLS = [
     (
         'drop-claim-confirm-check',
         TASK_MGR,
-        "        await taskContentConsentService.assertTaskRoleConfirmedWithin(client, taskId, 'implementer');",
-        "        // MUTATED: claim confirm hold dropped",
+        "    await taskContentConsentService.assertTaskRoleConfirmedWithin(client, taskId, 'implementer');",
+        "    // MUTATED: claim confirm hold dropped",
         {T_CLAIM_ORCH_MINT, T_BRIEF_OUTSIDE_RUN},
     ),
     (

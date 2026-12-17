@@ -6,21 +6,21 @@ SOURCE=pathlib.Path(__file__).with_name('blueprints-examples-live.py')
 spec=importlib.util.spec_from_file_location('blueprint_examples_budget_subject',SOURCE)
 subject=importlib.util.module_from_spec(spec);spec.loader.exec_module(subject)
 SAFE_A='137_native_generation_coordination.sql';SAFE_B='138_task_report_workflow.sql'
-SECRET='TEST_ONLY_SECRET_TOKEN_ABC123'
+CANARY='TEST_ONLY_FIXTURE_CANARY_ABC123'
 class BudgetTests(unittest.TestCase):
  def exercise(self,behavior,label='a-migrate',timeout=300):
   with tempfile.TemporaryDirectory() as tmp:
    folder=pathlib.Path(tmp);stdout=io.StringIO();seen=[];error=None
    def fake(command,**kw):
-    seen.append(kw['timeout']);kw['stdout'].write(('▶️  Running: '+SAFE_A+'\n✅ Completed: '+SAFE_A+'\n▶️  Running: '+SAFE_B+'\n'+SECRET+'\n').encode())
+    seen.append(kw['timeout']);kw['stdout'].write(('▶️  Running: '+SAFE_A+'\n✅ Completed: '+SAFE_A+'\n▶️  Running: '+SAFE_B+'\n'+CANARY+'\n').encode())
     if isinstance(behavior,BaseException):raise behavior
     return subprocess.CompletedProcess(command,behavior)
    with patch.object(subject.subprocess,'run',side_effect=fake),patch.object(subject.subprocess,'Popen',side_effect=AssertionError('Offline tests cannot launch')),contextlib.redirect_stdout(stdout):
-    try:value=subject.run_phase(label,['npm','run','migrate'],{'DB_PASSWORD':SECRET},folder,folder,timeout,{SAFE_A,SAFE_B})
+    try:value=subject.run_phase(label,['npm','run','migrate'],{'DB_PASSWORD':CANARY},folder,folder,timeout,{SAFE_A,SAFE_B})
     except BaseException as caught:error=caught;value=None
    log=folder/(label+'.log');raw=log.read_bytes();mode=stat.S_IMODE(log.stat().st_mode)
    events=[json.loads(line)['fixturePhase'] for line in stdout.getvalue().splitlines()]
-   self.assertNotIn(SECRET,stdout.getvalue());self.assertEqual(mode,0o600);self.assertIn(SECRET.encode(),raw)
+   self.assertNotIn(CANARY,stdout.getvalue());self.assertEqual(mode,0o600);self.assertIn(CANARY.encode(),raw)
    return value,error,events,seen
  def test_success_retains_actual_exit_and_safe_progress(self):
   value,error,events,seen=self.exercise(0)
@@ -31,11 +31,11 @@ class BudgetTests(unittest.TestCase):
   value,error,events,seen=self.exercise(7)
   self.assertEqual(value,7);self.assertIsNone(error);self.assertEqual(events[-1]['exitCode'],7);self.assertEqual(len(seen),1)
  def test_timeout_preserves_exception_before_cleanup_and_never_retries(self):
-  failure=subprocess.TimeoutExpired(['npm','run','migrate'],300,output=SECRET,stderr=SECRET)
+  failure=subprocess.TimeoutExpired(['npm','run','migrate'],300,output=CANARY,stderr=CANARY)
   value,error,events,seen=self.exercise(failure)
   self.assertIs(error,failure);self.assertIsNone(value);self.assertEqual(seen,[300]);self.assertEqual(events[-1]['outcome'],'timeout');self.assertIsNone(events[-1]['exitCode']);self.assertEqual(events[-1]['lastRunning'],SAFE_B)
  def test_startup_error_does_not_publish_message(self):
-  failure=OSError(SECRET);value,error,events,seen=self.exercise(failure)
+  failure=OSError(CANARY);value,error,events,seen=self.exercise(failure)
   self.assertIs(error,failure);self.assertEqual(events[-1]['outcome'],'startup-error');self.assertIsNone(events[-1]['exitCode'])
  def test_generic_init_and_jest_remain180(self):
   for label in ['a-init','b-tests']:
@@ -49,20 +49,20 @@ class BudgetTests(unittest.TestCase):
   self.assertEqual(sum(not n.keywords for n in calls),2)
  def test_progress_refuses_unknown_names_payload_suffix_and_sql(self):
   with tempfile.TemporaryDirectory() as tmp:
-   p=pathlib.Path(tmp)/'migration.log';p.write_text('▶️  Running: '+SAFE_A+'\n✅ Completed: '+SAFE_A+'\n✅ Completed: '+SAFE_A+'\n▶️  Running: 999_'+SECRET.lower()+'.sql\n✅ Completed: '+SAFE_B+' '+SECRET+'\nSQL password='+SECRET+'\n')
+   p=pathlib.Path(tmp)/'migration.log';p.write_text('▶️  Running: '+SAFE_A+'\n✅ Completed: '+SAFE_A+'\n✅ Completed: '+SAFE_A+'\n▶️  Running: 999_'+CANARY.lower()+'.sql\n✅ Completed: '+SAFE_B+' '+CANARY+'\nSQL password='+CANARY+'\n')
    result=subject.migration_progress(p,{SAFE_A,SAFE_B})
-   self.assertEqual(result,{'logAvailable':True,'lastRunning':SAFE_A,'lastCompleted':SAFE_A,'completionCount':1});self.assertNotIn(SECRET,json.dumps(result))
+   self.assertEqual(result,{'logAvailable':True,'lastRunning':SAFE_A,'lastCompleted':SAFE_A,'completionCount':1});self.assertNotIn(CANARY,json.dumps(result))
  def test_missing_log_is_safe_diagnostic_not_secondary_failure(self):
   with tempfile.TemporaryDirectory() as tmp:self.assertEqual(subject.migration_progress(pathlib.Path(tmp)/'absent',{SAFE_A}),{'logAvailable':False,'lastRunning':None,'lastCompleted':None,'completionCount':0})
  def test_phase_label_is_closed_before_child(self):
   with patch.object(subject.subprocess,'run',side_effect=AssertionError('must not dispatch')):
-   with self.assertRaises(AssertionError):subject.run_phase(SECRET,[],{},pathlib.Path('/absent'),pathlib.Path('/absent'))
+   with self.assertRaises(AssertionError):subject.run_phase(CANARY,[],{},pathlib.Path('/absent'),pathlib.Path('/absent'))
  def test_existing_ci_admission_still_refuses_wrong_database(self):
   good=dict(zip(subject.KEYS,['postgres','5432','relayhall_ci','relayhall_ci','fixture-only']))
   self.assertEqual(subject.admit('ci',good,'true'),good)
   with self.assertRaises(ValueError):subject.admit('ci',{**good,'DB_NAME':'relayhall_prod'},'true')
 class AdminSqlTests(unittest.TestCase):
- root=pathlib.Path('/absent-root');env={'DB_PASSWORD':SECRET}
+ root=pathlib.Path('/absent-root');env={'DB_PASSWORD':CANARY}
  def call(self,returncode=0,stdout='[]',stderr='',failure=None):
   seen=[];printed=io.StringIO();error=None;value=None
   def fake(command,**kw):
@@ -83,11 +83,11 @@ class AdminSqlTests(unittest.TestCase):
   self.assertIsInstance(error,subject.FixtureAdminError);self.assertIsInstance(error,AssertionError);self.assertEqual(error.code,'3D000')
   self.assertEqual(json.loads(printed),{'fixtureAdminFailure':'3D000','exit':1});self.assertEqual(str(error),'Fixture admin SQL failed (no deployment fallback)')
  def test_server_text_is_never_parsed_or_published(self):
-  for stderr in ['error: database "x" does not exist 3D000 '+SECRET,'Fixture admin SQL failed: password authentication failed for user "x" '+SECRET,'Fixture admin SQL failed: '+'A'*65,'Fixture admin SQL failed: 3D000\nextra '+SECRET,'']:
+  for stderr in ['error: database "x" does not exist 3D000 '+CANARY,'Fixture admin SQL failed: password authentication failed for user "x" '+CANARY,'Fixture admin SQL failed: '+'A'*65,'Fixture admin SQL failed: 3D000\nextra '+CANARY,'']:
    value,error,printed,seen=self.call(1,stderr=stderr)
    self.assertIsInstance(error,subject.FixtureAdminError);self.assertEqual(error.code,'UNCLASSIFIED')
    self.assertEqual(json.loads(printed),{'fixtureAdminFailure':'UNCLASSIFIED','exit':1})
-   for surface in [printed,str(error),repr(error.args),error.code]:self.assertNotIn(SECRET,surface)
+   for surface in [printed,str(error),repr(error.args),error.code]:self.assertNotIn(CANARY,surface)
  def test_timeout_propagates_as_itself(self):
   failure=subprocess.TimeoutExpired('node',30);value,error,printed,seen=self.call(failure=failure)
   self.assertIs(error,failure);self.assertEqual(printed,'')
@@ -95,7 +95,7 @@ class CauseTests(unittest.TestCase):
  # Card 696f3bb8: the cleanup record and error name the failure that led to
  # cleanup, and never carry a child's text.
  def test_timeout_names_the_phase_and_its_budget(self):
-  failure=subprocess.TimeoutExpired(['npm','run','migrate'],900,output=SECRET,stderr=SECRET)
+  failure=subprocess.TimeoutExpired(['npm','run','migrate'],900,output=CANARY,stderr=CANARY)
   self.assertEqual(subject.failure_cause(failure,'a-migrate'),'a-migrate timed out after 900 s')
   # subprocess.run reports the time that remained, a hair under the budget.
   self.assertEqual(subject.failure_cause(subprocess.TimeoutExpired('npm',899.9999),'b-migrate'),'b-migrate timed out after 900 s')
@@ -103,8 +103,8 @@ class CauseTests(unittest.TestCase):
   self.assertEqual(subject.failure_cause(subject.FixtureAdminError('3D000'),None),'scenario setup: FixtureAdminError 3D000')
  def test_own_assertion_text_is_kept_and_other_text_is_not(self):
   self.assertEqual(subject.failure_cause(AssertionError('Fixture migration failed'),'b-migrate'),'b-migrate: AssertionError: Fixture migration failed')
-  for failure in [OSError(SECRET),RuntimeError(SECRET),ValueError(SECRET)]:
-   cause=subject.failure_cause(failure,'c-tests');self.assertNotIn(SECRET,cause);self.assertEqual(cause,'c-tests: '+type(failure).__name__)
+  for failure in [OSError(CANARY),RuntimeError(CANARY),ValueError(CANARY)]:
+   cause=subject.failure_cause(failure,'c-tests');self.assertNotIn(CANARY,cause);self.assertEqual(cause,'c-tests: '+type(failure).__name__)
 class Clock:
  # Virtual time: sleeping advances it, so the polling budget runs without waiting.
  def __init__(self):self.now=1000.0;self.slept=[]

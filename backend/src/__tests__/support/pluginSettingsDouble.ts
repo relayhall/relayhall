@@ -10,6 +10,7 @@
 import {
   availabilityResolvesOn, pluginSettingsService, type PluginAvailabilityState,
 } from '../../services/PluginSettingsService';
+import { defaultUsagePreferences, usagePreferencesService } from '../../services/PluginUsagePreferences';
 
 export const pluginAvailabilityTable: Record<string, { state: PluginAvailabilityState; choices?: Record<string, boolean> }> = {};
 
@@ -23,4 +24,5 @@ export function installPluginSettingsDouble(): void {
         choiceRevision: choice === null ? 0 : 1 }];
     })));
   jest.spyOn(pluginSettingsService, 'layers').mockImplementation(async () => ({ deployment: null, account: null }));
+  jest.spyOn(usagePreferencesService, 'get').mockImplementation(async () => defaultUsagePreferences());
 }

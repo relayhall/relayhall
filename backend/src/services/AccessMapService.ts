@@ -486,6 +486,8 @@ export const ACCESS_MAP_TIME_BUDGET_MS = 20_000;
 export const ACCESS_MAP_HARD_TIME_BUDGET_MS = 20_000;
 /** Peer confirmations run this many at a time, in sorted order, through the look-ahead row. */
 export const ACCESS_MAP_ADMISSION_CHUNK = 6;
+/** Batch size for path BFS SQL-admission parity checks; reduces N+1 SQL round-trips while keeping budget checks responsive. */
+const ACCESS_MAP_PATH_ADMISSION_CHUNK = 48;
 export const ACCESS_MAP_TIMEOUT_CODE = 'ACCESS_MAP_TIMEOUT';
 export const ACCESS_MAP_TIMEOUT_MESSAGE =
   'The access map ran out of time on this read before it could show a page. This is a timeout, not a refusal: try again or narrow the edge kinds';
@@ -576,6 +578,24 @@ export interface NeighboursOptions {
 }
 
 type Queryable = { query: (text: string, params?: unknown[]) => Promise<{ rows: any[] }> };
+
+interface PathMemo {
+  mayDisclose: Map<string, Promise<boolean>>;
+  warrantVisible: Map<string, Promise<boolean>>;
+  groupAuthority: Map<string, Promise<boolean>>;
+  groupRoleProfile: Map<string, Promise<boolean>>;
+  groupToolArea: Map<string, Promise<boolean>>;
+  groupKnowledgeWriters: Map<string, Promise<{ admitted: boolean; showProvenance: boolean }>>;
+}
+
+interface PathBulkFilter {
+  /** Exact peer UUIDs from oppositeByNode grouped by MapNodeKind for Pass-1 SQL pushdown. */
+  targetsByKind: Map<MapNodeKind, string[]>;
+  /** True when neither endpoint of path() is a `skill` node. */
+  skipSkillAttached: boolean;
+  /** Optional Pass-2 selector: when true, only collect deferred bulk arms. */
+  onlyBulkArms?: boolean;
+}
 
 export function isRootLoginSession(viewer: ExplorerViewer): boolean {
   return viewer.loginSession === true && viewer.root === true;
@@ -1302,15 +1322,8 @@ export class AccessMapService {
     }
 
     if (kind === 'group') {
-      const res = await queryable.query(
-        `SELECT g.id::text AS id, g.name, g.featured, g.identity_provider_id::text AS identity_provider_id,
-                g.external_group_ref, gp.status
-           FROM groups g
-           JOIN principals gp ON gp.id = g.id AND gp.kind = 'group' AND gp.status = 'active'
-          WHERE g.id = $1::uuid LIMIT 1`,
-        [rawId],
-      );
-      const row = res.rows[0];
+      const rows = await this.loadActiveGroupRows(queryable, [rawId]);
+      const row = rows[0];
       if (!row) return null;
       const rootSession = isRootLoginSession(viewer);
       return {
@@ -1583,75 +1596,114 @@ export class AccessMapService {
     id: string,
     queryable: Queryable = pool,
   ): Promise<{ label: string; status: string; attrs: Record<string, unknown> } | null> {
+    const rows = await this.loadActiveObjectRowsBatch(type, [id], queryable);
+    return rows.get(id.toLowerCase()) ?? null;
+  }
+
+  private async loadActiveObjectRowsBatch(
+    type: ExplorerObjectType,
+    ids: ReadonlyArray<string>,
+    queryable: Queryable = pool,
+  ): Promise<Map<string, { label: string; status: string; attrs: Record<string, unknown> }>> {
+    const uniqueIds = [...new Set(ids.map((id) => id.toLowerCase()))];
+    const out = new Map<string, { label: string; status: string; attrs: Record<string, unknown> }>();
+    if (uniqueIds.length === 0) return out;
     switch (type) {
       case 'project': {
-        const r = (await queryable.query(
-          `SELECT id::text, name, status, visibility, owner_principal_id::text AS owner_id FROM projects WHERE id = $1::uuid AND status = 'active' LIMIT 1`,
-          [id],
-        )).rows[0];
-        return r ? { label: String(r.name), status: String(r.status), attrs: { visibility: r.visibility, ownerId: r.owner_id ?? null } } : null;
+        const res = await queryable.query(
+          `SELECT id::text AS id, name, status, visibility, owner_principal_id::text AS owner_id FROM projects WHERE id = ANY($1::uuid[]) AND status = 'active'`,
+          [uniqueIds],
+        );
+        for (const r of res.rows) {
+          out.set(String(r.id).toLowerCase(), { label: String(r.name), status: String(r.status), attrs: { visibility: r.visibility, ownerId: r.owner_id ?? null } });
+        }
+        return out;
       }
       case 'phase': {
-        const r = (await queryable.query(
-          `SELECT ph.id::text, ph.name, ph.status, ph.project_id::text AS project_id, ph.restricted_access
+        const res = await queryable.query(
+          `SELECT ph.id::text AS id, ph.name, ph.status, ph.project_id::text AS project_id, ph.restricted_access
              FROM phases ph JOIN projects p ON p.id = ph.project_id
-            WHERE ph.id = $1::uuid AND ph.status <> 'archived' AND p.status = 'active' LIMIT 1`,
-          [id],
-        )).rows[0];
-        return r ? { label: String(r.name), status: String(r.status), attrs: { projectId: r.project_id, restrictedAccess: r.restricted_access === true } } : null;
+            WHERE ph.id = ANY($1::uuid[]) AND ph.status <> 'archived' AND p.status = 'active'`,
+          [uniqueIds],
+        );
+        for (const r of res.rows) {
+          out.set(String(r.id).toLowerCase(), { label: String(r.name), status: String(r.status), attrs: { projectId: r.project_id, restrictedAccess: r.restricted_access === true } });
+        }
+        return out;
       }
       case 'task': {
-        const r = (await queryable.query(
-          `SELECT id::text, title, status, visibility, project_id::text AS project_id, phase_id::text AS phase_id, restricted_access
-             FROM tasks WHERE id = $1::uuid AND status <> 'archived' LIMIT 1`,
-          [id],
-        )).rows[0];
-        return r ? { label: String(r.title), status: String(r.status), attrs: { visibility: r.visibility, projectId: r.project_id ?? null, phaseId: r.phase_id ?? null, restrictedAccess: r.restricted_access === true } } : null;
+        const res = await queryable.query(
+          `SELECT id::text AS id, title, status, visibility, project_id::text AS project_id, phase_id::text AS phase_id, restricted_access
+             FROM tasks WHERE id = ANY($1::uuid[]) AND status <> 'archived'`,
+          [uniqueIds],
+        );
+        for (const r of res.rows) {
+          out.set(String(r.id).toLowerCase(), { label: String(r.title), status: String(r.status), attrs: { visibility: r.visibility, projectId: r.project_id ?? null, phaseId: r.phase_id ?? null, restrictedAccess: r.restricted_access === true } });
+        }
+        return out;
       }
       case 'report': {
-        const r = (await queryable.query(
-          `SELECT id::text, title, status, visibility, project_id::text AS project_id
-             FROM reports WHERE id = $1::uuid AND deleted_at IS NULL AND status <> 'archived' LIMIT 1`,
-          [id],
-        )).rows[0];
-        return r ? { label: String(r.title), status: String(r.status), attrs: { visibility: r.visibility, projectId: r.project_id ?? null } } : null;
+        const res = await queryable.query(
+          `SELECT id::text AS id, title, status, visibility, project_id::text AS project_id
+             FROM reports WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL AND status <> 'archived'`,
+          [uniqueIds],
+        );
+        for (const r of res.rows) {
+          out.set(String(r.id).toLowerCase(), { label: String(r.title), status: String(r.status), attrs: { visibility: r.visibility, projectId: r.project_id ?? null } });
+        }
+        return out;
       }
       case 'skill': {
-        const r = (await queryable.query(
-          `SELECT id::text, name, owner_principal_id::text AS owner_id, current_published_version_id::text AS published_version_id
-             FROM skills WHERE id = $1::uuid LIMIT 1`,
-          [id],
-        )).rows[0];
-        return r ? { label: String(r.name), status: 'active', attrs: { ownerId: r.owner_id ?? null, publishedVersionId: r.published_version_id ?? null } } : null;
+        const res = await queryable.query(
+          `SELECT id::text AS id, name, owner_principal_id::text AS owner_id, current_published_version_id::text AS published_version_id
+             FROM skills WHERE id = ANY($1::uuid[])`,
+          [uniqueIds],
+        );
+        for (const r of res.rows) {
+          out.set(String(r.id).toLowerCase(), { label: String(r.name), status: 'active', attrs: { ownerId: r.owner_id ?? null, publishedVersionId: r.published_version_id ?? null } });
+        }
+        return out;
       }
       case 'blueprint': {
-        const r = (await queryable.query(
-          `SELECT id::text, key, owner_principal_id::text AS owner_id, published_version_id::text AS published_version_id
-             FROM blueprints WHERE id = $1::uuid LIMIT 1`,
-          [id],
-        )).rows[0];
-        return r ? { label: String(r.key), status: 'active', attrs: { key: r.key, ownerId: r.owner_id ?? null, publishedVersionId: r.published_version_id ?? null } } : null;
+        const res = await queryable.query(
+          `SELECT id::text AS id, key, owner_principal_id::text AS owner_id, published_version_id::text AS published_version_id
+             FROM blueprints WHERE id = ANY($1::uuid[])`,
+          [uniqueIds],
+        );
+        for (const r of res.rows) {
+          out.set(String(r.id).toLowerCase(), { label: String(r.key), status: 'active', attrs: { key: r.key, ownerId: r.owner_id ?? null, publishedVersionId: r.published_version_id ?? null } });
+        }
+        return out;
       }
       case 'personality': {
-        const r = (await queryable.query(
-          `SELECT id::text, name, slug FROM personalities WHERE id = $1::uuid AND retired_at IS NULL LIMIT 1`,
-          [id],
-        )).rows[0];
-        return r ? { label: String(r.name), status: 'active', attrs: { slug: r.slug } } : null;
+        const res = await queryable.query(
+          `SELECT id::text AS id, name, slug FROM personalities WHERE id = ANY($1::uuid[]) AND retired_at IS NULL`,
+          [uniqueIds],
+        );
+        for (const r of res.rows) {
+          out.set(String(r.id).toLowerCase(), { label: String(r.name), status: 'active', attrs: { slug: r.slug } });
+        }
+        return out;
       }
       case 'service': {
-        const r = (await queryable.query(
-          `SELECT id::text, name, slug, status, kind FROM services WHERE id = $1::uuid AND status <> 'retired' AND retired_at IS NULL LIMIT 1`,
-          [id],
-        )).rows[0];
-        return r ? { label: String(r.name), status: String(r.status), attrs: { slug: r.slug, serviceKind: r.kind } } : null;
+        const res = await queryable.query(
+          `SELECT id::text AS id, name, slug, status, kind FROM services WHERE id = ANY($1::uuid[]) AND status <> 'retired' AND retired_at IS NULL`,
+          [uniqueIds],
+        );
+        for (const r of res.rows) {
+          out.set(String(r.id).toLowerCase(), { label: String(r.name), status: String(r.status), attrs: { slug: r.slug, serviceKind: r.kind } });
+        }
+        return out;
       }
       case 'tool': {
-        const r = (await queryable.query(
-          `SELECT se.id::text, se.name, se.slug, se.status, se.kind, COALESCE(cts.is_enabled, FALSE) AS is_enabled, COALESCE(cts.audience_mode, 'restricted') AS audience_mode FROM services se LEFT JOIN connector_tool_settings cts ON cts.service_id = se.id WHERE se.id = $1::uuid AND se.kind = 'connector' AND se.status <> 'retired' AND se.retired_at IS NULL LIMIT 1`,
-          [id],
-        )).rows[0];
-        return r ? { label: String(r.name), status: String(r.status), attrs: { slug: r.slug, serviceKind: r.kind, isEnabled: Boolean(r.is_enabled), audienceMode: r.audience_mode === 'everyone' ? 'everyone' : 'restricted', area: 'rest' } } : null;
+        const res = await queryable.query(
+          `SELECT se.id::text AS id, se.name, se.slug, se.status, se.kind, COALESCE(cts.is_enabled, FALSE) AS is_enabled, COALESCE(cts.audience_mode, 'restricted') AS audience_mode FROM services se LEFT JOIN connector_tool_settings cts ON cts.service_id = se.id WHERE se.id = ANY($1::uuid[]) AND se.kind = 'connector' AND se.status <> 'retired' AND se.retired_at IS NULL`,
+          [uniqueIds],
+        );
+        for (const r of res.rows) {
+          out.set(String(r.id).toLowerCase(), { label: String(r.name), status: String(r.status), attrs: { slug: r.slug, serviceKind: r.kind, isEnabled: Boolean(r.is_enabled), audienceMode: r.audience_mode === 'everyone' ? 'everyone' : 'restricted', area: 'rest' } });
+        }
+        return out;
       }
     }
   }
@@ -1712,6 +1764,452 @@ export class AccessMapService {
       status: row.status,
       attrs,
     };
+  }
+
+  private async confirmAndLoadSqlAdmittedObjectBatch(
+    ctx: MapViewerContext,
+    items: ReadonlyArray<{ kind: ExplorerObjectType; rawId: string }>,
+  ): Promise<Map<string, MapNodeDTO>> {
+    const out = new Map<string, MapNodeDTO>();
+    if (items.length === 0) return out;
+    if (
+      items.length === 1
+      || this.confirmAndLoadSqlAdmittedObject !== AccessMapService.prototype.confirmAndLoadSqlAdmittedObject
+    ) {
+      const nodes = await Promise.all(
+        items.map((item) => this.confirmAndLoadSqlAdmittedObject(ctx, item.kind, item.rawId)),
+      );
+      for (const n of nodes) out.set(n.id, n);
+      return out;
+    }
+
+    const { viewer } = ctx;
+    const byKind = new Map<ExplorerObjectType, Map<string, string>>();
+    for (const item of items) {
+      let group = byKind.get(item.kind);
+      if (!group) {
+        group = new Map();
+        byKind.set(item.kind, group);
+      }
+      const lower = item.rawId.toLowerCase();
+      if (!group.has(lower)) group.set(lower, item.rawId);
+    }
+
+    await Promise.all([...byKind.entries()].map(async ([peerKind, idMap]) => {
+      if (!hasObjectPageReadScope(viewer.actor, peerKind)) {
+        this.raiseParityFault(peerKind, 'page-scope-missing');
+      }
+      const uniqueIds = [...idMap.values()];
+      const action = objectPageReadAction(viewer.actor, peerKind);
+      const allowedRaw = await authorizationRepository.authorizedIds(
+        viewer.actor,
+        peerKind as GrantResourceType,
+        uniqueIds,
+        action,
+      );
+      const allowedLower = new Set([...allowedRaw].map((id) => id.toLowerCase()));
+      for (const rawId of uniqueIds) {
+        if (!allowedLower.has(rawId.toLowerCase())) {
+          this.raiseParityFault(peerKind, `authorizePoint(${action}) denied SQL-admitted row`);
+        }
+      }
+      const rows = await this.loadActiveObjectRowsBatch(peerKind, uniqueIds);
+      for (const rawId of uniqueIds) {
+        if (!rows.has(rawId.toLowerCase())) {
+          this.raiseParityFault(peerKind, 'active row missing after SQL admission');
+        }
+      }
+      if (peerKind === 'blueprint' && action === 'use') {
+        for (const row of rows.values()) {
+          if (!row.attrs.publishedVersionId) {
+            this.raiseParityFault(peerKind, 'unpublished blueprint admitted under use scope');
+          }
+        }
+      }
+      if (peerKind === 'tool') {
+        const visible = await toolRegistryService.visibleConnectorServiceIds(viewer.actor, uniqueIds);
+        for (const rawId of uniqueIds) {
+          if (!visible.has(rawId.toLowerCase())) {
+            this.raiseParityFault(peerKind, 'tool hidden by visibleConnectorServiceIds after SQL admission');
+          }
+        }
+      }
+
+      const restrictedReadablePhases = new Map<string, boolean>();
+      if (peerKind === 'task') {
+        const phaseIds = [...new Set(
+          [...rows.values()]
+            .map((r) => (typeof r.attrs.phaseId === 'string' ? r.attrs.phaseId : null))
+            .filter((pid): pid is string => pid !== null),
+        )];
+        if (phaseIds.length > 0) {
+          const phRes = await pool.query(
+            `SELECT id::text AS id, restricted_access FROM phases WHERE id = ANY($1::uuid[])`,
+            [phaseIds],
+          );
+          const restrictedPhaseIds = phRes.rows
+            .filter((r) => r.restricted_access === true)
+            .map((r) => String(r.id));
+          if (restrictedPhaseIds.length > 0) {
+            const readability = await Promise.all(
+              restrictedPhaseIds.map(async (pid) => [pid.toLowerCase(), await canReadObjectForPage(viewer.actor, 'phase', pid)] as const),
+            );
+            for (const [pid, ok] of readability) restrictedReadablePhases.set(pid, ok);
+          }
+        }
+      }
+
+      for (const rawId of uniqueIds) {
+        const row = rows.get(rawId.toLowerCase())!;
+        const attrs = { ...row.attrs, requiredReadScope: OBJECT_PAGE_READ_SCOPE[peerKind] } as Record<string, unknown>;
+        if (peerKind === 'task' && typeof attrs.phaseId === 'string') {
+          if (restrictedReadablePhases.get(attrs.phaseId.toLowerCase()) === false) {
+            attrs.phaseId = null;
+          }
+        }
+        const nodeId = `${peerKind}:${rawId}`;
+        out.set(nodeId, {
+          id: nodeId,
+          kind: peerKind,
+          label: row.label,
+          status: row.status,
+          attrs,
+        });
+      }
+    }));
+
+    return out;
+  }
+
+  private createPathMemo(): PathMemo {
+    return {
+      mayDisclose: new Map(),
+      warrantVisible: new Map(),
+      groupAuthority: new Map(),
+      groupRoleProfile: new Map(),
+      groupToolArea: new Map(),
+      groupKnowledgeWriters: new Map(),
+    };
+  }
+
+  private async memoMayDisclose(viewer: ExplorerViewer, principalId: string, memo?: PathMemo): Promise<boolean> {
+    if (!memo) return mayDiscloseMapAuthority(viewer, principalId);
+    const k = principalId.toLowerCase();
+    let hit = memo.mayDisclose.get(k);
+    if (!hit) {
+      hit = mayDiscloseMapAuthority(viewer, principalId);
+      memo.mayDisclose.set(k, hit);
+    }
+    return hit;
+  }
+
+  private async memoWarrantHolderVisible(viewer: ExplorerViewer, holderId: string, memo?: PathMemo): Promise<boolean> {
+    if (!memo) return this.warrantHolderVisible(viewer, holderId);
+    const k = holderId.toLowerCase();
+    let hit = memo.warrantVisible.get(k);
+    if (!hit) {
+      hit = this.warrantHolderVisible(viewer, holderId);
+      memo.warrantVisible.set(k, hit);
+    }
+    return hit;
+  }
+
+  private async memoGroupAuthority(viewer: ExplorerViewer, groupId: string, memo?: PathMemo): Promise<boolean> {
+    if (!memo) return this.canSeeGroupAuthority(viewer, groupId);
+    const k = groupId.toLowerCase();
+    let hit = memo.groupAuthority.get(k);
+    if (!hit) {
+      hit = this.canSeeGroupAuthority(viewer, groupId);
+      memo.groupAuthority.set(k, hit);
+    }
+    return hit;
+  }
+
+  private async memoGroupRoleProfile(viewer: ExplorerViewer, groupId: string, memo?: PathMemo): Promise<boolean> {
+    if (!memo) return this.canSeeGroupGrantRoleProfile(viewer, groupId);
+    const k = groupId.toLowerCase();
+    let hit = memo.groupRoleProfile.get(k);
+    if (!hit) {
+      hit = this.canSeeGroupGrantRoleProfile(viewer, groupId);
+      memo.groupRoleProfile.set(k, hit);
+    }
+    return hit;
+  }
+
+  private async memoGroupToolArea(viewer: ExplorerViewer, groupId: string, memo?: PathMemo): Promise<boolean> {
+    if (!memo) return this.canSeeGroupToolAreaAudience(viewer, groupId);
+    const k = groupId.toLowerCase();
+    let hit = memo.groupToolArea.get(k);
+    if (!hit) {
+      hit = this.canSeeGroupToolAreaAudience(viewer, groupId);
+      memo.groupToolArea.set(k, hit);
+    }
+    return hit;
+  }
+
+  private async memoGroupKnowledgeWriters(
+    ctx: MapViewerContext,
+    groupId: string,
+    memo?: PathMemo,
+  ): Promise<{ admitted: boolean; showProvenance: boolean }> {
+    if (!memo) return this.canSeeGroupKnowledgeWriters(ctx, groupId);
+    const k = groupId.toLowerCase();
+    let hit = memo.groupKnowledgeWriters.get(k);
+    if (!hit) {
+      hit = this.canSeeGroupKnowledgeWriters(ctx, groupId);
+      memo.groupKnowledgeWriters.set(k, hit);
+    }
+    return hit;
+  }
+
+  /**
+   * Batched admission loader for non-SQL path candidates (`group`, `grant`, `warrant`,
+   * `account`, `connector`, `agent`), preserving identical admission and concealment
+   * rules to `loadAdmittedNode` while eliminating per-node SQL round-trips.
+   */
+  private async loadActiveGroupRows(queryable: Queryable, groupIds: string[]): Promise<any[]> {
+    if (groupIds.length === 0) return [];
+    const res = await queryable.query(
+      `SELECT g.id::text AS id, g.name, g.featured, g.identity_provider_id::text AS identity_provider_id,
+              g.external_group_ref, gp.status
+         FROM groups g
+         JOIN principals gp ON gp.id = g.id AND gp.kind = 'group' AND gp.status = 'active'
+        WHERE g.id = ANY($1::uuid[])`,
+      [groupIds],
+    );
+    return res.rows;
+  }
+
+  private async loadAdmittedPathPeersBatch(
+    ctx: MapViewerContext,
+    items: ReadonlyArray<{ kind: MapNodeKind; rawId: string }>,
+    memo: PathMemo,
+  ): Promise<Map<string, MapNodeDTO | null>> {
+    const out = new Map<string, MapNodeDTO | null>();
+    if (items.length === 0) return out;
+    if (this.loadAdmittedNode !== AccessMapService.prototype.loadAdmittedNode) {
+      await Promise.all(items.map(async (item) => {
+        out.set(`${item.kind}:${item.rawId}`, await this.loadAdmittedNode(ctx, item.kind, item.rawId));
+      }));
+      return out;
+    }
+
+    const { viewer } = ctx;
+    const byKind = new Map<MapNodeKind, string[]>();
+    for (const item of items) {
+      const list = byKind.get(item.kind);
+      if (list) {
+        if (!list.includes(item.rawId)) list.push(item.rawId);
+      } else {
+        byKind.set(item.kind, [item.rawId]);
+      }
+    }
+
+    const tasks: Array<Promise<void>> = [];
+
+    const groupIds = byKind.get('group');
+    if (groupIds && groupIds.length > 0) {
+      tasks.push((async () => {
+        for (const gid of groupIds) out.set(`group:${gid}`, null);
+        const rows = await this.loadActiveGroupRows(pool, groupIds);
+        const rootSession = isRootLoginSession(viewer);
+        for (const row of rows) {
+          const id = String(row.id);
+          out.set(`group:${id}`, {
+            id: `group:${id}`,
+            kind: 'group',
+            label: String(row.name),
+            status: String(row.status),
+            attrs: {
+              name: String(row.name),
+              featured: row.featured === true,
+              ownershipStatus: 'enabled',
+              ...(rootSession ? {
+                identityProviderId: row.identity_provider_id ?? null,
+                externalGroupRef: row.external_group_ref ?? null,
+              } : {}),
+            },
+          });
+        }
+      })());
+    }
+
+    const warrantIds = byKind.get('warrant');
+    if (warrantIds && warrantIds.length > 0) {
+      tasks.push((async () => {
+        for (const wid of warrantIds) out.set(`warrant:${wid}`, null);
+        const res = await pool.query(
+          `SELECT w.id::text AS id, w.name, w.status, w.holder_principal_id::text AS holder_principal_id, w.expires_at
+             FROM warrants w
+            WHERE w.id = ANY($1::uuid[])
+              AND w.status = 'active'
+              AND (w.expires_at IS NULL OR w.expires_at > NOW())`,
+          [warrantIds],
+        );
+        await Promise.all(res.rows.map(async (w) => {
+          const id = String(w.id);
+          if (!(await this.memoWarrantHolderVisible(viewer, String(w.holder_principal_id), memo))) return;
+          out.set(`warrant:${id}`, {
+            id: `warrant:${id}`,
+            kind: 'warrant',
+            label: String(w.name),
+            status: 'active',
+            attrs: {
+              holderPrincipalId: w.holder_principal_id,
+              expiresAt: w.expires_at ? new Date(w.expires_at).toISOString() : null,
+            },
+          });
+        }));
+      })());
+    }
+
+    const grantIds = byKind.get('grant');
+    if (grantIds && grantIds.length > 0) {
+      tasks.push((async () => {
+        for (const gid of grantIds) out.set(`grant:${gid}`, null);
+        const res = await pool.query(
+          `SELECT g.id::text AS id, g.grantee_type, g.grantee_id::text AS grantee_id,
+                  g.resource_type, g.resource_id::text AS resource_id, g.verb, g.expires_at, g.origin
+             FROM grants g
+            WHERE g.id = ANY($1::uuid[])
+              AND (g.expires_at IS NULL OR g.expires_at > NOW())`,
+          [grantIds],
+        );
+        if (res.rows.length === 0) return;
+        const candidateGrants: Array<typeof res.rows[number]> = [];
+        await Promise.all(res.rows.map(async (g) => {
+          const granteeOk = g.grantee_type === 'principal'
+            ? await this.memoMayDisclose(viewer, String(g.grantee_id), memo)
+            : (g.grantee_type === 'group' ? await this.memoGroupRoleProfile(viewer, String(g.grantee_id), memo) : false);
+          if (!granteeOk) return;
+          const rType = String(g.resource_type);
+          if (!isExplorerObjectKind(rType as MapNodeKind) || !hasObjectPageReadScope(viewer.actor, rType as ExplorerObjectType)) {
+            return;
+          }
+          candidateGrants.push(g);
+        }));
+        const targetsByType = new Map<ExplorerObjectType, string[]>();
+        for (const g of candidateGrants) {
+          if (!g.resource_id) continue;
+          const rType = String(g.resource_type) as ExplorerObjectType;
+          const arr = targetsByType.get(rType);
+          if (arr) {
+            if (!arr.includes(String(g.resource_id))) arr.push(String(g.resource_id));
+          } else {
+            targetsByType.set(rType, [String(g.resource_id)]);
+          }
+        }
+        const admittedTargets = new Map<string, Set<string>>();
+        await Promise.all([...targetsByType.entries()].map(async ([rType, rIds]) => {
+          const [allowedRaw, activeRows] = await Promise.all([
+            authorizationRepository.authorizedIds(viewer.actor, rType as GrantResourceType, rIds, objectPageReadAction(viewer.actor, rType)),
+            this.loadActiveObjectRowsBatch(rType, rIds),
+          ]);
+          const allowedLower = new Set([...allowedRaw].map((x) => x.toLowerCase()));
+          const okIds = new Set<string>();
+          for (const rid of rIds) {
+            const lower = rid.toLowerCase();
+            if (allowedLower.has(lower) && activeRows.has(lower)) okIds.add(lower);
+          }
+          admittedTargets.set(rType, okIds);
+        }));
+        for (const g of candidateGrants) {
+          const rType = String(g.resource_type);
+          if (g.resource_id) {
+            const ok = admittedTargets.get(rType)?.has(String(g.resource_id).toLowerCase()) ?? false;
+            if (!ok) continue;
+          }
+          const id = String(g.id);
+          out.set(`grant:${id}`, {
+            id: `grant:${id}`,
+            kind: 'grant',
+            label: `${g.verb} on ${g.resource_type}${g.resource_id ? '' : ' (all)'}`,
+            status: 'active',
+            attrs: {
+              granteeType: g.grantee_type,
+              granteeId: g.grantee_id,
+              resourceType: g.resource_type,
+              resourceId: g.resource_id ?? null,
+              verb: g.verb,
+              expiresAt: g.expires_at ? new Date(g.expires_at).toISOString() : null,
+              origin: g.origin ?? 'manual',
+            },
+          });
+        }
+      })());
+    }
+
+    const principalPairs: Array<{ kind: 'account' | 'connector' | 'agent'; rawId: string }> = [];
+    const fallbackItems: Array<{ kind: MapNodeKind; rawId: string }> = [];
+    for (const item of items) {
+      if (['group', 'warrant', 'grant'].includes(item.kind)) continue;
+      if (['account', 'connector', 'agent'].includes(item.kind)) {
+        principalPairs.push({ kind: item.kind as 'account' | 'connector' | 'agent', rawId: item.rawId });
+      } else {
+        fallbackItems.push(item);
+      }
+    }
+
+    if (principalPairs.length > 0) {
+      tasks.push((async () => {
+        for (const p of principalPairs) out.set(`${p.kind}:${p.rawId}`, null);
+        const rawIds = [...new Set(principalPairs.map((p) => p.rawId))];
+        const [listed, warrantRes] = await Promise.all([
+          principalService.listPrincipals(viewer.manage === true, undefined, { principalIds: rawIds }),
+          pool.query('SELECT id::text AS id, minted_under_warrant_id::text AS wid FROM principals WHERE id = ANY($1::uuid[])', [rawIds]),
+        ]);
+        const byId = new Map(listed.map((p) => [p.id.toLowerCase(), p]));
+        const widById = new Map(warrantRes.rows.map((r) => [String(r.id).toLowerCase(), r.wid ? String(r.wid) : null]));
+        const activeMatchedIds: string[] = [];
+        for (const pair of principalPairs) {
+          const p = byId.get(pair.rawId.toLowerCase());
+          if (!p || p.status !== 'active') continue;
+          const expectedDbKind = pair.kind === 'account' ? 'human' : pair.kind === 'connector' ? 'service' : 'agent';
+          if (p.kind !== expectedDbKind) continue;
+          if (pair.kind === 'account' && p.parentPrincipalId) continue;
+          activeMatchedIds.push(p.id);
+        }
+        const connected = isRootLoginSession(viewer) || activeMatchedIds.length === 0
+          ? new Set(activeMatchedIds.map((id) => id.toLowerCase()))
+          : await this.filterConnectedPrincipals(ctx, activeMatchedIds);
+        await Promise.all(principalPairs.map(async (pair) => {
+          const p = byId.get(pair.rawId.toLowerCase());
+          if (!p || p.status !== 'active') return;
+          const expectedDbKind = pair.kind === 'account' ? 'human' : pair.kind === 'connector' ? 'service' : 'agent';
+          if (p.kind !== expectedDbKind) return;
+          if (pair.kind === 'account' && p.parentPrincipalId) return;
+          if (!connected.has(p.id.toLowerCase())) return;
+          const disclose = await this.memoMayDisclose(viewer, p.id, memo);
+          const rawWarrantId = widById.get(p.id.toLowerCase()) ?? null;
+          const [showBoundTask, showWarrant] = await Promise.all([
+            disclose && p.boundTaskId ? canReadObjectForPage(viewer.actor, 'task', p.boundTaskId) : Promise.resolve(false),
+            rawWarrantId ? this.memoWarrantHolderVisible(viewer, p.id, memo) : Promise.resolve(false),
+          ]);
+          const api = toApiPrincipal(p);
+          out.set(`${pair.kind}:${pair.rawId}`, {
+            id: `${pair.kind}:${p.id}`,
+            kind: pair.kind,
+            label: p.displayName || p.handle,
+            status: p.status,
+            attrs: {
+              ...api,
+              boundTaskId: showBoundTask ? p.boundTaskId : null,
+              mintedUnderWarrantId: showWarrant ? rawWarrantId : null,
+              authorityDisclosed: disclose,
+            },
+          });
+        }));
+      })());
+    }
+
+    if (fallbackItems.length > 0) {
+      tasks.push(Promise.all(fallbackItems.map(async (item) => {
+        out.set(`${item.kind}:${item.rawId}`, await this.loadAdmittedNode(ctx, item.kind, item.rawId));
+      })).then(() => undefined));
+    }
+
+    await Promise.all(tasks);
+    return out;
   }
 
   private sqlActiveObjectFilter(type: ExplorerObjectType, alias: string, action: AuthorizationAction): string {
@@ -1952,6 +2450,8 @@ export class AccessMapService {
     ownerId: string,
     targetFilter: MapNodeKind | null = null,
     directionFilter: MapBranchDirection | null = null,
+    pathBulkFilter?: PathBulkFilter,
+    isPrincipalSeed = false,
   ): { hasAnyScope: boolean; arms: string[]; taggedArms: Array<{ peerKind: MapNodeKind; direction: MapBranchDirection; sql: string }>; params: unknown[] } {
     const params: unknown[] = [ownerNodeId, ownerId];
     const arms: string[] = [];
@@ -1972,6 +2472,18 @@ export class AccessMapService {
       if (!hasObjectPageReadScope(actor, s.type)) continue;
       hasAnyScope = true;
       if (targetFilter && s.type !== targetFilter) continue;
+      const isBulkSpec = isPrincipalSeed && (s.type === 'task' || s.type === 'report');
+      let extraBulkWhere = '';
+      if (pathBulkFilter) {
+        if (pathBulkFilter.onlyBulkArms) {
+          if (!isBulkSpec) continue;
+        } else if (isBulkSpec) {
+          const allowedIds = pathBulkFilter.targetsByKind.get(s.type);
+          if (!allowedIds || allowedIds.length === 0) continue;
+          params.push(allowedIds);
+          extraBulkWhere = ` AND ${s.candId} = ANY($${params.length}::uuid[])`;
+        }
+      }
       const adm = this.sqlAdmittedObjectArm(actor, s.type, 'cand', s.candId, params);
       if (!adm.possible) continue;
       const sql = `SELECT ('owns:' || $1::text || '->${s.type}:' || ${s.candId}::text)::text AS edge_id,
@@ -1983,7 +2495,7 @@ export class AccessMapService {
                 '{}'::jsonb AS attrs,
                 '["owner"]'::jsonb AS bases
            FROM ${s.from}
-          WHERE ${s.ownerCol} = $2::uuid AND ${adm.sql}`;
+          WHERE ${s.ownerCol} = $2::uuid AND ${adm.sql}${extraBulkWhere}`;
       arms.push(sql);
       taggedArms.push({ peerKind: s.type, direction: 'out', sql });
     }
@@ -2051,6 +2563,7 @@ export class AccessMapService {
     edgeKind: MapEdgeKind,
     targetFilter: MapNodeKind | null = null,
     directionFilter: MapBranchDirection | null = null,
+    pathBulkFilter?: PathBulkFilter,
   ): { hasAnyScope: boolean; arms: string[]; taggedArms: Array<{ peerKind: MapNodeKind; direction: MapBranchDirection; sql: string }>; params: unknown[] } {
     const params: unknown[] = [seedNodeId, objectId];
     const arms: string[] = [];
@@ -2062,6 +2575,25 @@ export class AccessMapService {
       const dir: MapBranchDirection = fromSql === '$1::text' ? 'out' : 'in';
       if (targetFilter && peerType !== targetFilter) return;
       if (directionFilter && dir !== directionFilter) return;
+      const isBulkCategoryArm =
+        dir === 'out'
+        && (seedType === 'project' || seedType === 'phase' || seedType === 'task')
+        && (
+          edgeKind === 'contains'
+          || edgeKind === 'report-of'
+          || (edgeKind === 'skill-attached' && Boolean(pathBulkFilter?.skipSkillAttached))
+        );
+      let extraBulkWhere = '';
+      if (pathBulkFilter) {
+        if (pathBulkFilter.onlyBulkArms) {
+          if (!isBulkCategoryArm) return;
+        } else if (isBulkCategoryArm) {
+          const allowedIds = pathBulkFilter.targetsByKind.get(peerType);
+          if (!allowedIds || allowedIds.length === 0) return;
+          params.push(allowedIds);
+          extraBulkWhere = ` AND cand.id = ANY($${params.length}::uuid[])`;
+        }
+      }
       const adm = this.sqlAdmittedObjectArm(actor, peerType, 'cand', 'cand.id', params);
       if (!adm.possible) return;
       const sql = `SELECT (${edgeIdSql})::text AS edge_id,
@@ -2073,7 +2605,7 @@ export class AccessMapService {
                 '{}'::jsonb AS attrs,
                 NULL::jsonb AS bases
            FROM ${fromClause}
-          WHERE ${whereSql} AND ${adm.sql}`;
+          WHERE ${whereSql} AND ${adm.sql}${extraBulkWhere}`;
       arms.push(sql);
       taggedArms.push({ peerKind: peerType, direction: dir, sql });
     };
@@ -3116,143 +3648,179 @@ export class AccessMapService {
     want: (k: MapEdgeKind) => boolean,
     pushWithEndpoint: (edge: MapEdgeDTO, peerKind: MapNodeKind, peerRawId: string, sqlAdmitted?: boolean) => Promise<void>,
     pushStandalone: (edge: MapEdgeDTO, peer?: MapNodeDTO | null) => void,
-    pageHint: { afterKey: string | null; windowLimit: number; direction?: MapBranchDirection | null; targetKind?: MapNodeKind | null } = { afterKey: null, windowLimit: ACCESS_MAP_CATEGORY_LIMIT + 1 },
+    pageHint: {
+      afterKey: string | null;
+      windowLimit: number;
+      direction?: MapBranchDirection | null;
+      targetKind?: MapNodeKind | null;
+      pathMemo?: PathMemo;
+      pathBulkFilter?: PathBulkFilter;
+    } = { afterKey: null, windowLimit: ACCESS_MAP_CATEGORY_LIMIT + 1 },
   ): Promise<void> {
     const { viewer } = ctx;
     const wantDir = (d: MapBranchDirection): boolean => !pageHint.direction || pageHint.direction === d;
+    const pathMemo = pageHint.pathMemo;
+    const onlyBulk = Boolean(pageHint.pathBulkFilter?.onlyBulkArms);
+    if (onlyBulk && !['account', 'connector', 'agent'].includes(seed.kind) && !isExplorerObjectKind(seed.kind)) {
+      return;
+    }
 
     // 1. Principal seeds: account | connector | agent
     if (seed.kind === 'account' || seed.kind === 'connector' || seed.kind === 'agent') {
       const pid = seed.rawId;
-      const disclose = await mayDiscloseMapAuthority(viewer, pid);
+      if (onlyBulk) {
+        if (want('owns') && wantDir('out')) {
+          await this.collectOwnedObjects(viewer.actor, seed.nodeId, pid, pushWithEndpoint, pageHint);
+        }
+        return;
+      }
+      const [disclose, warrantVis] = await Promise.all([
+        this.memoMayDisclose(viewer, pid, pathMemo),
+        want('minted-under') && wantDir('out') ? this.memoWarrantHolderVisible(viewer, pid, pathMemo) : Promise.resolve(false),
+      ]);
+      const principalTasks: Array<Promise<void>> = [];
 
       if (want('parent')) {
         if (wantDir('out')) {
-          const children = await principalService.listPrincipals(viewer.manage === true, undefined, { parentPrincipalId: pid });
-          for (const child of children) {
-            if (child.status !== 'active') continue;
-            const childKind = principalKindToMapKind(child.kind);
-            await pushWithEndpoint(
-              { id: `parent:${seed.nodeId}->${childKind}:${child.id}`, kind: 'parent', from: seed.nodeId, to: `${childKind}:${child.id}`, attrs: {} },
-              childKind,
-              child.id,
-            );
-          }
+          principalTasks.push((async () => {
+            const children = await principalService.listPrincipals(viewer.manage === true, undefined, { parentPrincipalId: pid });
+            for (const child of children) {
+              if (child.status !== 'active') continue;
+              const childKind = principalKindToMapKind(child.kind);
+              await pushWithEndpoint(
+                { id: `parent:${seed.nodeId}->${childKind}:${child.id}`, kind: 'parent', from: seed.nodeId, to: `${childKind}:${child.id}`, attrs: {} },
+                childKind,
+                child.id,
+              );
+            }
+          })());
         }
         const parentId = typeof seedNode.attrs.parentPrincipalId === 'string' ? seedNode.attrs.parentPrincipalId : null;
         if (parentId && wantDir('in')) {
-          const parentRows = await principalService.listPrincipals(viewer.manage === true, undefined, { principalIds: [parentId] });
-          if (parentRows[0] && parentRows[0].status === 'active') {
-            const pKind = principalKindToMapKind(parentRows[0].kind);
-            await pushWithEndpoint(
-              { id: `parent:${pKind}:${parentId}->${seed.nodeId}`, kind: 'parent', from: `${pKind}:${parentId}`, to: seed.nodeId, attrs: {} },
-              pKind,
-              parentId,
-            );
-          }
+          principalTasks.push((async () => {
+            const parentRows = await principalService.listPrincipals(viewer.manage === true, undefined, { principalIds: [parentId] });
+            if (parentRows[0] && parentRows[0].status === 'active') {
+              const pKind = principalKindToMapKind(parentRows[0].kind);
+              await pushWithEndpoint(
+                { id: `parent:${pKind}:${parentId}->${seed.nodeId}`, kind: 'parent', from: `${pKind}:${parentId}`, to: seed.nodeId, attrs: {} },
+                pKind,
+                parentId,
+              );
+            }
+          })());
         }
       }
 
       if (want('holds-grant') && wantDir('out') && disclose) {
-        const grants = await pool.query(
-          `SELECT id::text AS id, resource_type, resource_id::text AS resource_id, verb
-             FROM grants
-            WHERE grantee_type = 'principal' AND grantee_id = $1::uuid
-              AND (expires_at IS NULL OR expires_at > NOW())`,
-          [pid],
-        );
-        for (const g of grants.rows) {
-          await pushWithEndpoint(
-            {
-              id: `holds-grant:${seed.nodeId}->grant:${g.id}`,
-              kind: 'holds-grant',
-              from: seed.nodeId,
-              to: `grant:${g.id}`,
-              attrs: { resourceType: g.resource_type, resourceId: g.resource_id ?? null, verb: g.verb },
-            },
-            'grant',
-            String(g.id),
+        principalTasks.push((async () => {
+          const grants = await pool.query(
+            `SELECT id::text AS id, resource_type, resource_id::text AS resource_id, verb
+               FROM grants
+              WHERE grantee_type = 'principal' AND grantee_id = $1::uuid
+                AND (expires_at IS NULL OR expires_at > NOW())`,
+            [pid],
           );
-        }
+          for (const g of grants.rows) {
+            await pushWithEndpoint(
+              {
+                id: `holds-grant:${seed.nodeId}->grant:${g.id}`,
+                kind: 'holds-grant',
+                from: seed.nodeId,
+                to: `grant:${g.id}`,
+                attrs: { resourceType: g.resource_type, resourceId: g.resource_id ?? null, verb: g.verb },
+              },
+              'grant',
+              String(g.id),
+            );
+          }
+        })());
       }
 
-      if (want('minted-under') && wantDir('out') && (await this.warrantHolderVisible(viewer, pid))) {
+      if (want('minted-under') && wantDir('out') && warrantVis) {
         if (seed.kind === 'agent' && typeof seedNode.attrs.mintedUnderWarrantId === 'string') {
           const wid = seedNode.attrs.mintedUnderWarrantId;
-          await pushWithEndpoint(
+          principalTasks.push(pushWithEndpoint(
             { id: `minted-under:${seed.nodeId}->warrant:${wid}`, kind: 'minted-under', from: seed.nodeId, to: `warrant:${wid}`, attrs: {} },
             'warrant',
             wid,
-          );
+          ));
         }
-        const heldWarrants = await pool.query(
-          `SELECT id::text AS id FROM warrants
-            WHERE holder_principal_id = $1::uuid AND status = 'active' AND (expires_at IS NULL OR expires_at > NOW())`,
-          [pid],
-        );
-        for (const w of heldWarrants.rows) {
-          await pushWithEndpoint(
-            { id: `minted-under:${seed.nodeId}->warrant:${w.id}`, kind: 'minted-under', from: seed.nodeId, to: `warrant:${w.id}`, attrs: { role: 'holder' } },
-            'warrant',
-            String(w.id),
+        principalTasks.push((async () => {
+          const heldWarrants = await pool.query(
+            `SELECT id::text AS id FROM warrants
+              WHERE holder_principal_id = $1::uuid AND status = 'active' AND (expires_at IS NULL OR expires_at > NOW())`,
+            [pid],
           );
-        }
+          for (const w of heldWarrants.rows) {
+            await pushWithEndpoint(
+              { id: `minted-under:${seed.nodeId}->warrant:${w.id}`, kind: 'minted-under', from: seed.nodeId, to: `warrant:${w.id}`, attrs: { role: 'holder' } },
+              'warrant',
+              String(w.id),
+            );
+          }
+        })());
       }
 
       if (seed.kind === 'account') {
         if (want('member-of') && wantDir('out')) {
-          const mems = await pool.query(
-            `SELECT gm.group_id::text AS group_id, gm.source
-               FROM group_members gm
-               JOIN principals gp ON gp.id = gm.group_id AND gp.kind = 'group' AND gp.status = 'active'
-              WHERE gm.account_principal_id = $1::uuid`,
-            [pid],
-          );
-          for (const m of mems.rows) {
-            await pushWithEndpoint(
-              { id: `member-of:${seed.nodeId}->group:${m.group_id}`, kind: 'member-of', from: seed.nodeId, to: `group:${m.group_id}`, attrs: { source: m.source } },
-              'group',
-              String(m.group_id),
+          principalTasks.push((async () => {
+            const mems = await pool.query(
+              `SELECT gm.group_id::text AS group_id, gm.source
+                 FROM group_members gm
+                 JOIN principals gp ON gp.id = gm.group_id AND gp.kind = 'group' AND gp.status = 'active'
+                WHERE gm.account_principal_id = $1::uuid`,
+              [pid],
             );
-          }
+            for (const m of mems.rows) {
+              await pushWithEndpoint(
+                { id: `member-of:${seed.nodeId}->group:${m.group_id}`, kind: 'member-of', from: seed.nodeId, to: `group:${m.group_id}`, attrs: { source: m.source } },
+                'group',
+                String(m.group_id),
+              );
+            }
+          })());
         }
         if (want('steward-of') && wantDir('out')) {
-          const stews = await pool.query(
-            `SELECT s.group_id::text AS group_id, s.role
-               FROM (${liveStewardRows({ group: null, account: '$1::uuid', roles: "ARRAY['owner', 'manager']::text[]" })}) s
-               JOIN principals gp ON gp.id = s.group_id AND gp.kind = 'group' AND gp.status = 'active'`,
-            [pid],
-          );
-          for (const s of stews.rows) {
-            await pushWithEndpoint(
-              { id: `steward-of:${seed.nodeId}->group:${s.group_id}`, kind: 'steward-of', from: seed.nodeId, to: `group:${s.group_id}`, attrs: { role: s.role } },
-              'group',
-              String(s.group_id),
+          principalTasks.push((async () => {
+            const stews = await pool.query(
+              `SELECT s.group_id::text AS group_id, s.role
+                 FROM (${liveStewardRows({ group: null, account: '$1::uuid', roles: "ARRAY['owner', 'manager']::text[]" })}) s
+                 JOIN principals gp ON gp.id = s.group_id AND gp.kind = 'group' AND gp.status = 'active'`,
+              [pid],
             );
-          }
+            for (const s of stews.rows) {
+              await pushWithEndpoint(
+                { id: `steward-of:${seed.nodeId}->group:${s.group_id}`, kind: 'steward-of', from: seed.nodeId, to: `group:${s.group_id}`, attrs: { role: s.role } },
+                'group',
+                String(s.group_id),
+              );
+            }
+          })());
         }
         if (want('home-group') && wantDir('out')) {
-          const hg = await pool.query(
-            `SELECT ahg.group_id::text AS home_group_id
-               FROM account_home_groups ahg
-               JOIN principals gp ON gp.id = ahg.group_id AND gp.kind = 'group' AND gp.status = 'active'
-              WHERE ahg.account_principal_id = $1::uuid`,
-            [pid],
-          );
-          if (hg.rows[0]?.home_group_id) {
-            const gid = String(hg.rows[0].home_group_id);
-            await pushWithEndpoint(
-              { id: `home-group:${seed.nodeId}->group:${gid}`, kind: 'home-group', from: seed.nodeId, to: `group:${gid}`, attrs: {} },
-              'group',
-              gid,
+          principalTasks.push((async () => {
+            const hg = await pool.query(
+              `SELECT ahg.group_id::text AS home_group_id
+                 FROM account_home_groups ahg
+                 JOIN principals gp ON gp.id = ahg.group_id AND gp.kind = 'group' AND gp.status = 'active'
+                WHERE ahg.account_principal_id = $1::uuid`,
+              [pid],
             );
-          }
+            if (hg.rows[0]?.home_group_id) {
+              const gid = String(hg.rows[0].home_group_id);
+              await pushWithEndpoint(
+                { id: `home-group:${seed.nodeId}->group:${gid}`, kind: 'home-group', from: seed.nodeId, to: `group:${gid}`, attrs: {} },
+                'group',
+                gid,
+              );
+            }
+          })());
         }
         if (want('owns') && wantDir('out')) {
-          await this.collectOwnedObjects(viewer.actor, seed.nodeId, pid, pushWithEndpoint, pageHint);
+          principalTasks.push(this.collectOwnedObjects(viewer.actor, seed.nodeId, pid, pushWithEndpoint, pageHint));
         }
         if (want('tool-audience') && wantDir('out') && disclose) {
-          await this.collectToolAudienceForAccount(viewer.actor, seed.nodeId, pid, pushWithEndpoint, pageHint);
+          principalTasks.push(this.collectToolAudienceForAccount(viewer.actor, seed.nodeId, pid, pushWithEndpoint, pageHint));
         }
         if (want('object-role') && wantDir('out') && disclose) {
           const roleSpec = this.subjectObjectRoleArmSpecs(
@@ -3265,39 +3833,43 @@ export class AccessMapService {
             pageHint.direction ?? null,
           );
           if (roleSpec.arms.length > 0) {
-            const roleRows = await this.pageSqlEdgeUnion(roleSpec.arms, roleSpec.params, pageHint.afterKey, pageHint.windowLimit);
-            for (const row of roleRows) {
-              await pushWithEndpoint(row.edge, row.peerKind, row.peerRawId, true);
-            }
+            principalTasks.push((async () => {
+              const roleRows = await this.pageSqlEdgeUnion(roleSpec.arms, roleSpec.params, pageHint.afterKey, pageHint.windowLimit);
+              for (const row of roleRows) {
+                await pushWithEndpoint(row.edge, row.peerKind, row.peerRawId, true);
+              }
+            })());
           }
         }
         if (want('knowledge-attached') && wantDir('out')) {
-          // Group knowledge writers where viewer is root session or active member/live steward of that Group
-          const gkw = await pool.query(
-            `SELECT gkw.group_id::text AS group_id, gkw.granted_by::text AS granted_by, gkw.reason
-               FROM group_knowledge_writers gkw
-               JOIN principals gp ON gp.id = gkw.group_id AND gp.kind = 'group' AND gp.status = 'active'
-              WHERE gkw.account_id = $1::uuid AND (gkw.expires_at IS NULL OR gkw.expires_at > NOW())`,
-            [pid],
-          );
-          for (const row of gkw.rows) {
-            const access = await this.canSeeGroupKnowledgeWriters(ctx, String(row.group_id));
-            if (!access.admitted) continue;
-            await pushWithEndpoint(
-              {
-                id: `knowledge-attached:group-writer:${seed.nodeId}->group:${row.group_id}`,
-                kind: 'knowledge-attached',
-                from: seed.nodeId,
-                to: `group:${row.group_id}`,
-                attrs: {
-                  edgeRole: 'knowledge-writer',
-                  ...(access.showProvenance ? { grantedBy: row.granted_by ?? null, reason: row.reason } : {}),
-                },
-              },
-              'group',
-              String(row.group_id),
+          principalTasks.push((async () => {
+            // Group knowledge writers where viewer is root session or active member/live steward of that Group
+            const gkw = await pool.query(
+              `SELECT gkw.group_id::text AS group_id, gkw.granted_by::text AS granted_by, gkw.reason
+                 FROM group_knowledge_writers gkw
+                 JOIN principals gp ON gp.id = gkw.group_id AND gp.kind = 'group' AND gp.status = 'active'
+                WHERE gkw.account_id = $1::uuid AND (gkw.expires_at IS NULL OR gkw.expires_at > NOW())`,
+              [pid],
             );
-          }
+            for (const row of gkw.rows) {
+              const access = await this.memoGroupKnowledgeWriters(ctx, String(row.group_id), pathMemo);
+              if (!access.admitted) continue;
+              await pushWithEndpoint(
+                {
+                  id: `knowledge-attached:group-writer:${seed.nodeId}->group:${row.group_id}`,
+                  kind: 'knowledge-attached',
+                  from: seed.nodeId,
+                  to: `group:${row.group_id}`,
+                  attrs: {
+                    edgeRole: 'knowledge-writer',
+                    ...(access.showProvenance ? { grantedBy: row.granted_by ?? null, reason: row.reason } : {}),
+                  },
+                },
+                'group',
+                String(row.group_id),
+              );
+            }
+          })());
         }
       }
 
@@ -3305,109 +3877,122 @@ export class AccessMapService {
         if (seed.kind === 'agent' && want('inherits') && typeof seedNode.attrs.boundTaskId === 'string') {
           const boundTaskId = seedNode.attrs.boundTaskId;
           if (hasObjectPageReadScope(viewer.actor, 'task')) {
-            await pushWithEndpoint(
+            principalTasks.push(pushWithEndpoint(
               { id: `inherits:${seed.nodeId}->task:${boundTaskId}`, kind: 'inherits', from: seed.nodeId, to: `task:${boundTaskId}`, attrs: { role: 'bound-task-context' }, bases: ['bound-task-context'] },
               'task',
               boundTaskId,
-            );
+            ));
           }
         }
       }
 
       if (want('profile-assignee') && wantDir('out') && disclose) {
-        const assigns = await pool.query(
-          `SELECT apa.id::text AS assignment_id, ap.id::text AS profile_id
-             FROM access_profile_assignments apa
-             JOIN access_profiles ap ON ap.id = apa.profile_id AND ap.published_version_id IS NOT NULL
-            WHERE apa.assignee_type = 'principal' AND apa.assignee_id = $1::uuid`,
-          [pid],
-        );
-        for (const a of assigns.rows) {
-          await pushWithEndpoint(
-            { id: `profile-assignee:${seed.nodeId}->access-profile:${a.profile_id}`, kind: 'profile-assignee', from: seed.nodeId, to: `access-profile:${a.profile_id}`, attrs: { assignmentId: a.assignment_id } },
-            'access-profile',
-            String(a.profile_id),
+        principalTasks.push((async () => {
+          const assigns = await pool.query(
+            `SELECT apa.id::text AS assignment_id, ap.id::text AS profile_id
+               FROM access_profile_assignments apa
+               JOIN access_profiles ap ON ap.id = apa.profile_id AND ap.published_version_id IS NOT NULL
+              WHERE apa.assignee_type = 'principal' AND apa.assignee_id = $1::uuid`,
+            [pid],
           );
-        }
+          for (const a of assigns.rows) {
+            await pushWithEndpoint(
+              { id: `profile-assignee:${seed.nodeId}->access-profile:${a.profile_id}`, kind: 'profile-assignee', from: seed.nodeId, to: `access-profile:${a.profile_id}`, attrs: { assignmentId: a.assignment_id } },
+              'access-profile',
+              String(a.profile_id),
+            );
+          }
+        })());
       }
+      await Promise.all(principalTasks);
       return;
     }
 
     // 2. Group seed
     if (seed.kind === 'group') {
       const gid = seed.rawId;
-      const canAuth = await this.canSeeGroupAuthority(viewer, gid);
-      const canMemberAuth = canAuth || (await this.canSeeGroupGrantRoleProfile(viewer, gid));
-      const canArea = await this.canSeeGroupToolAreaAudience(viewer, gid);
+      const [canAuth, canRoleProf, canArea] = await Promise.all([
+        this.memoGroupAuthority(viewer, gid, pathMemo),
+        this.memoGroupRoleProfile(viewer, gid, pathMemo),
+        want('tool-audience') && wantDir('out') ? this.memoGroupToolArea(viewer, gid, pathMemo) : Promise.resolve(false),
+      ]);
+      const canMemberAuth = canAuth || canRoleProf;
+      const groupTasks: Array<Promise<void>> = [];
 
       if (want('member-of') && wantDir('in')) {
-        const members = await pool.query(
-          `SELECT gm.account_principal_id::text AS account_id, gm.source
-             FROM group_members gm
-             JOIN principals p ON p.id = gm.account_principal_id AND p.status = 'active'
-            WHERE gm.group_id = $1::uuid`,
-          [gid],
-        );
-        const ids = members.rows.map((r) => String(r.account_id));
-        if (ids.length > 0) {
-          const visiblePrincipals = await principalService.listPrincipals(viewer.manage === true, undefined, { principalIds: ids });
-          const visibleSet = new Set(visiblePrincipals.map((p) => p.id));
-          for (const m of members.rows) {
-            if (!visibleSet.has(String(m.account_id))) continue;
-            await pushWithEndpoint(
-              { id: `member-of:account:${m.account_id}->${seed.nodeId}`, kind: 'member-of', from: `account:${m.account_id}`, to: seed.nodeId, attrs: { source: m.source } },
-              'account',
-              String(m.account_id),
-            );
+        groupTasks.push((async () => {
+          const members = await pool.query(
+            `SELECT gm.account_principal_id::text AS account_id, gm.source
+               FROM group_members gm
+               JOIN principals p ON p.id = gm.account_principal_id AND p.status = 'active'
+              WHERE gm.group_id = $1::uuid`,
+            [gid],
+          );
+          const ids = members.rows.map((r) => String(r.account_id));
+          if (ids.length > 0) {
+            const visiblePrincipals = await principalService.listPrincipals(viewer.manage === true, undefined, { principalIds: ids });
+            const visibleSet = new Set(visiblePrincipals.map((p) => p.id));
+            for (const m of members.rows) {
+              if (!visibleSet.has(String(m.account_id))) continue;
+              await pushWithEndpoint(
+                { id: `member-of:account:${m.account_id}->${seed.nodeId}`, kind: 'member-of', from: `account:${m.account_id}`, to: seed.nodeId, attrs: { source: m.source } },
+                'account',
+                String(m.account_id),
+              );
+            }
           }
-        }
+        })());
       }
 
       if (want('steward-of') && wantDir('in')) {
-        const stews = await pool.query(
-          `SELECT gm.account_principal_id::text AS account_id, sr.role
-             FROM group_members gm
-             JOIN principals p ON p.id = gm.account_principal_id AND p.status = 'active'
-             JOIN LATERAL (${liveStewardRows({ group: '$1::uuid', account: 'p.id', roles: "ARRAY['owner', 'manager']::text[]" })}) sr ON TRUE
-            WHERE gm.group_id = $1::uuid`,
-          [gid],
-        );
-        const ids = stews.rows.map((r) => String(r.account_id));
-        if (ids.length > 0) {
-          const visibleSet = new Set((await principalService.listPrincipals(viewer.manage === true, undefined, { principalIds: ids })).map((p) => p.id));
-          for (const s of stews.rows) {
-            if (!visibleSet.has(String(s.account_id))) continue;
-            await pushWithEndpoint(
-              { id: `steward-of:account:${s.account_id}->${seed.nodeId}`, kind: 'steward-of', from: `account:${s.account_id}`, to: seed.nodeId, attrs: { role: s.role } },
-              'account',
-              String(s.account_id),
-            );
+        groupTasks.push((async () => {
+          const stews = await pool.query(
+            `SELECT gm.account_principal_id::text AS account_id, sr.role
+               FROM group_members gm
+               JOIN principals p ON p.id = gm.account_principal_id AND p.status = 'active'
+               JOIN LATERAL (${liveStewardRows({ group: '$1::uuid', account: 'p.id', roles: "ARRAY['owner', 'manager']::text[]" })}) sr ON TRUE
+              WHERE gm.group_id = $1::uuid`,
+            [gid],
+          );
+          const ids = stews.rows.map((r) => String(r.account_id));
+          if (ids.length > 0) {
+            const visibleSet = new Set((await principalService.listPrincipals(viewer.manage === true, undefined, { principalIds: ids })).map((p) => p.id));
+            for (const s of stews.rows) {
+              if (!visibleSet.has(String(s.account_id))) continue;
+              await pushWithEndpoint(
+                { id: `steward-of:account:${s.account_id}->${seed.nodeId}`, kind: 'steward-of', from: `account:${s.account_id}`, to: seed.nodeId, attrs: { role: s.role } },
+                'account',
+                String(s.account_id),
+              );
+            }
           }
-        }
+        })());
       }
 
       if (want('owns') && wantDir('out')) {
-        await this.collectOwnedObjects(viewer.actor, seed.nodeId, gid, pushWithEndpoint, pageHint);
+        groupTasks.push(this.collectOwnedObjects(viewer.actor, seed.nodeId, gid, pushWithEndpoint, pageHint));
       }
       if (want('tool-audience') && wantDir('out') && (canAuth || canArea)) {
-        await this.collectToolAudienceForGroup(ctx, seed.nodeId, gid, pushWithEndpoint, pageHint, canArea, canAuth);
+        groupTasks.push(this.collectToolAudienceForGroup(ctx, seed.nodeId, gid, pushWithEndpoint, pageHint, canArea, canAuth));
       }
 
       if (want('holds-grant') && wantDir('out') && canMemberAuth) {
-        const grants = await pool.query(
-          `SELECT id::text AS id, resource_type, resource_id::text AS resource_id, verb
-             FROM grants
-            WHERE grantee_type = 'group' AND grantee_id = $1::uuid
-              AND (expires_at IS NULL OR expires_at > NOW())`,
-          [gid],
-        );
-        for (const g of grants.rows) {
-          await pushWithEndpoint(
-            { id: `holds-grant:${seed.nodeId}->grant:${g.id}`, kind: 'holds-grant', from: seed.nodeId, to: `grant:${g.id}`, attrs: { resourceType: g.resource_type, resourceId: g.resource_id ?? null, verb: g.verb } },
-            'grant',
-            String(g.id),
+        groupTasks.push((async () => {
+          const grants = await pool.query(
+            `SELECT id::text AS id, resource_type, resource_id::text AS resource_id, verb
+               FROM grants
+              WHERE grantee_type = 'group' AND grantee_id = $1::uuid
+                AND (expires_at IS NULL OR expires_at > NOW())`,
+            [gid],
           );
-        }
+          for (const g of grants.rows) {
+            await pushWithEndpoint(
+              { id: `holds-grant:${seed.nodeId}->grant:${g.id}`, kind: 'holds-grant', from: seed.nodeId, to: `grant:${g.id}`, attrs: { resourceType: g.resource_type, resourceId: g.resource_id ?? null, verb: g.verb } },
+              'grant',
+              String(g.id),
+            );
+          }
+        })());
       }
 
       if (want('object-role') && wantDir('out') && canMemberAuth) {
@@ -3421,113 +4006,124 @@ export class AccessMapService {
           pageHint.direction ?? null,
         );
         if (roleSpec.arms.length > 0) {
-          const roleRows = await this.pageSqlEdgeUnion(roleSpec.arms, roleSpec.params, pageHint.afterKey, pageHint.windowLimit);
-          for (const row of roleRows) {
-            await pushWithEndpoint(row.edge, row.peerKind, row.peerRawId, true);
-          }
+          groupTasks.push((async () => {
+            const roleRows = await this.pageSqlEdgeUnion(roleSpec.arms, roleSpec.params, pageHint.afterKey, pageHint.windowLimit);
+            for (const row of roleRows) {
+              await pushWithEndpoint(row.edge, row.peerKind, row.peerRawId, true);
+            }
+          })());
         }
       }
 
       if (want('profile-assignee') && wantDir('out') && canMemberAuth) {
-        const assigns = await pool.query(
-          `SELECT apa.id::text AS assignment_id, ap.id::text AS profile_id
-             FROM access_profile_assignments apa
-             JOIN access_profiles ap ON ap.id = apa.profile_id AND ap.published_version_id IS NOT NULL
-            WHERE apa.assignee_type = 'group' AND apa.assignee_id = $1::uuid`,
-          [gid],
-        );
-        for (const a of assigns.rows) {
-          if (!canAuth && !(await this.profileVisibleViaMemberRules(ctx, String(a.profile_id)))) continue;
-          await pushWithEndpoint(
-            { id: `profile-assignee:${seed.nodeId}->access-profile:${a.profile_id}`, kind: 'profile-assignee', from: seed.nodeId, to: `access-profile:${a.profile_id}`, attrs: { assignmentId: a.assignment_id } },
-            'access-profile',
-            String(a.profile_id),
+        groupTasks.push((async () => {
+          const assigns = await pool.query(
+            `SELECT apa.id::text AS assignment_id, ap.id::text AS profile_id
+               FROM access_profile_assignments apa
+               JOIN access_profiles ap ON ap.id = apa.profile_id AND ap.published_version_id IS NOT NULL
+              WHERE apa.assignee_type = 'group' AND apa.assignee_id = $1::uuid`,
+            [gid],
           );
-        }
+          for (const a of assigns.rows) {
+            if (!canAuth && !(await this.profileVisibleViaMemberRules(ctx, String(a.profile_id)))) continue;
+            await pushWithEndpoint(
+              { id: `profile-assignee:${seed.nodeId}->access-profile:${a.profile_id}`, kind: 'profile-assignee', from: seed.nodeId, to: `access-profile:${a.profile_id}`, attrs: { assignmentId: a.assignment_id } },
+              'access-profile',
+              String(a.profile_id),
+            );
+          }
+        })());
       }
 
       if (want('linked-to') && wantDir('out')) {
-        // Mirror directory-group-references rule strictly through DirectoryCarriageService
-        const refs = await directoryCarriageService.listReferences(this.projectionScopeOf(viewer));
-        for (const ref of refs) {
-          if (ref.boundGroupId?.toLowerCase() === gid) {
+        groupTasks.push((async () => {
+          // Mirror directory-group-references rule strictly through DirectoryCarriageService
+          const refs = await directoryCarriageService.listReferences(this.projectionScopeOf(viewer));
+          for (const ref of refs) {
+            if (ref.boundGroupId?.toLowerCase() === gid) {
+              await pushWithEndpoint(
+                { id: `linked-to:${seed.nodeId}->directory-group-ref:${ref.id}`, kind: 'linked-to', from: seed.nodeId, to: `directory-group-ref:${ref.id}`, attrs: {} },
+                'directory-group-ref',
+                ref.id,
+              );
+            }
+          }
+          // identity-provider strictly isRootLoginSession ONLY
+          if (isRootLoginSession(viewer) && typeof seedNode.attrs.identityProviderId === 'string') {
+            const idpId = seedNode.attrs.identityProviderId;
             await pushWithEndpoint(
-              { id: `linked-to:${seed.nodeId}->directory-group-ref:${ref.id}`, kind: 'linked-to', from: seed.nodeId, to: `directory-group-ref:${ref.id}`, attrs: {} },
-              'directory-group-ref',
-              ref.id,
+              { id: `linked-to:${seed.nodeId}->identity-provider:${idpId}`, kind: 'linked-to', from: seed.nodeId, to: `identity-provider:${idpId}`, attrs: { externalGroupRef: seedNode.attrs.externalGroupRef ?? null } },
+              'identity-provider',
+              idpId,
             );
           }
-        }
-        // identity-provider strictly isRootLoginSession ONLY
-        if (isRootLoginSession(viewer) && typeof seedNode.attrs.identityProviderId === 'string') {
-          const idpId = seedNode.attrs.identityProviderId;
-          await pushWithEndpoint(
-            { id: `linked-to:${seed.nodeId}->identity-provider:${idpId}`, kind: 'linked-to', from: seed.nodeId, to: `identity-provider:${idpId}`, attrs: { externalGroupRef: seedNode.attrs.externalGroupRef ?? null } },
-            'identity-provider',
-            idpId,
-          );
-        }
+        })());
       }
 
       if (want('knowledge-attached')) {
         // group_knowledge_writers
         if (wantDir('in')) {
-          const kwAccess = await this.canSeeGroupKnowledgeWriters(ctx, gid);
-          if (kwAccess.admitted) {
-            const writers = await pool.query(
-              `SELECT gkw.account_id::text AS account_id, gkw.granted_by::text AS granted_by, gkw.reason
-                 FROM group_knowledge_writers gkw
-                 JOIN group_members gm ON gm.group_id = gkw.group_id AND gm.account_principal_id = gkw.account_id
-                 JOIN principals p ON p.id = gkw.account_id AND p.kind = 'human' AND p.status = 'active' AND p.parent_principal_id IS NULL
-                WHERE gkw.group_id = $1::uuid AND (gkw.expires_at IS NULL OR gkw.expires_at > NOW())`,
-              [gid],
-            );
-            for (const w of writers.rows) {
-              await pushWithEndpoint(
-                {
-                  id: `knowledge-attached:group-writer:account:${w.account_id}->${seed.nodeId}`,
-                  kind: 'knowledge-attached',
-                  from: `account:${w.account_id}`,
-                  to: seed.nodeId,
-                  attrs: {
-                    edgeRole: 'knowledge-writer',
-                    ...(kwAccess.showProvenance ? { grantedBy: w.granted_by ?? null, reason: w.reason } : {}),
-                  },
-                },
-                'account',
-                String(w.account_id),
+          groupTasks.push((async () => {
+            const kwAccess = await this.memoGroupKnowledgeWriters(ctx, gid, pathMemo);
+            if (kwAccess.admitted) {
+              const writers = await pool.query(
+                `SELECT gkw.account_id::text AS account_id, gkw.granted_by::text AS granted_by, gkw.reason
+                   FROM group_knowledge_writers gkw
+                   JOIN group_members gm ON gm.group_id = gkw.group_id AND gm.account_principal_id = gkw.account_id
+                   JOIN principals p ON p.id = gkw.account_id AND p.kind = 'human' AND p.status = 'active' AND p.parent_principal_id IS NULL
+                  WHERE gkw.group_id = $1::uuid AND (gkw.expires_at IS NULL OR gkw.expires_at > NOW())`,
+                [gid],
               );
+              for (const w of writers.rows) {
+                await pushWithEndpoint(
+                  {
+                    id: `knowledge-attached:group-writer:account:${w.account_id}->${seed.nodeId}`,
+                    kind: 'knowledge-attached',
+                    from: `account:${w.account_id}`,
+                    to: seed.nodeId,
+                    attrs: {
+                      edgeRole: 'knowledge-writer',
+                      ...(kwAccess.showProvenance ? { grantedBy: w.granted_by ?? null, reason: w.reason } : {}),
+                    },
+                  },
+                  'account',
+                  String(w.account_id),
+                );
+              }
             }
-          }
+          })());
         }
         // knowledge_public_group_writers -> knowledge-source
         if (wantDir('out')) {
-          const pubSources = await pool.query(
-            `SELECT gw.source_id::text AS source_id, gw.added_by::text AS added_by, gw.approval_id::text AS approval_id, gw.reason
-               FROM knowledge_public_group_writers gw
-              WHERE gw.group_id = $1::uuid AND (gw.expires_at IS NULL OR gw.expires_at > NOW())`,
-            [gid],
-          );
-          for (const s of pubSources.rows) {
-            const standing = await this.resolveKnowledgeSourceStanding(ctx, String(s.source_id));
-            if (!standing) continue;
-            await pushWithEndpoint(
-              {
-                id: `knowledge-attached:public-group-writer:${seed.nodeId}->knowledge-source:${s.source_id}`,
-                kind: 'knowledge-attached',
-                from: seed.nodeId,
-                to: `knowledge-source:${s.source_id}`,
-                attrs: {
-                  edgeRole: 'knowledge-writer',
-                  ...(standing.tier === 'root' ? { addedBy: s.added_by ?? null, approvalId: s.approval_id ?? null, reason: s.reason } : {}),
-                },
-              },
-              'knowledge-source',
-              String(s.source_id),
+          groupTasks.push((async () => {
+            const pubSources = await pool.query(
+              `SELECT gw.source_id::text AS source_id, gw.added_by::text AS added_by, gw.approval_id::text AS approval_id, gw.reason
+                 FROM knowledge_public_group_writers gw
+                WHERE gw.group_id = $1::uuid AND (gw.expires_at IS NULL OR gw.expires_at > NOW())`,
+              [gid],
             );
-          }
+            for (const s of pubSources.rows) {
+              const standing = await this.resolveKnowledgeSourceStanding(ctx, String(s.source_id));
+              if (!standing) continue;
+              await pushWithEndpoint(
+                {
+                  id: `knowledge-attached:public-group-writer:${seed.nodeId}->knowledge-source:${s.source_id}`,
+                  kind: 'knowledge-attached',
+                  from: seed.nodeId,
+                  to: `knowledge-source:${s.source_id}`,
+                  attrs: {
+                    edgeRole: 'knowledge-writer',
+                    ...(standing.tier === 'root' ? { addedBy: s.added_by ?? null, approvalId: s.approval_id ?? null, reason: s.reason } : {}),
+                  },
+                },
+                'knowledge-source',
+                String(s.source_id),
+              );
+            }
+          })());
         }
       }
+      await Promise.all(groupTasks);
       return;
     }
 
@@ -4003,9 +4599,28 @@ export class AccessMapService {
     ownerNodeId: string,
     ownerId: string,
     pushWithEndpoint: (edge: MapEdgeDTO, peerKind: MapNodeKind, peerRawId: string, sqlAdmitted?: boolean) => Promise<void>,
-    pageHint: { afterKey: string | null; windowLimit: number; direction?: MapBranchDirection | null; targetKind?: MapNodeKind | null } = { afterKey: null, windowLimit: ACCESS_MAP_CATEGORY_LIMIT + 1 },
+    pageHint: {
+      afterKey: string | null;
+      windowLimit: number;
+      direction?: MapBranchDirection | null;
+      targetKind?: MapNodeKind | null;
+      pathMemo?: PathMemo;
+      pathBulkFilter?: PathBulkFilter;
+    } = { afterKey: null, windowLimit: ACCESS_MAP_CATEGORY_LIMIT + 1 },
   ): Promise<void> {
-    const spec = this.ownedObjectArmSpecs(actor, ownerNodeId, ownerId, pageHint.targetKind ?? null, pageHint.direction ?? null);
+    const isPrincipalSeed =
+      ownerNodeId.startsWith('account:')
+      || ownerNodeId.startsWith('connector:')
+      || ownerNodeId.startsWith('agent:');
+    const spec = this.ownedObjectArmSpecs(
+      actor,
+      ownerNodeId,
+      ownerId,
+      pageHint.targetKind ?? null,
+      pageHint.direction ?? null,
+      pageHint.pathBulkFilter,
+      isPrincipalSeed,
+    );
     if (spec.arms.length === 0) return;
     const rows = await this.pageSqlEdgeUnion(spec.arms, spec.params, pageHint.afterKey, pageHint.windowLimit);
     for (const row of rows) {
@@ -4021,68 +4636,75 @@ export class AccessMapService {
     pushWithEndpoint: (edge: MapEdgeDTO, peerKind: MapNodeKind, peerRawId: string, sqlAdmitted?: boolean) => Promise<void>,
     pageHint: { afterKey: string | null; windowLimit: number; direction?: MapBranchDirection | null; targetKind?: MapNodeKind | null } = { afterKey: null, windowLimit: ACCESS_MAP_CATEGORY_LIMIT + 1 },
   ): Promise<void> {
+    const tasks: Array<Promise<void>> = [];
     if ((!pageHint.direction || pageHint.direction === 'out') && (!pageHint.targetKind || pageHint.targetKind === 'tool-area')) {
-      const areaRes = await pool.query(
-        `SELECT taa.area, taa.audience_mode
-           FROM tool_area_audiences taa
-          WHERE taa.audience_mode = 'everyone'
-             OR EXISTS (
-               SELECT 1 FROM tool_area_audience_members m
-                WHERE m.area = taa.area
-                  AND (
-                    (m.subject_type = 'account' AND m.subject_id = $1::uuid)
-                    OR (m.subject_type = 'group' AND EXISTS (
-                      SELECT 1 FROM group_members gm
-                        JOIN principals gp ON gp.id = gm.group_id AND gp.kind = 'group' AND gp.status = 'active'
-                       WHERE gm.group_id = m.subject_id AND gm.account_principal_id = $1::uuid
-                    ))
-                  )
-             )`,
-        [accountId],
-      );
-      for (const row of areaRes.rows) {
-        const mode = row.audience_mode === 'restricted' ? 'area-member' : 'everyone';
-        await pushWithEndpoint(
-          {
-            id: `tool-audience:${accountNodeId}->tool-area:${row.area}`,
-            kind: 'tool-audience',
-            from: accountNodeId,
-            to: `tool-area:${row.area}`,
-            attrs: { mode, note: mode === 'everyone' ? 'Default area audience: Everyone' : 'Included in restricted area audience' },
-          },
-          'tool-area',
-          String(row.area),
+      tasks.push((async () => {
+        const areaRes = await pool.query(
+          `SELECT taa.area, taa.audience_mode
+             FROM tool_area_audiences taa
+            WHERE taa.audience_mode = 'everyone'
+               OR EXISTS (
+                 SELECT 1 FROM tool_area_audience_members m
+                  WHERE m.area = taa.area
+                    AND (
+                      (m.subject_type = 'account' AND m.subject_id = $1::uuid)
+                      OR (m.subject_type = 'group' AND EXISTS (
+                        SELECT 1 FROM group_members gm
+                          JOIN principals gp ON gp.id = gm.group_id AND gp.kind = 'group' AND gp.status = 'active'
+                         WHERE gm.group_id = m.subject_id AND gm.account_principal_id = $1::uuid
+                      ))
+                    )
+               )`,
+          [accountId],
         );
-      }
+        for (const row of areaRes.rows) {
+          const mode = row.audience_mode === 'restricted' ? 'area-member' : 'everyone';
+          await pushWithEndpoint(
+            {
+              id: `tool-audience:${accountNodeId}->tool-area:${row.area}`,
+              kind: 'tool-audience',
+              from: accountNodeId,
+              to: `tool-area:${row.area}`,
+              attrs: { mode, note: mode === 'everyone' ? 'Default area audience: Everyone' : 'Included in restricted area audience' },
+            },
+            'tool-area',
+            String(row.area),
+          );
+        }
+      })());
     }
 
-    if ((pageHint.direction && pageHint.direction !== 'out') || (pageHint.targetKind && pageHint.targetKind !== 'tool')) return;
-    if (!hasObjectPageReadScope(actor, 'tool')) return;
-    const params: unknown[] = [accountNodeId, accountId];
-    const adm = this.sqlAdmittedObjectArm(actor, 'tool', 'se', 'se.id', params);
-    if (!adm.possible) return;
-    const isOwnerExpr = `(cts.owner_principal_id = $2::uuid OR (cts.owner_principal_id IS NOT NULL AND EXISTS (SELECT 1 FROM group_members gm JOIN principals gp ON gp.id = gm.group_id AND gp.kind = 'group' AND gp.status = 'active' WHERE gm.group_id = cts.owner_principal_id AND gm.account_principal_id = $2::uuid)))`;
-    const isShareExpr = `EXISTS (SELECT 1 FROM connector_tool_shares s WHERE s.service_id = se.id AND ((s.subject_type = 'account' AND s.subject_id = $2::uuid) OR (s.subject_type = 'group' AND EXISTS (SELECT 1 FROM group_members gm JOIN principals gp ON gp.id = gm.group_id AND gp.kind = 'group' AND gp.status = 'active' WHERE gm.group_id = s.subject_id AND gm.account_principal_id = $2::uuid))))`;
-    const toolArm = `SELECT ('tool-audience:' || $1::text || '->tool:' || se.id::text)::text AS edge_id,
-        'tool-audience'::text AS edge_kind,
-        $1::text AS edge_from,
-        ('tool:' || se.id::text)::text AS edge_to,
-        'tool'::text AS peer_kind,
-        se.id::text AS peer_id,
-        CASE
-          WHEN COALESCE(cts.audience_mode, 'restricted') = 'everyone' THEN '{"mode":"everyone","note":"Shared with everyone"}'::jsonb
-          WHEN ${isOwnerExpr} THEN '{"mode":"owner","note":"Tool owner"}'::jsonb
-          ELSE '{"mode":"share","note":"Included in tool shares"}'::jsonb
-        END AS attrs,
-        NULL::jsonb AS bases
-       FROM services se
-       LEFT JOIN connector_tool_settings cts ON cts.service_id = se.id
-      WHERE (COALESCE(cts.audience_mode, 'restricted') = 'everyone' OR ${isOwnerExpr} OR ${isShareExpr})
-        AND ${adm.sql}`;
-    const rows = await this.pageSqlEdgeUnion([toolArm], params, pageHint.afterKey, pageHint.windowLimit);
-    for (const row of rows) {
-      await pushWithEndpoint(row.edge, row.peerKind, row.peerRawId, true);
+    if ((!pageHint.direction || pageHint.direction === 'out') && (!pageHint.targetKind || pageHint.targetKind === 'tool') && hasObjectPageReadScope(actor, 'tool')) {
+      const params: unknown[] = [accountNodeId, accountId];
+      const adm = this.sqlAdmittedObjectArm(actor, 'tool', 'se', 'se.id', params);
+      if (adm.possible) {
+        const isOwnerExpr = `(cts.owner_principal_id = $2::uuid OR (cts.owner_principal_id IS NOT NULL AND EXISTS (SELECT 1 FROM group_members gm JOIN principals gp ON gp.id = gm.group_id AND gp.kind = 'group' AND gp.status = 'active' WHERE gm.group_id = cts.owner_principal_id AND gm.account_principal_id = $2::uuid)))`;
+        const isShareExpr = `EXISTS (SELECT 1 FROM connector_tool_shares s WHERE s.service_id = se.id AND ((s.subject_type = 'account' AND s.subject_id = $2::uuid) OR (s.subject_type = 'group' AND EXISTS (SELECT 1 FROM group_members gm JOIN principals gp ON gp.id = gm.group_id AND gp.kind = 'group' AND gp.status = 'active' WHERE gm.group_id = s.subject_id AND gm.account_principal_id = $2::uuid))))`;
+        const toolArm = `SELECT ('tool-audience:' || $1::text || '->tool:' || se.id::text)::text AS edge_id,
+            'tool-audience'::text AS edge_kind,
+            $1::text AS edge_from,
+            ('tool:' || se.id::text)::text AS edge_to,
+            'tool'::text AS peer_kind,
+            se.id::text AS peer_id,
+            CASE
+              WHEN COALESCE(cts.audience_mode, 'restricted') = 'everyone' THEN '{"mode":"everyone","note":"Shared with everyone"}'::jsonb
+              WHEN ${isOwnerExpr} THEN '{"mode":"owner","note":"Tool owner"}'::jsonb
+              ELSE '{"mode":"share","note":"Included in tool shares"}'::jsonb
+            END AS attrs,
+            NULL::jsonb AS bases
+           FROM services se
+           LEFT JOIN connector_tool_settings cts ON cts.service_id = se.id
+          WHERE (COALESCE(cts.audience_mode, 'restricted') = 'everyone' OR ${isOwnerExpr} OR ${isShareExpr})
+            AND ${adm.sql}`;
+        tasks.push((async () => {
+          const rows = await this.pageSqlEdgeUnion([toolArm], params, pageHint.afterKey, pageHint.windowLimit);
+          for (const row of rows) {
+            await pushWithEndpoint(row.edge, row.peerKind, row.peerRawId, true);
+          }
+        })());
+      }
     }
+    await Promise.all(tasks);
   }
 
   private async collectToolAudienceForGroup(
@@ -4095,52 +4717,61 @@ export class AccessMapService {
     canAuth?: boolean,
   ): Promise<void> {
     const actor = ctx.viewer.actor;
-    const allowArea = canArea ?? (await this.canSeeGroupToolAreaAudience(ctx.viewer, groupId));
-    const allowTools = canAuth ?? (await this.canSeeGroupAuthority(ctx.viewer, groupId));
+    const [allowArea, allowTools] = await Promise.all([
+      canArea !== undefined ? Promise.resolve(canArea) : this.canSeeGroupToolAreaAudience(ctx.viewer, groupId),
+      canAuth !== undefined ? Promise.resolve(canAuth) : this.canSeeGroupAuthority(ctx.viewer, groupId),
+    ]);
+    const tasks: Array<Promise<void>> = [];
     if (allowArea && (!pageHint.direction || pageHint.direction === 'out') && (!pageHint.targetKind || pageHint.targetKind === 'tool-area')) {
-      const areaRes = await pool.query(
-        `SELECT area FROM tool_area_audience_members WHERE subject_type = 'group' AND subject_id = $1::uuid`,
-        [groupId],
-      );
-      for (const row of areaRes.rows) {
-        await pushWithEndpoint(
-          {
-            id: `tool-audience:${groupNodeId}->tool-area:${row.area}`,
-            kind: 'tool-audience',
-            from: groupNodeId,
-            to: `tool-area:${row.area}`,
-            attrs: { mode: 'area-member', note: 'Group included in restricted area audience' },
-          },
-          'tool-area',
-          String(row.area),
+      tasks.push((async () => {
+        const areaRes = await pool.query(
+          `SELECT area FROM tool_area_audience_members WHERE subject_type = 'group' AND subject_id = $1::uuid`,
+          [groupId],
         );
-      }
+        for (const row of areaRes.rows) {
+          await pushWithEndpoint(
+            {
+              id: `tool-audience:${groupNodeId}->tool-area:${row.area}`,
+              kind: 'tool-audience',
+              from: groupNodeId,
+              to: `tool-area:${row.area}`,
+              attrs: { mode: 'area-member', note: 'Group included in restricted area audience' },
+            },
+            'tool-area',
+            String(row.area),
+          );
+        }
+      })());
     }
 
-    if ((pageHint.direction && pageHint.direction !== 'out') || (pageHint.targetKind && pageHint.targetKind !== 'tool')) return;
-    if (!allowTools || !hasObjectPageReadScope(actor, 'tool')) return;
-    const params: unknown[] = [groupNodeId, groupId];
-    const adm = this.sqlAdmittedObjectArm(actor, 'tool', 'se', 'se.id', params);
-    if (!adm.possible) return;
-    const toolArm = `SELECT ('tool-audience:' || $1::text || '->tool:' || se.id::text)::text AS edge_id,
-        'tool-audience'::text AS edge_kind,
-        $1::text AS edge_from,
-        ('tool:' || se.id::text)::text AS edge_to,
-        'tool'::text AS peer_kind,
-        se.id::text AS peer_id,
-        CASE
-          WHEN cts.owner_principal_id = $2::uuid THEN '{"mode":"owner","note":"Group owns tool"}'::jsonb
-          ELSE '{"mode":"share","note":"Group included in tool shares"}'::jsonb
-        END AS attrs,
-        NULL::jsonb AS bases
-       FROM services se
-       LEFT JOIN connector_tool_settings cts ON cts.service_id = se.id
-      WHERE (cts.owner_principal_id = $2::uuid OR EXISTS (SELECT 1 FROM connector_tool_shares s WHERE s.service_id = se.id AND s.subject_type = 'group' AND s.subject_id = $2::uuid))
-        AND ${adm.sql}`;
-    const rows = await this.pageSqlEdgeUnion([toolArm], params, pageHint.afterKey, pageHint.windowLimit);
-    for (const row of rows) {
-      await pushWithEndpoint(row.edge, row.peerKind, row.peerRawId, true);
+    if ((!pageHint.direction || pageHint.direction === 'out') && (!pageHint.targetKind || pageHint.targetKind === 'tool') && allowTools && hasObjectPageReadScope(actor, 'tool')) {
+      const params: unknown[] = [groupNodeId, groupId];
+      const adm = this.sqlAdmittedObjectArm(actor, 'tool', 'se', 'se.id', params);
+      if (adm.possible) {
+        const toolArm = `SELECT ('tool-audience:' || $1::text || '->tool:' || se.id::text)::text AS edge_id,
+            'tool-audience'::text AS edge_kind,
+            $1::text AS edge_from,
+            ('tool:' || se.id::text)::text AS edge_to,
+            'tool'::text AS peer_kind,
+            se.id::text AS peer_id,
+            CASE
+              WHEN cts.owner_principal_id = $2::uuid THEN '{"mode":"owner","note":"Group owns tool"}'::jsonb
+              ELSE '{"mode":"share","note":"Group included in tool shares"}'::jsonb
+            END AS attrs,
+            NULL::jsonb AS bases
+           FROM services se
+           LEFT JOIN connector_tool_settings cts ON cts.service_id = se.id
+          WHERE (cts.owner_principal_id = $2::uuid OR EXISTS (SELECT 1 FROM connector_tool_shares s WHERE s.service_id = se.id AND s.subject_type = 'group' AND s.subject_id = $2::uuid))
+            AND ${adm.sql}`;
+        tasks.push((async () => {
+          const rows = await this.pageSqlEdgeUnion([toolArm], params, pageHint.afterKey, pageHint.windowLimit);
+          for (const row of rows) {
+            await pushWithEndpoint(row.edge, row.peerKind, row.peerRawId, true);
+          }
+        })());
+      }
     }
+    await Promise.all(tasks);
   }
 
   /**
@@ -4289,32 +4920,79 @@ export class AccessMapService {
     want: (k: MapEdgeKind) => boolean,
     pushWithEndpoint: (edge: MapEdgeDTO, peerKind: MapNodeKind, peerRawId: string, sqlAdmitted?: boolean) => Promise<void>,
     pushStandalone: (edge: MapEdgeDTO, peer?: MapNodeDTO | null) => void,
-    pageHint: { afterKey: string | null; windowLimit: number; direction?: MapBranchDirection | null; targetKind?: MapNodeKind | null } = { afterKey: null, windowLimit: ACCESS_MAP_CATEGORY_LIMIT + 1 },
+    pageHint: {
+      afterKey: string | null;
+      windowLimit: number;
+      direction?: MapBranchDirection | null;
+      targetKind?: MapNodeKind | null;
+      pathMemo?: PathMemo;
+      pathBulkFilter?: PathBulkFilter;
+    } = { afterKey: null, windowLimit: ACCESS_MAP_CATEGORY_LIMIT + 1 },
   ): Promise<void> {
     const { viewer } = ctx;
+    const pathMemo = pageHint.pathMemo;
+    const onlyBulk = Boolean(pageHint.pathBulkFilter?.onlyBulkArms);
     const wantDir = (dir: MapBranchDirection): boolean => !pageHint.direction || pageHint.direction === dir;
     const wantTarget = (k: MapNodeKind): boolean => !pageHint.targetKind || pageHint.targetKind === k;
     const wantEndpoint = (dir: MapBranchDirection, k: MapNodeKind): boolean => wantDir(dir) && wantTarget(k);
 
-    if (want('board-wide') && wantEndpoint('in', 'class')) {
-      const authReadable = await this.boardWideAuthenticatedReadableIds([{ type, id: objectId }]);
-      const classRoot = (await this.loadAdmittedNode(ctx, 'class', 'root'))!;
-      const classAdmin = (await this.loadAdmittedNode(ctx, 'class', 'admin'))!;
-      pushStandalone(
-        { id: `board-wide:class:root->${nodeId}`, kind: 'board-wide', from: 'class:root', to: nodeId, attrs: { classKey: 'root' }, bases: ['root'] },
-        classRoot,
+    const pushSqlCategory = async (edgeKind: MapEdgeKind) => {
+      if (!want(edgeKind)) return;
+      const spec = this.objectCategoryArmSpecs(
+        viewer.actor,
+        type,
+        nodeId,
+        objectId,
+        edgeKind,
+        pageHint.targetKind ?? null,
+        pageHint.direction ?? null,
+        pageHint.pathBulkFilter,
       );
-      pushStandalone(
-        { id: `board-wide:class:admin->${nodeId}`, kind: 'board-wide', from: 'class:admin', to: nodeId, attrs: { classKey: 'admin', roles: [...ADMINISTRATOR_ROLES].sort() }, bases: ['administrator'] },
-        classAdmin,
-      );
-      if (authReadable.has(`${type}:${objectId}`)) {
-        const classAuth = (await this.loadAdmittedNode(ctx, 'class', 'authenticated'))!;
-        pushStandalone(
-          { id: `board-wide:class:authenticated->${nodeId}`, kind: 'board-wide', from: 'class:authenticated', to: nodeId, attrs: { classKey: 'authenticated' }, bases: ['visibility'] },
-          classAuth,
-        );
+      if (spec.arms.length === 0) return;
+      const rows = await this.pageSqlEdgeUnion(spec.arms, spec.params, pageHint.afterKey, pageHint.windowLimit);
+      for (const row of rows) {
+        await pushWithEndpoint(row.edge, row.peerKind, row.peerRawId, true);
       }
+    };
+
+    if (onlyBulk) {
+      if (type === 'project') {
+        await Promise.all([pushSqlCategory('contains'), pushSqlCategory('report-of'), pushSqlCategory('skill-attached')]);
+      } else if (type === 'phase') {
+        await pushSqlCategory('contains');
+      } else if (type === 'task') {
+        await pushSqlCategory('report-of');
+      }
+      return;
+    }
+
+    const objTasks: Array<Promise<void>> = [];
+
+    if (want('board-wide') && wantEndpoint('in', 'class')) {
+      objTasks.push((async () => {
+        const [authReadable, classRootRes, classAdminRes] = await Promise.all([
+          this.boardWideAuthenticatedReadableIds([{ type, id: objectId }]),
+          this.loadAdmittedNode(ctx, 'class', 'root'),
+          this.loadAdmittedNode(ctx, 'class', 'admin'),
+        ]);
+        const classRoot = classRootRes!;
+        const classAdmin = classAdminRes!;
+        pushStandalone(
+          { id: `board-wide:class:root->${nodeId}`, kind: 'board-wide', from: 'class:root', to: nodeId, attrs: { classKey: 'root' }, bases: ['root'] },
+          classRoot,
+        );
+        pushStandalone(
+          { id: `board-wide:class:admin->${nodeId}`, kind: 'board-wide', from: 'class:admin', to: nodeId, attrs: { classKey: 'admin', roles: [...ADMINISTRATOR_ROLES].sort() }, bases: ['administrator'] },
+          classAdmin,
+        );
+        if (authReadable.has(`${type}:${objectId}`)) {
+          const classAuth = (await this.loadAdmittedNode(ctx, 'class', 'authenticated'))!;
+          pushStandalone(
+            { id: `board-wide:class:authenticated->${nodeId}`, kind: 'board-wide', from: 'class:authenticated', to: nodeId, attrs: { classKey: 'authenticated' }, bases: ['visibility'] },
+            classAuth,
+          );
+        }
+      })());
     }
 
     if (want('owns') && wantDir('in') && (!pageHint.targetKind || ['account', 'group', 'connector', 'agent'].includes(pageHint.targetKind))) {
@@ -4332,210 +5010,202 @@ export class AccessMapService {
                   ? `SELECT owner_principal_id::text AS owner_id FROM connector_tool_settings WHERE service_id = $1::uuid AND owner_principal_id IS NOT NULL`
                   : null;
       if (ownerSql) {
-        const oRow = (await pool.query(ownerSql, [objectId])).rows[0];
-        if (oRow?.owner_id) {
-          const pRow = (await pool.query(`SELECT kind FROM principals WHERE id = $1::uuid`, [oRow.owner_id])).rows[0];
-          if (pRow) {
-            const oKind = principalKindToMapKind(String(pRow.kind));
-            await pushWithEndpoint(
-              { id: `owns:${oKind}:${oRow.owner_id}->${nodeId}`, kind: 'owns', from: `${oKind}:${oRow.owner_id}`, to: nodeId, attrs: {}, bases: ['owner'] },
-              oKind,
-              String(oRow.owner_id),
-            );
+        objTasks.push((async () => {
+          const oRow = (await pool.query(ownerSql, [objectId])).rows[0];
+          if (oRow?.owner_id) {
+            const pRow = (await pool.query(`SELECT kind FROM principals WHERE id = $1::uuid`, [oRow.owner_id])).rows[0];
+            if (pRow) {
+              const oKind = principalKindToMapKind(String(pRow.kind));
+              await pushWithEndpoint(
+                { id: `owns:${oKind}:${oRow.owner_id}->${nodeId}`, kind: 'owns', from: `${oKind}:${oRow.owner_id}`, to: nodeId, attrs: {}, bases: ['owner'] },
+                oKind,
+                String(oRow.owner_id),
+              );
+            }
           }
-        }
+        })());
       }
     }
 
     if (want('holds-grant') && wantEndpoint('in', 'grant')) {
-      const grants = await pool.query(
-        `SELECT id::text AS id, grantee_type, grantee_id::text AS grantee_id, verb
-           FROM grants
-          WHERE resource_type = $1 AND resource_id = $2::uuid
-            AND (expires_at IS NULL OR expires_at > NOW())`,
-        [type, objectId],
-      );
-      for (const g of grants.rows) {
-        await pushWithEndpoint(
-          { id: `holds-grant:grant:${g.id}->${nodeId}`, kind: 'holds-grant', from: `grant:${g.id}`, to: nodeId, attrs: { verb: g.verb } },
-          'grant',
-          String(g.id),
+      objTasks.push((async () => {
+        const grants = await pool.query(
+          `SELECT id::text AS id, grantee_type, grantee_id::text AS grantee_id, verb
+             FROM grants
+            WHERE resource_type = $1 AND resource_id = $2::uuid
+              AND (expires_at IS NULL OR expires_at > NOW())`,
+          [type, objectId],
         );
-      }
+        for (const g of grants.rows) {
+          await pushWithEndpoint(
+            { id: `holds-grant:grant:${g.id}->${nodeId}`, kind: 'holds-grant', from: `grant:${g.id}`, to: nodeId, attrs: { verb: g.verb } },
+            'grant',
+            String(g.id),
+          );
+        }
+      })());
     }
 
     if (want('object-role') && wantDir('in') && (!pageHint.targetKind || pageHint.targetKind === 'account' || pageHint.targetKind === 'group') && ['project', 'phase', 'task', 'report', 'skill', 'blueprint'].includes(type)) {
-      const roles = await pool.query(
-        `SELECT id::text AS id, subject_type, subject_id::text AS subject_id, role
-           FROM object_role_grants
-          WHERE object_type = $1 AND object_id = $2::uuid
-            AND (expires_at IS NULL OR expires_at > NOW())`,
-        [type, objectId],
-      );
-      for (const r of roles.rows) {
-        if (r.subject_type === 'group') {
-          if (!(await this.canSeeGroupGrantRoleProfile(viewer, String(r.subject_id)))) continue;
-          await pushWithEndpoint(
-            { id: `object-role:group:${r.subject_id}->${nodeId}:${r.id}`, kind: 'object-role', from: `group:${r.subject_id}`, to: nodeId, attrs: { role: r.role }, bases: ['object-role'] },
-            'group',
-            String(r.subject_id),
-          );
-        } else {
-          if (!(await mayDiscloseMapAuthority(viewer, String(r.subject_id)))) continue;
-          await pushWithEndpoint(
-            { id: `object-role:account:${r.subject_id}->${nodeId}:${r.id}`, kind: 'object-role', from: `account:${r.subject_id}`, to: nodeId, attrs: { role: r.role }, bases: ['object-role'] },
-            'account',
-            String(r.subject_id),
-          );
-        }
-      }
+      objTasks.push((async () => {
+        const roles = await pool.query(
+          `SELECT id::text AS id, subject_type, subject_id::text AS subject_id, role
+             FROM object_role_grants
+            WHERE object_type = $1 AND object_id = $2::uuid
+              AND (expires_at IS NULL OR expires_at > NOW())`,
+          [type, objectId],
+        );
+        await Promise.all(roles.rows.map(async (r) => {
+          if (r.subject_type === 'group') {
+            if (!(await this.memoGroupRoleProfile(viewer, String(r.subject_id), pathMemo))) return;
+            await pushWithEndpoint(
+              { id: `object-role:group:${r.subject_id}->${nodeId}:${r.id}`, kind: 'object-role', from: `group:${r.subject_id}`, to: nodeId, attrs: { role: r.role }, bases: ['object-role'] },
+              'group',
+              String(r.subject_id),
+            );
+          } else {
+            if (!(await this.memoMayDisclose(viewer, String(r.subject_id), pathMemo))) return;
+            await pushWithEndpoint(
+              { id: `object-role:account:${r.subject_id}->${nodeId}:${r.id}`, kind: 'object-role', from: `account:${r.subject_id}`, to: nodeId, attrs: { role: r.role }, bases: ['object-role'] },
+              'account',
+              String(r.subject_id),
+            );
+          }
+        }));
+      })());
     }
 
     if (want('profile-assignee') && wantEndpoint('in', 'access-profile')) {
-      const profiles = await pool.query(
-        `SELECT DISTINCT ap.id::text AS profile_id, apr.selector_form, apr.verbs
-           FROM access_profiles ap
-           JOIN access_profile_rules apr ON apr.version_id = ap.published_version_id
-          WHERE ap.published_version_id IS NOT NULL
-            AND ((apr.resource_type = $1 AND apr.selector_form = 'exact' AND $2::uuid = ANY(apr.selector_ids))
-              OR (apr.selector_form = 'all-in-project' AND $1 = 'project' AND $2::uuid = ANY(apr.selector_ids)))`,
-        [type, objectId],
-      );
-      for (const p of profiles.rows) {
-        await pushWithEndpoint(
-          { id: `profile-assignee:access-profile:${p.profile_id}->${nodeId}`, kind: 'profile-assignee', from: `access-profile:${p.profile_id}`, to: nodeId, attrs: { selectorForm: p.selector_form, verbs: p.verbs } },
-          'access-profile',
-          String(p.profile_id),
+      objTasks.push((async () => {
+        const profiles = await pool.query(
+          `SELECT DISTINCT ap.id::text AS profile_id, apr.selector_form, apr.verbs
+             FROM access_profiles ap
+             JOIN access_profile_rules apr ON apr.version_id = ap.published_version_id
+            WHERE ap.published_version_id IS NOT NULL
+              AND ((apr.resource_type = $1 AND apr.selector_form = 'exact' AND $2::uuid = ANY(apr.selector_ids))
+                OR (apr.selector_form = 'all-in-project' AND $1 = 'project' AND $2::uuid = ANY(apr.selector_ids)))`,
+          [type, objectId],
         );
-      }
+        for (const p of profiles.rows) {
+          await pushWithEndpoint(
+            { id: `profile-assignee:access-profile:${p.profile_id}->${nodeId}`, kind: 'profile-assignee', from: `access-profile:${p.profile_id}`, to: nodeId, attrs: { selectorForm: p.selector_form, verbs: p.verbs } },
+            'access-profile',
+            String(p.profile_id),
+          );
+        }
+      })());
     }
 
     if (want('minted-under') && wantEndpoint('in', 'warrant') && ['project', 'phase', 'task'].includes(type)) {
-      const anchors = await pool.query(
-        `SELECT w.id::text AS warrant_id
-           FROM warrant_anchors wa
-           JOIN warrants w ON w.id = wa.warrant_id
-          WHERE wa.anchor_type = $1 AND wa.anchor_id = $2::uuid
-            AND w.status = 'active' AND (w.expires_at IS NULL OR w.expires_at > NOW())`,
-        [type, objectId],
-      );
-      for (const a of anchors.rows) {
-        await pushWithEndpoint(
-          { id: `minted-under:warrant:${a.warrant_id}->${nodeId}`, kind: 'minted-under', from: `warrant:${a.warrant_id}`, to: nodeId, attrs: { role: 'anchor' } },
-          'warrant',
-          String(a.warrant_id),
+      objTasks.push((async () => {
+        const anchors = await pool.query(
+          `SELECT w.id::text AS warrant_id
+             FROM warrant_anchors wa
+             JOIN warrants w ON w.id = wa.warrant_id
+            WHERE wa.anchor_type = $1 AND wa.anchor_id = $2::uuid
+              AND w.status = 'active' AND (w.expires_at IS NULL OR w.expires_at > NOW())`,
+          [type, objectId],
         );
-      }
+        for (const a of anchors.rows) {
+          await pushWithEndpoint(
+            { id: `minted-under:warrant:${a.warrant_id}->${nodeId}`, kind: 'minted-under', from: `warrant:${a.warrant_id}`, to: nodeId, attrs: { role: 'anchor' } },
+            'warrant',
+            String(a.warrant_id),
+          );
+        }
+      })());
     }
-
-    const pushSqlCategory = async (edgeKind: MapEdgeKind) => {
-      if (!want(edgeKind)) return;
-      const spec = this.objectCategoryArmSpecs(
-        viewer.actor,
-        type,
-        nodeId,
-        objectId,
-        edgeKind,
-        pageHint.targetKind ?? null,
-        pageHint.direction ?? null,
-      );
-      if (spec.arms.length === 0) return;
-      const rows = await this.pageSqlEdgeUnion(spec.arms, spec.params, pageHint.afterKey, pageHint.windowLimit);
-      for (const row of rows) {
-        await pushWithEndpoint(row.edge, row.peerKind, row.peerRawId, true);
-      }
-    };
 
     // Containment & inheritance (SQL-admitted in §4.1, confirmed via authorizePoint)
     if (type === 'project') {
-      await pushSqlCategory('contains');
-      await pushSqlCategory('report-of');
-      await pushSqlCategory('skill-attached');
+      objTasks.push(pushSqlCategory('contains'), pushSqlCategory('report-of'), pushSqlCategory('skill-attached'));
     } else if (type === 'phase') {
-      await pushSqlCategory('contains');
-      await pushSqlCategory('inherits');
+      objTasks.push(pushSqlCategory('contains'), pushSqlCategory('inherits'));
     } else if (type === 'task') {
-      await pushSqlCategory('contains');
-      await pushSqlCategory('inherits');
+      objTasks.push(pushSqlCategory('contains'), pushSqlCategory('inherits'), pushSqlCategory('report-of'));
       if (want('inherits') && wantEndpoint('in', 'agent') && hasObjectPageReadScope(viewer.actor, 'task')) {
-        const boundAgents = await pool.query(
-          `SELECT id::text AS id FROM principals
-            WHERE kind = 'agent' AND status = 'active' AND legacy_identity = FALSE AND bound_task_id = $1::uuid`,
-          [objectId],
-        );
-        for (const ba of boundAgents.rows) {
-          if (!(await mayDiscloseMapAuthority(viewer, String(ba.id)))) continue;
-          await pushWithEndpoint(
-            { id: `inherits:agent:${ba.id}->${nodeId}`, kind: 'inherits', from: `agent:${ba.id}`, to: nodeId, attrs: { role: 'bound-task-context' }, bases: ['bound-task-context'] },
-            'agent',
-            String(ba.id),
-          );
-        }
-      }
-      await pushSqlCategory('report-of');
-    } else if (type === 'report') {
-      await pushSqlCategory('report-of');
-    } else if (type === 'tool') {
-      if (want('tool-audience') && wantDir('in') && (!pageHint.targetKind || ['class', 'account', 'group', 'connector', 'agent'].includes(pageHint.targetKind))) {
-        const cts = (await pool.query(
-          `SELECT COALESCE(audience_mode, 'restricted') AS audience_mode, owner_principal_id::text AS owner_id
-             FROM connector_tool_settings WHERE service_id = $1::uuid LIMIT 1`,
-          [objectId],
-        )).rows[0];
-        const mode = cts?.audience_mode === 'everyone' ? 'everyone' : 'restricted';
-        if (mode === 'everyone') {
-          const classAuth = (await this.loadAdmittedNode(ctx, 'class', 'authenticated'))!;
-          pushStandalone(
-            {
-              id: `tool-audience:class:authenticated->${nodeId}`,
-              kind: 'tool-audience',
-              from: 'class:authenticated',
-              to: nodeId,
-              attrs: { mode: 'everyone', note: 'Shared with everyone on this board' },
-            },
-            classAuth,
-          );
-        } else {
-          const shares = await pool.query(
-            `SELECT subject_type, subject_id::text AS subject_id FROM connector_tool_shares WHERE service_id = $1::uuid`,
+        objTasks.push((async () => {
+          const boundAgents = await pool.query(
+            `SELECT id::text AS id FROM principals
+              WHERE kind = 'agent' AND status = 'active' AND legacy_identity = FALSE AND bound_task_id = $1::uuid`,
             [objectId],
           );
-          for (const s of shares.rows) {
-            const pKind = s.subject_type === 'group' ? 'group' : 'account';
+          for (const ba of boundAgents.rows) {
+            if (!(await this.memoMayDisclose(viewer, String(ba.id), pathMemo))) continue;
             await pushWithEndpoint(
-              {
-                id: `tool-audience:${pKind}:${s.subject_id}->${nodeId}`,
-                kind: 'tool-audience',
-                from: `${pKind}:${s.subject_id}`,
-                to: nodeId,
-                attrs: { mode: 'share', note: 'Included in tool shares' },
-              },
-              pKind,
-              String(s.subject_id),
+              { id: `inherits:agent:${ba.id}->${nodeId}`, kind: 'inherits', from: `agent:${ba.id}`, to: nodeId, attrs: { role: 'bound-task-context' }, bases: ['bound-task-context'] },
+              'agent',
+              String(ba.id),
             );
           }
-        }
-        if (cts?.owner_id) {
-          const pRow = (await pool.query(`SELECT kind FROM principals WHERE id = $1::uuid`, [cts.owner_id])).rows[0];
-          if (pRow) {
-            const oKind = principalKindToMapKind(String(pRow.kind));
-            await pushWithEndpoint(
+        })());
+      }
+    } else if (type === 'report') {
+      objTasks.push(pushSqlCategory('report-of'));
+    } else if (type === 'tool') {
+      if (want('tool-audience') && wantDir('in') && (!pageHint.targetKind || ['class', 'account', 'group', 'connector', 'agent'].includes(pageHint.targetKind))) {
+        objTasks.push((async () => {
+          const cts = (await pool.query(
+            `SELECT COALESCE(audience_mode, 'restricted') AS audience_mode, owner_principal_id::text AS owner_id
+               FROM connector_tool_settings WHERE service_id = $1::uuid LIMIT 1`,
+            [objectId],
+          )).rows[0];
+          const mode = cts?.audience_mode === 'everyone' ? 'everyone' : 'restricted';
+          if (mode === 'everyone') {
+            const classAuth = (await this.loadAdmittedNode(ctx, 'class', 'authenticated'))!;
+            pushStandalone(
               {
-                id: `tool-audience:${oKind}:${cts.owner_id}->${nodeId}`,
+                id: `tool-audience:class:authenticated->${nodeId}`,
                 kind: 'tool-audience',
-                from: `${oKind}:${cts.owner_id}`,
+                from: 'class:authenticated',
                 to: nodeId,
-                attrs: { mode: 'owner', note: 'Tool owner' },
+                attrs: { mode: 'everyone', note: 'Shared with everyone on this board' },
               },
-              oKind,
-              String(cts.owner_id),
+              classAuth,
             );
+          } else {
+            const shares = await pool.query(
+              `SELECT subject_type, subject_id::text AS subject_id FROM connector_tool_shares WHERE service_id = $1::uuid`,
+              [objectId],
+            );
+            for (const s of shares.rows) {
+              const pKind = s.subject_type === 'group' ? 'group' : 'account';
+              await pushWithEndpoint(
+                {
+                  id: `tool-audience:${pKind}:${s.subject_id}->${nodeId}`,
+                  kind: 'tool-audience',
+                  from: `${pKind}:${s.subject_id}`,
+                  to: nodeId,
+                  attrs: { mode: 'share', note: 'Included in tool shares' },
+                },
+                pKind,
+                String(s.subject_id),
+              );
+            }
           }
-        }
+          if (cts?.owner_id) {
+            const pRow = (await pool.query(`SELECT kind FROM principals WHERE id = $1::uuid`, [cts.owner_id])).rows[0];
+            if (pRow) {
+              const oKind = principalKindToMapKind(String(pRow.kind));
+              await pushWithEndpoint(
+                {
+                  id: `tool-audience:${oKind}:${cts.owner_id}->${nodeId}`,
+                  kind: 'tool-audience',
+                  from: `${oKind}:${cts.owner_id}`,
+                  to: nodeId,
+                  attrs: { mode: 'owner', note: 'Tool owner' },
+                },
+                oKind,
+                String(cts.owner_id),
+              );
+            }
+          }
+        })());
       }
     } else if (type === 'skill') {
-      await pushSqlCategory('skill-attached');
+      objTasks.push(pushSqlCategory('skill-attached'));
     }
+    await Promise.all(objTasks);
   }
 
   /**
@@ -5542,8 +6212,8 @@ export class AccessMapService {
     const backwardCleanStopEligible = mode === 'access' && SYMMETRIC_EXPLORER_TARGETS.has(toParsed.kind);
     const relationPrincipalToSymmetricTarget =
       mode === 'relation' && isPrincipalKind(fromParsed.kind) && SYMMETRIC_EXPLORER_TARGETS.has(toParsed.kind);
-    const preferBackward =
-      backwardFirstAccess || (mode === 'relation' && isPrincipalKind(fromParsed.kind) && !isPrincipalKind(toParsed.kind));
+    const preferSmallBackwardRelation =
+      mode === 'relation' && isPrincipalKind(fromParsed.kind) && !isPrincipalKind(toParsed.kind);
     const forwardCleanStopEligible =
       !isPrincipalKind(fromParsed.kind)
       && SYMMETRIC_EXPLORER_TARGETS.has(fromParsed.kind)
@@ -5664,7 +6334,9 @@ export class AccessMapService {
     };
 
     type TraversalDir = 'forward' | 'backward' | 'both';
+    const hasClassEndpoint = fromParsed.kind === 'class' || toParsed.kind === 'class';
     const wantForPath = (kind: MapEdgeKind): boolean => {
+      if (kind === 'board-wide' && !hasClassEndpoint) return false;
       if (mode === 'relation') return true;
       switch (kind) {
         case 'member-of':
@@ -5690,9 +6362,103 @@ export class AccessMapService {
     };
 
     const nodeCache = new Map<string, MapNodeDTO>([[fromNode.id, fromNode], [toNode.id, toNode]]);
+    const deniedNodeSet = new Set<string>();
+    const pathMemo = this.createPathMemo();
     const adjCache = new Map<string, { edges: Array<{ edge: MapEdgeDTO; peer: MapNodeDTO }>; truncated: boolean }>();
     const foundPaths: AccessMapPathItem[] = [];
     const overSoftBudget = (): boolean => foundPaths.length >= 1 && Date.now() > softDeadline;
+
+    type PathCandidate = {
+      edge: MapEdgeDTO;
+      key: string;
+      peerId: string;
+      peer: MapNodeDTO | null;
+      pending: { kind: MapNodeKind; rawId: string } | null;
+      admitted: boolean;
+      sqlAdmitted?: boolean;
+    };
+
+    const admitCandidateChunk = async (chunk: ReadonlyArray<PathCandidate>): Promise<void> => {
+      const sqlItems: Array<{ index: number; entry: PathCandidate; kind: ExplorerObjectType; rawId: string }> = [];
+      const nonSqlEntries: PathCandidate[] = [];
+      const uniqueNonSql = new Map<string, { kind: MapNodeKind; rawId: string }>();
+      chunk.forEach((entry, index) => {
+        if (!entry.pending) return;
+        const cachedPeer = nodeCache.get(entry.peerId);
+        if (cachedPeer) {
+          entry.peer = cachedPeer;
+          entry.admitted = true;
+          return;
+        }
+        if (deniedNodeSet.has(entry.peerId)) {
+          entry.peer = null;
+          entry.admitted = false;
+          return;
+        }
+        if (entry.sqlAdmitted && isExplorerObjectKind(entry.pending.kind)) {
+          sqlItems.push({ index, entry, kind: entry.pending.kind, rawId: entry.pending.rawId });
+          return;
+        }
+        nonSqlEntries.push(entry);
+        const k = `${entry.pending.kind}:${entry.pending.rawId}`;
+        if (!uniqueNonSql.has(k)) uniqueNonSql.set(k, entry.pending);
+      });
+
+      const [sqlMap, nonSqlMap] = await Promise.all([
+        sqlItems.length > 0
+          ? this.confirmAndLoadSqlAdmittedObjectBatch(
+              ctx,
+              sqlItems.map((it) => ({ kind: it.kind, rawId: it.rawId })),
+            )
+          : Promise.resolve(new Map<string, MapNodeDTO>()),
+        uniqueNonSql.size > 0
+          ? this.loadAdmittedPathPeersBatch(ctx, [...uniqueNonSql.values()], pathMemo)
+          : Promise.resolve(new Map<string, MapNodeDTO | null>()),
+      ]);
+
+      for (const entry of nonSqlEntries) {
+        if (!entry.pending) continue;
+        const node = nonSqlMap.get(`${entry.pending.kind}:${entry.pending.rawId}`) ?? null;
+        entry.peer = node;
+        entry.admitted = node !== null;
+        if (node) nodeCache.set(node.id, node);
+        else deniedNodeSet.add(entry.peerId);
+      }
+
+      for (const it of sqlItems) {
+        const node = sqlMap.get(`${it.kind}:${it.rawId}`) ?? null;
+        it.entry.peer = node;
+        it.entry.admitted = node !== null;
+        if (node) nodeCache.set(node.id, node);
+        else deniedNodeSet.add(it.entry.peerId);
+      }
+    };
+
+    // High-fanout containment/report edges sort after authority/hierarchy edges so 500+ tasks never starve grants/roles.
+    const candidateEdgeBucket = (edge: MapEdgeDTO): number => (
+      edge.kind === 'contains' || edge.kind === 'report-of' || edge.kind === 'skill-attached' ? 1 : 0
+    );
+
+    const isDeferredBulkCandidate = (
+      seed: ReturnType<typeof parseNodeId>,
+      edge: MapEdgeDTO,
+      peerKind: MapNodeKind,
+    ): boolean => {
+      if (mode !== 'relation') return false;
+      if ((seed.kind === 'project' || seed.kind === 'phase' || seed.kind === 'task') && edge.from === seed.nodeId) {
+        if (edge.kind === 'contains' || edge.kind === 'report-of') return true;
+        if (edge.kind === 'skill-attached' && toParsed.kind !== 'skill' && fromParsed.kind !== 'skill') return true;
+      }
+      if (
+        isPrincipalKind(seed.kind)
+        && edge.kind === 'owns'
+        && edge.from === seed.nodeId
+        && (peerKind === 'report' || peerKind === 'task')
+      ) {
+        return true;
+      }
+      return false;
+    };
 
     const expandAdmittedNode = async (
       node: MapNodeDTO,
@@ -5700,24 +6466,23 @@ export class AccessMapService {
       side: 'fwd' | 'bwd',
       priorityTargets: ReadonlySet<string>,
       endpointTargetId: string,
-    ): Promise<{ edges: Array<{ edge: MapEdgeDTO; peer: MapNodeDTO }>; truncated: boolean }> => {
+      searchMeta: {
+        currentDepth: number;
+        currentVisited: ReadonlySet<string>;
+        ownByNode: ReadonlyMap<string, ReadonlyArray<{ edges: ReadonlyArray<MapEdgeDTO>; visited: ReadonlySet<string> }>>;
+        oppositeByNode: ReadonlyMap<string, ReadonlyArray<{ edges: ReadonlyArray<MapEdgeDTO>; visited: ReadonlySet<string> }>>;
+        allowDeferredBulk: boolean;
+        pathBulkFilter?: PathBulkFilter;
+      },
+    ): Promise<{ edges: Array<{ edge: MapEdgeDTO; peer: MapNodeDTO }>; truncated: boolean; deferred: PathCandidate[]; bulkFiltered: boolean }> => {
       const seed = parseNodeId(node.id);
       const restrictPrincipalForward = backwardFirstAccess && side === 'fwd' && isPrincipalKind(seed.kind) && !backwardTruncated;
-      const cacheKey = `${side}:${dir}:${restrictPrincipalForward ? 'restricted' : 'full'}:${node.id}`;
+      const cacheKey = `${side}:${dir}:${restrictPrincipalForward ? 'restricted' : 'full'}:${searchMeta.allowDeferredBulk ? 'fullbulk' : 'struct'}:${node.id}`;
       const cached = adjCache.get(cacheKey);
-      if (cached) return cached;
-      if (overSoftBudget()) return { edges: [], truncated: true };
+      if (cached) return { ...cached, deferred: [], bulkFiltered: false };
+      if (overSoftBudget()) return { edges: [], truncated: true, deferred: [], bulkFiltered: false };
       if (overBudget()) throw accessMapTimeout();
 
-      type PathCandidate = {
-        edge: MapEdgeDTO;
-        key: string;
-        peerId: string;
-        peer: MapNodeDTO | null;
-        pending: { kind: MapNodeKind; rawId: string } | null;
-        admitted: boolean;
-        sqlAdmitted?: boolean;
-      };
       const keyOf = (edge: MapEdgeDTO): string => `${edge.kind}|${edge.from}|${edge.to}|${edge.id}`;
       const candidates: PathCandidate[] = [];
       const seenCandidateEdges = new Set<string>();
@@ -5834,10 +6599,17 @@ export class AccessMapService {
         candidates.push({ edge, key: keyOf(edge), peerId: peer.id, peer, pending: null, admitted: true });
       };
 
+      const useBulkPushdown =
+        !searchMeta.allowDeferredBulk
+        && Boolean(searchMeta.pathBulkFilter)
+        && this.collectNeighbours === AccessMapService.prototype.collectNeighbours
+        && (isPrincipalKind(seed.kind) || seed.kind === 'project' || seed.kind === 'phase' || seed.kind === 'task');
       await this.collectNeighbours(ctx, seed, node, wantForExpand, pushEdgeWithEndpoint, pushStandaloneEdge, {
         afterKey: null,
         windowLimit: ACCESS_MAP_PATH_NEIGHBOUR_CAP,
         direction: dir === 'forward' ? 'out' : dir === 'backward' ? 'in' : null,
+        pathMemo,
+        ...(useBulkPushdown ? { pathBulkFilter: searchMeta.pathBulkFilter } : {}),
       });
       if (mode === 'access' && dir !== 'backward' && !backwardFirstAccess && (seed.kind === 'project' || seed.kind === 'phase')) {
         await this.collectDownwardInheritsForPath(
@@ -5855,75 +6627,65 @@ export class AccessMapService {
         const aTier = a.peerId === endpointTargetId ? 0 : priorityTargets.has(a.peerId) ? 1 : 2;
         const bTier = b.peerId === endpointTargetId ? 0 : priorityTargets.has(b.peerId) ? 1 : 2;
         if (aTier !== bTier) return aTier - bTier;
+        if (aTier === 2) {
+          const aBucket = candidateEdgeBucket(a.edge);
+          const bBucket = candidateEdgeBucket(b.edge);
+          if (aBucket !== bBucket) return aBucket - bBucket;
+        }
         return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
       });
 
+      const priorityCandidates: PathCandidate[] = [];
+      const nonDeferredCandidates: PathCandidate[] = [];
+      const deferredCandidates: PathCandidate[] = [];
+      for (const entry of candidates) {
+        if (entry.peerId === endpointTargetId || priorityTargets.has(entry.peerId)) {
+          priorityCandidates.push(entry);
+          continue;
+        }
+        const entryKind = entry.pending?.kind ?? (entry.peer ? parseNodeId(entry.peer.id).kind : parseNodeId(entry.peerId).kind);
+        if (!searchMeta.allowDeferredBulk && isDeferredBulkCandidate(seed, entry.edge, entryKind)) {
+          if (!searchMeta.currentVisited.has(entry.peerId) && !searchMeta.ownByNode.has(entry.peerId)) {
+            deferredCandidates.push(entry);
+          }
+          continue;
+        }
+        nonDeferredCandidates.push(entry);
+      }
+
       const admittedOut: Array<{ edge: MapEdgeDTO; peer: MapNodeDTO }> = [];
       const seenEdgeIds = new Set<string>();
-      const isDepthZeroSeed = node.id === toNode.id || node.id === fromNode.id;
-      let tier0ScannedCount = 0;
-      if (isDepthZeroSeed && candidates.length > 0 && candidates[0].peerId === endpointTargetId) {
-        const tier0Out: Array<{ edge: MapEdgeDTO; peer: MapNodeDTO }> = [];
-        for (const entry of candidates) {
-          if (entry.peerId !== endpointTargetId) break;
-          tier0ScannedCount += 1;
-          if (!entry.admitted || !entry.peer) continue;
-          if (seenEdgeIds.has(entry.edge.id)) continue;
-          seenEdgeIds.add(entry.edge.id);
-          nodeCache.set(entry.peer.id, entry.peer);
-          tier0Out.push({ edge: entry.edge, peer: entry.peer });
-          if (tier0Out.length >= pathLimit) break;
-        }
-        const nextAfterTier0 = candidates[tier0ScannedCount];
-        const hasTier1Candidate = Boolean(nextAfterTier0 && priorityTargets.has(nextAfterTier0.peerId));
-        if (tier0Out.length >= pathLimit || (tier0Out.length >= 1 && !hasTier1Candidate)) {
-          const result = {
-            edges: tier0Out,
-            truncated: suppressedByGuard || rawCandidateCount >= ACCESS_MAP_PATH_NEIGHBOUR_CAP || candidates.length > tier0Out.length,
-          };
-          adjCache.set(cacheKey, result);
-          return result;
-        }
-      }
+      const canCompletePriorityMatch = (peerId: string): boolean => {
+        if (searchMeta.currentVisited.has(peerId)) return false;
+        const nextDepth = searchMeta.currentDepth + 1;
+        if (nextDepth > ACCESS_MAP_PATH_MAX_DEPTH) return false;
+        if (peerId === endpointTargetId) return true;
+        const oppStates = searchMeta.oppositeByNode.get(peerId);
+        if (!oppStates) return false;
+        return oppStates.some((opp) => {
+          if (nextDepth + opp.edges.length > ACCESS_MAP_PATH_MAX_DEPTH) return false;
+          for (const id of opp.visited) {
+            if (id !== peerId && searchMeta.currentVisited.has(id)) return false;
+          }
+          return true;
+        });
+      };
 
       let examinedCandidates = 0;
       let softBudgetCut = false;
-      for (let i = 0; i < candidates.length && admittedOut.length < ACCESS_MAP_PATH_NEIGHBOUR_CAP; i += ACCESS_MAP_ADMISSION_CHUNK) {
+      let priorityShortCircuited = false;
+
+      // Universal tier-0 / tier-1 admission pass before admitting any tier-2 edges.
+      for (let i = 0; i < priorityCandidates.length && admittedOut.length < ACCESS_MAP_PATH_NEIGHBOUR_CAP; i += ACCESS_MAP_PATH_ADMISSION_CHUNK) {
         if (overSoftBudget()) {
           softBudgetCut = true;
           break;
         }
         if (overBudget()) throw accessMapTimeout();
-        const chunk = candidates.slice(i, i + ACCESS_MAP_ADMISSION_CHUNK);
-        const stopAtTier2ForTier0 = isDepthZeroSeed
-          && admittedOut.some((item) => item.peer.id === endpointTargetId);
-        const toAdmit = stopAtTier2ForTier0
-          ? chunk.filter((entry) => entry.peerId === endpointTargetId || priorityTargets.has(entry.peerId))
-          : chunk;
-        if (toAdmit.length === 0) {
-          suppressedByGuard = true;
-          break;
-        }
-        examinedCandidates += toAdmit.length;
-        await Promise.all(toAdmit.map(async (entry) => {
-          if (!entry.pending) return;
-          const cachedPeer = nodeCache.get(entry.peerId);
-          if (cachedPeer) {
-            entry.peer = cachedPeer;
-            entry.admitted = true;
-            return;
-          }
-          if (entry.sqlAdmitted && isExplorerObjectKind(entry.pending.kind)) {
-            entry.peer = await this.confirmAndLoadSqlAdmittedObject(ctx, entry.pending.kind, entry.pending.rawId);
-            entry.admitted = true;
-            if (entry.peer) nodeCache.set(entry.peer.id, entry.peer);
-            return;
-          }
-          entry.peer = await this.loadAdmittedNode(ctx, entry.pending.kind, entry.pending.rawId);
-          entry.admitted = entry.peer !== null;
-          if (entry.peer) nodeCache.set(entry.peer.id, entry.peer);
-        }));
-        for (const entry of toAdmit) {
+        const chunk = priorityCandidates.slice(i, i + ACCESS_MAP_PATH_ADMISSION_CHUNK);
+        examinedCandidates += chunk.length;
+        await admitCandidateChunk(chunk);
+        for (const entry of chunk) {
           if (!entry.admitted || !entry.peer) continue;
           if (seenEdgeIds.has(entry.edge.id)) continue;
           seenEdgeIds.add(entry.edge.id);
@@ -5931,21 +6693,51 @@ export class AccessMapService {
           admittedOut.push({ edge: entry.edge, peer: entry.peer });
           if (admittedOut.length >= ACCESS_MAP_PATH_NEIGHBOUR_CAP) break;
         }
-        if (stopAtTier2ForTier0 && toAdmit.length < chunk.length) {
-          suppressedByGuard = true;
+        const completePriorityMatches = admittedOut.filter((item) => canCompletePriorityMatch(item.peer.id));
+        const hasMorePriority = i + ACCESS_MAP_PATH_ADMISSION_CHUNK < priorityCandidates.length;
+        if (
+          completePriorityMatches.length >= pathLimit
+          || (!hasMorePriority && completePriorityMatches.length >= 1)
+        ) {
+          priorityShortCircuited = true;
           break;
         }
       }
 
+      if (!priorityShortCircuited && !softBudgetCut) {
+        for (let i = 0; i < nonDeferredCandidates.length && admittedOut.length < ACCESS_MAP_PATH_NEIGHBOUR_CAP; i += ACCESS_MAP_PATH_ADMISSION_CHUNK) {
+          if (overSoftBudget()) {
+            softBudgetCut = true;
+            break;
+          }
+          if (overBudget()) throw accessMapTimeout();
+          const chunk = nonDeferredCandidates.slice(i, i + ACCESS_MAP_PATH_ADMISSION_CHUNK);
+          examinedCandidates += chunk.length;
+          await admitCandidateChunk(chunk);
+          for (const entry of chunk) {
+            if (!entry.admitted || !entry.peer) continue;
+            if (seenEdgeIds.has(entry.edge.id)) continue;
+            seenEdgeIds.add(entry.edge.id);
+            nodeCache.set(entry.peer.id, entry.peer);
+            admittedOut.push({ edge: entry.edge, peer: entry.peer });
+            if (admittedOut.length >= ACCESS_MAP_PATH_NEIGHBOUR_CAP) break;
+          }
+        }
+      }
+
+      const activeCandidateTotal = priorityCandidates.length + nonDeferredCandidates.length;
       const truncated =
         suppressedByGuard
         || softBudgetCut
-        || rawCandidateCount >= ACCESS_MAP_PATH_NEIGHBOUR_CAP
-        || (admittedOut.length >= ACCESS_MAP_PATH_NEIGHBOUR_CAP && candidates.length > examinedCandidates)
-        || candidates.length > examinedCandidates;
+        || priorityShortCircuited
+        || (searchMeta.allowDeferredBulk && rawCandidateCount >= ACCESS_MAP_PATH_NEIGHBOUR_CAP)
+        || (!searchMeta.allowDeferredBulk && nonDeferredCandidates.length >= ACCESS_MAP_PATH_NEIGHBOUR_CAP)
+        || activeCandidateTotal > examinedCandidates;
       const result = { edges: admittedOut, truncated };
-      adjCache.set(cacheKey, result);
-      return result;
+      if (!priorityShortCircuited) {
+        adjCache.set(cacheKey, result);
+      }
+      return { ...result, deferred: deferredCandidates, bulkFiltered: useBulkPushdown && !priorityShortCircuited };
     };
 
     type SearchState = {
@@ -6023,6 +6815,7 @@ export class AccessMapService {
           afterKey: null,
           windowLimit: ACCESS_MAP_PATH_NEIGHBOUR_CAP,
           direction: 'out',
+          pathMemo,
         },
       );
       for (const { edge, peerId } of matched) {
@@ -6046,12 +6839,177 @@ export class AccessMapService {
       }
     };
 
+    let allowDeferredBulk = mode !== 'relation';
+    let relationPass2 = false;
+    type DeferredEdgeEntry = { state: SearchState; side: 'fwd' | 'bwd'; candidate: PathCandidate };
+    const deferredExpansions: DeferredEdgeEntry[] = [];
+    const skippedBulkStates: Array<{ state: SearchState; side: 'fwd' | 'bwd'; dir: TraversalDir }> = [];
+    const seenSkippedBulk = new Set<string>();
+    const skipSkillAttachedInPath = toParsed.kind !== 'skill' && fromParsed.kind !== 'skill';
+
+    const buildPathBulkFilter = (oppositeByNode: ReadonlyMap<string, unknown>): PathBulkFilter => {
+      const targetsByKind = new Map<MapNodeKind, string[]>();
+      for (const nodeId of oppositeByNode.keys()) {
+        const parsed = parseNodeId(nodeId);
+        const list = targetsByKind.get(parsed.kind);
+        if (list) list.push(parsed.rawId);
+        else targetsByKind.set(parsed.kind, [parsed.rawId]);
+      }
+      return { targetsByKind, skipSkillAttached: skipSkillAttachedInPath };
+    };
+
+    const collectBulkOnlyForPass2 = async (
+      item: { state: SearchState; side: 'fwd' | 'bwd'; dir: TraversalDir },
+    ): Promise<DeferredEdgeEntry[]> => {
+      const node = item.state.node;
+      const seed = parseNodeId(node.id);
+      const out: DeferredEdgeEntry[] = [];
+      const seen = new Set<string>();
+      const pushBulk = async (edge: MapEdgeDTO, peerKind: MapNodeKind, peerRawId: string, sqlAdmitted = false): Promise<void> => {
+        const matchesDir = item.dir === 'forward'
+          ? edge.from === node.id
+          : item.dir === 'backward'
+            ? edge.to === node.id
+            : (edge.from === node.id || edge.to === node.id);
+        if (!matchesDir) return;
+        if (!isAuthorityEdgeAllowed(edge)) return;
+        const peerId = `${peerKind}:${peerRawId}`;
+        if (peerId === node.id || item.state.visited.has(peerId)) return;
+        if (!isDeferredBulkCandidate(seed, edge, peerKind)) return;
+        if (seen.has(edge.id)) return;
+        seen.add(edge.id);
+        out.push({
+          state: item.state,
+          side: item.side,
+          candidate: {
+            edge,
+            key: `${edge.kind}|${edge.from}|${edge.to}|${edge.id}`,
+            peerId,
+            peer: nodeCache.get(peerId) ?? null,
+            pending: nodeCache.has(peerId) ? null : { kind: peerKind, rawId: peerRawId },
+            admitted: nodeCache.has(peerId),
+            sqlAdmitted,
+          },
+        });
+      };
+      await this.collectNeighbours(
+        ctx,
+        seed,
+        node,
+        wantForPath,
+        pushBulk,
+        () => undefined,
+        {
+          afterKey: null,
+          windowLimit: ACCESS_MAP_PATH_NEIGHBOUR_CAP,
+          direction: item.dir === 'forward' ? 'out' : item.dir === 'backward' ? 'in' : null,
+          pathMemo,
+          pathBulkFilter: {
+            targetsByKind: new Map(),
+            skipSkillAttached: skipSkillAttachedInPath,
+            onlyBulkArms: true,
+          },
+        },
+      );
+      return out;
+    };
+
+    const promoteDeferredExpansions = async (): Promise<void> => {
+      allowDeferredBulk = true;
+      relationPass2 = true;
+      adjCache.clear();
+      const pendingDeferred = deferredExpansions.splice(0, deferredExpansions.length);
+      if (skippedBulkStates.length > 0) {
+        const queued = skippedBulkStates.splice(0, skippedBulkStates.length);
+        const recovered = await Promise.all(queued.map((s) => collectBulkOnlyForPass2(s)));
+        for (const list of recovered) {
+          for (const entry of list) pendingDeferred.push(entry);
+        }
+      }
+      if (pendingDeferred.length === 0) return;
+
+      const bySide: Record<'fwd' | 'bwd', DeferredEdgeEntry[]> = { fwd: [], bwd: [] };
+      for (const item of pendingDeferred) bySide[item.side].push(item);
+
+      for (const side of ['bwd', 'fwd'] as const) {
+        const list = bySide[side];
+        if (list.length === 0) continue;
+        const ownByNode = side === 'bwd' ? backwardByNode : forwardByNode;
+        const oppositeByNode = side === 'bwd' ? forwardByNode : backwardByNode;
+        const ownVisitCounts = side === 'bwd' ? visitCountsBwd : visitCountsFwd;
+        const oppositeTargetId = side === 'bwd' ? fromNode.id : toNode.id;
+        const targetLayer = side === 'bwd' ? backwardLayer : forwardLayer;
+
+        const filtered: DeferredEdgeEntry[] = [];
+        for (const item of list) {
+          const { state, candidate } = item;
+          if (state.visited.has(candidate.peerId)) continue;
+          if (state.edges.length >= ACCESS_MAP_PATH_MAX_DEPTH) continue;
+          if (state.edges.length + 1 >= ACCESS_MAP_PATH_MAX_DEPTH && candidate.peerId !== oppositeTargetId) continue;
+          const cnt = ownVisitCounts.get(candidate.peerId) ?? 0;
+          if (cnt >= pathLimit && !oppositeByNode.has(candidate.peerId)) continue;
+          filtered.push(item);
+        }
+        filtered.sort((a, b) => {
+          const aHit = a.candidate.peerId === oppositeTargetId || oppositeByNode.has(a.candidate.peerId) ? 0 : 1;
+          const bHit = b.candidate.peerId === oppositeTargetId || oppositeByNode.has(b.candidate.peerId) ? 0 : 1;
+          if (aHit !== bHit) return aHit - bHit;
+          return a.candidate.key < b.candidate.key ? -1 : a.candidate.key > b.candidate.key ? 1 : 0;
+        });
+
+        let nonPriorityQueued = 0;
+        const maxQueuedForExpansion = Math.max(0, ACCESS_MAP_PATH_MAX_ADMITTED_EXPANSIONS - expandedAdmittedNodes);
+        for (let i = 0; i < filtered.length; ) {
+          if (overSoftBudget()) break;
+          if (overBudget()) throw accessMapTimeout();
+          const isHeadPriority = filtered[i].candidate.peerId === oppositeTargetId || oppositeByNode.has(filtered[i].candidate.peerId);
+          if (!isHeadPriority && nonPriorityQueued >= maxQueuedForExpansion) break;
+          const slice = filtered.slice(i, i + ACCESS_MAP_PATH_ADMISSION_CHUNK);
+          i += slice.length;
+          await admitCandidateChunk(slice.map((s) => s.candidate));
+          for (const { state, candidate } of slice) {
+            if (!candidate.admitted || !candidate.peer) continue;
+            if (state.visited.has(candidate.peer.id)) continue;
+            const nextNodes = [...state.nodes, candidate.peer];
+            const nextEdges = [...state.edges, candidate.edge];
+            const nextVisited = new Set(state.visited);
+            nextVisited.add(candidate.peer.id);
+            const nextState: SearchState = { node: candidate.peer, nodes: nextNodes, edges: nextEdges, visited: nextVisited };
+
+            const oppStates = oppositeByNode.get(candidate.peer.id);
+            if (oppStates) {
+              const orderedOpp = oppStates.length > 1
+                ? [...oppStates].sort((a, b) => a.edges.length - b.edges.length)
+                : oppStates;
+              for (const oppState of orderedOpp) {
+                if (side === 'bwd') stitchPaths(oppState, nextState, candidate.peer.id);
+                else stitchPaths(nextState, oppState, candidate.peer.id);
+              }
+            }
+
+            if (candidate.peer.id !== oppositeTargetId && nextEdges.length < ACCESS_MAP_PATH_MAX_DEPTH) {
+              const cnt = ownVisitCounts.get(candidate.peer.id) ?? 0;
+              if (cnt < pathLimit && (nonPriorityQueued < maxQueuedForExpansion || oppositeByNode.has(candidate.peer.id))) {
+                ownVisitCounts.set(candidate.peer.id, cnt + 1);
+                const bucket = ownByNode.get(candidate.peer.id);
+                if (bucket) bucket.push(nextState);
+                else ownByNode.set(candidate.peer.id, [nextState]);
+                targetLayer.push(nextState);
+                nonPriorityQueued += 1;
+              }
+            }
+          }
+        }
+      }
+    };
+
     while ((forwardLayer.length > 0 || backwardLayer.length > 0) && foundPaths.length < pathLimit) {
       if (overSoftBudget()) break;
       if (overBudget()) throw accessMapTimeout();
       const expandBackwardSide = backwardLayer.length > 0 && (
         forwardLayer.length === 0
-        || preferBackward
+        || (backwardFirstAccess && (!relationPass2 || backwardLayer.length <= 50))
+        || (preferSmallBackwardRelation && !relationPass2 && backwardLayer.length <= 4)
         || backwardLayer.length <= forwardLayer.length
       );
 
@@ -6063,12 +7021,18 @@ export class AccessMapService {
       const oppositeByNode = expandBackwardSide ? forwardByNode : backwardByNode;
       const ownVisitCounts = expandBackwardSide ? visitCountsBwd : visitCountsFwd;
       const oppositeTargetId = expandBackwardSide ? fromNode.id : toNode.id;
+      const layerBulkFilter = !allowDeferredBulk && mode === 'relation'
+        ? buildPathBulkFilter(oppositeByNode)
+        : undefined;
       const markActiveTruncated = (): void => {
         if (expandBackwardSide) backwardTruncated = true;
         else forwardTruncated = true;
       };
 
-      for (const current of activeLayer) {
+      const priorityTargets = new Set<string>(oppositeByNode.keys());
+      const WAVE_SIZE = 8;
+      let stopActiveLayer = false;
+      for (let layerIdx = 0; layerIdx < activeLayer.length && !stopActiveLayer; ) {
         if (overSoftBudget()) {
           markActiveTruncated();
           break;
@@ -6078,61 +7042,99 @@ export class AccessMapService {
           markActiveTruncated();
           break;
         }
-        if (current.edges.length >= ACCESS_MAP_PATH_MAX_DEPTH) {
-          markActiveTruncated();
-          continue;
-        }
-
-        const restrictSeedForward = backwardFirstAccess && activeSide === 'fwd' && isPrincipalKind(parseNodeId(current.node.id).kind) && !backwardTruncated;
-        const cacheKey = `${activeSide}:${activeDir}:${restrictSeedForward ? 'restricted' : 'full'}:${current.node.id}`;
-        if (!adjCache.has(cacheKey)) {
-          if (expandedAdmittedNodes >= ACCESS_MAP_PATH_MAX_ADMITTED_EXPANSIONS) {
+        const wave: Array<{
+          state: SearchState;
+          promise: ReturnType<typeof expandAdmittedNode>;
+        }> = [];
+        const seenWaveCacheKeys = new Set<string>();
+        while (layerIdx < activeLayer.length && wave.length < WAVE_SIZE) {
+          const current = activeLayer[layerIdx];
+          if (current.edges.length >= ACCESS_MAP_PATH_MAX_DEPTH) {
             markActiveTruncated();
-            break;
+            layerIdx += 1;
+            continue;
           }
-          expandedAdmittedNodes += 1;
+          const restrictSeedForward = backwardFirstAccess && activeSide === 'fwd' && isPrincipalKind(parseNodeId(current.node.id).kind) && !backwardTruncated;
+          const cacheKey = `${activeSide}:${activeDir}:${restrictSeedForward ? 'restricted' : 'full'}:${allowDeferredBulk ? 'fullbulk' : 'struct'}:${current.node.id}`;
+          if (!adjCache.has(cacheKey) && !seenWaveCacheKeys.has(cacheKey)) {
+            if (expandedAdmittedNodes >= ACCESS_MAP_PATH_MAX_ADMITTED_EXPANSIONS) {
+              markActiveTruncated();
+              stopActiveLayer = true;
+              break;
+            }
+            expandedAdmittedNodes += 1;
+            seenWaveCacheKeys.add(cacheKey);
+          }
+          layerIdx += 1;
+          wave.push({
+            state: current,
+            promise: expandAdmittedNode(
+              current.node,
+              activeDir,
+              activeSide,
+              priorityTargets,
+              oppositeTargetId,
+              {
+                currentDepth: current.edges.length,
+                currentVisited: current.visited,
+                ownByNode,
+                oppositeByNode,
+                allowDeferredBulk,
+                pathBulkFilter: layerBulkFilter,
+              },
+            ),
+          });
         }
-
-        const priorityTargets = new Set<string>(oppositeByNode.keys());
-        const { edges: neighbours, truncated: nodeTruncated } = await expandAdmittedNode(
-          current.node,
-          activeDir,
-          activeSide,
-          priorityTargets,
-          oppositeTargetId,
-        );
-        if (nodeTruncated) markActiveTruncated();
-
-        for (const { edge, peer } of neighbours) {
-          if (current.visited.has(peer.id)) continue;
-          const nextNodes = [...current.nodes, peer];
-          const nextEdges = [...current.edges, edge];
-          const nextVisited = new Set(current.visited);
-          nextVisited.add(peer.id);
-          const nextState: SearchState = { node: peer, nodes: nextNodes, edges: nextEdges, visited: nextVisited };
-
-          const oppStates = oppositeByNode.get(peer.id);
-          if (oppStates) {
-            const orderedOpp = oppStates.length > 1
-              ? [...oppStates].sort((a, b) => a.edges.length - b.edges.length)
-              : oppStates;
-            for (const oppState of orderedOpp) {
-              if (expandBackwardSide) {
-                stitchPaths(oppState, nextState, peer.id);
-              } else {
-                stitchPaths(nextState, oppState, peer.id);
-              }
+        if (wave.length === 0) break;
+        const settled = await Promise.all(wave.map((w) => w.promise));
+        for (let wi = 0; wi < wave.length; wi += 1) {
+          const current = wave[wi].state;
+          const { edges: neighbours, truncated: nodeTruncated, deferred, bulkFiltered } = settled[wi];
+          if (nodeTruncated) markActiveTruncated();
+          if (deferred.length > 0 && !allowDeferredBulk) {
+            for (const candidate of deferred) {
+              deferredExpansions.push({ state: current, side: activeSide, candidate });
+            }
+          }
+          if (bulkFiltered) {
+            const skipKey = `${activeSide}:${current.node.id}`;
+            if (!seenSkippedBulk.has(skipKey)) {
+              seenSkippedBulk.add(skipKey);
+              skippedBulkStates.push({ state: current, side: activeSide, dir: activeDir });
             }
           }
 
-          if (peer.id !== oppositeTargetId && nextEdges.length < ACCESS_MAP_PATH_MAX_DEPTH) {
-            const cnt = ownVisitCounts.get(peer.id) ?? 0;
-            if (cnt < pathLimit) {
-              ownVisitCounts.set(peer.id, cnt + 1);
-              const bucket = ownByNode.get(peer.id);
-              if (bucket) bucket.push(nextState);
-              else ownByNode.set(peer.id, [nextState]);
-              nextLayer.push(nextState);
+          for (const { edge, peer } of neighbours) {
+            if (current.visited.has(peer.id)) continue;
+            const nextNodes = [...current.nodes, peer];
+            const nextEdges = [...current.edges, edge];
+            const nextVisited = new Set(current.visited);
+            nextVisited.add(peer.id);
+            const nextState: SearchState = { node: peer, nodes: nextNodes, edges: nextEdges, visited: nextVisited };
+
+            const oppStates = oppositeByNode.get(peer.id);
+            if (oppStates) {
+              const orderedOpp = oppStates.length > 1
+                ? [...oppStates].sort((a, b) => a.edges.length - b.edges.length)
+                : oppStates;
+              for (const oppState of orderedOpp) {
+                if (expandBackwardSide) {
+                  stitchPaths(oppState, nextState, peer.id);
+                } else {
+                  stitchPaths(nextState, oppState, peer.id);
+                }
+              }
+            }
+
+            if (peer.id !== oppositeTargetId && nextEdges.length < ACCESS_MAP_PATH_MAX_DEPTH) {
+              const cnt = ownVisitCounts.get(peer.id) ?? 0;
+              if (cnt < pathLimit) {
+                ownVisitCounts.set(peer.id, cnt + 1);
+                const bucket = ownByNode.get(peer.id);
+                if (bucket) bucket.push(nextState);
+                else ownByNode.set(peer.id, [nextState]);
+                nextLayer.push(nextState);
+              }
             }
           }
         }
@@ -6142,15 +7144,33 @@ export class AccessMapService {
       else forwardLayer = nextLayer;
       if (foundPaths.length >= 1) break;
       if (expandedAdmittedNodes >= ACCESS_MAP_PATH_MAX_ADMITTED_EXPANSIONS) break;
+      const hasPass2Work = !allowDeferredBulk && (deferredExpansions.length > 0 || skippedBulkStates.length > 0);
       if (expandBackwardSide && backwardLayer.length === 0 && !backwardTruncated) {
         if (backwardCleanStopEligible) break;
         if (relationPrincipalToSymmetricTarget) {
           await checkRelationPrincipalAsymmetricFromStart();
+          if (foundPaths.length >= 1) break;
+          if (hasPass2Work) {
+            await promoteDeferredExpansions();
+            if (foundPaths.length >= 1) break;
+            if (backwardLayer.length === 0 && !backwardTruncated) break;
+            continue;
+          }
           break;
         }
       }
       if (!expandBackwardSide && forwardLayer.length === 0 && forwardCleanStopEligible && !forwardTruncated) {
+        if (hasPass2Work) {
+          await promoteDeferredExpansions();
+          if (foundPaths.length >= 1) break;
+          if (forwardLayer.length === 0 && backwardLayer.length === 0) break;
+          continue;
+        }
         break;
+      }
+      if (forwardLayer.length === 0 && backwardLayer.length === 0 && hasPass2Work) {
+        await promoteDeferredExpansions();
+        if (foundPaths.length >= 1) break;
       }
     }
 

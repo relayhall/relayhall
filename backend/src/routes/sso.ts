@@ -27,6 +27,7 @@
 import { Router, Request, Response } from 'express';
 import { pool } from '../db/connection';
 import { readCookie } from '../utils/cookies';
+import { stripTrailingSlashes } from '../utils/pathNormalization';
 import { logCaughtFailure, logCaughtFailureAs } from '../utils/secretSafeLog';
 import { resolveLoginSession, SessionAuthenticationUnavailableError } from '../services/sessionAuthentication';
 import { isFlagOn, FLAG_SESSIONS } from '../utils/featureFlags';
@@ -427,5 +428,5 @@ export async function providerIdForSession(sessionId: string): Promise<string | 
  */
 function postLogoutRedirectUri(): string {
   const declared = (process.env.RELAYHALL_PUBLIC_APP_URL || process.env.RELAYHALL_PUBLIC_API_URL || '').trim();
-  return `${declared.replace(/\/+$/, '')}/`;
+  return `${stripTrailingSlashes(declared)}/`;
 }

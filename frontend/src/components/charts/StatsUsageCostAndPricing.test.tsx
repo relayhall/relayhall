@@ -11,6 +11,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 
 import { authenticatedFetch } from '../../utils/auth';
+import {
+  formatCurrencySummariesCompact,
+  formatUsageCostPartialHistoryNotice,
+} from '../../utils/telemetryProjection';
 import { StatsUsageCostTab } from './StatsUsageCostTab';
 import { StatsPricingTab } from './StatsPricingTab';
 
@@ -44,6 +48,8 @@ describe('StatsUsageCostTab & StatsPricingTab', () => {
           audience: 'estate',
           from: '2026-11-01T00:00:00.000Z',
           to: '2026-12-01T00:00:00.000Z',
+          recordedFrom: '2026-11-01T00:00:00.000Z',
+          pendingBackfillCount: 0,
           grain: 'month',
           billingTimezone: 'UTC',
           fxConversionMode: 'separate',
@@ -328,6 +334,7 @@ describe('StatsUsageCostTab & StatsPricingTab', () => {
     await waitFor(() => {
       expect(screen.getAllByText('USD 16.875').length).toBeGreaterThanOrEqual(1);
     });
+    expect(screen.getByText('USD 16.88')).toHaveAttribute('title', 'USD 16.875');
     expect(screen.getAllByText('3 / 4').length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText('unpriced-local-v1').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('missing rate (unpriced)')).toBeInTheDocument();
@@ -471,6 +478,145 @@ describe('StatsUsageCostTab & StatsPricingTab', () => {
     expect(telemetryCss).toMatch(/\.telemetry-table\s+th,\s*\.telemetry-table\s+td\s*\{[^}]*padding:\s*var\(--space-2\)\s+var\(--space-3\)/s);
 
     const a11y = await axe.run(view2.container);
+    expect(a11y.violations).toEqual([]);
+  });
+
+  test('formats KPI currency amounts compactly with full-precision tooltips, ellipsis CSS guards, and partial-history notice', async () => {
+    expect(
+      formatCurrencySummariesCompact([
+        { currency: 'USD', amount: '1065.41483000', calls: 12 },
+        { currency: 'EUR', amount: '0.00421000', calls: 2 },
+      ]),
+    ).toBe('USD 1,065.41 + EUR 0.0042');
+    expect(
+      formatCurrencySummariesCompact([{ currency: 'USD', amount: '0.00000000', calls: 1 }]),
+    ).toBe('USD 0.00');
+    expect(
+      formatUsageCostPartialHistoryNotice({
+        from: '2026-11-01T00:00:00.000Z',
+        recordedFrom: '2026-11-18T00:00:00.000Z',
+        pendingBackfillCount: 42,
+      }),
+    ).toContain('2026-11-18');
+    expect(
+      formatUsageCostPartialHistoryNotice({
+        from: '2026-11-18T00:00:00.000Z',
+        recordedFrom: '2026-11-18T00:00:00.000Z',
+        pendingBackfillCount: 0,
+      }),
+    ).toBeNull();
+
+    const kpiCss = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../ui/KpiGrid.css'), 'utf-8');
+    expect(kpiCss).toMatch(/\.rh-kpi-value-line\s*\{[^}]*min-width:\s*0[^}]*max-width:\s*100%[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis/s);
+    expect(kpiCss).toMatch(/\.rh-kpi-value\s*\{[^}]*min-width:\s*0[^}]*max-width:\s*100%[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis/s);
+
+    mockFetch.mockImplementation(async (url: string) => {
+      if (url.includes('/stats/usage-cost')) {
+        return jsonResponse({
+          success: true,
+          audience: 'estate',
+          from: '2026-11-01T00:00:00.000Z',
+          to: '2026-12-01T00:00:00.000Z',
+          recordedFrom: '2026-11-15T00:00:00.000Z',
+          pendingBackfillCount: 15,
+          grain: 'day',
+          billingTimezone: 'UTC',
+          fxConversionMode: 'separate',
+          targetCurrency: 'USD',
+          definitions: {
+            tokenOverlapRule: 'no double count',
+            concurrencyDurationRule: 'merge overlaps',
+            unpricedVsZeroRule: 'missing stays null',
+            movedTaskAndGroupRule: 'snapshotted',
+          },
+          totals: {
+            calls: 10,
+            tokens: {
+              inputTokens: 1000,
+              standardInputTokens: 1000,
+              outputTokens: 500,
+              cachedReadTokens: 0,
+              cachedWriteTokens: null,
+              reasoningTokens: null,
+              toolTokens: null,
+              totalTokens: 1500,
+            },
+            duration: {
+              inferenceDurationMs: 1000,
+              wallClockDurationMs: 1000,
+              concurrencyFactor: 1,
+              presentCalls: 10,
+              zeroDurationCalls: 0,
+              missingDurationCalls: 0,
+            },
+            coverage: {
+              totalCalls: 10,
+              pricedCalls: 10,
+              unpricedCalls: 0,
+              missingRateCalls: 0,
+              missingUsageCalls: 0,
+              usagePresentCalls: 10,
+              missingUsageMetricCalls: 0,
+              durationPresentCalls: 10,
+              zeroDurationCalls: 0,
+              missingDurationCalls: 0,
+              attributedCalls: 10,
+              partialAttributionCalls: 0,
+              unattributedCalls: 0,
+              externalConnectorCalls: 0,
+              multiTaskCalls: 0,
+              sharedGroupMembershipCalls: 0,
+            },
+            estimatedCharges: [{ currency: 'USD', amount: '1065.41483000', calls: 10 }],
+            actualCharges: [],
+            convertedEstimate: null,
+          },
+          reconciliation: {
+            scopeCalls: 10,
+            groupRollupCallsSum: 10,
+            projectRollupCallsSum: 10,
+            callsDeltaGroup: 0,
+            callsDeltaProject: 0,
+            estimatedByCurrency: [{ currency: 'USD', amount: '1065.41483000', calls: 10 }],
+            groupEstimatedDeltaByCurrency: { USD: '0.00000000' },
+            projectEstimatedDeltaByCurrency: { USD: '0.00000000' },
+            reconciled: true,
+          },
+          modelBreakdown: [],
+          groupRollups: [],
+          projectRollups: [],
+          timeBuckets: [],
+          drillDown: { page: 1, pageSize: 25, totalRows: 0, totalPages: 1, rows: [] },
+        });
+      }
+      return jsonResponse({ success: false, error: 'not found' }, 404);
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <StatsUsageCostTab
+            range="30d"
+            selectedAccounts={[]}
+            selectedGroups={[]}
+            connectorFilter={null}
+            modelFilter={null}
+            projectFilter={null}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('USD 1,065.41')).toBeInTheDocument();
+    });
+    expect(screen.getByText('USD 1,065.41')).toHaveAttribute('title', 'USD 1065.41483');
+    const notice = screen.getByRole('status');
+    expect(notice).toHaveTextContent(/recorded from 2026-11-15/i);
+    expect(notice).toHaveTextContent(/15 historical events remaining/i);
+
+    const a11y = await axe.run(view.container);
     expect(a11y.violations).toEqual([]);
   });
 });

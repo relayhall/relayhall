@@ -53,7 +53,40 @@ export interface ApprovedReportProjection {
   updatedAt: string | null;
 }
 
-export type ApprovedBoardProjection = ApprovedTaskProjection | ApprovedReportProjection;
+export interface ApprovedProjectPhaseProjection {
+  id: string;
+  name: string;
+  goal: string | null;
+  status: string;
+  position: number;
+}
+
+export interface ApprovedProjectCharterProjection {
+  content: string;
+  contentHash: string | null;
+  version: number | null;
+  updatedAt: string | null;
+}
+
+export interface ApprovedProjectProjection {
+  kind: 'project';
+  id: string;
+  projectId: string;
+  compartmentId: string;
+  name: string;
+  description: string | null;
+  goal: string | null;
+  status: string;
+  phases: ApprovedProjectPhaseProjection[];
+  charter: ApprovedProjectCharterProjection | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export type ApprovedBoardProjection =
+  | ApprovedTaskProjection
+  | ApprovedReportProjection
+  | ApprovedProjectProjection;
 
 export type BoardEligibilityOutcome =
   | {
@@ -94,7 +127,7 @@ function projectInheritedAudience(projectId: string): {
       principalId: SYNTHETIC_PROJECT_READER_ID,
       handle: 'synthetic-project-inherited-reader',
       role: 'user',
-      scopes: ['tasks:read', 'reports:read'],
+      scopes: ['projects:read', 'tasks:read', 'reports:read'],
       authenticated: true,
       delegation: null,
     },
@@ -245,7 +278,9 @@ export async function evaluateTaskPublicationEligibility(
   }
   const res = await q.query(
     `SELECT t.id::text AS id, t.title, t.description, t.status, t.priority, t.tags,
-            t.subtasks, t.definition_of_done, t.created_at, t.updated_at, t.archived_at,
+            COALESCE((SELECT jsonb_agg(jsonb_build_object('text', s.title, 'status', s.status) ORDER BY s.index)
+                      FROM subtasks s WHERE s.task_id = t.id), '[]'::jsonb) AS subtasks,
+            t.definition_of_done, t.created_at, t.updated_at, t.archived_at,
             t.project_id::text AS project_id, t.phase_id::text AS phase_id,
             t.visibility, t.restricted_access,
             t.owner_principal_id::text AS owner_principal_id,
@@ -569,13 +604,146 @@ export async function evaluateReportPublicationEligibility(
   };
 }
 
+export async function evaluateProjectPublicationEligibility(
+  projectId: string,
+  config: BoardPublicationDeploymentConfig,
+  q: Queryable = pool,
+): Promise<BoardEligibilityOutcome> {
+  const id = projectId.toLowerCase();
+  if (!UUID_RE.test(id)) {
+    return ineligibleOutcome('project', id, 'invalid_id', null, config.policyGeneration);
+  }
+  const res = await q.query(
+    `SELECT id::text AS id, name, description, goal, status, is_hidden,
+            owner_principal_id::text AS owner_principal_id, visibility,
+            revision::text AS revision, created_at, updated_at
+       FROM projects
+      WHERE id = $1::uuid`,
+    [id],
+  );
+  if (res.rows.length === 0) {
+    return ineligibleOutcome('project', id, 'not_found', null, config.policyGeneration);
+  }
+  const row = res.rows[0] as Record<string, unknown>;
+  const currentProjectId = String(row.id).toLowerCase();
+  const status = String(row.status ?? '').toLowerCase();
+  if (status === 'archived') {
+    return ineligibleOutcome('project', id, 'archived', currentProjectId, config.policyGeneration);
+  }
+  if (status !== 'active') {
+    return ineligibleOutcome('project', id, 'project_inactive', currentProjectId, config.policyGeneration);
+  }
+  if (Boolean(row.is_hidden)) {
+    return ineligibleOutcome('project', id, 'hidden_project', currentProjectId, config.policyGeneration);
+  }
+  const compartmentId = resolveApprovedCompartment(config, currentProjectId);
+  if (!compartmentId) {
+    return ineligibleOutcome('project', id, 'project_not_approved', currentProjectId, config.policyGeneration);
+  }
+
+  const { actor, grants } = projectInheritedAudience(currentProjectId);
+  const resource = mapResource('project', row);
+  const decision = authorizationService.authorizeResource(actor, 'read', resource, grants);
+  if (!decision.allowed) {
+    return ineligibleOutcome('project', id, 'not_authorized', currentProjectId, config.policyGeneration);
+  }
+
+  const phasesRes = await q.query(
+    `SELECT id::text AS id, name, goal, status, position, restricted_access,
+            revision::text AS revision, updated_at
+       FROM phases
+      WHERE project_id = $1::uuid
+      ORDER BY position ASC, created_at ASC, id ASC`,
+    [currentProjectId],
+  );
+  const depTuples: string[] = [
+    `project:${currentProjectId}:${status}:${Boolean(row.is_hidden)}:${String(row.revision ?? '')}:${isoOrNull(row.updated_at) ?? ''}`,
+  ];
+  const visiblePhases: ApprovedProjectPhaseProjection[] = [];
+  for (const ph of phasesRes.rows as Array<Record<string, unknown>>) {
+    const phId = String(ph.id).toLowerCase();
+    const phStatus = String(ph.status ?? '');
+    const phRestricted = Boolean(ph.restricted_access);
+    depTuples.push(
+      `phase:${phId}:${phStatus}:${phRestricted}:${String(ph.revision ?? '')}:${isoOrNull(ph.updated_at) ?? ''}`,
+    );
+    if (phStatus.toLowerCase() === 'archived' || phRestricted) {
+      continue;
+    }
+    visiblePhases.push({
+      id: phId,
+      name: String(ph.name ?? ''),
+      goal: ph.goal === null || ph.goal === undefined ? null : String(ph.goal),
+      status: phStatus,
+      position: Number(ph.position ?? 0),
+    });
+  }
+
+  const charterRes = await q.query(
+    `SELECT id::text AS id, content, content_hash, version,
+            revision::text AS revision, updated_at
+       FROM project_charters
+      WHERE project_id = $1::uuid
+      ORDER BY version DESC, updated_at DESC
+      LIMIT 1`,
+    [currentProjectId],
+  );
+  let charter: ApprovedProjectCharterProjection | null = null;
+  if (charterRes.rows.length > 0) {
+    const ch = charterRes.rows[0] as Record<string, unknown>;
+    charter = {
+      content: String(ch.content ?? ''),
+      contentHash: ch.content_hash === null || ch.content_hash === undefined ? null : String(ch.content_hash),
+      version: typeof ch.version === 'number' ? ch.version : (ch.version != null ? Number(ch.version) : null),
+      updatedAt: isoOrNull(ch.updated_at),
+    };
+    depTuples.push(
+      `charter:${String(ch.id).toLowerCase()}:${String(ch.version ?? '')}:${String(ch.content_hash ?? '')}:${String(ch.revision ?? '')}:${isoOrNull(ch.updated_at) ?? ''}`,
+    );
+  }
+
+  const projection: ApprovedProjectProjection = {
+    kind: 'project',
+    id: currentProjectId,
+    projectId: currentProjectId,
+    compartmentId,
+    name: String(row.name ?? ''),
+    description: row.description === null || row.description === undefined ? null : String(row.description),
+    goal: row.goal === null || row.goal === undefined ? null : String(row.goal),
+    status: String(row.status ?? ''),
+    phases: visiblePhases,
+    charter,
+    createdAt: isoOrNull(row.created_at),
+    updatedAt: isoOrNull(row.updated_at),
+  };
+  const payloadDigest = sha256Hex(canonicalJson(projection));
+  const sourceRevision = sha256Hex(canonicalJson({
+    policyGeneration: config.policyGeneration,
+    projectId: currentProjectId,
+    compartmentId,
+    payloadDigest,
+    deps: depTuples.sort(),
+  }));
+
+  return {
+    eligible: true,
+    kind: 'project',
+    objectId: currentProjectId,
+    projectId: currentProjectId,
+    compartmentId,
+    sourceRevision,
+    payloadDigest,
+    projection,
+  };
+}
+
 export async function evaluateObjectPublicationEligibility(
   kind: BoardObjectKind,
   objectId: string,
   config: BoardPublicationDeploymentConfig,
   q: Queryable = pool,
 ): Promise<BoardEligibilityOutcome> {
-  return kind === 'task'
-    ? evaluateTaskPublicationEligibility(objectId, config, q)
-    : evaluateReportPublicationEligibility(objectId, config, q);
+  if (kind === 'task') return evaluateTaskPublicationEligibility(objectId, config, q);
+  if (kind === 'report') return evaluateReportPublicationEligibility(objectId, config, q);
+  return evaluateProjectPublicationEligibility(objectId, config, q);
 }

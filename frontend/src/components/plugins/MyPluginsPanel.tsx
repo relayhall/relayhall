@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Button } from '../Button';
 import {
   fetchOwnPluginSettings, fetchPluginChoices, saveOwnPluginSettings, savePluginChoice,
-  type OwnPluginSettings, type PluginChoice,
+  type OwnPluginSettings, type PluginChoice, type UsagePreferences,
 } from '../../utils/pluginSettingsApi';
 import { PluginSettingsForm } from './PluginSettingsForm';
 import { RequestPluginCapabilityButton } from '../approvals/RequestPluginCapabilityDialog';
@@ -30,6 +30,7 @@ export const MyPluginsPanel: React.FC<{ onChanged?: () => void }> = ({ onChanged
   const [settings, setSettings] = useState<OwnPluginSettings | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ kind: 'status' | 'alert'; text: string } | null>(null);
+  const pendingUsagePrefsRef = React.useRef<UsagePreferences | undefined>(undefined);
 
   const load = useCallback(async () => {
     try { setChoices(await fetchPluginChoices()); setFailed(false); } catch { setFailed(true); }
@@ -61,8 +62,10 @@ export const MyPluginsPanel: React.FC<{ onChanged?: () => void }> = ({ onChanged
   const save = async (values: Record<string, unknown>) => {
     if (!settings) return;
     setBusy(true); setMessage(null);
+    const prefs = pendingUsagePrefsRef.current;
+    pendingUsagePrefsRef.current = undefined;
     try {
-      await saveOwnPluginSettings(settings.name, values, settings.revision);
+      await saveOwnPluginSettings(settings.name, values, settings.revision, prefs);
       await openSettings(settings.name, true);
       notifyPluginSettingsUpdated(settings.name);
       onChanged?.();
@@ -80,7 +83,7 @@ export const MyPluginsPanel: React.FC<{ onChanged?: () => void }> = ({ onChanged
   return <section className="plugin-host-settings" aria-label="My plugins">
     <h3>My plugins</h3>
     <p className="plugin-host-settings-note">Choose which plugins are on for you and set your own preferences. Your administrator decides which plugins are available and may set some values for everyone.</p>
-    {message && <p role={message.kind}>{message.text}</p>}
+    {message && !open && <p role={message.kind} className={`plugin-host-feedback plugin-host-feedback-${message.kind}`}>{message.text}</p>}
     <ul className="plugin-host-settings-list">{choices.map((choice) => <li key={choice.name} className="plugin-host-settings-item">
       <div className="plugin-host-settings-row">
         <span className="plugin-host-settings-label">{choice.label}</span>
@@ -100,11 +103,22 @@ export const MyPluginsPanel: React.FC<{ onChanged?: () => void }> = ({ onChanged
         <RequestPluginCapabilityButton pluginName={choice.name} pluginLabel={choice.label} />
       </div>
       {open === choice.name && settings && settings.name === choice.name && <div className="plugin-host-settings-detail">
+        {message && <p role={message.kind} className={`plugin-host-feedback plugin-host-feedback-${message.kind}`}>{message.text}</p>}
         {settings.stale.length > 0 && <p className="plugin-host-settings-note">Some of your saved values no longer fit this plugin and are ignored: {settings.stale.join(', ')}. Saving replaces them.</p>}
         <PluginSettingsForm key={`${settings.name}:${settings.revision}`} pluginName={settings.name} schema={settings.schema} mode="account"
           initial={Object.fromEntries(Object.entries(settings.values).filter(([key]) => settings.sources[key]?.source === 'account'))}
-          effective={settings.values} sources={settings.sources} busy={busy} onSubmit={(values) => void save(values)} />
+          effective={settings.values} sources={settings.sources} busy={busy}
+          usageContext={settings.usagePreferences ? {
+            authorizedConnectors: settings.authorizedConnectors ?? [],
+            availableAccounts: settings.availableAccounts ?? [],
+            usagePreferences: settings.usagePreferences,
+          } : undefined}
+          onSubmitUsagePreferences={(prefs) => { pendingUsagePrefsRef.current = prefs; }}
+          onSubmit={(values) => void save(values)} />
       </div>}
+      {open === choice.name && !settings && message && (
+        <p role={message.kind} className={`plugin-host-feedback plugin-host-feedback-${message.kind}`}>{message.text}</p>
+      )}
     </li>)}</ul>
   </section>;
 };

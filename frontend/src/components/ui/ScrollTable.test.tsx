@@ -216,4 +216,68 @@ describe('ScrollTable', () => {
     expect(outerClose1).not.toHaveBeenCalled();
     expect(outerClose2).not.toHaveBeenCalled();
   });
+
+  test('adjusts outer scrollTop for sticky header height difference across inline <-> dialog moves', () => {
+    render(
+      <ScrollTable caption="Sessions" stickyColumns={2}>
+        <table>
+          <thead><tr><th>Session</th><th>State</th></tr></thead>
+          <tbody>
+            <tr>
+              <td>Row 1</td>
+              <td>
+                <div role="region" aria-label="Session event timeline" tabIndex={0} data-scroll-table-preserve-scroll>
+                  Events
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </ScrollTable>,
+    );
+    const inline = screen.getByRole('region', { name: 'Sessions (table)' });
+    const thead = inline.querySelector('thead')!;
+    const th = thead.querySelector('th')!;
+    const pane = within(inline).getByRole('region', { name: 'Session event timeline' });
+    const realGetComputedStyle = window.getComputedStyle.bind(window);
+    const styleSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+      if (el === th) {
+        const inDialog = Boolean(el.closest('.table-expand-dialog-body'));
+        return {
+          position: inDialog ? 'sticky' : 'static',
+          top: inDialog ? '0px' : 'auto',
+          left: 'auto',
+        } as CSSStyleDeclaration;
+      }
+      return realGetComputedStyle(el, pseudo);
+    });
+    const rectSpy = vi.spyOn(thead, 'getBoundingClientRect').mockImplementation(
+      () => ({ top: 0, bottom: 32, left: 0, right: 320, width: 320, height: 32, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect,
+    );
+    try {
+      inline.scrollTop = 32;
+      inline.scrollLeft = 16;
+      pane.scrollTop = 180;
+      pane.scrollLeft = 40;
+      fireEvent.click(screen.getByRole('button', { name: 'Expand table' }));
+      const dialog = screen.getByRole('dialog', { name: 'Sessions' });
+      const expanded = dialog.querySelector<HTMLElement>('.table-expand-dialog-body')!;
+      expect([expanded.scrollTop, expanded.scrollLeft, pane.scrollTop, pane.scrollLeft]).toEqual([0, 16, 180, 40]);
+
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Close table' }));
+      expect([inline.scrollTop, inline.scrollLeft, pane.scrollTop, pane.scrollLeft]).toEqual([0, 16, 180, 40]);
+
+      inline.scrollTop = 120;
+      fireEvent.click(screen.getByRole('button', { name: 'Expand table' }));
+      const dialog2 = screen.getByRole('dialog', { name: 'Sessions' });
+      const expanded2 = dialog2.querySelector<HTMLElement>('.table-expand-dialog-body')!;
+      expect(expanded2.scrollTop).toBe(88);
+
+      fireEvent.click(within(dialog2).getByRole('button', { name: 'Close table' }));
+      expect(inline.scrollTop).toBe(120);
+    } finally {
+      styleSpy.mockRestore();
+      rectSpy.mockRestore();
+    }
+  });
 });

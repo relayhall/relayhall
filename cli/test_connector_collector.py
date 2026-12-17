@@ -928,3 +928,20 @@ def test_claude_not_signed_in_reports_waiting_auth_required_instead_of_quota_una
         assert entry["status"] == "not-reported"
         assert board.quota_posts()[-1]["errorCode"] == "auth-required"
         assert "connector.collector.refused.QUOTA_WINDOWS_UNAVAILABLE" not in events(board)
+
+
+def test_claude_account_pin_uses_deterministic_sha256_contract(tmp_path):
+    """Account-switch detection hashes only public accountUuid via SHA-256 (64-hex PIN wire contract)."""
+    account_uuid = "11111111-2222-4333-8444-555555555555"
+    home = tmp_path / "claude-home"
+    home.mkdir()
+    (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": account_uuid}}))
+    env = {"USERPROFILE": str(home), "HOME": str(home)}
+
+    discovered = C.discover_collector_config("claude-code", env, home, "2026-12-17T00:00:00.000Z")
+    assert discovered is not None
+    reg = discovered["registrations"][0]
+    expected_pin = hashlib.sha256(account_uuid.encode("ascii")).hexdigest()
+    assert reg["accountPin"] == expected_pin
+    assert C.PIN.fullmatch(reg["accountPin"])
+    assert C.claude_account_digest(reg, env) == expected_pin

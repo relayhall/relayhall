@@ -181,7 +181,7 @@ describe('DefaultRolesSection', () => {
       expect(within(card('Default Worker')).getByLabelText('Default Worker')).toHaveTextContent('Ops Team'),
     );
     expect(within(card('Default Worker')).queryByText('Execution')).not.toBeInTheDocument();
-    expect(within(card('Default Worker')).getByText(/Direct role access/)).toBeInTheDocument();
+    expect(within(card('Default Worker')).getByText(/Direct (?:role )?access — no execution warrant required/)).toBeInTheDocument();
 
     expect(await within(card('Default Shepherd')).findByText('watch-model')).toBeInTheDocument();
     expect(within(card('Default Shepherd')).getByText('Auto')).toBeInTheDocument();
@@ -420,5 +420,241 @@ describe('DefaultRolesSection', () => {
       expect(screen.queryByRole('note')).toBeNull();
       expect(within(card('Default Verifier')).getByRole('button', { name: 'Edit execution options for Verifier' })).toHaveTextContent('Edit execution');
     });
+  });
+
+  describe('Wave 19 Track A: Groups across all 3 default roles and Warrant permission picker', () => {
+    const groupCandidates = {
+      success: true,
+      candidates: [
+        ...baseCandidates.candidates,
+        { id: GROUP, kind: 'group', handle: 'ops-team', displayName: 'Ops Team', parentPrincipalId: null },
+      ],
+    };
+
+    test('allows selecting and saving a Group on Default Shepherd (phase) and Default Verifier (project)', async () => {
+      vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (init?.method === 'PUT') {
+          const body = JSON.parse(String(init.body));
+          return json({ success: true, phase: { revision: 'rev-2', defaultShepherdPrincipalId: body.principalId } });
+        }
+        if (url.endsWith('/default-role-profiles')) return json({ success: true, profiles: {} });
+        if (url.endsWith('/candidates')) return json(groupCandidates);
+        if (url.endsWith('/personalities')) return json({ success: true, personalities: [] });
+        return json({ success: true });
+      });
+
+      const first = renderSection({
+        target: 'phases',
+        objectId: PHASE,
+        projectId: PROJECT,
+        workerPrincipalId: null,
+        shepherdPrincipalId: null,
+        verifierPrincipalId: null,
+      });
+
+      const shepTrigger = await within(card('Default Shepherd')).findByRole('button', { name: /Default Shepherd/i });
+      fireEvent.click(shepTrigger);
+      const opsItems = await screen.findAllByRole('treeitem', { name: /Ops Team/ });
+      fireEvent.click(opsItems[0]);
+
+      await waitFor(() => expect(putCalls()).toHaveLength(1));
+      expect(putCalls()[0][0]).toBe(`/api/phases/${PHASE}/default-shepherd`);
+      expect(JSON.parse(String(putCalls()[0][1]?.body))).toEqual({ principalId: GROUP });
+      await waitFor(() =>
+        expect(first.onShepherdSaved).toHaveBeenCalledWith({
+          revision: 'rev-2',
+          defaultShepherdPrincipalId: GROUP,
+        }),
+      );
+
+      cleanup();
+      vi.mocked(authenticatedFetch).mockClear();
+      vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (init?.method === 'PUT') {
+          const body = JSON.parse(String(init.body));
+          return json({ success: true, project: { revision: 'rev-2', defaultVerifierPrincipalId: body.principalId } });
+        }
+        if (url.endsWith('/default-role-profiles')) return json({ success: true, profiles: {} });
+        if (url.endsWith('/candidates')) return json(groupCandidates);
+        if (url.endsWith('/personalities')) return json({ success: true, personalities: [] });
+        return json({ success: true });
+      });
+
+      const proj = renderSection({
+        target: 'projects',
+        objectId: PROJECT,
+        projectId: PROJECT,
+        workerPrincipalId: null,
+        shepherdPrincipalId: null,
+        verifierPrincipalId: null,
+      });
+
+      const verTrigger = await within(card('Default Verifier')).findByRole('button', { name: /Default Verifier/i });
+      fireEvent.click(verTrigger);
+      const verOps = await screen.findAllByRole('treeitem', { name: /Ops Team/ });
+      fireEvent.click(verOps[0]);
+
+      await waitFor(() => expect(putCalls()).toHaveLength(1));
+      expect(putCalls()[0][0]).toBe(`/api/projects/${PROJECT}/default-verifier`);
+      expect(JSON.parse(String(putCalls()[0][1]?.body))).toEqual({ principalId: GROUP });
+      await waitFor(() =>
+        expect(proj.onVerifierSaved).toHaveBeenCalledWith({
+          revision: 'rev-2',
+          defaultVerifierPrincipalId: GROUP,
+        }),
+      );
+    });
+
+    test.each([
+      {
+        target: 'projects' as const,
+        objectId: PROJECT,
+        role: 'implementer' as const,
+        cardTitle: 'Default Worker',
+        roleLabel: 'Default Worker',
+      },
+      {
+        target: 'phases' as const,
+        objectId: PHASE,
+        role: 'shepherd' as const,
+        cardTitle: 'Default Shepherd',
+        roleLabel: 'Default Shepherd',
+      },
+      {
+        target: 'projects' as const,
+        objectId: PROJECT,
+        role: 'verifier' as const,
+        cardTitle: 'Default Verifier',
+        roleLabel: 'Default Verifier',
+      },
+    ])(
+      'selects a Warrant, persists across reload, shows upper-bound warning, and resets to Auto on $cardTitle ($target)',
+      async ({ target, objectId, role, cardTitle, roleLabel }) => {
+        const WARRANT_BROAD = '77777777-7777-4777-8777-777777777777';
+        const WARRANT_NARROW = '88888888-8888-4888-8888-888888888888';
+        let savedProfiles: Record<string, unknown> = {
+          [role]: {
+            role,
+            serviceId: 'svc-1',
+            descriptorVersion: 3,
+            options: {},
+            warrantId: null,
+            permissionMode: 'auto',
+            warrant: null,
+          },
+        };
+
+        const broadWarrantSummary = {
+          id: WARRANT_BROAD,
+          name: 'Workspace Wide Warrant',
+          status: 'active',
+          expiresAt: null,
+          holderHandle: 'review-bot',
+          ceilingScopes: ['tasks:shepherd', 'tasks:verify', 'projects:write'],
+          ceilingProfileId: null,
+          ceilingRulesCount: 0,
+          anchors: [{ targetType: 'project', targetId: PROJECT, title: 'Alpha' }],
+        };
+        const narrowWarrantSummary = {
+          id: WARRANT_NARROW,
+          name: 'Scoped Role Warrant',
+          status: 'active',
+          expiresAt: null,
+          holderHandle: 'review-bot',
+          ceilingScopes: role === 'implementer' ? ['tasks:write'] : role === 'shepherd' ? ['tasks:shepherd'] : ['tasks:verify'],
+          ceilingProfileId: null,
+          ceilingRulesCount: 1,
+          anchors: [
+            target === 'phases'
+              ? { targetType: 'phase', targetId: PHASE, title: 'Phase 1' }
+              : { targetType: 'project', targetId: PROJECT, title: 'Alpha' },
+          ],
+        };
+
+        vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+          const url = String(input);
+          if (init?.method === 'PUT' && url.endsWith(`/default-role-profiles/${role}`)) {
+            const body = JSON.parse(String(init.body));
+            const nextWarrantId = body.warrantId ?? null;
+            savedProfiles = {
+              [role]: {
+                role,
+                serviceId: 'svc-1',
+                descriptorVersion: 3,
+                options: body.options ?? {},
+                warrantId: nextWarrantId,
+                permissionMode: nextWarrantId ? 'warrant' : 'auto',
+                warrant:
+                  nextWarrantId === WARRANT_BROAD
+                    ? broadWarrantSummary
+                    : nextWarrantId === WARRANT_NARROW
+                      ? narrowWarrantSummary
+                      : null,
+              },
+            };
+            return json({ success: true, profile: savedProfiles[role] });
+          }
+          if (url.endsWith('/default-role-profiles')) return json({ success: true, profiles: savedProfiles });
+          if (url.endsWith('/candidates')) return json(groupCandidates);
+          if (url.includes('/api/warrants?')) {
+            expect(url).toContain(`role=${role}`);
+            if (target === 'phases') expect(url).toContain(`phaseId=${PHASE}`);
+            else expect(url).toContain(`projectId=${PROJECT}`);
+            return json({ success: true, warrants: [broadWarrantSummary, narrowWarrantSummary] });
+          }
+          if (url.endsWith('/personalities')) return json({ success: true, personalities: [] });
+          return json({ success: true });
+        });
+
+        const initialProps = {
+          target,
+          objectId,
+          projectId: PROJECT,
+          workerPrincipalId: role === 'implementer' ? CONNECTOR_PRINCIPAL : null,
+          shepherdPrincipalId: role === 'shepherd' ? CONNECTOR_PRINCIPAL : null,
+          verifierPrincipalId: role === 'verifier' ? CONNECTOR_PRINCIPAL : null,
+        };
+        renderSection(initialProps);
+
+        const roleCard = card(cardTitle);
+        expect(await within(roleCard).findByText('Review Connector · v3')).toBeInTheDocument();
+
+        fireEvent.click(within(roleCard).getByRole('radio', { name: 'Warrant' }));
+        const warrantToggle = await within(roleCard).findByRole('button', { name: new RegExp(`${roleLabel} warrant`) });
+        fireEvent.click(warrantToggle);
+
+        const broadOpt = await screen.findByRole('option', { name: /Workspace Wide Warrant/ });
+        fireEvent.click(broadOpt);
+
+        await waitFor(() => expect(putCalls()).toHaveLength(1));
+        expect(putCalls()[0][0]).toBe(`/api/${target}/${objectId}/default-role-profiles/${role}`);
+        expect(JSON.parse(String(putCalls()[0][1]?.body))).toMatchObject({
+          serviceId: 'svc-1',
+          warrantId: WARRANT_BROAD,
+        });
+
+        expect(await within(roleCard).findByRole('note')).toHaveTextContent(/Upper-bound warning:/);
+
+        // Simulate reload: unmount + remount reading persisted savedProfiles from GET default-role-profiles
+        cleanup();
+        renderSection(initialProps);
+        const reloadedCard = card(cardTitle);
+        expect(await within(reloadedCard).findByRole('radio', { name: 'Warrant' })).toBeChecked();
+        expect(within(reloadedCard).getByText('Workspace Wide Warrant')).toBeInTheDocument();
+        expect(within(reloadedCard).getByRole('note')).toHaveTextContent(/Upper-bound warning:/);
+
+        // Switch back to Auto -> persists warrantId: null and clears upper-bound warning
+        fireEvent.click(within(reloadedCard).getByRole('radio', { name: 'Auto' }));
+        await waitFor(() => expect(putCalls().length).toBeGreaterThanOrEqual(2));
+        const resetCall = putCalls()[putCalls().length - 1];
+        expect(JSON.parse(String(resetCall[1]?.body))).toMatchObject({
+          serviceId: 'svc-1',
+          warrantId: null,
+        });
+        await waitFor(() => expect(within(reloadedCard).queryByRole('note')).toBeNull());
+      },
+    );
   });
 });

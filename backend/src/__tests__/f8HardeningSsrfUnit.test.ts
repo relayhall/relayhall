@@ -77,7 +77,12 @@ describe('NC-1: Fail-closed SSRF validation & DNS-pinned delivery', () => {
         res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data' }).end();
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true }));
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        Link: '<https://api.github.com/repositories/1/dependabot/alerts?after=cur2>; rel="next"',
+        'Set-Cookie': 'session=secret; HttpOnly',
+        'WWW-Authenticate': 'Bearer realm="example"',
+      }).end(JSON.stringify({ ok: true }));
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const port = (server.address() as { port: number }).port;
@@ -86,10 +91,15 @@ describe('NC-1: Fail-closed SSRF validation & DNS-pinned delivery', () => {
       const redir = await deliverOutboundWithSsrfPolicy({ url: `http://127.0.0.1:${port}/redirect`, method: 'POST', body: '{}' });
       expect(redir.ok).toBe(false);
       expect(redir.errorCode).toBe('REDIRECT_REFUSED');
+      expect(redir.headers).toBeUndefined();
 
       const ok = await deliverOutboundWithSsrfPolicy({ url: `http://127.0.0.1:${port}/ok`, method: 'POST', body: '{}' });
       expect(ok.ok).toBe(true);
       expect(ok.status).toBe(200);
+      expect(ok.headers?.link).toBe('<https://api.github.com/repositories/1/dependabot/alerts?after=cur2>; rel="next"');
+      expect(ok.headers?.['content-type']).toBe('application/json');
+      expect(ok.headers?.['set-cookie']).toBeUndefined();
+      expect(ok.headers?.['www-authenticate']).toBeUndefined();
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

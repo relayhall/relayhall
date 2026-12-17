@@ -20,6 +20,7 @@ import { sealKnowledgeHandle } from './KnowledgeHandleSealer';
 import { resolveChannelCredential, channelAuthDialOptions } from './KnowledgeChannelAuth';
 import { recordKnowledgeGet, newKnowledgeAuditRef } from './KnowledgeAuditService';
 import type { ServiceDescriptor } from '../utils/serviceDescriptor';
+import { rewriteKnowledgeActionEndpoint } from '../utils/pathNormalization';
 
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -62,25 +63,7 @@ interface SourceRow extends KnowledgeSourceArmRow, EndpointTrustRow {
 }
 
 export function knowledgeDocumentsResolveUrl(endpoint: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(endpoint);
-  } catch {
-    return null;
-  }
-  const kbMatch = /^(.*)\/knowledge\/(get|search)\/?$/.exec(url.pathname);
-  if (kbMatch) {
-    url.pathname = `${kbMatch[1]}/knowledge/documents/resolve`;
-    url.search = '';
-    return url.toString();
-  }
-  const shortMatch = /^(.*)\/(get|search)\/?$/.exec(url.pathname);
-  if (shortMatch) {
-    url.pathname = `${shortMatch[1]}/documents/resolve`;
-    url.search = '';
-    return url.toString();
-  }
-  return null;
+  return rewriteKnowledgeActionEndpoint(endpoint, 'documents/resolve', 'documents/resolve');
 }
 
 async function resolveAgainstSource(

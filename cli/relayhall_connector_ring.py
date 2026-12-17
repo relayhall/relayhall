@@ -1405,6 +1405,7 @@ class Notifier:
         which_fn=None,
         icon_resolver=None,
         app_id_registrar=None,
+        macos_app_registrar=None,
     ):
         self.board = board
         self.platform = (sys.platform if platform is None else platform).lower()
@@ -1413,11 +1414,16 @@ class Notifier:
         self.which_fn = which_fn or shutil.which
         self.icon_resolver = icon_resolver
         self.app_id_registrar = app_id_registrar
+        self.macos_app_registrar = macos_app_registrar
         self.sent = []
 
-    def _icon_path(self, *, prefer_ico=False):
+    def _icon_path(self, *, prefer_ico=False, prefer_icns=False):
         resolver = self.icon_resolver or notify_module.resolve_icon_path
         try:
+            if prefer_icns:
+                return resolver(environ=self.environ, platform=self.platform, prefer_icns=True)
+            return resolver(environ=self.environ, platform=self.platform, prefer_ico=prefer_ico)
+        except TypeError:
             return resolver(environ=self.environ, platform=self.platform, prefer_ico=prefer_ico)
         except OSError:
             return None
@@ -1438,13 +1444,40 @@ class Notifier:
                if key in self.environ}
         return run_bounded(argv, env, 15, "NOTIFY", platform=self.platform)
 
-    def _darwin_argv(self, title, body, *, subtitle=None):
+    def _darwin_argv(self, title, body, *, subtitle=None, allow_branding=True):
         osa = self.which_fn("osascript")
         if not osa and Path("/usr/bin/osascript").is_file():
             osa = "/usr/bin/osascript"
-        if not osa:
+        tn = self.which_fn("terminal-notifier") if allow_branding else None
+        if not osa and not tn:
             return None
-        return notify_module.darwin_argv(osa, title, body, subtitle=subtitle)
+        if not allow_branding:
+            return notify_module.darwin_argv(osa, title, body, subtitle=subtitle) if osa else None
+        icon_path = self._icon_path(prefer_icns=True)
+        registrar = self.macos_app_registrar or notify_module.ensure_macos_app_bundle
+        try:
+            app_bundle_path = registrar(
+                icon_path,
+                platform=self.platform,
+                environ=self.environ,
+                osascript_bin=osa or "/usr/bin/osascript",
+            )
+        except TypeError:
+            try:
+                app_bundle_path = registrar(icon_path, platform=self.platform, environ=self.environ)
+            except OSError:
+                app_bundle_path = None
+        except OSError:
+            app_bundle_path = None
+        return notify_module.darwin_argv(
+            osa or "/usr/bin/osascript",
+            title,
+            body,
+            subtitle=subtitle,
+            icon_path=icon_path,
+            app_bundle_path=app_bundle_path,
+            terminal_notifier_bin=tn,
+        )
 
     def _linux_argv(self, title, body, *, icon_path=None):
         ns = self.which_fn("notify-send")
@@ -1472,14 +1505,22 @@ class Notifier:
         elif self.platform == "darwin":
             title, body = notification_content(self.board, task_id, kind, reason)
             _, label, _, _ = notify_module.notification_parts(self.board, task_id, kind, reason)
-            argv = self._darwin_argv(title, body, subtitle=label)
+            argv = self._darwin_argv(title, body, subtitle=label, allow_branding=True)
             if argv is None:
                 return False
             run = self.runner or self._run_posix
             try:
                 code, _ = run(argv)
             except (ChildError, OSError):
-                return False
+                code = 1
+            if code != 0:
+                fallback = self._darwin_argv(title, body, subtitle=label, allow_branding=False)
+                if fallback is None or fallback == argv:
+                    return False
+                try:
+                    code, _ = run(fallback)
+                except (ChildError, OSError):
+                    return False
         elif self.platform.startswith("linux"):
             icon_path = self._icon_path(prefer_ico=False)
             title, body = notification_content(self.board, task_id, kind, reason)

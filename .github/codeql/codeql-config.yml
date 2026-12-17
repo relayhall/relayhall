@@ -1,0 +1,21 @@
+name: "RelayHall CodeQL Config"
+
+disable-default-queries: false
+
+paths-ignore:
+  - '**/__tests__/**'
+  - '**/*.test.ts'
+  - '**/*.test.tsx'
+  - '**/*.test.js'
+  - '**/*.test.mjs'
+  - '**/test_*.py'
+  - 'scripts/**'
+  - '**/scripts/**'
+  - 'qa/**'
+  - '**/qa/**'
+  - 'examples/**'
+  - '**/examples/**'
+
+query-filters:
+  - include:
+      tags contain: security

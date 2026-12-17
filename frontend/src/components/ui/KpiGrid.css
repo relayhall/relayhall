@@ -100,6 +100,9 @@
   gap: var(--space-1);
   white-space: nowrap;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-variant-numeric: tabular-nums;
 }
 
@@ -109,6 +112,10 @@
   line-height: var(--leading-tight);
   color: var(--text-primary);
   white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .rh-kpi-unit {
@@ -117,6 +124,7 @@
   line-height: var(--leading-tight);
   color: var(--text-secondary);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .rh-kpi-icon {

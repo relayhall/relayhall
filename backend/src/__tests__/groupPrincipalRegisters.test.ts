@@ -132,9 +132,10 @@ export const KIND_READER_REGISTER: Array<[string, string, KindReaderClass, strin
   ["routes/defaultRoleDefaultsRoute.ts", "(p.kind = 'human' AND p.parent_principal_id IS NULL)", 'ALLOWLIST', "candidate picker allows top-level active humans"],
   ["routes/defaultRoleDefaultsRoute.ts", "(p.kind = 'human' AND p.parent_principal_id IS NULL)", 'ALLOWLIST', "Wave 8 572888df: default-worker candidate picker allows top-level active humans"],
   ["routes/defaultRoleDefaultsRoute.ts", "OR p.kind = 'group'", 'GROUP_SELF', "Wave 8 572888df: default-worker candidate picker explicitly allows active Groups"],
+  ["routes/defaultRoleDefaultsRoute.ts", "OR p.kind = 'group'", 'GROUP_SELF', "Wave 19 572888df: default-shepherd candidate picker explicitly allows active Groups"],
   ["routes/defaultRoleDefaultsRoute.ts", "OR (p.kind = 'service' AND EXISTS (", 'ALLOWLIST', "candidate picker allows active Connectors with units"],
   ["routes/defaultRoleDefaultsRoute.ts", "OR (p.kind = 'service' AND EXISTS (", 'ALLOWLIST', "Wave 8 572888df: default-worker candidate picker allows published Connectors"],
-  ["routes/defaultRoleDefaultsRoute.ts", "if (!p || p.status !== 'active' || (p.kind !== 'human' && p.kind !== 'service') || p.bound_task_id || p.legacy_identity) {", 'ALLOWLIST', "default shepherd/role profile requires active human or service"],
+  ["routes/defaultRoleDefaultsRoute.ts", "|| (p.kind !== 'human' && p.kind !== 'service' && p.kind !== 'group')", 'ALLOWLIST', "Wave 19 572888df: setDefaultShepherd admits active human Account, Connector service, or active Group"],
   ["routes/defaultRoleDefaultsRoute.ts", "&& ((p.kind === 'human' && !p.parent_principal_id) || p.kind === 'group' || p.kind === 'service'),", 'ALLOWLIST', "Wave 8 572888df: setDefaultWorker strictly allowlists top-level human, active Group, or published Connector service"],
   ["routes/defaultRoleDefaultsRoute.ts", "if (p.kind === 'service' && !scopesSatisfy(authReq.scopes, 'services:invoke')) {", 'ALLOWLIST', "service default requires services:invoke on caller credential"],
   ["routes/defaultRoleDefaultsRoute.ts", "if (prevWorker.rows[0]?.kind === 'service') {", 'ALLOWLIST', "Wave 8 572888df: setDefaultWorker audits Connector principalId -> serviceId lookup when previous default worker was a service"],
@@ -151,7 +152,7 @@ export const KIND_READER_REGISTER: Array<[string, string, KindReaderClass, strin
   ["services/TaskManagerDB.ts", "} else if ((wPrincipal.kind === 'human' && !wPrincipal.parent_principal_id) || wPrincipal.kind === 'group') {", 'ALLOWLIST', "Wave 8 572888df: createTask default-worker inheritance handles active human or Group explicitly"],
   ["services/TaskManagerDB.ts", "} else if (wPrincipal.kind === 'service') {", 'ALLOWLIST', "Wave 8 572888df: createTask default-worker inheritance handles Connector service explicitly"],
   ["services/TaskManagerDB.ts", "&& actor?.authorization?.delegation?.links?.[0]?.kind === 'agent'", 'ACTING_CHAIN', "CC-5: verifier-bound acting agent feedback outside review"],
-  ["services/TaskManagerDB.ts", "if (!sRow || sRow.status !== 'active' || (sRow.kind !== 'human' && sRow.kind !== 'service') || sRow.bound_task_id || sRow.legacy_identity) {", 'ALLOWLIST', "createTask shepherd requires active human or service"],
+  ["services/TaskManagerDB.ts", "if (!sRow || sRow.status !== 'active' || (sRow.kind !== 'human' && sRow.kind !== 'service' && sRow.kind !== 'group') || sRow.bound_task_id || sRow.legacy_identity) {", 'ALLOWLIST', "Wave 19 572888df: createTask shepherd admits active human, active Group, or service"],
   ["services/TaskManagerDB.ts", "if (sRow.kind === 'service' && transaction?.source !== 'blueprint'", 'ALLOWLIST', "createTask service shepherd requires services:invoke"],
   ["services/TaskManagerDB.ts", "|| !((targetOwnerRow.kind === 'human' && !targetOwnerRow.parent_principal_id) || targetOwnerRow.kind === 'group')) {", 'ALLOWLIST', "createTask accountOwner requires active parentless human or active Group"],
   ["services/AuthorizationService.ts", "if (actingChain[0].kind === 'agent' && action !== 'read' && resource.type === 'task') {", 'ACTING_CHAIN', "the acting chain"],
@@ -260,7 +261,7 @@ export const KIND_READER_REGISTER: Array<[string, string, KindReaderClass, strin
   ["services/ChangeRequestService.ts", "if (row.kind !== 'human' || row.status !== 'active' || row.legacy_identity || row.parent_principal_id) throw invalid();", "GUARDED_NEGATION", "card 9ce0b0b0 S5 (E325, section 3): the Group branch above answers a Group owner first (admitted for project.owner and task.account_owner, INVALID_OWNER otherwise)"],
   ["services/ChangeRequestService.ts", "if (row.kind === 'agent' && !row.legacy_identity && row.bound_task_id && lower(String(row.bound_task_id)) !== lower(taskId)) {", "GUARDED_NEGATION", "card 9ce0b0b0 S5 (E325, section 3): CROSS_BOUND_ROLE, after the Group refusal on the same row"],
   ["services/ChangeRequestService.ts", "if (row.kind === 'group') {", "GROUP_SELF", "card 9ce0b0b0 S5 (E325, section 3): a Group named as an owner is admitted only where the target admits a Group owner (an active Group the filer reads), INVALID_OWNER otherwise"],
-  ["services/ChangeRequestService.ts", "if (row?.kind === 'group') {", "REFUSES_GROUP", "card 9ce0b0b0 S5 (E325, section 3): a Group named as a Shepherd or Verifier is refused TASK_ROLE_GROUP_PRINCIPAL, as the roles route refuses it"],
+  // Wave 19 572888df: ChangeRequestService taskRoleProblem now admits active Groups on Shepherd/Verifier.
   ["services/ReportAccountOwnershipService.ts", "if (!row || row.kind !== 'human' || row.status !== 'active' || row.parent_principal_id || row.legacy_identity) {", "ALLOWLIST", "card 9ce0b0b0 S5 (E325, section 3): a Report is owned by an active human Account only; a Group is never one"],
   ["services/ChangeRequestService.ts", "AND owning_group.kind = 'group' AND owning_group.status = 'active')", 'GROUP_SELF', "card 502fb19e S2 (section 5.2): the Group a live steward row names is an active Group principal, for the decider arm's Group tier; it grants nothing"],
   ["services/ChangeRequestService.ts", "`WITH me AS (SELECT id FROM principals WHERE id = $2 AND kind = 'human' AND status = 'active'", 'ALLOWLIST', "card 502fb19e S2 (section 5.2): the owner-tier decider is a human Account acting as itself; a service Account's steward row is inert as a decider (LENSES-C)"],
@@ -312,6 +313,7 @@ export const KIND_READER_REGISTER: Array<[string, string, KindReaderClass, strin
   ["services/TaskAuthoritySnapshot.ts", "if (acting.kind === 'agent' && !acting.legacyIdentity && acting.boundTaskId !== taskId) return null;", 'ACTING_CHAIN', "the acting chain"],
   ["services/TaskLifecycleAccess.ts", "if (claim.allowed && actor.delegation?.links[0]?.kind === 'service') {", 'ACTING_CHAIN', "the acting chain"],
   ["services/TaskManagerDB.ts", "if (row.kind === 'agent' && !row.legacy_identity && row.bound_task_id && String(row.bound_task_id) !== taskId) {", 'GUARDED_NEGATION', "assignTaskRoles: role ids from PATCH /tasks/:id/roles, which refuses a Group first (TASK_ROLE_GROUP_PRINCIPAL); migration 146 backstops the columns"],
+  ["services/UsageQuotaService.ts", "AND c.kind = 'service'", 'ALLOWLIST', "5ea8215a: readAuthorizedConnectors strictly allowlists active service Connectors owned by the Account"],
   ["services/WarrantService.ts", "if (holder.kind !== 'service') {", 'ALLOWLIST', "clause 3(f): service holders only, unchanged"],
   ["services/WarrantService.ts", "AND acct.kind = 'service' AND acct.parent_principal_id IS NULL)))", 'ALLOWLIST', "service Accounts only"],
   ["services/WarrantService.ts", "AND cp_acct.kind = 'service'", 'ALLOWLIST', "Wave 8 572888df: GET /warrants implementer filter matches Connector-parent service Account warrants"],
@@ -343,12 +345,10 @@ export const KIND_READER_REGISTER: Array<[string, string, KindReaderClass, strin
   ["routes/tasks.ts", "if (acting?.kind === 'agent') {", 'ACTING_CHAIN', "the acting chain"],
   ["routes/tasks.ts", "isHuman: actor.kind === 'human',", 'ACTING_CHAIN', "1083e8af: recoveryActorOf passes authenticated human standing from the acting chain (a Group never authenticates)"],
   // Card 41e24358: the default Verifier write and the usable-Verifier predicate.
-  ["routes/defaultVerifierRoute.ts", "if (row?.kind === 'group') {", 'REFUSES_GROUP', "clause 3(c): DEFAULT_VERIFIER_GROUP_PRINCIPAL; migration 155 backstops the columns"],
-  ["routes/defaultVerifierRoute.ts", "if (row?.kind === 'agent' && !row.legacy_identity) {", 'GUARDED_NEGATION', "the Group refusal above runs first"],
+  ["routes/defaultVerifierRoute.ts", "if (row?.kind === 'agent' && !row.legacy_identity) {", 'GUARDED_NEGATION', "Wave 19 572888df: non-legacy bound Agent default Verifier refusal (Groups admitted)"],
   ["routes/defaultVerifierRoute.ts", "if (owner.kind === 'human' && owner.id && facts.principalId && owner.id === facts.principalId && roleCeiling(actorRole) >= 2) {", 'ALLOWLIST', "admits only a person owner within actor role ceiling (e7bd0e40); a Group-owned Project gets no owner arm (Q3 (a)); the acting session's facts (the request's, or a change decider's: card 9ce0b0b0 S5)"],
-  ["routes/defaultVerifierRoute.ts", "WHERE status = 'active' AND (kind = 'human' OR kind = 'service' OR (kind = 'agent' AND legacy_identity))", 'ALLOWLIST', "the picker candidates name the kinds they admit; a Group is never one"],
-  ["services/VerifierUsability.ts", "if (!row || String(row.status) !== 'active' || row.kind === 'group') {", 'REFUSES_GROUP', "arm 1 of the usable predicate: a Group is never a usable Verifier"],
-  ["routes/tasks.ts", "const groupRole = shepVerPrincipals.find((principal) => principal?.kind === 'group');", 'REFUSES_GROUP', "clause 3(c): TASK_ROLE_GROUP_PRINCIPAL on Shepherd and Verifier"],
+  ["routes/defaultVerifierRoute.ts", "WHERE status = 'active' AND (kind = 'human' OR kind = 'service' OR kind = 'group' OR (kind = 'agent' AND legacy_identity))", 'ALLOWLIST', "Wave 19 572888df: default Verifier candidates admit active humans, Connectors, active Groups, and legacy Agents"],
+  ["services/VerifierUsability.ts", "if (row.kind === 'group') {", 'GROUP_SELF', "Wave 19 572888df: arm 1 admits active Group principals as Verifier"],
   ["routes/tasks.ts", "WHERE (id::text = $1 OR slug = $1) AND kind IN ('connector', 'gateway')", 'ALLOWLIST', "Wave 8 572888df: POST /tasks and PATCH /tasks/:id/roles resolve Connector service principal from connector/gateway id or slug"],
   ["routes/tasks.ts", "if (implP.kind === 'human' && implP.parentPrincipalId) {", 'ALLOWLIST', "Wave 8 572888df: Worker role allows only top-level humans"],
   ["routes/tasks.ts", "if (implP.kind === 'service') {", 'ALLOWLIST', "Wave 8 572888df: Worker service branch maps Connector principal to executionServiceId"],
@@ -755,6 +755,7 @@ export const KIND_READER_REGISTER: Array<[string, string, KindReaderClass, strin
   // Task 93086741: 1-click claim when autoStart=false checks explicit task-bound implementer agent on acting chain and bound_task_id ceiling.
   ["services/TaskLifecycleAccess.ts", "leadLink?.kind === 'agent'", 'ACTING_CHAIN', "93086741: allowUnarmedClaim checks explicit task-bound implementer agent on acting delegation link"],
   ["services/TaskManagerDB.ts", "(SELECT CASE WHEN p.kind = 'agent' AND NOT p.legacy_identity THEN p.bound_task_id ELSE NULL END", 'ALLOWLIST', "93086741: decideClaim checks non-legacy Agent bound_task_id ceiling"],
+  ["services/TaskManagerDB.ts", "return kind === 'agent' || kind === 'service';", 'ACTING_CHAIN', "2ff837393: isAutoClaimEligibleCaller admits authenticated agent or service principals (a Group never authenticates)"],
   // Task 6b8cd289 (Auto-Warrants): AutoTaskRoleWarrantService strictly allowlists human Account creators, service Connector/gateway holders, and minted agent principals.
   ["services/AutoTaskRoleWarrantService.ts", "SELECT id::text AS id FROM anc WHERE kind = 'human' AND status = 'active' ORDER BY d ASC LIMIT 1`,", 'ALLOWLIST', "6b8cd289: creator resolution allowlists active human ancestor Accounts only"],
   ["services/AutoTaskRoleWarrantService.ts", "WHERE kind = 'human' AND status = 'active' AND role IN ('admin', 'orchestrator')", 'ALLOWLIST', "6b8cd289: fallback creator allowlists active admin/orchestrator human Accounts only"],
@@ -768,6 +769,13 @@ export const KIND_READER_REGISTER: Array<[string, string, KindReaderClass, strin
   ["services/AutoTaskRoleWarrantService.ts", "LEFT JOIN services s_trp_impl ON s_trp_impl.id = trp_impl.service_id AND s_trp_impl.kind IN ('connector', 'gateway')", 'ALLOWLIST', "6b8cd289: joins connector/gateway role-profile service for implementer holder"],
   ["services/AutoTaskRoleWarrantService.ts", "AND kind = 'agent'", 'ALLOWLIST', "6b8cd289: revokeAutoWarrantInTx disables minted agent principals under the warrant only"],
   ["services/AutoTaskRoleWarrantService.ts", "AND kind = 'agent'", 'ALLOWLIST', "6b8cd289: revokeForTaskOutsideTx disables minted agent principals under the task auto-warrant only"],
+  // Task 3112669b (Forge security alert intake): validates configured default task owner admits active person Account or active Group.
+  ["services/ForgeSecurityAlertService.ts", "|| !((row.kind === 'human' && !row.parent_principal_id) || row.kind === 'group')) {", 'ALLOWLIST', "3112669b: validateTargetProjectAndOwner admits active person Account or active Group as effective owner"],
+  // Task 572888df (Wave 19 Track A): Group support for Shepherd/Verifier & scope default Warrant holder matching.
+  ["services/AccessVehicleService.ts", "if (principal.kind === 'group') {", 'GROUP_SELF', "572888df: materializeRole skips per-principal grant rows for active Group role holders"],
+  ["services/RolePermissionService.ts", "AND acct.kind = 'service'", 'ALLOWLIST', "572888df: connectorHolderMatches admits parent service Account Warrant for implementer scope default"],
+  ["services/VerificationModes.ts", "AND vg.kind = 'group'", 'GROUP_SELF', "572888df: verifierStanding resolves active top-level Account membership of active Group Verifier"],
+  ["utils/groupOwnerCondition.ts", "return `EXISTS (SELECT 1 FROM principals rg_g JOIN group_members rg_gm ON rg_gm.group_id = rg_g.id JOIN principals rg_a ON rg_a.id = rg_gm.account_principal_id WHERE rg_g.id = ${groupExpr} AND rg_g.kind = 'group' AND rg_g.status = 'active' AND rg_a.status = 'active' AND rg_a.parent_principal_id IS NULL AND rg_gm.account_principal_id = ${account})`;", 'GROUP_SELF', "572888df: roleGroupMemberCondition resolves active top-level Account members of Shepherd/Verifier Groups"],
 ];
 
 /** The flagged readers may not grow: a new one needs a named refusal instead. */
@@ -823,7 +831,7 @@ describe('C-3 kind-reader register (AZ-A12 clause 1: a fourth kind is admitted b
   it('every refusal clause 3 names is registered, and the flagged readers do not grow', () => {
     const refusals = KIND_READER_REGISTER.filter((entry) => entry[2] === 'REFUSES_GROUP').map((entry) => entry[0]).sort();
     expect([...new Set(refusals)]).toEqual([
-      'middleware/auth.ts', 'routes/defaultVerifierRoute.ts', 'routes/principals.ts', 'routes/tasks.ts',
+      'middleware/auth.ts', 'routes/principals.ts',
       // Card 1e56dbef: the Access Explorer never evaluates or lists a Group as an actor.
       'services/AccessExplorerService.ts', 'services/AccessProfileService.ts',
       'services/ChangeRequestService.ts',
@@ -837,8 +845,6 @@ describe('C-3 kind-reader register (AZ-A12 clause 1: a fourth kind is admitted b
       // F7-QUOTA S2 (card 5908f92c): a Group principal has no limits and is never a principal.quota target.
       'services/QuotaChangeTargets.ts', 'services/QuotaOverrideService.ts',
       'services/ServiceRegistry.ts',
-      // Card 41e24358: arm 1 of the usable-Verifier predicate.
-      'services/VerifierUsability.ts',
     ]);
     expect(KIND_READER_REGISTER.filter((entry) => entry[2] === 'BACKSTOPPED_FLAGGED').length).toBeLessThanOrEqual(FLAGGED_CEILING);
   });

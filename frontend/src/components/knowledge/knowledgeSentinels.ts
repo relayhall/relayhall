@@ -77,15 +77,90 @@ export function cleanKnowledgePreviewSnippet(raw: string): string {
   return text;
 }
 
-const RB_LINK_RE = /\[((?:\\.|[^\]\r\n])+)\]\(rb:link\/[0-9a-f-]{8,64}(?:#[^)\s]+)?\)/gi;
+const RB_LINK_PREFIX = '(rb:link/';
 
-function cleanRbLinkLabel(_match: string, inner: string): string {
+function isHexOrHyphen(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 97 && code <= 102) || (code >= 65 && code <= 70) || code === 45;
+}
+
+function isWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 11 || code === 12 || code === 160;
+}
+
+function scanRbLabelEnd(text: string, openBracket: number): number {
+  let i = openBracket + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\r' || ch === '\n') return -1;
+    if (ch === '\\') {
+      if (i + 1 >= text.length || text[i + 1] === '\r' || text[i + 1] === '\n') return -1;
+      i += 2;
+      continue;
+    }
+    if (ch === ']') return i > openBracket + 1 ? i : -1;
+    i += 1;
+  }
+  return -1;
+}
+
+function matchRbLinkTargetEnd(text: string, lower: string, start: number): number {
+  if (!lower.startsWith(RB_LINK_PREFIX, start)) return -1;
+  let cursor = start + RB_LINK_PREFIX.length;
+  const idStart = cursor;
+  while (cursor < text.length && cursor - idStart < 64 && isHexOrHyphen(text.charCodeAt(cursor))) {
+    cursor += 1;
+  }
+  if (cursor - idStart < 8) return -1;
+  if (text[cursor] === '#') {
+    cursor += 1;
+    const fragStart = cursor;
+    while (cursor < text.length && text[cursor] !== ')' && !isWhitespaceCode(text.charCodeAt(cursor))) {
+      cursor += 1;
+    }
+    if (cursor === fragStart) return -1;
+  }
+  return text[cursor] === ')' ? cursor + 1 : -1;
+}
+
+function cleanRbLinkLabel(inner: string): string {
   const unescaped = inner.replace(/\\([\\\[\]])/g, '$1');
   const pipe = unescaped.indexOf('|');
   if (pipe >= 0 && unescaped.slice(pipe + 1).trim()) {
     return unescaped.slice(pipe + 1).trim();
   }
   return unescaped.trim();
+}
+
+function replaceRbLinks(text: string): string {
+  const lower = text.toLowerCase();
+  if (!lower.includes('](rb:link/')) return text;
+  const out: string[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const open = text.indexOf('[', pos);
+    if (open === -1) {
+      out.push(text.slice(pos));
+      break;
+    }
+    const close = scanRbLabelEnd(text, open);
+    if (close === -1) {
+      const nl = text.indexOf('\n', open + 1);
+      const nextPos = nl === -1 ? text.length : nl + 1;
+      out.push(text.slice(pos, nextPos));
+      pos = nextPos;
+      continue;
+    }
+    const end = matchRbLinkTargetEnd(text, lower, close + 1);
+    if (end === -1) {
+      out.push(text.slice(pos, close + 1));
+      pos = close + 1;
+      continue;
+    }
+    out.push(text.slice(pos, open));
+    out.push(cleanRbLinkLabel(text.slice(open + 1, close)));
+    pos = end;
+  }
+  return out.join('');
 }
 
 /**
@@ -101,8 +176,9 @@ export function cleanKnowledgeSnippet(raw: string): string {
   if (!text.trim()) return '';
   text = text
     .replace(HTML_COMMENT_RE, ' ')
-    .replace(MOC_BANNER_RE, ' ')
-    .replace(RB_LINK_RE, cleanRbLinkLabel)
+    .replace(MOC_BANNER_RE, ' ');
+  text = replaceRbLinks(text);
+  text = text
     .replace(PIPED_WIKILINK_RE, '$1')
     .replace(PLAIN_WIKILINK_RE, '$1')
     .replace(HEADING_PREFIX_RE, '')

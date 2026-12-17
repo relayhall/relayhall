@@ -156,6 +156,7 @@ const EXPECTED_MOUNTS: Mount[] = [
   { method: 'get', literal: null, symbol: 'PLUGIN_EFFECTIVE_SETTINGS_ROUTE_PATH', guards: ['pluginEffectiveSettingsHandler'] },
   { method: 'use', literal: '/plugins', symbol: null, guards: ['publicPluginThemeRoutes'] },
   { method: 'use', literal: '/connectors/client', symbol: null, guards: ['connectorsClientPublicRouter'] },
+  { method: 'use', literal: '/forge-security-alerts/webhook', symbol: null, guards: ['forgeSecurityAlertsWebhookRouter'] },
   { method: 'get', literal: '/openapi.json', symbol: null, guards: ['authMiddleware', 'sharedAuthorizationMiddleware', '<inline handler>'] },
   // The board's in-process MCP ingress: authenticated, but by itself.
   { method: 'use', literal: null, symbol: 'MCP_ROUTE_PATH', guards: ['mcpRoutes'] },
@@ -373,6 +374,7 @@ describe('shared authorization route coverage', () => {
       '/', '/health', '/livez', '/readiness', '/health/functional', '/health/orchestration',
       '/auth', '/config', '/oauth', '/.well-known', '/appearance',
       '/plugin-proxy', '/plugins/theme.css', '/connectors/client', '/connectors/pairing/exchange',
+      '/forge-security-alerts/webhook',
     ]);
     expect(server).toContain("app.use('/auth', authRoutes)");
     expect(server).toContain("app.use('/config', configRoutes)");

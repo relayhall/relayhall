@@ -94,6 +94,7 @@ def test_build_is_byte_reproducible_and_prunes_runtime(tmp_path):
         assert "relayhall-connector.pyz" in names
         assert "relayhall-icon.png" in names
         assert "relayhall-icon.ico" in names
+        assert "relayhall-icon.icns" in names
         assert "manifest.json" in names
         assert "NOTICE.runtime.txt" in names
         assert "runtime/idlelib/idle.py" not in names
@@ -123,6 +124,7 @@ def test_build_is_byte_reproducible_and_prunes_runtime(tmp_path):
             assert "relayhall_connector_notify.py" in pyz_names
             assert "relayhall-icon.png" in pyz_names
             assert "relayhall-icon.ico" in pyz_names
+            assert "relayhall-icon.icns" in pyz_names
             assert "connector_trust_policy.json" in pyz_names
             assert not any(n.startswith("test_") for n in pyz_names)
             assert "connector_testkit.py" not in pyz_names

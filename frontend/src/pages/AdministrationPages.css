@@ -433,6 +433,52 @@
   background: var(--bg-surface);
 }
 
+.admin-page-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.admin-page-fieldset {
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.admin-page-fieldset legend {
+  padding: 0 var(--space-1);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.admin-page-checkbox-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  align-items: center;
+}
+
+.admin-page-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.admin-page-select-compact {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+}
+
 @media (max-width: 1279px) {
   .admin-page {
     padding-top: max(0px, calc(14px + 44px + var(--space-2) - var(--page-inset, 0px)));

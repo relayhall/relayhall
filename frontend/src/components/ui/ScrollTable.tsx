@@ -261,6 +261,14 @@ function trackStickyGeometry(host: HTMLElement, columns: number): () => void {
   };
 }
 
+function stickyHeaderHeight(host: HTMLElement): number {
+  const headCell = host.querySelector<HTMLElement>(':scope > table > thead > tr > th');
+  const headStyle = headCell ? window.getComputedStyle(headCell) : null;
+  if (!headStyle || headStyle.position !== 'sticky' || headStyle.top === 'auto') return 0;
+  const head = host.querySelector<HTMLElement>(':scope > table > thead');
+  return head ? head.getBoundingClientRect().height : 0;
+}
+
 /**
  * THE shared table wrapper (E1185, owner ruling E1196). Wraps any <table>: it
  * scrolls sideways inside its own frame instead of squeezing columns, and an
@@ -282,14 +290,20 @@ export function ScrollTable({ children, caption, label, stickyColumns = 0, bound
   // table stay unique, a label click focuses the control in the dialog, and
   // row state survives the move. The emptied inline frame is inert meanwhile.
   const [host] = useState(() => document.createElement('div'));
-  const savedScroll = useRef<{ left: number; top: number; panes: Array<{ element: HTMLElement; left: number; top: number }> } | null>(null);
+  const savedScroll = useRef<{
+    left: number;
+    top: number;
+    stickyHead: number;
+    panes: Array<{ element: HTMLElement; left: number; top: number }>;
+  } | null>(null);
   const rememberScroll = useCallback(() => {
     const scroller = host.parentElement;
     const panes = Array.from(host.querySelectorAll<HTMLElement>('[data-scroll-table-preserve-scroll]'));
-    if (!scroller || panes.length === 0) return;
+    if (!scroller || (panes.length === 0 && scroller.scrollLeft === 0 && scroller.scrollTop === 0)) return;
     savedScroll.current = {
       left: scroller.scrollLeft,
       top: scroller.scrollTop,
+      stickyHead: stickyHeaderHeight(host),
       panes: panes.map((element) => ({ element, left: element.scrollLeft, top: element.scrollTop })),
     };
   }, [host]);
@@ -297,8 +311,11 @@ export function ScrollTable({ children, caption, label, stickyColumns = 0, bound
     if (!open) viewportRef.current?.appendChild(host);
     const scroll = savedScroll.current;
     if (scroll && host.parentElement) {
+      const targetStickyHead = stickyHeaderHeight(host);
       host.parentElement.scrollLeft = scroll.left;
-      host.parentElement.scrollTop = scroll.top;
+      host.parentElement.scrollTop = scroll.top > 0
+        ? Math.max(0, scroll.top + scroll.stickyHead - targetStickyHead)
+        : 0;
       for (const { element, left, top } of scroll.panes) {
         if (host.contains(element)) {
           element.scrollLeft = left;

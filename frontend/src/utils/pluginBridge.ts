@@ -41,7 +41,53 @@ export function attachPluginBridge(iframe: HTMLIFrameElement, name: string, apiB
   const post:Listener=(payload,error)=>iframe.contentWindow?.postMessage({type:'relayhall-plugin-data',version:1,plugin:name,payload,...(error?{error}:{})},window.location.origin);
   feed.listeners.add(post);
   const current=feed;
-  const ready=(event:MessageEvent)=>{if(trustedPluginMessage(event,iframe)&&event.data?.type==='relayhall-plugin-ready'&&event.data.version===1)void current.poll();};
+  const ready=(event:MessageEvent)=>{
+    if(!trustedPluginMessage(event,iframe))return;
+    if(event.data?.type==='relayhall-plugin-ready'&&event.data.version===1){
+      void current.poll();
+      return;
+    }
+    if(event.data?.type==='relayhall-plugin-save-usage-preferences'&&event.data.version===1&&event.data.usagePreferences){
+      void (async () => {
+        try {
+          const curRes = await authenticatedFetch(`${apiBase}/plugin-host/${encodeURIComponent(name)}/settings`);
+          if (!curRes.ok) throw new Error('Could not load current settings');
+          const cur = await curRes.json() as { revision?: number; values?: Record<string, unknown>; sources?: Record<string, { source?: string }> };
+          const accountValues = Object.fromEntries(
+            Object.entries(cur.values ?? {}).filter(([k]) => cur.sources?.[k]?.source === 'account'),
+          );
+          const retry = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID() : `ul-prefs-${Date.now()}`;
+          const putRes = await authenticatedFetch(`${apiBase}/plugin-host/${encodeURIComponent(name)}/settings/account`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              'If-Match': String(cur.revision ?? 0),
+              'Idempotency-Key': retry,
+            },
+            body: JSON.stringify({ values: accountValues, usagePreferences: event.data.usagePreferences }),
+          });
+          const body = await putRes.json().catch(() => ({}));
+          if (!putRes.ok) throw new Error(body.message || 'Could not save preferences');
+          notifyPluginSettingsUpdated(name);
+          await current.poll(true);
+          iframe.contentWindow?.postMessage({
+            type: 'relayhall-plugin-usage-preferences-saved',
+            version: 1,
+            ok: true,
+            usagePreferences: body.usagePreferences ?? event.data.usagePreferences,
+          }, window.location.origin);
+        } catch (err) {
+          iframe.contentWindow?.postMessage({
+            type: 'relayhall-plugin-usage-preferences-saved',
+            version: 1,
+            ok: false,
+            message: (err as Error).message || 'Could not save preferences',
+          }, window.location.origin);
+        }
+      })();
+    }
+  };
   const onLoad=()=>void current.poll();
   const onAppearanceUpdated=()=>void current.poll(true);
   const onPluginSettingsUpdated=(event:Event)=>{

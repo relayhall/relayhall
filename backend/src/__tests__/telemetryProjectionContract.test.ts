@@ -1706,6 +1706,23 @@ describe('telemetry design v3: the linked-session rollup and the usage breakdown
     expect(kept).not.toBeNull();
     expect(kept!.receivedAt).toBe(minutes(25).toISOString());
   });
+
+  test('presence (97dcad3f): marks connectorRetired true when service status/retired_at or principal status is retired', async () => {
+    const now = new Date('2026-12-16T12:00:00.000Z');
+    const baseRow = {
+      connector_id: CONNECTOR, source_product: PRODUCT, account_id: ACCOUNT,
+      last_seen_at: now, first_seen_at: now, event_count: 1, session_count: 1, error_count: 0, last_phase: 'running',
+      connector_principal_status: 'active', connector_service_status: 'published', connector_retired_at: null,
+    };
+    const serve = async (overrides: Record<string, unknown>) =>
+      (await recordingPool(() => [{ ...baseRow, ...overrides }]).service.presence(OWN, { now }))[0].connectorRetired;
+
+    expect(await serve({})).toBe(false);
+    expect(await serve({ connector_principal_status: 'disabled', connector_service_status: 'published' })).toBe(false);
+    expect(await serve({ connector_service_status: 'retired', connector_principal_status: 'disabled' })).toBe(true);
+    expect(await serve({ connector_retired_at: now })).toBe(true);
+    expect(await serve({ connector_principal_status: 'retired', connector_service_status: null })).toBe(true);
+  });
 });
 
 

@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import { ApiRateLimiter } from '../middleware/apiRateLimit';
+import { toolByName } from '../mcp/registry';
+import * as rest from '../mcp/rest';
 import { createConnectorsClientPublicRouter } from '../routes/connectorsClient';
 import {
   canonicalManifestBytes,
@@ -242,7 +244,16 @@ describe('LC-L2a ConnectorClientDistributionService & public routes', () => {
         expect(res1.headers.get('cache-control')).toBe('no-store');
         const ss1 = await res1.json() as Record<string, any>;
         expect(ss1.sequence).toBe(clockMs);
+        expect(ss1.publisherKeyFingerprint).toBe(pubKp.fingerprint);
+        expect(ss1.publisherPublicKeyBase64).toBe(pubKp.spkiBase64);
         expect(ss1.platforms['windows-x64'].sourceDigest).toBe(fix.sourceDigest);
+        const instSigName = ss1.platforms['windows-x64'].instanceSigFilename as string;
+        expect(instSigName).toBe(`${fix.archiveFilename}.manifest.json.instance.sig`);
+        const instSigRes = await fetch(`${base}/connectors/client/windows-x64/${instSigName}`);
+        expect(instSigRes.status).toBe(200);
+        const instSigJson = await instSigRes.json() as Record<string, any>;
+        expect(instSigJson.signerKind).toBe('instance');
+        expect(instSigJson.publicKeyFingerprint).toBe(instKp.fingerprint);
 
         // Same millisecond clock still yields strictly increasing monotonic sequence!
         const res2 = await fetch(`${base}/connectors/client/served-set`);
@@ -379,6 +390,62 @@ describe('LC-L2a ConnectorClientDistributionService & public routes', () => {
       expect(svcOk.getStatus().platforms[0].verificationNote).toContain('checksum sidecar has invalid grammar');
     } finally {
       fs.rmSync(fix.tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('relayhall_connector_client_get explicitly names missing signing key, publisher key, missing platforms, and unverified bundle notes (B6)', async () => {
+    const emptyTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-client-empty-'));
+    const pubKp = generateEd25519Pkcs8Base64();
+    const instKp = generateEd25519Pkcs8Base64();
+    const unverifiedFix = makeTempFixture(pubKp.spkiBase64, pubKp.privateKey, true);
+    const boardSpy = jest.spyOn(rest, 'board');
+    try {
+      const missingAllSvc = new ConnectorClientDistributionService({
+        signingKeyEnv: '',
+        bundlesDir: path.join(emptyTmp, 'bundles'),
+        clientSignaturesDir: path.join(emptyTmp, 'client-signatures'),
+        publisherKeyPath: path.join(emptyTmp, 'missing-pub.json'),
+      });
+      const missingStatus = missingAllSvc.getStatus();
+      expect(missingStatus.configured).toBe(false);
+      expect(missingStatus.publisherKeyConfigured).toBe(false);
+      expect(missingStatus.missingBundlePlatforms).toEqual([...SUPPORTED_CLIENT_PLATFORMS]);
+      expect(missingStatus.message).toContain('RELAYHALL_CONNECTOR_SIGNING_KEY');
+      expect(missingStatus.message).toContain('publisher verification key');
+      for (const plat of SUPPORTED_CLIENT_PLATFORMS) {
+        expect(missingStatus.message).toContain(plat);
+      }
+
+      boardSpy.mockResolvedValue(missingStatus);
+      const clientGet = toolByName('relayhall_connector_client_get')!;
+      const summaryOut = await clientGet.handler({}, { authorization: 'Bearer fixture', toolName: 'relayhall_connector_client_get' });
+      expect(summaryOut).toContain('Connector client distribution: 0 platform(s) discovered.');
+      expect(summaryOut).toContain('RELAYHALL_CONNECTOR_SIGNING_KEY');
+      expect(summaryOut).toContain('publisher verification key');
+      expect(summaryOut).toContain('windows-x64');
+
+      // Unverified bundle surfaces verificationNote in both summary and detailed MCP output
+      const unverifiedSvc = new ConnectorClientDistributionService({
+        signingKeyEnv: instKp.pkcs8Base64,
+        bundlesDir: unverifiedFix.bundlesDir,
+        clientSignaturesDir: unverifiedFix.sigsDir,
+        publisherKeyPath: unverifiedFix.pubKeyFile,
+      });
+      boardSpy.mockResolvedValue(unverifiedSvc.getStatus());
+      const unverifiedOut = await clientGet.handler({}, { authorization: 'Bearer fixture', toolName: 'relayhall_connector_client_get' });
+      expect(unverifiedOut).toContain('verified=false, servable=false, note=');
+      expect(unverifiedOut).toContain('possible fork');
+
+      const detailedOut = JSON.parse(await clientGet.handler(
+        { response_format: 'detailed' },
+        { authorization: 'Bearer fixture', toolName: 'relayhall_connector_client_get' },
+      )) as Record<string, any>;
+      expect(detailedOut.configured).toBe(true);
+      expect(detailedOut.platforms[0].verificationNote).toContain('possible fork');
+    } finally {
+      boardSpy.mockRestore();
+      fs.rmSync(emptyTmp, { recursive: true, force: true });
+      fs.rmSync(unverifiedFix.tmpDir, { recursive: true, force: true });
     }
   });
 });

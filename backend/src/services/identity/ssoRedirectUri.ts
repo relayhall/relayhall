@@ -27,6 +27,8 @@
  */
 
 /** The registered callback path. SS-2's route census names the same string. */
+import { stripTrailingSlashes } from '../../utils/pathNormalization';
+
 export const SSO_CALLBACK_PATH = '/auth/sso/callback';
 
 /** The environment variable a deployment declares its public origin in. */
@@ -53,7 +55,7 @@ export function ssoPublicApiUrl(env: NodeJS.ProcessEnv = process.env): string {
       `${SSO_PUBLIC_ORIGIN_ENV} must be set before an Identity provider can be used: the redirect_uri is constructed from it and from nothing else (T-SS13)`,
     );
   }
-  return declared.replace(/\/+$/, '');
+  return stripTrailingSlashes(declared);
 }
 
 /** The exact string sent as `redirect_uri` and recorded on the pending row. */

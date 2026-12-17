@@ -1023,8 +1023,11 @@ export class AccessVehicleService {
     if (!input.assigner.authenticated) {
       throw err(403, 'ASSIGNER_UNKNOWN', 'a role grant requires an identified assigner');
     }
-    if (!principal.kind || (!['agent', 'human', 'service'].includes(String(principal.kind)))) {
+    if (!principal.kind || (!['agent', 'human', 'service', 'group'].includes(String(principal.kind)))) {
       throw err(422, 'ROLE_ASSIGNEE_INVALID', 'the role holder must be a Principal identity');
+    }
+    if (principal.kind === 'group') {
+      return [];
     }
     if (principal.kind === 'human' && ADMINISTRATOR_ROLES.has(String(principal.role || '').toLowerCase())) {
       return [];

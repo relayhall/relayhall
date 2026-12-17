@@ -57,7 +57,7 @@ ARM_INDEPENDENCE = 'arm independence: the Verifier is the Assignee'
 PARITY = 'point/list parity: GET /tasks?verifierUnusable=true lists exactly the cards the point check finds unusable'
 BOARD = 'the board read and MCP task_list carry the same filter'
 TASK_READ = 'the Task read carries the predicate for the Review banner'
-CANDIDATES = 'candidates: usable people and Connectors, never a Group, an Agent or an unusable principal'
+CANDIDATES = 'candidates: usable people, active Groups, and Connectors, never an Agent or an unusable principal'
 BLOCK_PATCH = ('never-blocking: REST PATCH into Review without a Verifier answers 200 with the warning, '
                'and the move committed')
 BLOCK_MCP_MOVE = 'never-blocking: MCP task_move prints the warning and is not an error'
@@ -76,7 +76,7 @@ GATE_RESTRICTED = ('route-gate restricted Phase: read on its Project alone does 
                    'stays concealed 404 with no audit row')
 GATE_BEARER = 'route-gate bearer: a Connector credential is refused SESSION_ONLY and audited'
 GATE_GROUP_OWNED = 'route-gate group-owned: only root or an administrator on a Group-owned Project (Q3 (a))'
-GATE_VALUES = 'route-gate values: a Group and an Agent are refused by name, an unusable principal names its arm'
+GATE_VALUES = 'route-gate values: an active Group is admitted, a Task-bound Agent is refused by name, and an unusable principal names its arm'
 
 REFUSE = "sendApiError(res, 409, 'VERIFIER_NOT_USABLE', 'refused'); return;"
 
@@ -91,8 +91,8 @@ CONTROLS = [
          "  if (!verifierIsIndependent(verifier, card.ownerPrincipalId) && verifier === 'never') {"),
     ], {ARM_INDEPENDENCE}),
     ('Part 4 arm 1: a non-active principal passes the principal arm', [
-        (VERIFIER, "  if (!row || String(row.status) !== 'active' || row.kind === 'group') {",
-         "  if (!row || row.kind === 'group') {"),
+        (VERIFIER, "  if (!row || String(row.status) !== 'active') {",
+         "  if (!row) {"),
     ], {ARM_PRINCIPAL, UNUSABLE_DEFAULT, PARITY}),
     ('Part 4 arm 2: a dead chain passes the chain arm', [
         (VERIFIER, "  if (!chain.alive) return { usable: false, failedArm: 'chain' };",
@@ -153,8 +153,8 @@ CONTROLS = [
     ('E311 / ruling 44ee41f2: a restricted Phase lends its Project read to the refusal choice', [
         (POINT_STAGE, "  if (!row || row.restricted_access) return false;", "  if (!row) return false;"),
     ], {GATE_RESTRICTED}),
-    ('Part 2 / AZ-A12 clause 3(c): a Group value is not refused by name', [
-        (DEFAULT_ROUTE, "  if (row?.kind === 'group') {", "  if (row?.kind === 'group' && row.id === 'never') {"),
+    ('Part 2 / Task-bound Agent check: an Agent value is not refused by name', [
+        (DEFAULT_ROUTE, "  if (row?.kind === 'agent' && !row.legacy_identity) {", "  if (row?.kind === 'agent' && !row.legacy_identity && row.id === 'never') {"),
     ], {GATE_VALUES}),
 ]
 

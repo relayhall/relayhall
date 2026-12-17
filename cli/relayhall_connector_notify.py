@@ -4,7 +4,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import pkgutil
+import shlex
+import struct
+import subprocess
 import sys
+import zlib
 import tempfile
 import urllib.parse
 from xml.sax.saxutils import escape as xml_escape
@@ -18,6 +22,15 @@ WINDOWS_POWERSHELL_APP_ID = (
 )
 ICON_PNG_FILENAME = "relayhall-icon.png"
 ICON_ICO_FILENAME = "relayhall-icon.ico"
+ICON_ICNS_FILENAME = "relayhall-icon.icns"
+MACOS_BUNDLE_ID = "com.relayhall.connector.notifier"
+MACOS_APP_DISPLAY_NAME = "RelayHall"
+MACOS_APP_BUNDLE_NAME = "RelayHall.app"
+MACOS_APP_EXECUTABLE = "relayhall-notify"
+MACOS_LSREGISTER_BIN = (
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+    "LaunchServices.framework/Support/lsregister"
+)
 
 KIND_TEXT = {
     "implement": "work is ready",
@@ -164,18 +177,137 @@ def _load_embedded_asset(filename: str, *, module_file: str | Path | None = None
     return None
 
 
+def _read_png_rgba(data: bytes) -> tuple[int, int, list[bytes]]:
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG image")
+    pos = 8
+    w = h = 0
+    idat = bytearray()
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        chunk = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            w, h, bit_depth, color_type, comp, flt, inter = struct.unpack(">IIBBBBB", chunk)
+            if bit_depth != 8 or color_type != 6 or comp != 0 or flt != 0 or inter != 0:
+                raise ValueError("unsupported PNG format for ICNS conversion")
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    if w <= 0 or h <= 0 or not idat:
+        raise ValueError("incomplete PNG image")
+    raw = zlib.decompress(bytes(idat))
+    stride = w * 4
+    rows: list[bytes] = []
+    prev = bytearray(stride)
+    idx = 0
+    for _ in range(h):
+        ftype = raw[idx]
+        idx += 1
+        scan = bytearray(raw[idx : idx + stride])
+        idx += stride
+        if ftype == 1:
+            for x in range(4, stride):
+                scan[x] = (scan[x] + scan[x - 4]) & 0xFF
+        elif ftype == 2:
+            for x in range(stride):
+                scan[x] = (scan[x] + prev[x]) & 0xFF
+        elif ftype == 3:
+            for x in range(stride):
+                left = scan[x - 4] if x >= 4 else 0
+                scan[x] = (scan[x] + ((left + prev[x]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for x in range(stride):
+                a = scan[x - 4] if x >= 4 else 0
+                b = prev[x]
+                c = prev[x - 4] if x >= 4 else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                scan[x] = (scan[x] + pr) & 0xFF
+        rows.append(bytes(scan))
+        prev = scan
+    return w, h, rows
+
+
+def _resize_rgba_bilinear(w: int, h: int, rows: list[bytes], tw: int, th: int) -> list[bytes]:
+    out: list[bytes] = []
+    for ty in range(th):
+        sy = (ty + 0.5) * h / th - 0.5
+        y0 = max(0, min(h - 1, int(sy)))
+        y1 = max(0, min(h - 1, y0 + 1))
+        fy = max(0.0, min(1.0, sy - y0))
+        r0, r1 = rows[y0], rows[y1]
+        line = bytearray(tw * 4)
+        for tx in range(tw):
+            sx = (tx + 0.5) * w / tw - 0.5
+            x0 = max(0, min(w - 1, int(sx)))
+            x1 = max(0, min(w - 1, x0 + 1))
+            fx = max(0.0, min(1.0, sx - x0))
+            for ch in range(4):
+                c00 = r0[x0 * 4 + ch]
+                c10 = r0[x1 * 4 + ch]
+                c01 = r1[x0 * 4 + ch]
+                c11 = r1[x1 * 4 + ch]
+                val = (
+                    c00 * (1.0 - fx) * (1.0 - fy)
+                    + c10 * fx * (1.0 - fy)
+                    + c01 * (1.0 - fx) * fy
+                    + c11 * fx * fy
+                )
+                line[tx * 4 + ch] = max(0, min(255, int(round(val))))
+        out.append(bytes(line))
+    return out
+
+
+def _encode_png_rgba(w: int, h: int, rows: list[bytes]) -> bytes:
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+    raw = bytearray()
+    for row in rows:
+        raw.append(0)
+        raw.extend(row)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def build_icns_from_png(png_bytes: bytes) -> bytes:
+    """Build a valid multi-resolution Apple ICNS icon container from an RGBA PNG."""
+    w, h, rows = _read_png_rgba(png_bytes)
+    elements = bytearray()
+    for ostype, size in ((b"icp6", 64), (b"ic07", 128), (b"ic08", 256)):
+        encoded = _encode_png_rgba(size, size, _resize_rgba_bilinear(w, h, rows, size, size))
+        elements.extend(ostype)
+        elements.extend(struct.pack(">I", 8 + len(encoded)))
+        elements.extend(encoded)
+    return b"icns" + struct.pack(">I", 8 + len(elements)) + bytes(elements)
+
+
 def resolve_icon_path(
     *,
     environ: dict[str, str] | None = None,
     platform: str | None = None,
     cache_dir: str | Path | None = None,
     prefer_ico: bool = False,
+    prefer_icns: bool = False,
     module_file: str | Path | None = None,
 ) -> str | None:
     """Resolve an on-disk path to the bundled RelayHall icon, returning None if unavailable."""
     env = dict(os.environ if environ is None else environ)
     plat = (sys.platform if platform is None else platform).lower()
-    names = (ICON_ICO_FILENAME, ICON_PNG_FILENAME) if prefer_ico else (ICON_PNG_FILENAME, ICON_ICO_FILENAME)
+    if prefer_icns:
+        names: tuple[str, ...] = (ICON_ICNS_FILENAME, ICON_PNG_FILENAME, ICON_ICO_FILENAME)
+    elif prefer_ico:
+        names = (ICON_ICO_FILENAME, ICON_PNG_FILENAME)
+    else:
+        names = (ICON_PNG_FILENAME, ICON_ICO_FILENAME)
     mod_path = Path(module_file if module_file is not None else __file__)
 
     search_dirs: list[Path] = []
@@ -193,8 +325,24 @@ def resolve_icon_path(
             if candidate.is_file():
                 return str(candidate)
 
-    for fname in names:
         data = _load_embedded_asset(fname, module_file=mod_path)
+        if not data and fname == ICON_ICNS_FILENAME:
+            png_data = None
+            for base_dir in search_dirs:
+                png_candidate = base_dir / ICON_PNG_FILENAME
+                if png_candidate.is_file():
+                    try:
+                        png_data = png_candidate.read_bytes()
+                        break
+                    except OSError:
+                        pass
+            if not png_data:
+                png_data = _load_embedded_asset(ICON_PNG_FILENAME, module_file=mod_path)
+            if png_data:
+                try:
+                    data = build_icns_from_png(png_data)
+                except (ValueError, zlib.error, struct.error):
+                    data = None
         if not data:
             continue
         target_dir = Path(cache_dir) if cache_dir is not None else _default_icon_cache_dir(plat, env)
@@ -266,16 +414,160 @@ def ensure_windows_app_id(
                     pass
 
 
+def _atomic_write_if_changed(dest: Path, data: bytes, *, mode: int | None = None) -> bool:
+    """Atomically write bytes if missing or changed; returns True if newly written."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.read_bytes() == data:
+        if mode is not None:
+            os.chmod(dest, mode)
+        return False
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, dest)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return True
+
+
+def macos_info_plist_xml(
+    *,
+    icon_filename: str = ICON_ICNS_FILENAME,
+    bundle_id: str = MACOS_BUNDLE_ID,
+    app_name: str = MACOS_APP_DISPLAY_NAME,
+    executable: str = MACOS_APP_EXECUTABLE,
+) -> str:
+    """Build valid Apple XML Info.plist branding the user-scoped macOS notifier bundle."""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n'
+        '<dict>\n'
+        '  <key>CFBundleIdentifier</key>\n'
+        f'  <string>{xml_escape(bundle_id)}</string>\n'
+        '  <key>CFBundleName</key>\n'
+        f'  <string>{xml_escape(app_name)}</string>\n'
+        '  <key>CFBundleDisplayName</key>\n'
+        f'  <string>{xml_escape(app_name)}</string>\n'
+        '  <key>CFBundleExecutable</key>\n'
+        f'  <string>{xml_escape(executable)}</string>\n'
+        '  <key>CFBundleIconFile</key>\n'
+        f'  <string>{xml_escape(icon_filename)}</string>\n'
+        '  <key>CFBundlePackageType</key>\n'
+        '  <string>APPL</string>\n'
+        '  <key>LSUIElement</key>\n'
+        '  <true/>\n'
+        '</dict>\n'
+        '</plist>\n'
+    )
+
+
+def ensure_macos_app_bundle(
+    icon_path: str | Path | None = None,
+    *,
+    platform: str | None = None,
+    environ: dict[str, str] | None = None,
+    app_dir: str | Path | None = None,
+    osascript_bin: str = "/usr/bin/osascript",
+    lsregister_fn=None,
+) -> str | None:
+    """Stage a user-scoped RelayHall.app notifier bundle with Info.plist and icon."""
+    plat = (sys.platform if platform is None else platform).lower()
+    if plat != "darwin" or not icon_path:
+        return None
+    src_icon = Path(icon_path)
+    try:
+        if not src_icon.is_file():
+            return None
+        icon_bytes = src_icon.read_bytes()
+    except OSError:
+        return None
+    if not icon_bytes:
+        return None
+    target_icon_name = src_icon.name
+    if src_icon.suffix.lower() == ".png":
+        try:
+            icon_bytes = build_icns_from_png(icon_bytes)
+            target_icon_name = ICON_ICNS_FILENAME
+        except (ValueError, zlib.error, struct.error):
+            pass
+
+    env = dict(os.environ if environ is None else environ)
+    if app_dir is not None:
+        bundle_dir = Path(app_dir)
+    else:
+        home = env.get("HOME") or str(Path.home())
+        bundle_dir = Path(home) / "Library" / "Application Support" / MACOS_APP_DISPLAY_NAME / MACOS_APP_BUNDLE_NAME
+
+    contents_dir = bundle_dir / "Contents"
+    macos_dir = contents_dir / "MacOS"
+    resources_dir = contents_dir / "Resources"
+    plist_bytes = macos_info_plist_xml(icon_filename=target_icon_name).encode("utf-8")
+    runner_bytes = f"#!/bin/sh\nexec {shlex.quote(osascript_bin)} \"$@\"\n".encode("utf-8")
+
+    try:
+        wrote_plist = _atomic_write_if_changed(contents_dir / "Info.plist", plist_bytes)
+        wrote_icon = _atomic_write_if_changed(resources_dir / target_icon_name, icon_bytes)
+        wrote_runner = _atomic_write_if_changed(macos_dir / MACOS_APP_EXECUTABLE, runner_bytes, mode=0o755)
+    except OSError:
+        return None
+
+    if wrote_plist or wrote_icon or wrote_runner:
+        if lsregister_fn is not None:
+            try:
+                lsregister_fn(str(bundle_dir))
+            except OSError:
+                pass
+        elif Path(MACOS_LSREGISTER_BIN).is_file():
+            try:
+                subprocess.run(
+                    [MACOS_LSREGISTER_BIN, "-f", str(bundle_dir)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    return str(bundle_dir)
+
+
 def darwin_argv(
     osascript_bin: str,
     title: str,
     body: str,
     *,
     subtitle: str | None = None,
+    icon_path: str | Path | None = None,
+    app_bundle_path: str | Path | None = None,
+    terminal_notifier_bin: str | None = None,
 ) -> list[str]:
+    if terminal_notifier_bin and (icon_path or app_bundle_path):
+        argv = [terminal_notifier_bin, "-title", MACOS_APP_DISPLAY_NAME, "-message", body]
+        if subtitle is not None:
+            argv.extend(["-subtitle", subtitle])
+        if app_bundle_path:
+            argv.extend(["-sender", MACOS_BUNDLE_ID])
+        if icon_path:
+            argv.extend(["-appIcon", _path_to_file_uri(icon_path)])
+        return argv
+
+    runner = osascript_bin
+    if app_bundle_path:
+        bundled_runner = Path(app_bundle_path) / "Contents" / "MacOS" / MACOS_APP_EXECUTABLE
+        if bundled_runner.is_file():
+            runner = str(bundled_runner)
+
     if subtitle is not None:
-        return [osascript_bin, "-e", MACOS_NOTIFY_SCRIPT, WINDOWS_APP_DISPLAY_NAME, subtitle, body]
-    return [osascript_bin, "-e", MACOS_NOTIFY_SCRIPT, title, body]
+        return [runner, "-e", MACOS_NOTIFY_SCRIPT, WINDOWS_APP_DISPLAY_NAME, subtitle, body]
+    return [runner, "-e", MACOS_NOTIFY_SCRIPT, title, body]
 
 
 def linux_argv(

@@ -3,6 +3,7 @@ import { taskSessionEvidenceService } from '../services/TaskSessionEvidenceServi
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { idempotent } from '../middleware/idempotency';
 import { NotFoundFault } from '../utils/httpErrors';
+import { readIfMatchHeader } from '../utils/ifMatchHeader';
 // projects.ts - API endpoints for project management (task 47ef04a2).
 //
 // REST is the canonical behavior boundary for the Project/Resource contract
@@ -100,8 +101,7 @@ function legacyGone(res: Response, replacement: string): void {
 
 /** If-Match value, tolerant of the RFC 7232 quoted form. */
 function ifMatchRevision(req: Request): string {
-  const raw = (req.headers['if-match'] as string | undefined) ?? '';
-  return raw.replace(/^"+|"+$/g, '').trim();
+  return readIfMatchHeader(req);
 }
 
 /** Strict query-key allowlist: unknown, duplicate or blank keys fail closed. */

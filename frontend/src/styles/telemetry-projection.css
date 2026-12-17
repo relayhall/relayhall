@@ -75,6 +75,11 @@
 .telemetry-chip--healthy { color: var(--text-success); }
 .telemetry-chip--degraded { color: var(--text-warning); }
 .telemetry-chip--unknown { color: var(--text-tertiary); }
+.telemetry-chip--retired {
+  color: var(--text-secondary);
+  border-color: var(--border-subtle);
+  background: var(--bg-app);
+}
 
 /* ── the presence cards (compact E1453 tiles + click details) ───────────── */
 
@@ -148,6 +153,29 @@
 .telemetry-source-tile--selected:hover {
   border-color: var(--accent-hover);
   background: var(--accent-soft);
+}
+
+.telemetry-source-tile--retired {
+  border-style: dashed;
+  border-color: var(--border-subtle);
+  background: var(--bg-app);
+}
+
+.telemetry-source-tile--retired:hover {
+  border-color: var(--border-default);
+  background: var(--bg-surface);
+}
+
+.telemetry-source-tile--retired .telemetry-source-product {
+  color: var(--text-secondary);
+}
+
+.telemetry-source-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-1);
+  flex-shrink: 0;
 }
 
 .telemetry-source-head {
@@ -637,6 +665,26 @@
 
 .telemetry-session-linked {
   --overflow-list-max: var(--sessions-linked-max);
+  max-inline-size: calc(var(--sessions-linked-max) + 2 * var(--space-2));
+}
+
+.telemetry-session-linked .overflow-list {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+}
+
+.telemetry-session-linked .overflow-list-items {
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  overflow: visible;
+}
+
+.telemetry-session-linked .overflow-list-item {
+  flex: 0 0 auto;
+  max-inline-size: 100%;
+  overflow: hidden;
 }
 
 /* The per-Task panel uses the same glyphs and chips (TaskAgentSessionsPanel). */
@@ -804,6 +852,42 @@
 }
 
 .telemetry-key-toggle:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.telemetry-retired-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-block-size: var(--control-compact);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-full);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  font-weight: var(--font-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--transition-fast), background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.telemetry-retired-toggle:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.telemetry-retired-toggle--active {
+  border-color: var(--accent-color);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-weight: var(--font-semibold);
+}
+
+.telemetry-retired-toggle:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
 }
@@ -1215,15 +1299,28 @@
   flex-direction: column;
   align-items: flex-start;
   gap: var(--space-1);
+  min-inline-size: 0;
+  max-inline-size: var(--sessions-linked-max);
 }
 
 .telemetry-linked-task-chip {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.telemetry-linked-task-chip > .telemetry-mono {
+  flex: 0 0 auto;
 }
 
 .telemetry-linkage-provenance {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-tertiary);
   font-size: var(--text-xs);
 }
@@ -1232,18 +1329,23 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-1);
+  max-inline-size: 100%;
 }
 
 .telemetry-linkage-badge {
   display: inline-flex;
   align-items: center;
+  max-inline-size: 100%;
+  box-sizing: border-box;
   padding: var(--space-0) var(--space-2);
   border: 1px solid var(--border-default);
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-md);
   background: var(--bg-surface);
   color: var(--text-secondary);
   font-size: var(--text-xs);
-  white-space: nowrap;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .telemetry-linkage-badge--verified {

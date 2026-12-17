@@ -73,8 +73,8 @@ boardPublicationRouter.post('/decisions/:kind/:id', async (req: AuthRequest, res
   try {
     res.set('Cache-Control', 'private, no-store');
     const kind = req.params.kind;
-    if (kind !== 'task' && kind !== 'report') {
-      sendApiError(res, 400, 'INVALID_OBJECT_KIND', 'kind must be task or report');
+    if (kind !== 'task' && kind !== 'report' && kind !== 'project') {
+      sendApiError(res, 400, 'INVALID_OBJECT_KIND', 'kind must be task, report, or project');
       return;
     }
     const body = (req.body ?? {}) as Record<string, unknown>;
@@ -144,8 +144,8 @@ boardPublicationRouter.post('/broker/get', async (req: AuthRequest, res: Respons
     res.set('Cache-Control', 'private, no-store');
     const body = (req.body ?? {}) as Record<string, unknown>;
     const kind = body.kind;
-    if (kind !== 'task' && kind !== 'report') {
-      sendApiError(res, 400, 'INVALID_OBJECT_KIND', 'kind must be task or report');
+    if (kind !== 'task' && kind !== 'report' && kind !== 'project') {
+      sendApiError(res, 400, 'INVALID_OBJECT_KIND', 'kind must be task, report, or project');
       return;
     }
     const outcome = await boardPublicationService.executeBrokerPointGet(req, {

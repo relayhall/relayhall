@@ -17,6 +17,7 @@ import { credentialLifecycleService, CredentialLifecycleError } from '../service
 import { accountPasswordService } from '../services/AccountPasswordService';
 import { CredentialPolicyError } from '../services/PrincipalService';
 import { auditActorFromRequest } from '../utils/auditActor';
+import { readIfMatchHeader } from '../utils/ifMatchHeader';
 import { resolveActorRole } from '../utils/taskAutomationRole';
 import { principalRoleService, RoleChangeError } from '../services/PrincipalRoleService';
 import {
@@ -1595,8 +1596,7 @@ router.post('/me/connectors/:id/retire', async (req: AuthRequest, res: Response)
 
   const connectorId = req.params.id.toLowerCase();
   const humanPrincipalId = req.principal.id;
-  const rawIfMatch = (req.headers['if-match'] as string | undefined) ?? '';
-  const revision = rawIfMatch.replace(/^"+|"+$/g, '').trim() || undefined;
+  const revision = readIfMatchHeader(req) || undefined;
 
   try {
     const targetRes = await pool.query(

@@ -75,15 +75,18 @@ export async function principalVerifierUsability(
   queryable: Queryable,
   principalId: string,
 ): Promise<{ usable: boolean; failedArm?: PrincipalVerifierArm }> {
-  // Arm 1: an active, non-Group principal row.
+  // Arm 1: an active principal row (person Account, Connector, or active Group).
   const found = await queryable.query(
     `SELECT id, kind, status, role, parent_principal_id, legacy_identity
        FROM principals WHERE id = $1`,
     [principalId],
   );
   const row = found.rows[0];
-  if (!row || String(row.status) !== 'active' || row.kind === 'group') {
+  if (!row || String(row.status) !== 'active') {
     return { usable: false, failedArm: 'principal' };
+  }
+  if (row.kind === 'group') {
+    return { usable: true };
   }
 
   // Arm 2: the live chain.
